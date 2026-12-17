@@ -2,7 +2,11 @@ import AVFoundation
 import Foundation
 import Network
 import QlinkCore
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 enum DevTelemetry {
     #if QLINK_DEV_CHANNEL
@@ -14,6 +18,20 @@ enum DevTelemetry {
     private static let lock = NSLock()
     private static var started = false
     private static var pathMonitor: NWPathMonitor?
+    private static var _httpSession: URLSession = .shared
+
+    static var httpSession: URLSession {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _httpSession
+        }
+        set {
+            lock.lock()
+            _httpSession = newValue
+            lock.unlock()
+        }
+    }
 
     static func start() {
         lock.lock()
@@ -29,8 +47,17 @@ enum DevTelemetry {
         let logDir = baseDir.appendingPathComponent("dev-logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
 
+        #if os(macOS)
+        let platName = "macos"
+        let osStr = "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
+        let modelStr = Host.current().localizedName ?? "Mac"
+        #else
+        let platName = "ios"
+        let osStr = "iOS \(UIDevice.current.systemVersion)"
+        let modelStr = UIDevice.current.model
+        #endif
         logDir.path.withCString { cDir in
-            "ios".withCString { cPlat in
+            platName.withCString { cPlat in
                 _ = qlink_client_init_dev_log(nil, cDir, cPlat, isDevChannel)
             }
         }
@@ -47,8 +74,8 @@ enum DevTelemetry {
             data: [
                 "channel": isDevChannel ? "dev" : "prod",
                 "version": ver,
-                "os": "iOS \(UIDevice.current.systemVersion)",
-                "model": UIDevice.current.model,
+                "os": osStr,
+                "model": modelStr,
             ]
         )
 
@@ -98,6 +125,7 @@ enum DevTelemetry {
             )
         }
 
+        #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
@@ -112,6 +140,7 @@ enum DevTelemetry {
                 data: ["type": kind]
             )
         }
+        #endif
     }
 
     static func log(
@@ -203,6 +232,7 @@ enum DevTelemetry {
 
     @MainActor
     static func presentShareSheet(for fileURL: URL) {
+        #if os(iOS)
         let vc = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
               let root = scene.keyWindow?.rootViewController else { return }
@@ -213,6 +243,9 @@ enum DevTelemetry {
         vc.popoverPresentationController?.sourceView = top.view
         vc.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
         top.present(vc, animated: true)
+        #elseif os(macOS)
+        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        #endif
     }
 
     static func uploadZipToHub(
@@ -236,13 +269,17 @@ enum DevTelemetry {
         req.httpMethod = "POST"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/zip", forHTTPHeaderField: "Content-Type")
+        #if os(macOS)
+        req.setValue("macos", forHTTPHeaderField: "X-Qlink-Platform")
+        #else
         req.setValue("ios", forHTTPHeaderField: "X-Qlink-Platform")
+        #endif
         req.setValue(deviceId.isEmpty ? "nodev" : deviceId, forHTTPHeaderField: "X-Qlink-Device-Id")
         req.setValue(sessionId.isEmpty ? "idle" : sessionId, forHTTPHeaderField: "X-Qlink-Session-Id")
         req.setValue(sliceOnly ? "1" : "0", forHTTPHeaderField: "X-Qlink-Slice")
         req.httpBody = bytes
 
-        let (respData, resp) = try await URLSession.shared.data(for: req)
+        let (respData, resp) = try await httpSession.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 500
         let obj = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
         guard (200...299).contains(status) else {

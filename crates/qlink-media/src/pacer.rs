@@ -727,10 +727,33 @@ enum PacerAction {
 }
 
 /// Cross-platform high-resolution waiter.
-/// On Windows, uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + short spin tail.
+/// - On Windows: `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + short spin tail.
+/// - On macOS/iOS: `QOS_CLASS_USER_INTERACTIVE` + `mach_wait_until` (bypasses timer coalescing) + short spin tail.
 struct HiResWaiter {
     #[cfg(windows)]
     timer_handle: isize,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    numer: u64,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    denom: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod darwin_hires {
+    #[repr(C)]
+    pub struct MachTimebaseInfo {
+        pub numer: u32,
+        pub denom: u32,
+    }
+
+    pub const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+    extern "C" {
+        pub fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+        pub fn mach_absolute_time() -> u64;
+        pub fn mach_wait_until(deadline: u64) -> i32;
+        pub fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
 }
 
 #[cfg(windows)]
@@ -777,7 +800,18 @@ impl HiResWaiter {
             };
             Self { timer_handle: h }
         }
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let mut info = darwin_hires::MachTimebaseInfo { numer: 1, denom: 1 };
+            unsafe {
+                let _ = darwin_hires::mach_timebase_info(&mut info);
+            }
+            Self {
+                numer: u64::from(info.numer.max(1)),
+                denom: u64::from(info.denom.max(1)),
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         {
             Self {}
         }
@@ -789,6 +823,13 @@ impl HiResWaiter {
             let cur = win_hires::GetCurrentThread();
             let _ = win_hires::SetThreadPriority(cur, win_hires::THREAD_PRIORITY_ABOVE_NORMAL);
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        unsafe {
+            let _ = darwin_hires::pthread_set_qos_class_self_np(
+                darwin_hires::QOS_CLASS_USER_INTERACTIVE,
+                0,
+            );
+        }
     }
 
     fn wait_until(&mut self, deadline: Instant) {
@@ -798,27 +839,44 @@ impl HiResWaiter {
                 return;
             }
             let rem = deadline.saturating_duration_since(now);
-            if rem > Duration::from_micros(300) {
-                let sleep_us = rem.as_micros().saturating_sub(200) as i64;
+            if rem > Duration::from_micros(250) {
                 #[cfg(windows)]
-                if self.timer_handle != 0 && sleep_us > 0 {
-                    // Relative negative time in 100-nanosecond intervals.
-                    let due_100ns = -(sleep_us * 10);
-                    let ok = unsafe {
-                        win_hires::SetWaitableTimer(
-                            self.timer_handle,
-                            &due_100ns,
-                            0,
-                            core::ptr::null(),
-                            core::ptr::null(),
-                            0,
-                        )
-                    };
-                    if ok != 0 {
-                        unsafe {
-                            win_hires::WaitForSingleObject(self.timer_handle, win_hires::INFINITE);
+                {
+                    let sleep_us = rem.as_micros().saturating_sub(200) as i64;
+                    if self.timer_handle != 0 && sleep_us > 0 {
+                        // Relative negative time in 100-nanosecond intervals.
+                        let due_100ns = -(sleep_us * 10);
+                        let ok = unsafe {
+                            win_hires::SetWaitableTimer(
+                                self.timer_handle,
+                                &due_100ns,
+                                0,
+                                core::ptr::null(),
+                                core::ptr::null(),
+                                0,
+                            )
+                        };
+                        if ok != 0 {
+                            unsafe {
+                                win_hires::WaitForSingleObject(self.timer_handle, win_hires::INFINITE);
+                            }
+                            continue;
                         }
-                        continue;
+                    }
+                }
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                {
+                    let sleep_ns = rem.as_nanos().saturating_sub(150_000) as u64;
+                    if sleep_ns > 0 {
+                        let ticks = ((u128::from(sleep_ns) * u128::from(self.denom))
+                            / u128::from(self.numer)) as u64;
+                        if ticks > 0 {
+                            unsafe {
+                                let target = darwin_hires::mach_absolute_time().saturating_add(ticks);
+                                let _ = darwin_hires::mach_wait_until(target);
+                            }
+                            continue;
+                        }
                     }
                 }
                 if rem > Duration::from_millis(2) {

@@ -181,6 +181,17 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   const [mkdirBusy, setMkdirBusy] = useState(false);
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
 
+  // Target device horizontal scroll (mouse wheel + click-and-drag)
+  const deviceScrollRef = useRef<HTMLDivElement | null>(null);
+  const [isDraggingDevices, setIsDraggingDevices] = useState(false);
+  const deviceDragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startScrollLeft: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startScrollLeft: 0, moved: false });
+  const suppressDeviceClickRef = useRef(false);
+
   // Transfer queue / history
   const [transfers, setTransfers] = useState<TransferRecord[]>([]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -256,6 +267,59 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   useEffect(() => {
     void loadLocalDir(prefs.downloadDir || "DOWNLOADS");
   }, [loadLocalDir, prefs.downloadDir]);
+
+  // Convert vertical mouse wheel into horizontal scroll for target device pill strip
+  useEffect(() => {
+    const el = deviceScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1 || e.ctrlKey) return;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+      e.preventDefault();
+      el.scrollLeft += delta;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [remoteCandidates.length]);
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      const drag = deviceDragRef.current;
+      const el = deviceScrollRef.current;
+      if (!drag.active || !el) return;
+      const dx = e.clientX - drag.startX;
+      if (!drag.moved && Math.abs(dx) > 4) {
+        drag.moved = true;
+        setIsDraggingDevices(true);
+      }
+      if (drag.moved) {
+        el.scrollLeft = drag.startScrollLeft - dx;
+      }
+    };
+    const onMouseUp = () => {
+      const drag = deviceDragRef.current;
+      if (!drag.active) return;
+      const didMove = drag.moved;
+      drag.active = false;
+      drag.moved = false;
+      setIsDraggingDevices(false);
+      if (didMove) {
+        suppressDeviceClickRef.current = true;
+        window.setTimeout(() => {
+          suppressDeviceClickRef.current = false;
+        }, 0);
+      }
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onMouseUp);
+    };
+  }, []);
 
   // Load remote dir whenever target device or initialRemoteDir changes
   const lastRemoteFetchRef = useRef<string>("");
@@ -632,7 +696,27 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
           {remoteCandidates.length === 0 ? (
             <span className="ft-empty-chip">暂无其他可传输设备</span>
           ) : (
-            <div className="ft-device-scroll">
+            <div
+              ref={deviceScrollRef}
+              className={`ft-device-scroll ${isDraggingDevices ? "is-dragging" : ""}`}
+              onMouseDown={(e) => {
+                if (e.button !== 0 || !deviceScrollRef.current) return;
+                deviceDragRef.current = {
+                  active: true,
+                  startX: e.clientX,
+                  startScrollLeft: deviceScrollRef.current.scrollLeft,
+                  moved: false,
+                };
+              }}
+              onClickCapture={(e) => {
+                if (suppressDeviceClickRef.current) {
+                  suppressDeviceClickRef.current = false;
+                  e.preventDefault();
+                  e.stopPropagation();
+                }
+              }}
+              onDragStart={(e) => e.preventDefault()}
+            >
               {remoteCandidates.map((d) => {
                 const selected = activeDevice?.device_id === d.device_id;
                 const dIsMobile = isMobileOs(d.os_name);

@@ -378,58 +378,84 @@ struct IOSRadialWheelGraphic: View {
     let highlighted: Int
     let sizePt: CGFloat
 
+    private var sectorCount: Int { max(1, sectors.count) }
+    private var sweepDegrees: Double { 360.0 / Double(sectorCount) }
+
     var body: some View {
-        let count = max(1, sectors.count)
-        let sweep = 360.0 / Double(count)
         ZStack {
             Circle()
                 .fill(Color.black.opacity(0.66))
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1.0))
                 .frame(width: sizePt, height: sizePt)
 
-            Canvas { ctx, sz in
-                let center = CGPoint(x: sz.width / 2, y: sz.height / 2)
-                let r = min(sz.width, sz.height) / 2
-                if highlighted >= 0 && highlighted < count {
-                    var p = Path()
-                    p.move(to: center)
-                    p.addArc(
-                        center: center,
-                        radius: r,
-                        startAngle: .degrees(-90 + Double(highlighted) * sweep),
-                        endAngle: .degrees(-90 + Double(highlighted + 1) * sweep),
-                        clockwise: false
-                    )
-                    p.closeSubpath()
-                    ctx.fill(p, with: .color(RemotePalette.primaryBlue.opacity(0.78)))
-                }
-                for i in 0..<count {
-                    let rad = (-90.0 + Double(i) * sweep) * .pi / 180.0
-                    var line = Path()
-                    line.move(to: CGPoint(x: center.x + r * 0.34 * cos(rad), y: center.y + r * 0.34 * sin(rad)))
-                    line.addLine(to: CGPoint(x: center.x + r * cos(rad), y: center.y + r * sin(rad)))
-                    ctx.stroke(line, with: .color(Color.white.opacity(0.28)), lineWidth: 1.0)
-                }
-            }
-            .frame(width: sizePt, height: sizePt)
+            wheelCanvas
+                .frame(width: sizePt, height: sizePt)
 
-            ForEach(Array(sectors.enumerated()), id: \.offset) { idx, sec in
-                let rad = (-90.0 + (Double(idx) + 0.5) * sweep) * .pi / 180.0
-                let lr = sizePt * 0.32
-                Text(sec.label)
-                    .font(.system(size: max(9, sizePt * 0.08), weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .offset(x: lr * cos(rad), y: lr * sin(rad))
-            }
+            sectorLabels
 
-            Image(systemName: "xmark")
-                .font(.system(size: max(10, sizePt * 0.09), weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: sizePt * 0.30, height: sizePt * 0.30)
-                .background(RemotePalette.cardSurfaceAlt, in: Circle())
+            centerCancelBadge
         }
         .frame(width: sizePt, height: sizePt)
+    }
+
+    private var wheelCanvas: some View {
+        let count = sectorCount
+        let sweep = sweepDegrees
+        return Canvas { ctx, sz in
+            let center = CGPoint(x: sz.width * 0.5, y: sz.height * 0.5)
+            let r: CGFloat = min(sz.width, sz.height) * 0.5
+            if highlighted >= 0 && highlighted < count {
+                let startDeg = -90.0 + Double(highlighted) * sweep
+                let endDeg = -90.0 + Double(highlighted + 1) * sweep
+                var p = Path()
+                p.move(to: center)
+                p.addArc(
+                    center: center,
+                    radius: r,
+                    startAngle: .degrees(startDeg),
+                    endAngle: .degrees(endDeg),
+                    clockwise: false
+                )
+                p.closeSubpath()
+                ctx.fill(p, with: .color(RemotePalette.primaryBlue.opacity(0.78)))
+            }
+            let innerR = r * 0.34
+            for i in 0..<count {
+                let rad = (-90.0 + Double(i) * sweep) * .pi / 180.0
+                let cosVal = CGFloat(cos(rad))
+                let sinVal = CGFloat(sin(rad))
+                var line = Path()
+                line.move(to: CGPoint(x: center.x + innerR * cosVal, y: center.y + innerR * sinVal))
+                line.addLine(to: CGPoint(x: center.x + r * cosVal, y: center.y + r * sinVal))
+                ctx.stroke(line, with: .color(Color.white.opacity(0.28)), lineWidth: 1.0)
+            }
+        }
+    }
+
+    private var sectorLabels: some View {
+        let sweep = sweepDegrees
+        let lr: CGFloat = sizePt * 0.32
+        let fontSize: CGFloat = max(9, sizePt * 0.08)
+        return ForEach(Array(sectors.enumerated()), id: \.offset) { idx, sec in
+            let rad = (-90.0 + (Double(idx) + 0.5) * sweep) * .pi / 180.0
+            let dx = lr * CGFloat(cos(rad))
+            let dy = lr * CGFloat(sin(rad))
+            Text(sec.label)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .offset(x: dx, y: dy)
+        }
+    }
+
+    private var centerCancelBadge: some View {
+        let badgeSize = sizePt * 0.30
+        let iconSize = max(10, sizePt * 0.09)
+        return Image(systemName: "xmark")
+            .font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(.white.opacity(0.85))
+            .frame(width: badgeSize, height: badgeSize)
+            .background(RemotePalette.cardSurfaceAlt, in: Circle())
     }
 }
 

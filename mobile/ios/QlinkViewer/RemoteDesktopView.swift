@@ -1535,13 +1535,35 @@ private struct IOSLoginView: View {
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
 
+                        if !isRegister {
+                            HStack {
+                                Button {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                        totpRequired.toggle()
+                                        if !totpRequired { totpCode = "" }
+                                    }
+                                } label: {
+                                    Label(
+                                        totpRequired ? "收起两步验证码" : "已开启两步验证？点击提前填写动态码",
+                                        systemImage: totpRequired ? "checkmark.shield.fill" : "shield"
+                                    )
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(qBrandBlue)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.top, 8)
+                        }
+
                         if totpRequired {
                             Text("此账号已开启两步验证，请输入验证器 6 位动态码或 8 位一次性恢复码。")
                                 .font(.caption)
                                 .foregroundStyle(qBrandBlue)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 6)
-                                .padding(.top, 8)
+                                .padding(.top, 4)
                                 .transition(.opacity)
                         }
 
@@ -3924,7 +3946,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.1")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))

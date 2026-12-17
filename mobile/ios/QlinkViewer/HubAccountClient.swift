@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct InstalledDesktopApp: Codable, Identifiable, Equatable {
@@ -34,6 +35,22 @@ struct AccountUser: Codable {
 struct TotpSetupResult: Codable {
     let secret: String
     let otpauth_uri: String
+}
+
+struct AccountSession: Codable, Identifiable, Equatable {
+    let sid: String
+    let created_at_ms: UInt64
+    let exp_secs: UInt64
+
+    var id: String { sid }
+}
+
+struct PowChallenge: Codable, Equatable {
+    let challenge_id: String
+    let prefix: String
+    let difficulty: Int
+    let expires_at: UInt64
+    let sig: String
 }
 
 struct HubHealth: Codable {
@@ -76,6 +93,9 @@ struct AccountDevice: Codable, Identifiable, Equatable {
     let wallpaper_b64: String?
     let hardware: DeviceHardware?
     let installed_apps: [InstalledDesktopApp]?
+    var mac_address: String? = nil
+    var bound_at_ms: UInt64? = nil
+    var last_seen_ms: UInt64? = nil
 
     var id: String { device_id }
     var displayLabel: String { alias.isEmpty ? hostname : alias }
@@ -135,10 +155,78 @@ private struct MyDevicesPayload: Codable {
 
 private struct ErrorPayload: Codable {
     let error: String?
+    let code: String?
+    let challenge_mode: String?
+    let challenge: PowChallenge?
 }
 
 enum HubAccountClient {
     static let defaultHubHttp = "https://8.156.41.13"
+
+    private static let sessionLock = NSLock()
+    private static var _httpSession: URLSession = .shared
+
+    static var httpSession: URLSession {
+        get {
+            sessionLock.lock()
+            defer { sessionLock.unlock() }
+            return _httpSession
+        }
+        set {
+            sessionLock.lock()
+            _httpSession = newValue
+            sessionLock.unlock()
+        }
+    }
+
+    private static func leadingZeroBits(_ digest: SHA256.Digest) -> Int {
+        var bits = 0
+        for byte in digest {
+            if byte == 0 {
+                bits += 8
+            } else {
+                bits += byte.leadingZeroBitCount
+                break
+            }
+        }
+        return bits
+    }
+
+    static func solvePowChallenge(_ challenge: PowChallenge, maxAttempts: Int = 2_000_000) throws -> String {
+        guard challenge.difficulty >= 1 && challenge.difficulty <= 32 else {
+            throw NSError(
+                domain: "Qlink",
+                code: 428,
+                userInfo: [NSLocalizedDescriptionKey: "安全人机校验难度参数无效 (\(challenge.difficulty))"]
+            )
+        }
+        let targetBits = challenge.difficulty
+        for nonce in 0..<maxAttempts {
+            let candidate = "\(challenge.prefix):\(nonce)"
+            let digest = SHA256.hash(data: Data(candidate.utf8))
+            if leadingZeroBits(digest) >= targetBits {
+                return String(nonce)
+            }
+        }
+        throw NSError(domain: "Qlink", code: 428, userInfo: [NSLocalizedDescriptionKey: "安全人机校验计算超时，请重试"])
+    }
+
+    static func fetchCaptchaChallenge(hubHttp: String) async throws -> PowChallenge {
+        let base = normalizeHttp(hubHttp)
+        guard let url = URL(string: base + "/api/captcha/challenge") else {
+            throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的服务器地址"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await httpSession.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+        guard (200...299).contains(status) else {
+            let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
+            throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "获取安全挑战失败 (\(status))"])
+        }
+        return try JSONDecoder().decode(PowChallenge.self, from: data)
+    }
 
     static func normalizeHttp(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -168,7 +256,9 @@ enum HubAccountClient {
         method: String,
         path: String,
         body: [String: Any]? = nil,
-        token: String? = nil
+        token: String? = nil,
+        extraHeaders: [String: String]? = nil,
+        retriedCaptcha: Bool = false
     ) async throws -> T {
         let base = normalizeHttp(hubHttp)
         let startedAt = Date()
@@ -183,6 +273,11 @@ enum HubAccountClient {
         if let token, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
+        if let extraHeaders {
+            for (k, v) in extraHeaders {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+        }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -190,9 +285,40 @@ enum HubAccountClient {
         var lastError: Error?
         for attempt in 0..<2 {
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await httpSession.data(for: req)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 500
                 let dur = UInt64(max(0, Date().timeIntervalSince(startedAt) * 1000))
+                if status == 428 && !retriedCaptcha {
+                    let payload = try? JSONDecoder().decode(ErrorPayload.self, from: data)
+                    if payload?.challenge_mode == "pow" || payload?.code == "captcha_required" || payload?.challenge != nil {
+                        DevTelemetry.logApi(method: method, path: "\(path):pow_challenge", status: 428, durationMs: dur, error: nil)
+                        let challenge: PowChallenge
+                        if let c = payload?.challenge {
+                            challenge = c
+                        } else {
+                            challenge = try await fetchCaptchaChallenge(hubHttp: hubHttp)
+                        }
+                        let nonce = try await Task.detached(priority: .userInitiated) {
+                            try solvePowChallenge(challenge)
+                        }.value
+                        var powHeaders = extraHeaders ?? [:]
+                        powHeaders["X-Qlink-Pow-Id"] = challenge.challenge_id
+                        powHeaders["X-Qlink-Pow-Prefix"] = challenge.prefix
+                        powHeaders["X-Qlink-Pow-Difficulty"] = String(challenge.difficulty)
+                        powHeaders["X-Qlink-Pow-Expires"] = String(challenge.expires_at)
+                        powHeaders["X-Qlink-Pow-Sig"] = challenge.sig
+                        powHeaders["X-Qlink-Pow-Nonce"] = nonce
+                        return try await request(
+                            hubHttp: hubHttp,
+                            method: method,
+                            path: path,
+                            body: body,
+                            token: token,
+                            extraHeaders: powHeaders,
+                            retriedCaptcha: true
+                        )
+                    }
+                }
                 if !(200...299).contains(status) {
                     let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
                     let msg = err?.error ?? "请求失败 (\(status))"
@@ -313,9 +439,21 @@ enum HubAccountClient {
         return (res.token, res.user)
     }
 
-    static func register(hubHttp: String, username: String, password: String, displayName: String) async throws -> (String, AccountUser) {
+    static func register(
+        hubHttp: String,
+        username: String,
+        password: String,
+        displayName: String,
+        code: String? = nil,
+        channel: String? = nil
+    ) async throws -> (String, AccountUser) {
         var body: [String: Any] = ["username": username.trimmingCharacters(in: .whitespacesAndNewlines), "password": password]
         if !displayName.isEmpty { body["display_name"] = displayName }
+        if let code {
+            let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCode.isEmpty { body["code"] = trimmedCode }
+        }
+        if let channel, !channel.isEmpty { body["channel"] = channel }
         let res: AuthPayload = try await request(
             hubHttp: hubHttp, method: "POST", path: "/api/auth/register", body: body
         )
@@ -450,6 +588,35 @@ enum HubAccountClient {
         let _: OkResp = try await request(hubHttp: hubHttp, method: "POST", path: "/api/auth/logout-all", token: token)
     }
 
+    static func listSessions(hubHttp: String, token: String) async throws -> [AccountSession] {
+        struct Resp: Decodable {
+            let sessions: [AccountSession]
+        }
+        let res: Resp = try await request(
+            hubHttp: hubHttp,
+            method: "GET",
+            path: "/api/account/sessions",
+            token: token
+        )
+        return res.sessions
+    }
+
+    @discardableResult
+    static func revokeSession(hubHttp: String, token: String, sessionId: String) async throws -> Bool {
+        struct Resp: Decodable {
+            let ok: Bool?
+            let revoked: Bool?
+        }
+        let encoded = encodePathSegment(sessionId)
+        let res: Resp = try await request(
+            hubHttp: hubHttp,
+            method: "DELETE",
+            path: "/api/account/sessions/\(encoded)",
+            token: token
+        )
+        return res.revoked ?? res.ok ?? true
+    }
+
     static func extractQrId(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let range = trimmed.range(of: "id=") {
@@ -500,22 +667,56 @@ enum HubAccountClient {
         deviceId: String,
         hostname: String,
         pop: (publicKeyHex: String, timestamp: UInt64, signatureHex: String)?,
-        hardware: [String: Any]? = nil
+        hardware: [String: Any]? = nil,
+        osName: String? = nil,
+        allowControl: Bool? = nil,
+        alias: String? = nil,
+        macAddress: String? = nil,
+        wallpaperB64: String? = nil,
+        installedApps: [InstalledDesktopApp]? = nil
     ) async -> Bool {
         struct Empty: Decodable {}
+        #if os(macOS)
+        let resolvedOs = osName ?? "macos"
+        let resolvedAllowControl = allowControl ?? true
+        #else
+        let resolvedOs = osName ?? "ios"
+        let resolvedAllowControl = allowControl ?? false
+        #endif
         var body: [String: Any] = [
             "device_id": deviceId,
             "hostname": hostname,
-            "os_name": "ios",
-            "allow_control": false
+            "os_name": resolvedOs,
+            "allow_control": resolvedAllowControl
         ]
         if let pop {
             body["public_key_hex"] = pop.publicKeyHex
             body["bind_timestamp"] = pop.timestamp
             body["bind_signature_hex"] = pop.signatureHex
         }
+        if let alias, !alias.isEmpty {
+            body["alias"] = alias
+        }
+        if let macAddress {
+            let trimmedMac = macAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedMac.isEmpty {
+                body["mac_address"] = trimmedMac
+            }
+        }
+        if let wallpaperB64, !wallpaperB64.isEmpty {
+            body["wallpaper_b64"] = wallpaperB64
+        }
         if let hardware, !hardware.isEmpty {
             body["hardware"] = hardware
+        }
+        if let installedApps {
+            body["installed_apps"] = installedApps.map { app -> [String: Any] in
+                var item: [String: Any] = ["name": app.name, "target": app.target]
+                if let icon = app.icon, !icon.isEmpty {
+                    item["icon"] = icon
+                }
+                return item
+            }
         }
         do {
             let _: Empty = try await request(
@@ -542,7 +743,10 @@ enum HubAccountClient {
         token: String,
         deviceId: String,
         online: Bool,
-        hardware: [String: Any]? = nil
+        hardware: [String: Any]? = nil,
+        macAddress: String? = nil,
+        wallpaperB64: String? = nil,
+        installedApps: [InstalledDesktopApp]? = nil
     ) async -> HeartbeatOutcome {
         struct Empty: Decodable {}
         var body: [String: Any] = [
@@ -551,6 +755,24 @@ enum HubAccountClient {
         ]
         if let hardware, !hardware.isEmpty {
             body["hardware"] = hardware
+        }
+        if let macAddress {
+            let trimmedMac = macAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedMac.isEmpty {
+                body["mac_address"] = trimmedMac
+            }
+        }
+        if let wallpaperB64, !wallpaperB64.isEmpty {
+            body["wallpaper_b64"] = wallpaperB64
+        }
+        if let installedApps {
+            body["installed_apps"] = installedApps.map { app -> [String: Any] in
+                var item: [String: Any] = ["name": app.name, "target": app.target]
+                if let icon = app.icon, !icon.isEmpty {
+                    item["icon"] = icon
+                }
+                return item
+            }
         }
         do {
             let _: Empty = try await request(
@@ -575,11 +797,21 @@ enum HubAccountClient {
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
-    static func updateDevice(hubHttp: String, token: String, deviceId: String, isFavorite: Bool? = nil, alias: String? = nil) async throws {
+    static func updateDevice(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        isFavorite: Bool? = nil,
+        alias: String? = nil,
+        macAddress: String? = nil,
+        allowControl: Bool? = nil
+    ) async throws {
         struct Empty: Decodable {}
         var body: [String: Any] = [:]
         if let isFavorite { body["is_favorite"] = isFavorite }
         if let alias { body["alias"] = alias }
+        if let macAddress { body["mac_address"] = macAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let allowControl { body["allow_control"] = allowControl }
         let encoded = encodePathSegment(deviceId)
         let _: Empty = try await request(
             hubHttp: hubHttp, method: "POST", path: "/api/devices/\(encoded)",
@@ -619,14 +851,15 @@ enum HubAccountClient {
         }
     }
 
-    struct ControlNudgeItem: Codable, Equatable {
+    struct ControlNudgeItem: Codable, Identifiable, Equatable {
         let id: String
         let from_device_id: String
         let from_name: String
         let created_at_ms: Int64
+        var message: String? = nil
     }
 
-    struct ControlSessionResult: Codable {
+    struct ControlSessionResult: Codable, Equatable {
         let ok: Bool?
         let in_control: Bool?
         let busy: Bool?
@@ -634,6 +867,8 @@ enum HubAccountClient {
         let controlled_by_name: String?
         let error: String?
         let nudges: [ControlNudgeItem]?
+        var active_target_id: String? = nil
+        var chaining_blocked: Bool? = nil
     }
 
     struct NudgeDeviceResult: Codable {
@@ -668,18 +903,20 @@ enum HubAccountClient {
             "controller_name": controllerName,
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await httpSession.data(for: req),
               let http = resp as? HTTPURLResponse else { return nil }
         let decoded = try? JSONDecoder().decode(ControlSessionResult.self, from: data)
         if http.statusCode == 409 {
             return ControlSessionResult(
                 ok: false,
-                in_control: true,
+                in_control: decoded?.in_control ?? true,
                 busy: true,
                 controlled_by_id: decoded?.controlled_by_id,
                 controlled_by_name: decoded?.controlled_by_name,
                 error: decoded?.error,
-                nudges: nil
+                nudges: decoded?.nudges,
+                active_target_id: decoded?.active_target_id,
+                chaining_blocked: decoded?.chaining_blocked
             )
         }
         return decoded

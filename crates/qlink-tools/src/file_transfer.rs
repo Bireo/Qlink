@@ -238,6 +238,11 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 /// Resolves `requested` path, enforcing strict `root` containment when `file_root` is configured.
 /// Hardened against `../`, `..\`, UNC (`\\host\share`), absolute paths, reserved Windows device names,
 /// NUL bytes, and symlink/junction escapes (`FILE-05`, `FILE-06`, `VIEW-03`).
@@ -248,9 +253,12 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
     }
     let trimmed = requested.trim();
     if let Some(root) = file_root {
-        // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive/root prefixes
+        // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive prefixes
         if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
             return Err(anyhow!("UNC path outside file_root rejected"));
+        }
+        if has_windows_drive_prefix(trimmed) {
+            return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
         }
         // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
         let lower = trimmed.to_ascii_lowercase();
@@ -258,22 +266,26 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
             return Err(anyhow!("encoded path traversal rejected"));
         }
         let mut rel = PathBuf::new();
-        for comp in Path::new(trimmed).components() {
-            match comp {
-                Component::Normal(p) => {
-                    let s = p.to_string_lossy();
-                    if is_windows_reserved_name(&s) {
-                        return Err(anyhow!("Windows reserved device filename rejected: {s}"));
-                    }
-                    rel.push(p);
-                }
-                Component::CurDir | Component::RootDir => {}
-                Component::ParentDir => {
+        for seg in trimmed.split(['\\', '/']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
                     return Err(anyhow!("path traversal outside file_root rejected"));
                 }
-                Component::Prefix(_) => {
-                    return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+                s => {
+                    if has_windows_drive_prefix(s) {
+                        return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+                    }
+                    if is_windows_reserved_name(s) {
+                        return Err(anyhow!("Windows reserved device filename rejected: {s}"));
+                    }
+                    rel.push(s);
                 }
+            }
+        }
+        for comp in Path::new(trimmed).components() {
+            if matches!(comp, Component::Prefix(_)) {
+                return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
             }
         }
         let candidate = root.join(&rel);
@@ -304,18 +316,23 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
         .unwrap_or_else(|| PathBuf::from("."));
 
     let resolve_alias_with_subpath = |base: PathBuf, sub: &str| -> Result<PathBuf> {
+        if sub.starts_with('/') || sub.starts_with('\\') || has_windows_drive_prefix(sub) {
+            return Err(anyhow!("absolute component inside shortcut alias rejected"));
+        }
         let mut safe_rel = PathBuf::new();
-        for comp in Path::new(sub).components() {
-            match comp {
-                Component::Normal(seg) => safe_rel.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir => {
+        for seg in sub.split(['\\', '/']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
                     if !safe_rel.pop() {
                         return Err(anyhow!("shortcut alias path traversal rejected"));
                     }
                 }
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow!("absolute component inside shortcut alias rejected"));
+                s => {
+                    if has_windows_drive_prefix(s) {
+                        return Err(anyhow!("absolute component inside shortcut alias rejected"));
+                    }
+                    safe_rel.push(s);
                 }
             }
         }
@@ -326,16 +343,10 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
         })
     };
 
-    let upper = trimmed.to_ascii_uppercase();
-    if let Some((alias, rest)) = upper
-        .split_once('\\')
-        .or_else(|| upper.split_once('/'))
-        .map(|(a, _)| {
-            let split_idx = trimmed.find(['\\', '/']).unwrap_or(trimmed.len());
-            (a, &trimmed[split_idx + 1..])
-        })
-    {
-        let base_opt = match alias {
+    if let Some(split_idx) = trimmed.find(['\\', '/']) {
+        let alias = trimmed[..split_idx].to_ascii_uppercase();
+        let rest = &trimmed[split_idx + 1..];
+        let base_opt = match alias.as_str() {
             "DESKTOP" => {
                 let d = user_home.join("Desktop");
                 Some(if d.exists() { d } else { user_home.clone() })
@@ -355,6 +366,8 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
             return resolve_alias_with_subpath(base, rest);
         }
     }
+
+    let upper = trimmed.to_ascii_uppercase();
 
     match upper.as_str() {
         "" | "DESKTOP" => {
@@ -383,16 +396,15 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
                     .unwrap_or_else(|| user_home.join("Downloads").join("Qlink"));
                 let _ = std::fs::create_dir_all(&base);
                 let mut safe_rel = PathBuf::new();
-                for comp in p.components() {
-                    match comp {
-                        Component::Normal(seg) => safe_rel.push(seg),
-                        Component::CurDir => {}
-                        Component::ParentDir => {
+                for seg in trimmed.split(['\\', '/']) {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
                             if !safe_rel.pop() {
                                 return Err(anyhow!("relative upload path traversal rejected"));
                             }
                         }
-                        Component::RootDir | Component::Prefix(_) => {}
+                        s => safe_rel.push(s),
                     }
                 }
                 if safe_rel.as_os_str().is_empty() {
@@ -1476,7 +1488,95 @@ mod tests {
             resolve_host_path("/sub/file.bin", Some(root)).unwrap(),
             root.join("sub").join("file.bin")
         );
+        assert_eq!(
+            resolve_host_path("\\sub\\file.bin", Some(root)).unwrap(),
+            root.join("sub").join("file.bin")
+        );
         assert!(resolve_host_path("../../escape.txt", Some(root)).is_err());
+        assert!(resolve_host_path("..\\..\\escape.txt", Some(root)).is_err());
+        assert!(resolve_host_path("C:\\Windows\\System32", Some(root)).is_err());
+    }
+
+    #[test]
+    fn mixed_slashes_drive_letters_encoded_and_nul_traversal_probes() {
+        // 1. file_root sandbox: mixed slashes, drive letters, encoded traversal, NUL, Unix symlink escape
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("qlink-ft-probe-root-{uniq}"));
+        let outside = std::env::temp_dir().join(format!("qlink-ft-probe-out-{uniq}"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+
+        let sandbox_vectors = [
+            "sub\\..\\..\\escape.txt",
+            "sub/..\\../escape.txt",
+            "\\sub/..\\..\\escape.txt",
+            "C:relative.txt",
+            "sub/C:\\Windows\\System32",
+            "sub\\D:/secrets.db",
+            "sub/a%2e%2e/secret",
+            "sub/%5c..%2fsecret",
+            "sub/file\0name.txt",
+            "\0",
+            "sub\\NUL.txt",
+            "sub/CON",
+        ];
+        for vec in sandbox_vectors {
+            assert!(
+                resolve_host_path(vec, Some(&root)).is_err(),
+                "file_root must reject vector {vec:?}"
+            );
+        }
+
+        // Mixed slashes inside sandbox without traversal must resolve cleanly inside root
+        assert_eq!(
+            resolve_host_path("\\sub/nested\\file.bin", Some(&root)).unwrap(),
+            root.join("sub").join("nested").join("file.bin")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = root.join("sym_escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                resolve_host_path("sym_escape/secret.txt", Some(&root)).is_err(),
+                "Unix symlink escape must be rejected"
+            );
+            assert!(
+                resolve_host_path("sym_escape/new_dir/new_file.txt", Some(&root)).is_err(),
+                "Unix symlink escape via nonexistent descendant must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn mixed_slash_shortcut_alias_must_not_bypass_alias_and_traversal_checks() {
+        // When file_root is None, mixed `/` and `\` in shortcut aliases MUST still bind to the alias
+        // and block `..` traversal or embedded drive letters instead of falling back to Downloads/Qlink!
+        let desktop = resolve_host_path("DESKTOP", None).unwrap();
+        assert_eq!(
+            resolve_host_path("DESKTOP/notes\\todo.txt", None).unwrap(),
+            desktop.join("notes").join("todo.txt"),
+            "mixed `/` and `\\` in DESKTOP shortcut must still resolve under Desktop"
+        );
+        assert!(
+            resolve_host_path("DESKTOP/sub\\..\\..\\etc\\passwd", None).is_err(),
+            "mixed `/` and `\\` traversal out of DESKTOP alias must be rejected"
+        );
+        assert!(
+            resolve_host_path("DOWNLOADS/sub\\..\\..\\etc\\passwd", None).is_err(),
+            "mixed `/` and `\\` traversal out of DOWNLOADS alias must be rejected"
+        );
+        assert!(
+            resolve_host_path("DESKTOP/C:\\Windows\\System32", None).is_err(),
+            "mixed `/` and `\\` drive letter inside DESKTOP alias must be rejected"
+        );
     }
 
     #[tokio::test]

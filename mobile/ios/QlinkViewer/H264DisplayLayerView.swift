@@ -1,7 +1,11 @@
 import AVFoundation
 import CoreMedia
 import SwiftUI
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import VideoToolbox
 
 /// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
@@ -34,9 +38,12 @@ final class H264DisplayLayerController {
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    #if os(iOS)
     private var proMotionLink: CADisplayLink?
+    #endif
     private var proMotionWanted: Bool = false
     private var proMotionActiveFps: Float = 0
+    private var userPreferredFps: Float = 60
     private var lastFrameWallTime: CFAbsoluteTime = 0
     private var idlePauseWorkItem: DispatchWorkItem?
     private var emaFrameInterval: Double = 1.0 / 60.0
@@ -59,14 +66,19 @@ final class H264DisplayLayerController {
 
     init() {
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        #if os(iOS)
         displayLayer.contentsScale = UIScreen.main.scale
+        #elseif os(macOS)
+        displayLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        #endif
         displayLayer.magnificationFilter = .linear
         displayLayer.minificationFilter = .trilinear
         // Note: Intentionally do NOT attach `displayLayer.controlTimebase` when using
         // `kCMSampleAttachmentKey_DisplayImmediately = true` — Apple VideoToolbox presents
         // every decoded frame on the very next VSync with 0 presentation-queue hold!
 
+        #if os(iOS)
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
@@ -88,6 +100,7 @@ final class H264DisplayLayerController {
         ) { [weak self] _ in
             self?.setProMotionActive(false)
         }
+        #endif
     }
 
     deinit {
@@ -97,22 +110,29 @@ final class H264DisplayLayerController {
         if let obs = backgroundObserver {
             NotificationCenter.default.removeObserver(obs)
         }
+        #if os(iOS)
         let link = proMotionLink
         proMotionLink = nil
         if let link {
             DispatchQueue.main.async { link.invalidate() }
         }
+        #endif
     }
 
     /// Immediately aligns the ProMotion display-link tier when the user switches target FPS in UI.
     func updateProMotionTier(preferredFps: Float) {
-        setProMotionActive(true, preferredFps: preferredFps)
+        let clamped = max(30, min(120, preferredFps))
+        stateLock.lock()
+        userPreferredFps = clamped
+        stateLock.unlock()
+        setProMotionActive(true, preferredFps: clamped)
     }
 
     /// Dynamically matches iOS ProMotion LTPO display cadence to the live video frame rate
     /// without hard-capping `maximum` to 30Hz (prevents 750ms stutter when a static desktop
     /// suddenly resumes 60/120fps motion); pauses after 1s of static desktop so LTPO drops to 10Hz.
     private func setProMotionActive(_ active: Bool, preferredFps: Float = 60) {
+        #if os(iOS)
         let hwMax = Float(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
         let clampedTier: Float = preferredFps > 68 ? hwMax : (preferredFps <= 34 ? 30 : 60)
         DispatchQueue.main.async { [weak self] in
@@ -140,9 +160,11 @@ final class H264DisplayLayerController {
                 self.proMotionLink?.isPaused = true
             }
         }
+        #endif
     }
 
     private func scheduleIdleProMotionPause() {
+        #if os(iOS)
         idlePauseWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -153,6 +175,7 @@ final class H264DisplayLayerController {
         }
         idlePauseWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.65, execute: item)
+        #endif
     }
 
     /// Resets decoder state cleanly between sessions so stale SPS/PPS/formatDesc/PTS
@@ -230,7 +253,7 @@ final class H264DisplayLayerController {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
             admissionNeedsKeyframe = false
-        } else if admissionNeedsKeyframe || pendingUnits.count >= 6 {
+        } else if admissionNeedsKeyframe || pendingUnits.count >= 8 {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
@@ -621,13 +644,17 @@ final class H264DisplayLayerController {
             hasNotifiedFirstFrame = true
             stateLock.lock()
             proMotionWanted = true
+            let floorFps = userPreferredFps
             stateLock.unlock()
             lastDisplayRateUpdate = afterEnqueue
-            setProMotionActive(true, preferredFps: liveFps)
+            setProMotionActive(true, preferredFps: max(liveFps, floorFps))
             onFirstFrameDisplayed?()
         } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75) || (liveFps > proMotionActiveFps + 15) {
+            stateLock.lock()
+            let floorFps = userPreferredFps
+            stateLock.unlock()
             lastDisplayRateUpdate = afterEnqueue
-            setProMotionActive(true, preferredFps: liveFps)
+            setProMotionActive(true, preferredFps: max(liveFps, floorFps))
         }
     }
 
@@ -682,6 +709,7 @@ final class H264DisplayLayerController {
     }
 }
 
+#if os(iOS)
 /// Weak-free singleton target for ProMotion 120Hz `CADisplayLink` (avoids retain cycles with controller).
 private final class ProMotionTicker: NSObject {
     static let shared = ProMotionTicker()
@@ -1287,3 +1315,4 @@ struct H264DisplayLayerView: UIViewRepresentable {
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .cancelled) }
     }
 }
+#endif

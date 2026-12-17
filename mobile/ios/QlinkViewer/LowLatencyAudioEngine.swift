@@ -266,6 +266,7 @@ final class LowLatencyAudioEngine {
 
     init() {
         let nc = NotificationCenter.default
+        #if os(iOS)
         let intObs = nc.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
@@ -301,6 +302,7 @@ final class LowLatencyAudioEngine {
                 }
             }
         }
+        #endif
         let cfgObs = nc.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -311,12 +313,18 @@ final class LowLatencyAudioEngine {
                 guard self.started else { return }
                 self.ring.reset()
                 if !self.engine.isRunning {
+                    #if os(iOS)
                     try? AVAudioSession.sharedInstance().setActive(true)
+                    #endif
                     _ = try? self.engine.start()
                 }
             }
         }
+        #if os(iOS)
         observers = [intObs, routeObs, cfgObs]
+        #else
+        observers = [cfgObs]
+        #endif
     }
 
     deinit {
@@ -379,6 +387,7 @@ final class LowLatencyAudioEngine {
     }
 
     private func setupAndStartLocked(sampleRate: Double) {
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let micActive = isMicActiveProvider?() ?? false
         if !micActive {
@@ -387,6 +396,7 @@ final class LowLatencyAudioEngine {
         try? session.setPreferredSampleRate(sampleRate)
         try? session.setPreferredIOBufferDuration(0.010)
         try? session.setActive(true)
+        #endif
 
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
             return
@@ -423,10 +433,12 @@ final class LowLatencyAudioEngine {
     func restorePlaybackCategoryIfNeeded() {
         audioQueue.async { [weak self] in
             guard let self else { return }
+            #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try? session.setPreferredSampleRate(48_000)
             try? session.setActive(true)
+            #endif
             if self.started && !self.engine.isRunning {
                 _ = try? self.engine.start()
             }

@@ -151,6 +151,20 @@ int32_t qlink_host_push_video_nalu(
     size_t len
 );
 
+/* Pushes an Annex-B H.264/HEVC frame with segmented capture/encode telemetry (in 10us steps) and v2 flags. */
+int32_t qlink_host_push_video_nalu_v2(
+    QlinkHost *host,
+    uint8_t codec,
+    bool keyframe,
+    uint32_t rtp_ts_90k,
+    uint32_t rotation_deg,
+    uint16_t cap_delta_10us,
+    uint16_t enc_delta_10us,
+    uint8_t extra_flags,
+    const uint8_t *data,
+    size_t len
+);
+
 /* Pushes 48kHz stereo i16 PCM captured from device audio playback / microphone. */
 int32_t qlink_host_push_audio_pcm(
     QlinkHost *host,
@@ -184,6 +198,66 @@ void qlink_host_stop(QlinkHost *host);
 
 /* Stops hosting and frees all resources owned by `QlinkHost`. */
 void qlink_host_destroy(QlinkHost *host);
+
+/* ---- Desktop Host Extensions (macOS ScreenCaptureKit + VideoToolbox + CGEvent) ---- */
+
+#define QLINK_DESKTOP_INPUT_MOUSE_ABS    1
+#define QLINK_DESKTOP_INPUT_MOUSE_REL    2
+#define QLINK_DESKTOP_INPUT_MOUSE_BUTTON 3
+#define QLINK_DESKTOP_INPUT_MOUSE_WHEEL  4
+#define QLINK_DESKTOP_INPUT_KEY          5
+#define QLINK_DESKTOP_INPUT_HOST_CMD     6
+
+typedef void (*QlinkHostOnDesktopInputFn)(
+    void *user_data,
+    int32_t kind,
+    float f0,
+    float f1,
+    int32_t i0,
+    int32_t i1,
+    bool flag,
+    const char *text_utf8
+);
+
+/* Registers (or clears when cb == NULL) the zero-allocation desktop input & host-command callback. */
+void qlink_host_set_desktop_input_callback(
+    QlinkHost *host,
+    void *user_data,
+    QlinkHostOnDesktopInputFn cb
+);
+
+/* Updates the JSON array of desktop displays and active display index advertised in HostStatus. */
+void qlink_host_set_displays_json(
+    QlinkHost *host,
+    const char *displays_json_utf8,
+    uint32_t active_display
+);
+
+/* Sets active video codec name advertised in HostStatus ("h264" or "hevc"). */
+void qlink_host_set_codec_name(
+    QlinkHost *host,
+    const char *codec_utf8
+);
+
+/* Sets optional root directory sandbox for remote file browsing/transfer (NULL/empty = unrestricted). */
+void qlink_host_set_file_root(
+    QlinkHost *host,
+    const char *root_path_utf8
+);
+
+/* Clipboard policy modes passed to `qlink_host_set_policy_flags` */
+#define QLINK_CLIPBOARD_BIDIRECTIONAL 0
+#define QLINK_CLIPBOARD_SEND_ONLY     1
+#define QLINK_CLIPBOARD_RECEIVE_ONLY  2
+#define QLINK_CLIPBOARD_DISABLED      3
+
+/* Configures runtime Host security policies (remote assist, file transfer, clipboard direction). */
+void qlink_host_set_policy_flags(
+    QlinkHost *host,
+    bool allow_remote_assist,
+    bool allow_file_transfer,
+    uint32_t clipboard_mode
+);
 
 /* ---- Viewer-side Mobile-to-Mobile Helpers (reuse existing QlinkClient handle) ---- */
 

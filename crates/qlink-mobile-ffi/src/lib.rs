@@ -470,6 +470,8 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         sender_name: Arc::new(Mutex::new(
             if cfg!(target_os = "ios") {
                 "iPhone".to_string()
+            } else if cfg!(target_os = "macos") {
+                "Mac".to_string()
             } else {
                 "Android".to_string()
             },
@@ -976,7 +978,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.clone())
                     .unwrap_or_else(|| {
-                        if cfg!(target_os = "ios") {
+                        if cfg!(target_os = "macos") {
+                            "Mac".into()
+                        } else if cfg!(target_os = "ios") {
                             "iPhone".into()
                         } else {
                             "Android".into()
@@ -985,8 +989,14 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 rt_handle.spawn(async move {
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-                            client_version: "2.0.0-mobile".into(),
-                            platform: if cfg!(target_os = "ios") {
+                            client_version: if cfg!(target_os = "macos") {
+                                "2.2.1-macos".into()
+                            } else {
+                                "2.2.1-mobile".into()
+                            },
+                            platform: if cfg!(target_os = "macos") {
+                                "macos".into()
+                            } else if cfg!(target_os = "ios") {
                                 "ios".into()
                             } else {
                                 "android".into()
@@ -1652,7 +1662,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 .map(|r| r.to_string())
                 .unwrap_or_default();
             let host_kicked = close_reason_str.contains("disconnected by host")
-                || close_reason_str.contains("kicked");
+                || close_reason_str.contains("kicked")
+                || close_reason_str.contains("preempted");
             session.close();
 
             if host_kicked {
@@ -1926,6 +1937,8 @@ pub unsafe extern "C" fn qlink_client_init_dev_log(
     let platform = read_c_str(platform_utf8).unwrap_or_else(|| {
         if cfg!(target_os = "ios") {
             "ios".to_string()
+        } else if cfg!(target_os = "macos") {
+            "macos".to_string()
         } else {
             "android".to_string()
         }
@@ -4564,6 +4577,819 @@ pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
     boxed.rt.shutdown_background();
 }
 
+static PROXY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_c_json_checked(out_buf: *mut c_char, out_cap: usize, json: &str) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let bytes = json.as_bytes();
+    if bytes.len() + 1 > out_cap {
+        return -3;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+        *out_buf.add(bytes.len()) = 0;
+    }
+    bytes.len() as i32
+}
+
+/// Runs standalone P2P & NAT connectivity diagnostics (`qlink_net::diag::run_network_diagnostics`)
+/// and writes the serialized `NetworkDiagReport` JSON into `out_buf`.
+/// Returns byte length (>= 0) on success, or negative error code.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_net_run_diagnostics(
+    hub_ws_url: *const c_char,
+    stun_addr_opt: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let hub_spec = read_c_str(hub_ws_url)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let stun_spec = read_c_str(stun_addr_opt)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        write_c_buf(out_buf, out_cap, "failed to create diagnostics runtime");
+        return -2;
+    };
+
+    let res = rt.block_on(async {
+        let stun_override = if let Some(ref spec) = stun_spec {
+            match spec.parse::<SocketAddr>() {
+                Ok(sa) => Some(sa),
+                Err(_) => qlink_net::connector::resolve_relay_addr(spec).await,
+            }
+        } else if let Some(ref hub) = hub_spec {
+            let derived = qlink_net::diag::parse_telemetry_endpoint(hub).map(|(_, host, _, _)| {
+                if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]:3478")
+                } else {
+                    format!("{host}:3478")
+                }
+            });
+            match derived {
+                Some(spec) => qlink_net::connector::resolve_relay_addr(&spec).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        qlink_net::diag::run_network_diagnostics(stun_override).await
+    });
+    rt.shutdown_background();
+
+    match res {
+        Ok(report) => match serde_json::to_string(&report) {
+            Ok(json) => write_c_json_checked(out_buf, out_cap, &json),
+            Err(e) => {
+                write_c_buf(out_buf, out_cap, &e.to_string());
+                -2
+            }
+        },
+        Err(e) => {
+            write_c_buf(out_buf, out_cap, &e.to_string());
+            -2
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalNicAccum {
+    mac: Option<String>,
+    ips: Vec<String>,
+}
+
+fn collect_local_macs_json() -> String {
+    let mut map: std::collections::BTreeMap<String, LocalNicAccum> =
+        std::collections::BTreeMap::new();
+
+    #[cfg(target_vendor = "apple")]
+    {
+        #[repr(C)]
+        struct IfAddrs {
+            ifa_next: *mut IfAddrs,
+            ifa_name: *mut c_char,
+            ifa_flags: u32,
+            ifa_addr: *mut SockAddr,
+            ifa_netmask: *mut SockAddr,
+            ifa_dstaddr: *mut SockAddr,
+            ifa_data: *mut c_void,
+        }
+        #[repr(C)]
+        struct SockAddr {
+            sa_len: u8,
+            sa_family: u8,
+            sa_data: [c_char; 14],
+        }
+        #[repr(C)]
+        struct SockAddrDl {
+            sdl_len: u8,
+            sdl_family: u8,
+            sdl_index: u16,
+            sdl_type: u8,
+            sdl_nlen: u8,
+            sdl_alen: u8,
+            sdl_slen: u8,
+            sdl_data: [c_char; 12],
+        }
+        #[repr(C)]
+        struct SockAddrIn {
+            sin_len: u8,
+            sin_family: u8,
+            sin_port: u16,
+            sin_addr: [u8; 4],
+            sin_zero: [c_char; 8],
+        }
+        #[repr(C)]
+        struct SockAddrIn6 {
+            sin6_len: u8,
+            sin6_family: u8,
+            sin6_port: u16,
+            sin6_flowinfo: u32,
+            sin6_addr: [u8; 16],
+            sin6_scope_id: u32,
+        }
+        extern "C" {
+            fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+            fn freeifaddrs(ifa: *mut IfAddrs);
+        }
+        const AF_INET: u8 = 2;
+        const AF_INET6: u8 = 30;
+        const AF_LINK: u8 = 18;
+        const IFF_LOOPBACK: u32 = 0x8;
+
+        let mut head: *mut IfAddrs = std::ptr::null_mut();
+        if unsafe { getifaddrs(&mut head) } == 0 && !head.is_null() {
+            let mut cur = head;
+            while !cur.is_null() {
+                unsafe {
+                    let ifa = &*cur;
+                    if (ifa.ifa_flags & IFF_LOOPBACK) == 0
+                        && !ifa.ifa_name.is_null()
+                        && !ifa.ifa_addr.is_null()
+                    {
+                        if let Ok(name) = CStr::from_ptr(ifa.ifa_name).to_str() {
+                            let name = name.trim().to_string();
+                            if !name.is_empty() {
+                                let sa = &*ifa.ifa_addr;
+                                let entry = map.entry(name).or_default();
+                                match sa.sa_family {
+                                    AF_LINK if usize::from(sa.sa_len) >= std::mem::size_of::<SockAddrDl>() => {
+                                        let sdl = &*(ifa.ifa_addr as *const SockAddrDl);
+                                        let needed = 8usize + usize::from(sdl.sdl_nlen) + 6usize;
+                                        if sdl.sdl_alen == 6 && usize::from(sdl.sdl_len) >= needed {
+                                            let base = sdl.sdl_data.as_ptr() as *const u8;
+                                            let mac = std::slice::from_raw_parts(
+                                                base.add(usize::from(sdl.sdl_nlen)),
+                                                6,
+                                            );
+                                            if mac.iter().any(|&b| b != 0) && entry.mac.is_none() {
+                                                entry.mac = Some(format!(
+                                                    "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                                                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    AF_INET if usize::from(sa.sa_len) >= std::mem::size_of::<SockAddrIn>() => {
+                                        let sin = &*(ifa.ifa_addr as *const SockAddrIn);
+                                        let ip = Ipv4Addr::from(sin.sin_addr);
+                                        if !ip.is_loopback() && !ip.is_unspecified() {
+                                            let s = ip.to_string();
+                                            if !entry.ips.contains(&s) {
+                                                entry.ips.push(s);
+                                            }
+                                        }
+                                    }
+                                    AF_INET6 if usize::from(sa.sa_len) >= std::mem::size_of::<SockAddrIn6>() => {
+                                        let sin6 = &*(ifa.ifa_addr as *const SockAddrIn6);
+                                        let ip = std::net::Ipv6Addr::from(sin6.sin6_addr);
+                                        if !ip.is_loopback()
+                                            && !ip.is_unspecified()
+                                            && (ip.segments()[0] & 0xffc0) != 0xfe80
+                                        {
+                                            let s = ip.to_string();
+                                            if !entry.ips.contains(&s) {
+                                                entry.ips.push(s);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+            }
+            unsafe { freeifaddrs(head) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name == "lo" {
+                    continue;
+                }
+                if let Ok(addr_raw) = std::fs::read_to_string(ent.path().join("address")) {
+                    let mac = addr_raw.trim().to_ascii_uppercase();
+                    if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                        map.entry(name).or_default().mac = Some(mac);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<serde_json::Value> = map
+        .into_iter()
+        .filter_map(|(name, acc)| {
+            let mac = acc.mac?;
+            let is_physical = qlink_net::nic::is_physical_interface(&name);
+            let primary_ip = acc
+                .ips
+                .iter()
+                .find(|ip| ip.parse::<Ipv4Addr>().is_ok())
+                .cloned()
+                .or_else(|| acc.ips.first().cloned())
+                .unwrap_or_default();
+            Some(serde_json::json!({
+                "name": name,
+                "mac": mac,
+                "ip": primary_ip,
+                "ips": acc.ips,
+                "is_physical": is_physical,
+            }))
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        let ap = a["is_physical"].as_bool().unwrap_or(false);
+        let bp = b["is_physical"].as_bool().unwrap_or(false);
+        let a_has_ip = !a["ip"].as_str().unwrap_or("").is_empty();
+        let b_has_ip = !b["ip"].as_str().unwrap_or("").is_empty();
+        bp.cmp(&ap)
+            .then_with(|| b_has_ip.cmp(&a_has_ip))
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+
+    serde_json::Value::Array(list).to_string()
+}
+
+/// Enumerates local network interfaces with MAC & IP addresses as a JSON array into `out_buf`.
+/// Returns byte length (>= 0) on success, or negative error code.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_net_get_local_macs(
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let json = collect_local_macs_json();
+    write_c_json_checked(out_buf, out_cap, &json)
+}
+
+/// Sends an IEEE 802.3 Wake-on-LAN Magic Packet (`qlink_advanced::wol::send_magic_packet`).
+/// `broadcast_ip_opt` may be NULL/empty (defaults to `255.255.255.255:9`), an IP (defaults to port 9),
+/// or an explicit `ip:port`. Returns 0 on success, or negative error code with message in `err_buf`.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_net_send_wol(
+    mac_utf8: *const c_char,
+    broadcast_ip_opt: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let Some(mac) = read_c_str(mac_utf8)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        write_c_buf(err_buf, err_cap, "missing mac address");
+        return -1;
+    };
+
+    let broadcast_addr = if broadcast_ip_opt.is_null() {
+        None
+    } else {
+        let raw_bytes = CStr::from_ptr(broadcast_ip_opt).to_bytes();
+        if raw_bytes.is_empty() {
+            None
+        } else {
+            let Ok(raw_str) = std::str::from_utf8(raw_bytes) else {
+                write_c_buf(err_buf, err_cap, "invalid UTF-8 broadcast address");
+                return -2;
+            };
+            let spec = raw_str.trim();
+            if spec.is_empty() {
+                None
+            } else if let Ok(sa) = spec.parse::<SocketAddr>() {
+                Some(sa)
+            } else if let Ok(ip) = spec.parse::<IpAddr>() {
+                Some(SocketAddr::new(ip, 9))
+            } else {
+                write_c_buf(err_buf, err_cap, "invalid broadcast address");
+                return -2;
+            }
+        }
+    };
+
+    match qlink_advanced::wol::send_magic_packet(&mac, broadcast_addr) {
+        Ok(_) => 0,
+        Err(e) => {
+            write_c_buf(err_buf, err_cap, &e.to_string());
+            -3
+        }
+    }
+}
+
+/// Atomically sets or clears (NULL/empty) the process-wide `QLINK_PROXY_URL` environment variable
+/// under a process-level mutex so concurrent signaling/diagnostics calls never race.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_net_set_proxy_url(proxy_url_utf8: *const c_char) {
+    let _guard = PROXY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match read_c_str(proxy_url_utf8)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => std::env::set_var("QLINK_PROXY_URL", url),
+        None => std::env::remove_var("QLINK_PROXY_URL"),
+    }
+}
+
+fn base64_encode_str(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct ProxyEndpointSpec {
+    scheme: String,
+    host: String,
+    port: u16,
+    auth: Option<(String, String)>,
+}
+
+fn parse_proxy_spec(raw: &str) -> Result<ProxyEndpointSpec, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("代理地址包含非法控制字符".to_string());
+    }
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "代理地址缺少协议前缀（仅支持 http:// 或 socks5://）".to_string())?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "socks5" {
+        return Err(format!("不支持的代理协议: {scheme_lc}"));
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (auth, host_port) = match authority.rsplit_once('@') {
+        Some((creds, hp)) => {
+            let pair = match creds.split_once(':') {
+                Some((u, p)) => (percent_decode_str(u), percent_decode_str(p)),
+                None => (percent_decode_str(creds), String::new()),
+            };
+            if pair.0.chars().any(|c| c.is_control()) || pair.1.chars().any(|c| c.is_control()) {
+                return Err("代理认证凭据包含非法控制字符".to_string());
+            }
+            (Some(pair), hp)
+        }
+        None => (None, authority),
+    };
+    let (host, port_s) = if let Some(stripped) = host_port.strip_prefix('[') {
+        let (v6, after) = stripped
+            .split_once(']')
+            .ok_or_else(|| "IPv6 代理地址格式无效".to_string())?;
+        let p = after
+            .strip_prefix(':')
+            .ok_or_else(|| "代理地址缺少端口号".to_string())?;
+        (v6.to_string(), p)
+    } else {
+        let (h, p) = host_port
+            .rsplit_once(':')
+            .ok_or_else(|| "代理地址缺少端口号".to_string())?;
+        (h.to_string(), p)
+    };
+    let port: u16 = port_s
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "代理端口号无效".to_string())?;
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("代理主机名无效".to_string());
+    }
+    Ok(ProxyEndpointSpec {
+        scheme: scheme_lc,
+        host,
+        port,
+        auth,
+    })
+}
+
+fn parse_target_ws_host_port(raw_target: &str) -> Option<(String, u16)> {
+    if raw_target.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (default_port, rest) = if let Some((scheme, after)) = trimmed.split_once("://") {
+        if scheme.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        let dp = if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        (dp, after)
+    } else {
+        (443, trimmed)
+    };
+    let authority = rest.split(['/', '?']).next()?;
+    let authority = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (v6, after) = stripped.split_once(']')?;
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            p_str.parse::<u16>().ok().filter(|&p| p > 0)?
+        } else {
+            return None;
+        };
+        (v6.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() => {
+                let port = p.parse::<u16>().ok().filter(|&v| v > 0)?;
+                (h.to_string(), port)
+            }
+            Some(_) => return None,
+            None => (authority.to_string(), default_port),
+        }
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '@'))
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+async fn test_proxy_handshake(
+    proxy: &ProxyEndpointSpec,
+    target: Option<&(String, u16)>,
+) -> Result<(u64, String), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let started = Instant::now();
+    let proxy_addr = if proxy.host.contains(':') {
+        format!("[{}]:{}", proxy.host, proxy.port)
+    } else {
+        format!("{}:{}", proxy.host, proxy.port)
+    };
+
+    let mut tcp = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|e| format!("无法连接代理 {proxy_addr}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if proxy.scheme == "http" {
+        if let Some((thost, tport)) = target {
+            let target_authority = if thost.contains(':') {
+                format!("[{thost}]:{tport}")
+            } else {
+                format!("{thost}:{tport}")
+            };
+            let auth_hdr = if let Some((ref u, ref p)) = proxy.auth {
+                let b64 = base64_encode_str(format!("{u}:{p}").as_bytes());
+                format!("Proxy-Authorization: Basic {b64}\r\n")
+            } else {
+                String::new()
+            };
+            let req = format!(
+                "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n{auth_hdr}Proxy-Connection: Keep-Alive\r\n\r\n"
+            );
+            tcp.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("HTTP CONNECT 发送失败: {e}"))?;
+            let mut buf = Vec::with_capacity(512);
+            let mut byte = [0u8; 1];
+            while buf.len() < 8192 {
+                tcp.read_exact(&mut byte)
+                    .await
+                    .map_err(|e| format!("HTTP CONNECT 响应超时或断开: {e}"))?;
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let first_line = head.lines().next().unwrap_or("");
+            let status_ok = first_line.starts_with("HTTP/1.")
+                && first_line.split_whitespace().nth(1) == Some("200");
+            if !status_ok {
+                return Err(format!("HTTP 代理 CONNECT 被拒绝: {first_line}"));
+            }
+            let rtt = started.elapsed().as_millis() as u64;
+            return Ok((
+                rtt,
+                format!("HTTP CONNECT {proxy_addr} -> {target_authority} 握手成功 ({rtt} ms)"),
+            ));
+        }
+        let rtt = started.elapsed().as_millis() as u64;
+        return Ok((rtt, format!("HTTP 代理 {proxy_addr} TCP 连通正常 ({rtt} ms)")));
+    }
+
+    // RFC 1928 SOCKS5 greeting + optional auth + optional CONNECT
+    let use_auth = proxy
+        .auth
+        .as_ref()
+        .is_some_and(|(u, _)| !u.is_empty() && u.len() <= 255);
+    if use_auth {
+        tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| format!("SOCKS5 握手发送失败: {e}"))?;
+    } else {
+        tcp.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| format!("SOCKS5 握手发送失败: {e}"))?;
+    }
+    let mut method_resp = [0u8; 2];
+    tcp.read_exact(&mut method_resp)
+        .await
+        .map_err(|e| format!("SOCKS5 握手响应超时或非 SOCKS5 端口: {e}"))?;
+    if method_resp[0] != 0x05 {
+        return Err("SOCKS5 协议版本无效".into());
+    }
+    if method_resp[1] == 0x02 {
+        let (u, p) = proxy
+            .auth
+            .as_ref()
+            .ok_or_else(|| "SOCKS5 代理需要用户名与密码认证".to_string())?;
+        if u.len() > 255 || p.len() > 255 {
+            return Err("SOCKS5 认证凭据过长".into());
+        }
+        let mut auth_pkt = Vec::with_capacity(3 + u.len() + p.len());
+        auth_pkt.push(0x01);
+        auth_pkt.push(u.len() as u8);
+        auth_pkt.extend_from_slice(u.as_bytes());
+        auth_pkt.push(p.len() as u8);
+        auth_pkt.extend_from_slice(p.as_bytes());
+        tcp.write_all(&auth_pkt)
+            .await
+            .map_err(|e| format!("SOCKS5 认证发送失败: {e}"))?;
+        let mut auth_resp = [0u8; 2];
+        tcp.read_exact(&mut auth_resp)
+            .await
+            .map_err(|e| format!("SOCKS5 认证响应失败: {e}"))?;
+        if auth_resp[1] != 0x00 {
+            return Err("SOCKS5 用户名或密码认证失败".into());
+        }
+    } else if method_resp[1] != 0x00 {
+        return Err("SOCKS5 代理拒绝认证方式".into());
+    }
+
+    if let Some((thost, tport)) = target {
+        let hb = thost.as_bytes();
+        if hb.len() > 255 {
+            return Err("目标主机名过长".into());
+        }
+        let mut cmd = Vec::with_capacity(7 + hb.len());
+        cmd.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+        cmd.extend_from_slice(hb);
+        cmd.extend_from_slice(&tport.to_be_bytes());
+        tcp.write_all(&cmd)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT 发送失败: {e}"))?;
+        let mut hdr = [0u8; 4];
+        tcp.read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT 响应失败: {e}"))?;
+        if hdr[1] != 0x00 {
+            return Err(format!("SOCKS5 CONNECT 失败 (code={})", hdr[1]));
+        }
+        match hdr[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                let _ = tcp.read_exact(&mut skip).await;
+            }
+            0x03 => {
+                let mut dlen = [0u8; 1];
+                if tcp.read_exact(&mut dlen).await.is_ok() {
+                    let mut skip = vec![0u8; dlen[0] as usize + 2];
+                    let _ = tcp.read_exact(&mut skip).await;
+                }
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                let _ = tcp.read_exact(&mut skip).await;
+            }
+            _ => return Err("未知 SOCKS5 ATYP".into()),
+        }
+        let rtt = started.elapsed().as_millis() as u64;
+        return Ok((
+            rtt,
+            format!("SOCKS5 {proxy_addr} -> {thost}:{tport} 握手成功 ({rtt} ms)"),
+        ));
+    }
+
+    let rtt = started.elapsed().as_millis() as u64;
+    Ok((rtt, format!("SOCKS5 代理 {proxy_addr} 握手成功 ({rtt} ms)")))
+}
+
+/// Tests HTTP CONNECT or SOCKS5 proxy handshake latency and reachability to `target_ws_url_utf8`.
+/// Writes JSON `{"ok":bool,"latency_ms":u64,"scheme":"...","proxy":"...","target":"...","detail":"..."}`
+/// into `out_buf`. Returns byte length (>= 0) on JSON output, or negative error code.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_net_test_proxy(
+    proxy_url_utf8: *const c_char,
+    target_ws_url_utf8: *const c_char,
+    out_buf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap == 0 {
+        return -1;
+    }
+    let Some(proxy_raw) = read_c_str(proxy_url_utf8)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        let json = serde_json::json!({
+            "ok": false,
+            "latency_ms": 0,
+            "scheme": "",
+            "proxy": "",
+            "target": "",
+            "detail": "请输入代理地址",
+        })
+        .to_string();
+        let rc = write_c_json_checked(out_buf, out_cap, &json);
+        return if rc < 0 { rc } else { -2 };
+    };
+
+    let proxy = match parse_proxy_spec(&proxy_raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            let json = serde_json::json!({
+                "ok": false,
+                "latency_ms": 0,
+                "scheme": "",
+                "proxy": proxy_raw,
+                "target": "",
+                "detail": msg,
+            })
+            .to_string();
+            let rc = write_c_json_checked(out_buf, out_cap, &json);
+            return if rc < 0 { rc } else { -2 };
+        }
+    };
+
+    let proxy_str = format!("{}:{}", proxy.host, proxy.port);
+    let target = if target_ws_url_utf8.is_null() {
+        None
+    } else {
+        let raw_bytes = CStr::from_ptr(target_ws_url_utf8).to_bytes();
+        if raw_bytes.is_empty() {
+            None
+        } else {
+            let Ok(raw_target) = std::str::from_utf8(raw_bytes) else {
+                let json = serde_json::json!({
+                    "ok": false,
+                    "latency_ms": 0,
+                    "scheme": proxy.scheme,
+                    "proxy": proxy_str,
+                    "target": "",
+                    "detail": "目标地址 UTF-8 编码无效",
+                })
+                .to_string();
+                let rc = write_c_json_checked(out_buf, out_cap, &json);
+                return if rc < 0 { rc } else { -2 };
+            };
+            if raw_target.trim().is_empty() {
+                None
+            } else {
+                match parse_target_ws_host_port(raw_target) {
+                    Some(parsed) => Some(parsed),
+                    None => {
+                        let json = serde_json::json!({
+                            "ok": false,
+                            "latency_ms": 0,
+                            "scheme": proxy.scheme,
+                            "proxy": proxy_str,
+                            "target": "",
+                            "detail": "目标地址无效或包含非法控制字符",
+                        })
+                        .to_string();
+                        let rc = write_c_json_checked(out_buf, out_cap, &json);
+                        return if rc < 0 { rc } else { -2 };
+                    }
+                }
+            }
+        }
+    };
+    let target_str = target
+        .as_ref()
+        .map(|(h, p)| format!("{h}:{p}"))
+        .unwrap_or_default();
+
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return -2;
+    };
+
+    let outcome = rt.block_on(async {
+        match tokio::time::timeout(
+            Duration::from_secs(4),
+            test_proxy_handshake(&proxy, target.as_ref()),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err("代理握手超时 (4s)".to_string()),
+        }
+    });
+    rt.shutdown_background();
+
+    let payload = match outcome {
+        Ok((latency_ms, detail)) => serde_json::json!({
+            "ok": true,
+            "latency_ms": latency_ms,
+            "scheme": proxy.scheme,
+            "proxy": proxy_str,
+            "target": target_str,
+            "detail": detail,
+        }),
+        Err(detail) => serde_json::json!({
+            "ok": false,
+            "latency_ms": 0,
+            "scheme": proxy.scheme,
+            "proxy": proxy_str,
+            "target": target_str,
+            "detail": detail,
+        }),
+    };
+    write_c_json_checked(out_buf, out_cap, &payload.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4628,6 +5454,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(feature = "dev-telemetry")]
     #[test]
     fn autotest_stage_summary_computes_percentiles_and_pass_verdict() {
         let samples = vec![
@@ -4689,5 +5516,382 @@ mod tests {
             ts
         ));
         unsafe { qlink_client_destroy(client) };
+    }
+
+    #[test]
+    fn default_sender_name_matches_target_os() {
+        let client = unsafe { qlink_client_create(std::ptr::null()) };
+        assert!(!client.is_null());
+        let expected = if cfg!(target_os = "ios") {
+            "iPhone"
+        } else if cfg!(target_os = "macos") {
+            "Mac"
+        } else {
+            "Android"
+        };
+        let actual = unsafe { (&*client).sender_name.lock().unwrap().clone() };
+        assert_eq!(actual, expected);
+        unsafe { qlink_client_destroy(client) };
+    }
+
+    static ENV_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn set_proxy_url_serializes_and_clears_env() {
+        let _env_guard = ENV_TEST_MUTEX.lock().unwrap();
+        let url = CString::new("http://127.0.0.1:7890").unwrap();
+        unsafe { qlink_net_set_proxy_url(url.as_ptr()) };
+        assert_eq!(
+            std::env::var("QLINK_PROXY_URL").ok().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let empty = CString::new("").unwrap();
+        unsafe { qlink_net_set_proxy_url(empty.as_ptr()) };
+        assert!(std::env::var("QLINK_PROXY_URL").is_err());
+
+        unsafe { qlink_net_set_proxy_url(std::ptr::null()) };
+        assert!(std::env::var("QLINK_PROXY_URL").is_err());
+    }
+
+    #[test]
+    fn c_abi_net_boundary_truncation_null_utf8_and_concurrency_probes() {
+        // 1. qlink_net_get_local_macs buffer/null boundaries
+        unsafe {
+            assert_eq!(qlink_net_get_local_macs(std::ptr::null_mut(), 0), -1);
+            assert_eq!(qlink_net_get_local_macs(std::ptr::null_mut(), 1024), -1);
+            let mut one = [0x5Au8 as c_char; 1];
+            assert_eq!(qlink_net_get_local_macs(one.as_mut_ptr(), 0), -1);
+            assert_eq!(one[0] as u8, 0x5A, "out_cap==0 must not write to out_buf");
+            assert_eq!(qlink_net_get_local_macs(one.as_mut_ptr(), 1), -3);
+            let mut tiny = [0 as c_char; 2];
+            // Even empty JSON array "[]" needs 3 bytes including NUL
+            let rc_tiny = qlink_net_get_local_macs(tiny.as_mut_ptr(), tiny.len());
+            assert_eq!(rc_tiny, -3);
+        }
+
+        // 2. qlink_net_run_diagnostics null / zero / tiny capacity boundaries
+        unsafe {
+            assert_eq!(
+                qlink_net_run_diagnostics(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0),
+                -1
+            );
+            let mut tiny = [0 as c_char; 1];
+            assert_eq!(
+                qlink_net_run_diagnostics(std::ptr::null(), std::ptr::null(), tiny.as_mut_ptr(), 0),
+                -1
+            );
+            let local_stun = CString::new("127.0.0.1:1").unwrap();
+            assert_eq!(
+                qlink_net_run_diagnostics(std::ptr::null(), local_stun.as_ptr(), tiny.as_mut_ptr(), 1),
+                -3
+            );
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            let mut diag_buf = [0 as c_char; 32 * 1024];
+            let rc_diag = qlink_net_run_diagnostics(
+                bad_utf8.as_ptr() as *const c_char,
+                local_stun.as_ptr(),
+                diag_buf.as_mut_ptr(),
+                diag_buf.len(),
+            );
+            assert!(rc_diag > 0, "diagnostics with explicit local stun must succeed, got {rc_diag}");
+            let diag_json: serde_json::Value = serde_json::from_str(
+                CStr::from_ptr(diag_buf.as_ptr()).to_str().unwrap(),
+            )
+            .unwrap();
+            assert!(diag_json["nat_type"].is_string());
+            assert!(diag_json["p2p_verdict"].is_string());
+        }
+
+        // 3. qlink_net_send_wol null / invalid UTF-8 / truncation / invalid MAC & broadcast
+        unsafe {
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            assert_eq!(
+                qlink_net_send_wol(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0),
+                -1
+            );
+            let mut cap1 = [0x7Fu8 as c_char; 1];
+            assert_eq!(
+                qlink_net_send_wol(bad_utf8.as_ptr() as *const c_char, std::ptr::null(), cap1.as_mut_ptr(), 1),
+                -1
+            );
+            assert_eq!(cap1[0], 0, "cap==1 must write NUL terminator");
+
+            let mac_ok = CString::new("AA:BB:CC:DD:EE:FF").unwrap();
+            let bad_bcast = CString::new("not-an-ip-address").unwrap();
+            let mut trunc_err = [0 as c_char; 8];
+            assert_eq!(
+                qlink_net_send_wol(mac_ok.as_ptr(), bad_bcast.as_ptr(), trunc_err.as_mut_ptr(), trunc_err.len()),
+                -2
+            );
+            let err_str = CStr::from_ptr(trunc_err.as_ptr()).to_str().unwrap();
+            assert!(err_str.len() <= 7);
+
+            for bad_m in ["GG:HH:II:JJ:KK:LL", "AA:BB:CC", "AA:BB:CC:DD:EE:FF:00", ""] {
+                let cm = CString::new(bad_m).unwrap();
+                let mut ebuf = [0 as c_char; 128];
+                assert!(
+                    qlink_net_send_wol(cm.as_ptr(), std::ptr::null(), ebuf.as_mut_ptr(), ebuf.len()) < 0,
+                    "invalid MAC {bad_m:?} must fail"
+                );
+            }
+        }
+
+        // 4. qlink_net_test_proxy boundary, scheme & ultra-long URL probes
+        unsafe {
+            assert_eq!(
+                qlink_net_test_proxy(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0),
+                -1
+            );
+            let mut tiny = [0 as c_char; 1];
+            assert_eq!(
+                qlink_net_test_proxy(std::ptr::null(), std::ptr::null(), tiny.as_mut_ptr(), 0),
+                -1
+            );
+            assert_eq!(
+                qlink_net_test_proxy(std::ptr::null(), std::ptr::null(), tiny.as_mut_ptr(), 1),
+                -3
+            );
+
+            let mut out = [0 as c_char; 4096];
+            let target = CString::new("wss://hub.example.com/ws").unwrap();
+            let bad_urls = [
+                "socks4://127.0.0.1:1080",
+                "https://127.0.0.1:443",
+                "http://127.0.0.1",
+                "http://127.0.0.1:0",
+                "http://127.0.0.1:70000",
+                "http://[::1",
+                "socks5://:1080",
+                "   ",
+            ];
+            for u in bad_urls {
+                let cu = CString::new(u).unwrap();
+                let rc = qlink_net_test_proxy(cu.as_ptr(), target.as_ptr(), out.as_mut_ptr(), out.len());
+                assert!(rc < 0, "invalid proxy URL {u:?} must return negative code, got {rc}");
+            }
+
+            // Ultra-long invalid URL into small buffer must return -3 without panic/overflow
+            let huge = CString::new(format!("ftp://{}:21", "a".repeat(16384))).unwrap();
+            let mut small = [0 as c_char; 64];
+            assert_eq!(
+                qlink_net_test_proxy(huge.as_ptr(), target.as_ptr(), small.as_mut_ptr(), small.len()),
+                -3
+            );
+        }
+
+        // 5. Concurrent PROXY_ENV_LOCK stress across 8 writer threads and 4 reader threads
+        {
+            let _env_guard = ENV_TEST_MUTEX.lock().unwrap();
+            let mut writers = Vec::new();
+            for tid in 0..8usize {
+                writers.push(std::thread::spawn(move || {
+                    let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+                    for i in 0..150usize {
+                        unsafe {
+                            match (tid + i) % 4 {
+                                0 => {
+                                    let u = CString::new(format!("http://127.0.0.1:{}", 7000 + (i % 100))).unwrap();
+                                    qlink_net_set_proxy_url(u.as_ptr());
+                                }
+                                1 => {
+                                    let u = CString::new(format!("socks5://127.0.0.1:{}", 1080 + (i % 50))).unwrap();
+                                    qlink_net_set_proxy_url(u.as_ptr());
+                                }
+                                2 => qlink_net_set_proxy_url(std::ptr::null()),
+                                _ => qlink_net_set_proxy_url(bad_utf8.as_ptr() as *const c_char),
+                            }
+                        }
+                    }
+                }));
+            }
+            for _ in 0..4usize {
+                writers.push(std::thread::spawn(|| {
+                    for _ in 0..150usize {
+                        let _ = std::env::var("QLINK_PROXY_URL");
+                    }
+                }));
+            }
+            for h in writers {
+                h.join().unwrap();
+            }
+            unsafe { qlink_net_set_proxy_url(std::ptr::null()) };
+        }
+    }
+
+    #[test]
+    fn send_wol_rejects_non_utf8_broadcast_address() {
+        unsafe {
+            let mac_ok = CString::new("AA:BB:CC:DD:EE:FF").unwrap();
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            let mut ebuf = [0 as c_char; 128];
+            let rc = qlink_net_send_wol(
+                mac_ok.as_ptr(),
+                bad_utf8.as_ptr() as *const c_char,
+                ebuf.as_mut_ptr(),
+                ebuf.len(),
+            );
+            let msg = CStr::from_ptr(ebuf.as_ptr()).to_string_lossy().into_owned();
+            assert_eq!(
+                rc, -2,
+                "invalid UTF-8 broadcast_ip_opt must return -2 invalid broadcast address rather than falling back to 255.255.255.255:9 (got rc={rc}, msg={msg:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_proxy_rejects_crlf_injection_in_target_url() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_req, rx_req) = std::sync::mpsc::channel::<String>();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx_req.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let proxy_u = CString::new(format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let evil_target = CString::new("wss://hub.example.com\r\nX-Injected-Header: pwned/ws").unwrap();
+        let mut out = [0 as c_char; 4096];
+        unsafe {
+            let _ = qlink_net_test_proxy(proxy_u.as_ptr(), evil_target.as_ptr(), out.as_mut_ptr(), out.len());
+        }
+        // Connect once to unblock accept() if test_proxy rejected before connecting
+        let _ = std::net::TcpStream::connect(addr);
+        srv.join().unwrap();
+        let sent_req = rx_req.recv().unwrap_or_default();
+        assert!(
+            !sent_req.contains("X-Injected-Header:"),
+            "CRLF injection allowed into HTTP CONNECT request: {sent_req:?}"
+        );
+    }
+
+    #[test]
+    fn get_local_macs_returns_valid_json_array() {
+        let mut buf = [0 as c_char; 16 * 1024];
+        let n = unsafe { qlink_net_get_local_macs(buf.as_mut_ptr(), buf.len()) };
+        assert!(n >= 2, "expected JSON array byte length >= 2, got {n}");
+        let json_str = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        let val: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        let arr = val.as_array().expect("must be JSON array");
+        for item in arr {
+            assert!(item["name"].is_string());
+            assert!(item["mac"].is_string());
+            assert!(item["is_physical"].is_boolean());
+        }
+    }
+
+    #[test]
+    fn send_wol_validates_and_dispatches_magic_packet() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let addr = sock.local_addr().unwrap();
+
+        let mac = CString::new("AA:BB:CC:DD:EE:FF").unwrap();
+        let bcast = CString::new(addr.to_string()).unwrap();
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            qlink_net_send_wol(mac.as_ptr(), bcast.as_ptr(), err.as_mut_ptr(), err.len())
+        };
+        assert_eq!(rc, 0);
+
+        let mut pkt = [0u8; 256];
+        let (n, _) = sock.recv_from(&mut pkt).unwrap();
+        assert_eq!(n, 102);
+        assert_eq!(&pkt[..6], &[0xFF; 6]);
+        assert_eq!(&pkt[6..12], &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+
+        let bad_mac = CString::new("not-a-mac").unwrap();
+        let bad_rc = unsafe {
+            qlink_net_send_wol(bad_mac.as_ptr(), std::ptr::null(), err.as_mut_ptr(), err.len())
+        };
+        assert!(bad_rc < 0);
+    }
+
+    #[test]
+    fn test_proxy_verifies_http_connect_and_socks5_handshakes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1. Mock HTTP CONNECT proxy
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = http_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            }
+        });
+
+        let http_proxy = CString::new(format!("http://127.0.0.1:{}", http_addr.port())).unwrap();
+        let target_ws = CString::new("wss://hub.example.com/ws").unwrap();
+        let mut out = [0 as c_char; 2048];
+        let n_http = unsafe {
+            qlink_net_test_proxy(
+                http_proxy.as_ptr(),
+                target_ws.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n_http > 0);
+        let v_http: serde_json::Value = serde_json::from_str(
+            unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_http["ok"], serde_json::json!(true));
+        assert_eq!(v_http["scheme"], serde_json::json!("http"));
+        http_srv.join().unwrap();
+
+        // 2. Mock SOCKS5 proxy
+        let socks_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let socks_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = socks_listener.accept() {
+                let mut greet = [0u8; 4];
+                let _ = stream.read(&mut greet);
+                let _ = stream.write_all(&[0x05, 0x00]);
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+            }
+        });
+
+        let socks_proxy =
+            CString::new(format!("socks5://127.0.0.1:{}", socks_addr.port())).unwrap();
+        let n_socks = unsafe {
+            qlink_net_test_proxy(
+                socks_proxy.as_ptr(),
+                target_ws.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n_socks > 0);
+        let v_socks: serde_json::Value = serde_json::from_str(
+            unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_socks["ok"], serde_json::json!(true));
+        assert_eq!(v_socks["scheme"], serde_json::json!("socks5"));
+        socks_srv.join().unwrap();
+
+        // 3. Invalid proxy returns negative error code with structured JSON
+        let bad_proxy = CString::new("ftp://invalid").unwrap();
+        let bad_rc = unsafe {
+            qlink_net_test_proxy(
+                bad_proxy.as_ptr(),
+                target_ws.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(bad_rc < 0);
     }
 }

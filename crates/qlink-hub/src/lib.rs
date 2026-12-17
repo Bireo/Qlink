@@ -1390,7 +1390,7 @@ async fn login_code_handler(
     }
     if let Err(e) = state
         .otp_store
-        .verify_and_consume(&target.normalized, OtpPurpose::Login, &req.code)
+        .verify_without_consuming(&target.normalized, OtpPurpose::Login, &req.code)
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1403,10 +1403,13 @@ async fn login_code_handler(
         target.plain_phone.as_deref(),
         req.totp_code.as_deref(),
     ) {
-        Ok((token, user)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "token": token, "user": user })),
-        ),
+        Ok((token, user)) => {
+            state.otp_store.revoke(&target.normalized, OtpPurpose::Login);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "token": token, "user": user })),
+            )
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -1444,7 +1447,7 @@ async fn reset_password_handler(
     }
     if let Err(e) = state
         .otp_store
-        .verify_and_consume(&target.normalized, OtpPurpose::Reset, &req.code)
+        .verify_without_consuming(&target.normalized, OtpPurpose::Reset, &req.code)
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1457,10 +1460,13 @@ async fn reset_password_handler(
         &req.new_password,
         req.totp_code.as_deref(),
     ) {
-        Ok((token, user)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "token": token, "user": user })),
-        ),
+        Ok((token, user)) => {
+            state.otp_store.revoke(&target.normalized, OtpPurpose::Reset);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "token": token, "user": user })),
+            )
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),

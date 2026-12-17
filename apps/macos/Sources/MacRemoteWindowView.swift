@@ -1,0 +1,1062 @@
+#if os(macOS)
+import AppKit
+import Carbon.HIToolbox
+import QlinkCore
+import SwiftUI
+
+struct MacRemoteWindowView: View {
+    @ObservedObject var bridge: QlinkBridge
+    @ObservedObject var account: MacAccountStore
+    let targetDeviceId: String
+    let targetDisplayName: String
+    let forceRelay: Bool
+    var initialViewOnly: Bool = false
+    var initialPrivacyScreen: Bool = false
+    var initialMuteHost: Bool = false
+    var initialGamepad: Bool = false
+    var initialMic: Bool = false
+    var onDisconnect: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    @StateObject private var session = MacRemoteSessionState()
+    @State private var assistCodeInput: String = ""
+    @State private var lastClipboardSyncText: String = ""
+    @State private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    @State private var clipboardTimer: Timer? = nil
+    @State private var hostWindow: NSWindow? = nil
+    @State private var windowObservers: [NSObjectProtocol] = []
+    @State private var localShortcutMonitor: Any? = nil
+    @State private var appliedInitialRemoteActions: Bool = false
+    @State private var didCleanupSession: Bool = false
+    @State private var gamepadBridge = MacGamepadBridge()
+
+    private var isAuditCapsuleMode: Bool {
+        #if DEBUG
+        if targetDeviceId.hasPrefix("audit-") {
+            return true
+        }
+        if ProcessInfo.processInfo.environment["QLINK_UI_AUDIT"]?.lowercased() == "remote_capsule" {
+            return true
+        }
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--ui-audit"), idx + 1 < args.count {
+            return args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "remote_capsule"
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    private var targetDeviceRecord: AccountDevice? {
+        account.devices.first(where: { $0.device_id == targetDeviceId })
+    }
+
+    private var targetOsName: String {
+        targetDeviceRecord?.os_name ?? "Windows"
+    }
+
+    private var resolvedPalette: QPalette {
+        let isDark: Bool
+        switch account.themeMode {
+        case .light: isDark = false
+        case .dark: isDark = true
+        case .system: isDark = (systemColorScheme == .dark)
+        }
+        return QPalette(isDark: isDark)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                HStack(spacing: 0) {
+                    ZStack {
+                        #if DEBUG
+                        if isAuditCapsuleMode && !bridge.hasFirstVideoFrame {
+                            auditSimulatedRemoteDesktop
+                        }
+                        #endif
+
+                        MacVideoDisplayView(
+                            controller: bridge.videoController,
+                            bridge: bridge,
+                            mapCommandToCtrl: session.mapCommandToCtrl,
+                            keyMapping: account.macKeyMapping,
+                            inputEnabled: !session.viewOnly,
+                            scaleFill: session.scaleFill,
+                            mouseLocked: session.mouseLocked,
+                            cursorShapeId: bridge.cursorShapeId,
+                            remoteCursorVisible: bridge.remoteCursorVisible,
+                            annotateMode: session.annotateMode,
+                            annotationColorArgb: session.annotationColor.rawValue,
+                            annotationThickness: session.annotationThickness,
+                            completedStrokes: session.annotationStrokes,
+                            onExitMouseLock: {
+                                if session.mouseLocked {
+                                    session.mouseLocked = false
+                                    session.showFeedback("已退出游戏锁鼠模式")
+                                }
+                            },
+                            onCompleteAnnotationStroke: { pts in
+                                session.appendCompletedStroke(pts, bridge: bridge)
+                            }
+                        )
+                        .opacity((!bridge.hasFirstVideoFrame && isAuditCapsuleMode) ? 0.01 : 1.0)
+
+                        if !bridge.hasFirstVideoFrame && !isAuditCapsuleMode {
+                            MacRemoteConnectingOverlay(
+                                statusText: bridge.statusText,
+                                targetDeviceId: targetDeviceId,
+                                targetDisplayName: targetDisplayName,
+                                isConnected: bridge.isConnected,
+                                authChallengeRequired: bridge.authChallengeRequired,
+                                errorMessage: bridge.authRejectedMessage,
+                                onCancel: { exitRemoteSession() }
+                            )
+                            .transition(.opacity)
+                        } else {
+                            connectedOverlays(in: CGSize(
+                                width: session.showFileDrawer ? max(400, geo.size.width - 360) : geo.size.width,
+                                height: geo.size.height
+                            ))
+                        }
+
+                        if bridge.authChallengeRequired {
+                            MacAssistCodeModal(
+                                codeInput: $assistCodeInput,
+                                onCancel: { exitRemoteSession() },
+                                onSubmit: { submitAssist() }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if session.showFileDrawer {
+                        Divider()
+                        VStack(spacing: 0) {
+                            HStack {
+                                Label("远程文件传输", systemImage: "folder.fill")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                Spacer()
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        session.showFileDrawer = false
+                                    }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            Divider()
+                            MacFileTransferView(
+                                bridge: bridge,
+                                account: account,
+                                palette: resolvedPalette,
+                                initialDeviceId: targetDeviceId,
+                                isCompactDrawer: true
+                            )
+                        }
+                        .frame(width: 360)
+                        .background(.regularMaterial)
+                        .transition(.move(edge: .trailing))
+                    }
+                }
+            }
+        }
+        .background(MacWindowAccessor { win in
+            if hostWindow !== win {
+                hostWindow = win
+                installWindowObservers(for: win)
+            }
+        })
+        .frame(minWidth: 960, minHeight: 620)
+        .navigationTitle("Qlink 远控 — \(targetDisplayName.isEmpty ? targetDeviceId : targetDisplayName)")
+        .sheet(isPresented: $session.showPortForwardModal) {
+            MacPortForwardModal(
+                bridge: bridge,
+                account: account,
+                device: resolvedDeviceForModal(),
+                palette: resolvedPalette,
+                onClose: { session.showPortForwardModal = false }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { session.activePopup == .sessionInfo },
+            set: { open in if !open && session.activePopup == .sessionInfo { session.closePopup() } }
+        )) {
+            MacSessionInfoModal(
+                bridge: bridge,
+                targetDeviceId: targetDeviceId,
+                targetDisplayName: targetDisplayName,
+                onClose: { session.closePopup() }
+            )
+        }
+        .onAppear {
+            setupSessionOnAppear()
+        }
+        .onChange(of: bridge.isConnected) { connected in
+            if connected {
+                applyInitialRemoteActionsIfConnected()
+            }
+        }
+        .onChange(of: bridge.hostSessionLocked) { locked in
+            if locked && session.autoUnlockEnabled && !session.viewOnly && !isAuditCapsuleMode {
+                if let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: targetDeviceId),
+                   !cred.password.isEmpty {
+                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_UNLOCK_SESSION, enabled: true, arg: cred.password)
+                    session.showFeedback("检测到远端锁屏，已自动发送解锁凭据")
+                }
+            }
+        }
+        .onDisappear {
+            cleanupSessionOnDisappear()
+        }
+    }
+
+    // MARK: - Connected Overlays (Toolbar / 408×508 Control Hub / Net HUD / Annotation / Nudge)
+
+    @ViewBuilder
+    private func connectedOverlays(in viewportSize: CGSize) -> some View {
+        let actions = buildActionHandler()
+
+        ZStack {
+            // 1. 4 形态浮动控制栏
+            MacFloatingControlBar(
+                bridge: bridge,
+                session: session,
+                containerSize: viewportSize,
+                isAuditMode: isAuditCapsuleMode,
+                actions: actions
+            )
+
+            // 2. 左上角 Net HUD 紧凑实时浮层
+            if session.showNetHud {
+                VStack {
+                    HStack {
+                        MacRemoteNetHudOverlay(
+                            bridge: bridge,
+                            session: session,
+                            isAuditMode: isAuditCapsuleMode
+                        ) {
+                            session.toggleControlHub(tab: .network)
+                        }
+                        .padding(.leading, hudLeadingInset)
+                        .padding(.top, hudTopInset)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // 3. 屏幕批注浮动工具条
+            if session.annotateMode {
+                VStack {
+                    Spacer()
+                    MacAnnotationToolbar(
+                        session: session,
+                        onUndo: { session.undoLastAnnotation() },
+                        onClear: { session.clearAllAnnotations(bridge: bridge) },
+                        onClose: { session.annotateMode = false }
+                    )
+                    .padding(.bottom, 22)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // 4. 408×508 7-Tab 悬浮胶囊控制中心
+            if case .controlHub = session.activePopup {
+                MacViewerControlHub(
+                    bridge: bridge,
+                    session: session,
+                    targetDeviceId: targetDeviceId,
+                    targetOsName: targetOsName,
+                    isAuditMode: isAuditCapsuleMode,
+                    actions: actions
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: controlHubAlignment)
+                .padding(controlHubInsets)
+                .transition(.scale(scale: 0.96).combined(with: .opacity))
+            }
+
+            // 5. Nudge 让权提醒横幅 + 游戏锁鼠提示 + 操作反馈胶囊
+            VStack(spacing: 8) {
+                if !account.activeNudges.isEmpty {
+                    ForEach(account.activeNudges) { nudge in
+                        MacRemoteNudgeBanner(
+                            nudge: nudge,
+                            onDismiss: { account.dismissNudge(id: nudge.id) },
+                            onReleaseControl: { exitRemoteSession() }
+                        )
+                        .frame(maxWidth: 520)
+                    }
+                }
+
+                if session.mouseLocked {
+                    HStack(spacing: 8) {
+                        Image(systemName: "cursorarrow.and.square.on.square.dashed")
+                            .foregroundStyle(Color(hex: 0x64D2FF))
+                        Text("已锁定鼠标（相对位移模式）· 按 Esc 或 ⌃⌥⇧ 退出锁定")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                }
+
+                if let msg = session.feedbackBanner {
+                    Text(msg)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color(red: 0.10, green: 0.12, blue: 0.18).opacity(0.88), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.8))
+                        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+                }
+
+                Spacer()
+            }
+            .padding(.top, 58)
+            .padding(.horizontal, 20)
+        }
+        .animation(.spring(response: 0.25, dampingFraction: 0.88), value: session.activePopup)
+        .animation(.easeInOut(duration: 0.18), value: session.showNetHud)
+        .animation(.easeInOut(duration: 0.18), value: session.annotateMode)
+    }
+
+    private var hudLeadingInset: CGFloat {
+        (session.uiConfig.mode != .topBar && session.uiConfig.sideEdge == .left) ? 62 : 14
+    }
+
+    private var hudTopInset: CGFloat {
+        if session.uiConfig.mode == .topBar && session.uiConfig.topbarAlign == .left && session.uiConfig.pinned {
+            return 56
+        }
+        return 12
+    }
+
+    private var controlHubAlignment: Alignment {
+        switch session.uiConfig.mode {
+        case .topBar:
+            switch session.uiConfig.topbarAlign {
+            case .left: return .topLeading
+            case .right: return .topTrailing
+            case .center, .custom: return .top
+            }
+        case .sideRail, .floatingBall:
+            return session.uiConfig.sideEdge == .left ? .leading : .trailing
+        }
+    }
+
+    private var controlHubInsets: EdgeInsets {
+        switch session.uiConfig.mode {
+        case .topBar:
+            return EdgeInsets(top: 56, leading: 14, bottom: 14, trailing: 14)
+        case .sideRail, .floatingBall:
+            let leftPad: CGFloat = session.uiConfig.sideEdge == .left ? 62 : 14
+            let rightPad: CGFloat = session.uiConfig.sideEdge == .right ? 62 : 14
+            return EdgeInsets(top: 14, leading: leftPad, bottom: 14, trailing: rightPad)
+        }
+    }
+
+    // MARK: - Debug UI Audit Simulated Desktop Backdrop
+
+    #if DEBUG
+    private var auditSimulatedRemoteDesktop: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.08, green: 0.13, blue: 0.24),
+                    Color(red: 0.11, green: 0.22, blue: 0.38),
+                    Color(red: 0.06, green: 0.10, blue: 0.18),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            Circle()
+                .fill(Color(hex: 0x0A84FF).opacity(0.28))
+                .frame(width: 420, height: 420)
+                .blur(radius: 90)
+                .offset(x: -180, y: -110)
+
+            Circle()
+                .fill(Color(hex: 0x38BDF8).opacity(0.22))
+                .frame(width: 360, height: 360)
+                .blur(radius: 80)
+                .offset(x: 190, y: 120)
+
+            // 模拟远端桌面窗口纹理，便于审查 408×508 Liquid Glass 透视毛玻璃效果
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Circle().fill(Color.red.opacity(0.75)).frame(width: 10, height: 10)
+                    Circle().fill(Color.yellow.opacity(0.75)).frame(width: 10, height: 10)
+                    Circle().fill(Color.green.opacity(0.75)).frame(width: 10, height: 10)
+                    Text("STUDIO-WORKSTATION — Windows 11 Pro (3840×2160)")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.06))
+
+                HStack(spacing: 16) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: 180, height: 220)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 220)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+            .frame(width: 680, height: 310)
+            .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        }
+    }
+    #endif
+
+    // MARK: - Lifecycle & Action Wiring
+
+    private func setupSessionOnAppear() {
+        didCleanupSession = false
+        appliedInitialRemoteActions = false
+        session.mapCommandToCtrl = account.mapCommandToCtrlDefault
+        session.viewOnly = initialViewOnly
+        session.qualityTier = MacQualityTier.fromPresetName(account.defaultQualityPreset)
+        session.privacyActive = initialPrivacyScreen || account.defaultPrivacyScreen
+        session.hostMuted = initialMuteHost || account.muteHostOnControl
+        session.micEnabled = initialMic || account.remoteMicDefault
+        session.autoUnlockConfigured = MacSystemServices.shared.hasUnlockCredential(deviceId: targetDeviceId)
+        session.clipboardMode = MacClipboardSyncMode(rawValue: account.clipboardDirection) ?? .bidirectional
+
+        if isAuditCapsuleMode {
+            session.showNetHud = true
+            session.openControlHub(tab: .quick)
+        } else {
+            bridge.setHostCursorVisible(initialViewOnly)
+            if account.isLoggedIn && account.activeControlTargetId != targetDeviceId {
+                account.startControlHeartbeat(targetDeviceId: targetDeviceId)
+            }
+            if bridge.isConnected {
+                applyInitialRemoteActionsIfConnected()
+            }
+        }
+
+        bridge.onRemoteClipboard = { text in
+            guard session.clipboardMode == .bidirectional || session.clipboardMode == .receiveOnly else { return }
+            guard !text.isEmpty, text != lastClipboardSyncText else { return }
+            if account.clipboardBlockSensitive && Self.looksSensitiveClipboard(text) {
+                session.showFeedback("已拦截远端疑似敏感剪贴板内容")
+                return
+            }
+            lastClipboardSyncText = text
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            lastPasteboardChangeCount = pb.changeCount
+        }
+
+        startClipboardMonitor()
+        installLocalShortcutMonitor()
+        if (initialGamepad || account.gamepadEnabled) && !session.viewOnly && !isAuditCapsuleMode {
+            gamepadBridge.start(bridge: bridge) { msg in
+                session.showFeedback(msg)
+            }
+        }
+    }
+
+    private func applyInitialRemoteActionsIfConnected() {
+        guard !isAuditCapsuleMode, !appliedInitialRemoteActions, bridge.isConnected else { return }
+        appliedInitialRemoteActions = true
+        applyDefaultQualityPresetIfNeeded()
+        if session.privacyActive && !session.viewOnly {
+            let wp = MacPrivacyWallpaperPreset.resolve(session.privacyWallpaperId).id
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true, arg: wp)
+        }
+        if session.hostMuted && !session.viewOnly {
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_MUTE_HOST, enabled: true)
+        }
+        if session.micEnabled && !session.viewOnly {
+            bridge.setMicCaptureEnabled(true)
+        }
+        if (initialGamepad || account.gamepadEnabled) && !session.viewOnly {
+            session.showFeedback("已启用游戏手柄映射（支持 Xbox / PS / Switch 手柄）")
+        }
+    }
+
+    private func applyDefaultQualityPresetIfNeeded() {
+        switch account.defaultQualityPreset {
+        case "流畅":
+            session.qualityTier = .smooth
+            session.scalePct = session.qualityTier.defaultScalePct
+            pushQualityIntent()
+        case "高清":
+            session.qualityTier = .hd
+            session.scalePct = session.qualityTier.defaultScalePct
+            pushQualityIntent()
+        case "超清":
+            session.qualityTier = .uhd
+            session.scalePct = session.qualityTier.defaultScalePct
+            pushQualityIntent()
+        case "原画":
+            session.qualityTier = .original
+            session.scalePct = session.qualityTier.defaultScalePct
+            pushQualityIntent()
+        default:
+            break
+        }
+    }
+
+    private func cleanupSessionOnDisappear() {
+        gamepadBridge.stop()
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+
+        if let mon = localShortcutMonitor {
+            NSEvent.removeMonitor(mon)
+            localShortcutMonitor = nil
+        }
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+
+        if session.mouseLocked {
+            session.mouseLocked = false
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+        }
+
+        guard !didCleanupSession else { return }
+        didCleanupSession = true
+
+        if !isAuditCapsuleMode {
+            let isStillCurrentSession = (account.activeControlTargetId == nil || account.activeControlTargetId == targetDeviceId)
+            if isStillCurrentSession {
+                bridge.disconnect()
+                onDisconnect()
+            }
+        }
+    }
+
+    private func startClipboardMonitor() {
+        clipboardTimer?.invalidate()
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { _ in
+            Task { @MainActor in
+                guard !isAuditCapsuleMode,
+                      bridge.isConnected,
+                      !session.viewOnly,
+                      session.clipboardMode == .bidirectional || session.clipboardMode == .sendOnly else {
+                    return
+                }
+                let pb = NSPasteboard.general
+                guard pb.changeCount != lastPasteboardChangeCount else { return }
+                lastPasteboardChangeCount = pb.changeCount
+                guard let txt = pb.string(forType: .string), !txt.isEmpty, txt != lastClipboardSyncText else {
+                    return
+                }
+                if account.clipboardBlockSensitive && Self.looksSensitiveClipboard(txt) {
+                    session.showFeedback("已拦截疑似敏感内容自动同步到远端")
+                    return
+                }
+                lastClipboardSyncText = txt
+                bridge.sendClipboard(txt)
+            }
+        }
+    }
+
+    private static func looksSensitiveClipboard(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("BEGIN PRIVATE KEY")
+            || trimmed.contains("BEGIN RSA PRIVATE KEY")
+            || trimmed.contains("BEGIN OPENSSH PRIVATE KEY")
+            || trimmed.hasPrefix("ghp_")
+            || trimmed.hasPrefix("sk-")
+            || trimmed.hasPrefix("QLT1.") {
+            return true
+        }
+        if trimmed.count >= 16 && trimmed.count <= 24 && trimmed.allSatisfy({ $0.isNumber || $0 == " " || $0 == "-" }) {
+            let digits = trimmed.filter(\.isNumber)
+            if digits.count >= 13 && digits.count <= 19 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func installWindowObservers(for win: NSWindow) {
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+
+        session.isFullscreen = win.styleMask.contains(.fullScreen)
+
+        let enterObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: win,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                session.isFullscreen = true
+            }
+        }
+        let exitObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: win,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                session.isFullscreen = false
+            }
+        }
+        windowObservers = [enterObs, exitObs]
+    }
+
+    private func installLocalShortcutMonitor() {
+        if let mon = localShortcutMonitor {
+            NSEvent.removeMonitor(mon)
+        }
+        localShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let win = hostWindow, event.window === win else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let key = Int(event.keyCode)
+
+            // ⌘K: 呼出/收起 408×508 控制中心
+            if flags == .command && key == kVK_ANSI_K {
+                Task { @MainActor in session.toggleControlHub() }
+                return nil
+            }
+            // ⌘R: 刷新关键帧
+            if flags == .command && key == kVK_ANSI_R {
+                Task { @MainActor in
+                    bridge.requestIdr()
+                    session.showFeedback("已请求刷新关键帧")
+                }
+                return nil
+            }
+            // ⇧⌘F: 文件传输抽屉
+            if flags == [.command, .shift] && key == kVK_ANSI_F {
+                Task { @MainActor in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        session.showFileDrawer.toggle()
+                    }
+                }
+                return nil
+            }
+            // ⌥⌘A: 屏幕批注
+            if flags == [.command, .option] && key == kVK_ANSI_A {
+                Task { @MainActor in
+                    session.annotateMode.toggle()
+                    session.showFeedback(session.annotateMode ? "已开启屏幕批注" : "已关闭屏幕批注")
+                }
+                return nil
+            }
+            // ⌥⌘P: 隐私防窥屏
+            if flags == [.command, .option] && key == kVK_ANSI_P {
+                Task { @MainActor in togglePrivacyScreen() }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func buildActionHandler() -> MacRemoteActionHandler {
+        MacRemoteActionHandler(
+            onExitSession: { exitRemoteSession() },
+            onMinimizeWindow: { hostWindow?.miniaturize(nil) },
+            onToggleFullscreen: { hostWindow?.toggleFullScreen(nil) },
+            onToggleMute: {
+                session.audioMuted.toggle()
+                bridge.audioOutputMuted = session.audioMuted
+            },
+            onToggleMic: {
+                session.micEnabled.toggle()
+                bridge.setMicCaptureEnabled(session.micEnabled)
+                session.showFeedback(session.micEnabled ? "已开启麦克风语音透传" : "已关闭麦克风")
+            },
+            onToggleViewOnly: {
+                session.viewOnly.toggle()
+                if session.viewOnly && session.mouseLocked {
+                    session.mouseLocked = false
+                }
+                bridge.setHostCursorVisible(session.viewOnly)
+                session.showFeedback(session.viewOnly ? "已切换为仅观看模式" : "已恢复远程键鼠控制")
+            },
+            onToggleHostMute: {
+                session.hostMuted.toggle()
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_MUTE_HOST, enabled: session.hostMuted)
+                session.showFeedback(session.hostMuted ? "已静音被控端" : "已取消被控端静音")
+            },
+            onToggleRestoreMuteOnExit: {
+                session.restoreMuteOnExit.toggle()
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_RESTORE_MUTE_EXIT, enabled: session.restoreMuteOnExit)
+            },
+            onToggleLockOnDisconnect: {
+                session.lockOnDisconnect.toggle()
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_LOCK_ON_EXIT, enabled: session.lockOnDisconnect)
+            },
+            onToggleAutoUnlock: {
+                if !session.autoUnlockConfigured {
+                    session.autoUnlockEnabled = false
+                    session.showFeedback("请先在主窗口设备详情中配置 Windows 自动解锁凭据")
+                } else {
+                    session.autoUnlockEnabled.toggle()
+                    session.showFeedback(session.autoUnlockEnabled ? "已开启自动解锁" : "已关闭自动解锁")
+                }
+            },
+            onUnlockHostNow: {
+                guard !session.viewOnly else { return }
+                if let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: targetDeviceId),
+                   !cred.password.isEmpty {
+                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_UNLOCK_SESSION, enabled: true, arg: cred.password)
+                    session.showFeedback("已发送远程锁屏解锁指令")
+                } else {
+                    session.showFeedback("未配置该设备的钥匙串解锁凭据")
+                }
+            },
+            onTogglePrivacy: { togglePrivacyScreen() },
+            onSelectPrivacyWallpaper: { wpId in
+                let resolved = MacPrivacyWallpaperPreset.resolve(wpId)
+                session.privacyWallpaperId = resolved.id
+                session.privacyActive = true
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: true, arg: resolved.id)
+                session.showFeedback("已切换防窥壁纸：\(resolved.label)")
+            },
+            onSetClipboardMode: { mode in
+                session.clipboardMode = mode
+                session.showFeedback("剪贴板策略：\(mode.label)")
+            },
+            onToggleNetHud: {
+                session.showNetHud.toggle()
+                session.uiConfig.desktopNetHud = session.showNetHud
+            },
+            onToggleMouseLock: {
+                guard !session.viewOnly else {
+                    session.showFeedback("仅观看模式下无法锁定鼠标")
+                    return
+                }
+                session.mouseLocked.toggle()
+                if session.mouseLocked {
+                    session.annotateMode = false
+                    session.showFeedback("已开启游戏锁鼠（按 Esc 或 ⌃⌥⇧ 退出）")
+                } else {
+                    session.showFeedback("已退出游戏锁鼠")
+                }
+            },
+            onToggleAnnotate: {
+                session.annotateMode.toggle()
+                if session.annotateMode {
+                    session.mouseLocked = false
+                }
+                session.showFeedback(session.annotateMode ? "已进入屏幕批注模式" : "已退出屏幕批注模式")
+            },
+            onClearAnnotations: {
+                session.clearAllAnnotations(bridge: bridge)
+            },
+            onToggleScaleFill: {
+                session.scaleFill.toggle()
+                session.showFeedback(session.scaleFill ? "已切换为铺满视口 (Fill)" : "已切换为适应窗口 (Contain)")
+            },
+            onSetScalePct: { pct in
+                session.scalePct = pct
+                pushQualityIntent()
+            },
+            onSetQualityTier: { tier in
+                session.qualityTier = tier
+                session.scalePct = tier.defaultScalePct
+                pushQualityIntent()
+                session.showFeedback("画质已切换：\(tier.title) (\(tier.subtitle))")
+            },
+            onSetFpsTier: { fps in
+                session.targetFps = fps
+                if fps.rawValue > 60 {
+                    session.vsyncEnabled = false
+                }
+                pushQualityIntent()
+                session.showFeedback("目标帧率：\(fps.label)")
+            },
+            onSetTrueColor444: { enable444 in
+                session.trueColor444 = enable444
+                pushQualityIntent()
+                session.showFeedback(enable444 ? "已开启真彩 4:4:4" : "已切换为常规 4:2:0")
+            },
+            onToggleVsync: {
+                session.vsyncEnabled.toggle()
+            },
+            onToggleRelayAssist: {
+                session.relayAssist.toggle()
+                session.showFeedback(session.relayAssist ? "已启用中转辅助打洞" : "已切换回直连优先")
+                if !isAuditCapsuleMode {
+                    bridge.disconnect()
+                    bridge.connect(
+                        hubUrl: HubAccountClient.httpToWs(account.hubHttp),
+                        targetId: targetDeviceId,
+                        forceRelay: forceRelay,
+                        relayAssist: session.relayAssist,
+                        allowPureRelay: account.allowPureRelayFromHub
+                    )
+                }
+            },
+            onRequestIdr: {
+                bridge.requestIdr()
+                session.showFeedback("已刷新画面关键帧")
+            },
+            onSwitchDisplay: { idx in
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
+                session.showFeedback("正在切换至显示器 \(idx + 1)")
+            },
+            onPrevDisplay: {
+                let count = max(1, UInt32(bridge.displays.count))
+                let next = (bridge.activeDisplayIndex + count - 1) % count
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+            },
+            onNextDisplay: {
+                let count = max(1, UInt32(bridge.displays.count))
+                let next = (bridge.activeDisplayIndex + 1) % count
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+            },
+            onSetResolution: { mode in
+                let arg = "\(bridge.activeDisplayIndex):\(mode)"
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SET_RESOLUTION, enabled: true, arg: arg)
+                session.showFeedback(mode == "restore" ? "已请求恢复远端原生分辨率" : "已请求切换分辨率至 \(mode)")
+            },
+            onVddExtend: {
+                triggerVirtualDisplay(mode: "extend")
+            },
+            onVddSolo: {
+                triggerVirtualDisplay(mode: "solo")
+            },
+            onVddDestroyAll: {
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_DESTROY_VIRTUAL_DISPLAY, enabled: false, arg: "all")
+                session.vddSoloActive = false
+                session.vddStatusText = "已关闭"
+                session.showFeedback("已请求关闭远端虚拟屏")
+            },
+            onOpenFileDrawer: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    session.showFileDrawer.toggle()
+                }
+            },
+            onOpenLocalDownloads: {
+                let dir = account.defaultDownloadDir
+                try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+            },
+            onOpenTerminalWindow: {
+                openWindow(
+                    id: "remote-terminal",
+                    value: RemoteTerminalLaunch(
+                        targetDeviceId: targetDeviceId,
+                        displayName: targetDisplayName,
+                        sessionId: QlinkBridge.defaultPtySessionId,
+                        forceRelay: forceRelay
+                    )
+                )
+            },
+            onOpenPortForwardModal: {
+                session.closePopup()
+                session.showPortForwardModal = true
+            },
+            onOpenSessionInfo: {
+                session.activePopup = .sessionInfo
+            },
+            onSendShortcutChord: { vks in
+                guard !session.viewOnly else { return }
+                bridge.sendMultiChord(vks)
+            },
+            onOpenTaskManager: {
+                guard !session.viewOnly else { return }
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_OPEN_TASK_MANAGER, enabled: true)
+            },
+            onLockHost: {
+                guard !session.viewOnly else { return }
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_LOCK, enabled: true)
+                session.showFeedback("已发送锁定远端屏幕指令")
+            },
+            onLaunchRemoteApp: { target, label in
+                guard !session.viewOnly else { return }
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_LAUNCH_APP, enabled: true, arg: target)
+                session.showFeedback("已请求打开远端\(label)")
+            },
+            onRebootHost: {
+                guard !session.viewOnly else { return }
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_REBOOT, enabled: true)
+                session.showFeedback("已发送远程重启指令")
+            },
+            onShutdownHost: {
+                guard !session.viewOnly else { return }
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SHUTDOWN, enabled: true)
+                session.showFeedback("已发送远程关机指令")
+            },
+            onToggleAutoTest: {
+                #if QLINK_DEV_CHANNEL
+                if session.autoTestRunning {
+                    bridge.stopAutoTest()
+                    session.autoTestRunning = false
+                    session.showFeedback("已停止 Dev 全功能自测")
+                } else {
+                    let rc = bridge.startAutoTest()
+                    session.autoTestRunning = (rc == 0)
+                    session.showFeedback(rc == 0 ? "已启动 10 阶段全功能自测" : "无法启动自测 (code=\(rc))")
+                }
+                #endif
+            },
+            onSelectLayoutChoice: { choice in
+                session.uiConfig.layoutChoice = choice
+                session.showFeedback("工具栏已切换为：\(choice.label)")
+            },
+            onSelectTopBarAlign: { align in
+                session.uiConfig.mode = .topBar
+                session.uiConfig.topbarAlign = align
+            },
+            onTogglePinned: {
+                session.uiConfig.pinned.toggle()
+            },
+            onApplyPreset: { preset in
+                session.uiConfig.applyPreset(preset)
+                session.showFeedback("已应用「\(preset.label)」预设")
+            },
+            onResetLayoutDefaults: {
+                session.uiConfig.resetToDefaults()
+                session.showNetHud = session.uiConfig.desktopNetHud
+                session.showFeedback("已恢复默认工具栏布局")
+            }
+        )
+    }
+
+    private func togglePrivacyScreen() {
+        guard !session.viewOnly else { return }
+        session.privacyActive.toggle()
+        let wp = session.privacyActive ? MacPrivacyWallpaperPreset.resolve(session.privacyWallpaperId).id : ""
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_PRIVACY_SCREEN, enabled: session.privacyActive, arg: wp)
+        session.showFeedback(session.privacyActive ? "已开启远端隐私防窥屏" : "已关闭远端隐私防窥屏")
+    }
+
+    private func pushQualityIntent() {
+        bridge.setQualityIntent(
+            mode: 0,
+            manualBitrateKbps: session.qualityTier.bitrateKbps,
+            maxFps: session.targetFps.rawValue,
+            manualScalePct: session.scalePct,
+            allow444: session.trueColor444
+        )
+    }
+
+    private func triggerVirtualDisplay(mode: String) {
+        let low = targetOsName.lowercased()
+        if low.contains("mac") || low.contains("darwin") {
+            session.showFeedback("macOS 被控端暂不支持虚拟显示器扩展（受系统 DriverKit 限制）")
+            return
+        }
+        let screenSize = hostWindow?.screen?.frame.size ?? NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
+        let scale = hostWindow?.screen?.backingScaleFactor ?? 1.0
+        let reqW = (max(1280, Int(screenSize.width * scale)) & ~1)
+        let reqH = (max(720, Int(screenSize.height * scale)) & ~1)
+        let reqFps = session.targetFps == .unlimited ? 144 : min(240, max(30, Int(session.targetFps.rawValue)))
+        let payload: [String: Any] = [
+            "width": reqW,
+            "height": reqH,
+            "refresh_hz": reqFps,
+            "scale_pct": 100,
+            "mode": mode,
+            "hdr": false,
+            "auto_destroy_on_exit": true,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let json = String(data: data, encoding: .utf8) {
+            bridge.sendHostCommand(action: QLINK_HOST_ACTION_CREATE_VIRTUAL_DISPLAY, enabled: true, arg: json)
+            session.vddSoloActive = (mode == "solo")
+            session.vddStatusText = mode == "solo" ? "独占熄屏" : "扩展运行中"
+            session.showFeedback(mode == "solo" ? "已请求虚拟屏独占熄屏" : "已请求创建扩展虚拟屏")
+        }
+    }
+
+    private func submitAssist() {
+        let code = assistCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        bridge.submitAssistCode(code)
+        assistCodeInput = ""
+    }
+
+    private func exitRemoteSession() {
+        if session.mouseLocked {
+            session.mouseLocked = false
+            CGAssociateMouseAndMouseCursorPosition(1)
+            NSCursor.unhide()
+        }
+        if !didCleanupSession {
+            didCleanupSession = true
+            if !isAuditCapsuleMode {
+                bridge.disconnect()
+                onDisconnect()
+            }
+        }
+        dismiss()
+    }
+
+    private func resolvedDeviceForModal() -> AccountDevice {
+        if let existing = targetDeviceRecord {
+            return existing
+        }
+        return AccountDevice(
+            device_id: targetDeviceId,
+            short_id: nil,
+            hostname: targetDisplayName.isEmpty ? targetDeviceId : targetDisplayName,
+            os_name: "Windows",
+            alias: targetDisplayName,
+            allow_control: true,
+            is_favorite: false,
+            online: true,
+            host_online: true,
+            in_control: true,
+            controlled_by_id: nil,
+            controlled_by_name: nil,
+            control_since_ms: nil,
+            wallpaper_b64: nil,
+            hardware: nil,
+            installed_apps: nil
+        )
+    }
+}
+
+private struct MacWindowAccessor: NSViewRepresentable {
+    var onResolve: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        DispatchQueue.main.async {
+            if let win = v.window {
+                onResolve(win)
+            }
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let win = nsView.window {
+                onResolve(win)
+            }
+        }
+    }
+}
+#endif

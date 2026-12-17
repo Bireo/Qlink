@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "00_tech_grid.jpg",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

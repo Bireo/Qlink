@@ -66,6 +66,7 @@ pub struct AttachedInfo {
 enum PtyCommand {
     Write(Vec<u8>),
     Resize(u16, u16),
+    CheckExited,
     Kill,
 }
 
@@ -123,6 +124,7 @@ struct TerminalSession {
     backend: String,
     alive: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    exit_watch: tokio::sync::watch::Receiver<Option<i32>>,
     scrollback: Arc<Mutex<ScrollbackRing>>,
     output_tx: broadcast::Sender<Vec<u8>>,
     cmd_tx: std::sync::mpsc::Sender<PtyCommand>,
@@ -362,22 +364,49 @@ pub async fn handle_host_stream_tracked(
 
     let alive = session.alive.clone();
     let exit_code = session.exit_code.clone();
+    let mut exit_rx = session.exit_watch.clone();
     let out_sender = tx_out.clone();
     let pump_task = tokio::spawn(async move {
         loop {
-            match live_rx.recv().await {
-                Ok(chunk) => {
+            let exited_code = *exit_rx.borrow_and_update();
+            if let Some(code) = exited_code {
+                while let Ok(chunk) = live_rx.try_recv() {
                     if out_sender.send((OP_OUTPUT, chunk)).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = out_sender.send((OP_EXITED, code.to_be_bytes().to_vec())).await;
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = live_rx.recv() => {
+                    match res {
+                        Ok(chunk) => {
+                            if out_sender.send((OP_OUTPUT, chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if !alive.load(Ordering::Acquire) {
+                                let code = exit_code.lock().unwrap().unwrap_or(0);
+                                let _ = out_sender.send((OP_EXITED, code.to_be_bytes().to_vec())).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                changed = exit_rx.changed() => {
+                    if changed.is_err() {
+                        if !alive.load(Ordering::Acquire) {
+                            let code = exit_code.lock().unwrap().unwrap_or(0);
+                            let _ = out_sender.send((OP_EXITED, code.to_be_bytes().to_vec())).await;
+                        }
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
             }
-        }
-        if !alive.load(Ordering::Acquire) {
-            let code = exit_code.lock().unwrap().unwrap_or(0);
-            let _ = out_sender.send((OP_EXITED, code.to_be_bytes().to_vec())).await;
         }
     });
 
@@ -507,7 +536,7 @@ impl RemoteTerminalClient {
 }
 
 // ---------------------------------------------------------------------------
-// Platform PTY spawning: Native Windows ConPTY + clean pipe fallback
+// Platform PTY spawning: Windows ConPTY + Unix POSIX openpty + pipe fallback
 // ---------------------------------------------------------------------------
 
 fn spawn_pty_session(cols: u16, rows: u16, shell: Option<&str>) -> Result<TerminalSession> {
@@ -520,7 +549,259 @@ fn spawn_pty_session(cols: u16, rows: u16, shell: Option<&str>) -> Result<Termin
             }
         }
     }
+    #[cfg(unix)]
+    {
+        match spawn_unix_pty(cols, rows, shell) {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                tracing::warn!(error = %e, "Unix openpty init failed, falling back to piped shell");
+            }
+        }
+    }
     spawn_piped_shell(shell)
+}
+
+#[cfg(unix)]
+fn spawn_unix_pty(cols: u16, rows: u16, shell: Option<&str>) -> Result<TerminalSession> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    let default_shell = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if std::path::Path::new("/bin/zsh").exists() {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+    let program = shell
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_shell.as_str())
+        .to_string();
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    if rc != 0 || master_fd < 0 || slave_fd < 0 {
+        return Err(anyhow!(
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    unsafe {
+        let flags = libc::fcntl(master_fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(master_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+
+    let master_read_fd = unsafe { libc::dup(master_fd) };
+    if master_read_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(master_fd);
+            libc::close(slave_fd);
+        }
+        return Err(anyhow!("dup(master_fd) failed: {err}"));
+    }
+    unsafe {
+        let flags = libc::fcntl(master_read_fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(master_read_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+
+    let mut cmd = Command::new(&program);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0 as libc::c_int) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_fd, libc::STDIN_FILENO) == -1
+                || libc::dup2(slave_fd, libc::STDOUT_FILENO) == -1
+                || libc::dup2(slave_fd, libc::STDERR_FILENO) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if slave_fd > libc::STDERR_FILENO {
+                libc::close(slave_fd);
+            }
+            if master_fd >= 0 {
+                libc::close(master_fd);
+            }
+            if master_read_fd >= 0 {
+                libc::close(master_read_fd);
+            }
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+            libc::signal(libc::SIGTTIN, libc::SIG_DFL);
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+
+    let spawn_res = cmd.spawn();
+    // Parent must close the slave PTY descriptor immediately so EOF propagates when child exits.
+    unsafe {
+        libc::close(slave_fd);
+    }
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                libc::close(master_fd);
+                libc::close(master_read_fd);
+            }
+            return Err(e.into());
+        }
+    };
+
+    let pid = child.id();
+    let mut master_read_file = unsafe { std::fs::File::from_raw_fd(master_read_fd) };
+    let mut master_write_file = unsafe { std::fs::File::from_raw_fd(master_fd) };
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let exit_code = Arc::new(Mutex::new(None));
+    let (exit_tx, exit_watch) = tokio::sync::watch::channel::<Option<i32>>(None);
+    let reader_done = Arc::new(AtomicBool::new(false));
+    let scrollback = Arc::new(Mutex::new(ScrollbackRing::new(SCROLLBACK_CAPACITY)));
+    let (output_tx, _) = broadcast::channel::<Vec<u8>>(256);
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PtyCommand>();
+
+    let sb_read = scrollback.clone();
+    let tx_read = output_tx.clone();
+    let reader_done_read = reader_done.clone();
+    std::thread::Builder::new()
+        .name(format!("qlink-unix-pty-read-{pid}"))
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match master_read_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let slice = &buf[..n];
+                        sb_read.lock().unwrap().push(slice);
+                        let _ = tx_read.send(slice.to_vec());
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            reader_done_read.store(true, Ordering::Release);
+        })?;
+
+    let alive_wait = alive.clone();
+    let exit_wait = exit_code.clone();
+    let cmd_tx_wait = cmd_tx.clone();
+    let reader_done_wait = reader_done.clone();
+    std::thread::Builder::new()
+        .name(format!("qlink-unix-pty-wait-{pid}"))
+        .spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => status
+                    .code()
+                    .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(0)),
+                Err(_) => 1,
+            };
+            *exit_wait.lock().unwrap() = Some(code);
+            let drain_deadline = std::time::Instant::now() + Duration::from_millis(120);
+            while !reader_done_wait.load(Ordering::Acquire)
+                && std::time::Instant::now() < drain_deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            alive_wait.store(false, Ordering::Release);
+            let _ = exit_tx.send(Some(code));
+            let _ = cmd_tx_wait.send(PtyCommand::Kill);
+        })?;
+
+    std::thread::Builder::new()
+        .name(format!("qlink-unix-pty-ctl-{pid}"))
+        .spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    PtyCommand::Write(bytes) => {
+                        if master_write_file.write_all(&bytes).is_err()
+                            || master_write_file.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    PtyCommand::Resize(c, r) => {
+                        let next_ws = libc::winsize {
+                            ws_row: r,
+                            ws_col: c,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        };
+                        unsafe {
+                            let _ = libc::ioctl(
+                                master_write_file.as_raw_fd(),
+                                libc::TIOCSWINSZ as _,
+                                &next_ws,
+                            );
+                        }
+                    }
+                    PtyCommand::CheckExited => {}
+                    PtyCommand::Kill => {
+                        unsafe {
+                            let pgid = -(pid as libc::pid_t);
+                            let _ = libc::kill(pgid, libc::SIGHUP);
+                            let _ = libc::kill(pgid, libc::SIGKILL);
+                            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    Ok(TerminalSession {
+        pid,
+        backend: "unix_pty".to_string(),
+        alive,
+        exit_code,
+        exit_watch,
+        scrollback,
+        output_tx,
+        cmd_tx,
+        last_activity_secs: Arc::new(AtomicU64::new(now_unix_secs())),
+        attached_clients: Arc::new(AtomicUsize::new(0)),
+    })
 }
 
 #[cfg(windows)]
@@ -684,6 +965,8 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
 
         let alive = Arc::new(AtomicBool::new(true));
         let exit_code = Arc::new(Mutex::new(None));
+        let (exit_tx, exit_watch) = tokio::sync::watch::channel::<Option<i32>>(None);
+        let reader_done = Arc::new(AtomicBool::new(false));
         let scrollback = Arc::new(Mutex::new(ScrollbackRing::new(SCROLLBACK_CAPACITY)));
         let (output_tx, _) = broadcast::channel::<Vec<u8>>(256);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PtyCommand>();
@@ -697,7 +980,7 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
         // Output reader thread
         let sb_clone = scrollback.clone();
         let tx_clone = output_tx.clone();
-        let alive_read = alive.clone();
+        let reader_done_read = reader_done.clone();
         std::thread::Builder::new()
             .name(format!("qlink-conpty-read-{pid}"))
             .spawn(move || {
@@ -713,7 +996,7 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
                     sb_clone.lock().unwrap().push(slice);
                     let _ = tx_clone.send(slice.to_vec());
                 }
-                alive_read.store(false, Ordering::Release);
+                reader_done_read.store(true, Ordering::Release);
                 let _ = CloseHandle(h_read);
             })?;
 
@@ -721,6 +1004,7 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
         let alive_wait = alive.clone();
         let exit_wait = exit_code.clone();
         let cmd_tx_wait = cmd_tx.clone();
+        let reader_done_wait = reader_done.clone();
         std::thread::Builder::new()
             .name(format!("qlink-conpty-wait-{pid}"))
             .spawn(move || {
@@ -728,8 +1012,16 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
                 let _ = WaitForSingleObject(h_proc, INFINITE);
                 let mut code: u32 = 0;
                 let _ = GetExitCodeProcess(h_proc, &mut code);
-                *exit_wait.lock().unwrap() = Some(code as i32);
+                let code_i32 = code as i32;
+                *exit_wait.lock().unwrap() = Some(code_i32);
+                let drain_deadline = std::time::Instant::now() + Duration::from_millis(120);
+                while !reader_done_wait.load(Ordering::Acquire)
+                    && std::time::Instant::now() < drain_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 alive_wait.store(false, Ordering::Release);
+                let _ = exit_tx.send(Some(code_i32));
                 let _ = cmd_tx_wait.send(PtyCommand::Kill);
                 let _ = CloseHandle(h_proc);
             })?;
@@ -765,6 +1057,7 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
                                 },
                             );
                         }
+                        PtyCommand::CheckExited => {}
                         PtyCommand::Kill => {
                             if job_raw != 0 {
                                 let h_job = HANDLE(job_raw as *mut c_void);
@@ -788,6 +1081,7 @@ fn spawn_windows_conpty(cols: u16, rows: u16, shell: Option<&str>) -> Result<Ter
             backend: "conpty".to_string(),
             alive,
             exit_code,
+            exit_watch,
             scrollback,
             output_tx,
             cmd_tx,
@@ -815,12 +1109,14 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
 
     let alive = Arc::new(AtomicBool::new(true));
     let exit_code = Arc::new(Mutex::new(None));
+    let (exit_tx, exit_watch) = tokio::sync::watch::channel::<Option<i32>>(None);
     let scrollback = Arc::new(Mutex::new(ScrollbackRing::new(SCROLLBACK_CAPACITY)));
     let (output_tx, _) = broadcast::channel::<Vec<u8>>(256);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PtyCommand>();
 
     let sb_out = scrollback.clone();
     let tx_out = output_tx.clone();
+    let cmd_tx_out = cmd_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buf) {
@@ -830,10 +1126,12 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
             sb_out.lock().unwrap().push(&buf[..n]);
             let _ = tx_out.send(buf[..n].to_vec());
         }
+        let _ = cmd_tx_out.send(PtyCommand::CheckExited);
     });
 
     let sb_err = scrollback.clone();
     let tx_err = output_tx.clone();
+    let cmd_tx_err = cmd_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stderr.read(&mut buf) {
@@ -843,6 +1141,7 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
             sb_err.lock().unwrap().push(&buf[..n]);
             let _ = tx_err.send(buf[..n].to_vec());
         }
+        let _ = cmd_tx_err.send(PtyCommand::CheckExited);
     });
 
     let alive_ctl = alive.clone();
@@ -856,6 +1155,11 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
                     }
                 }
                 PtyCommand::Resize(_, _) => {}
+                PtyCommand::CheckExited => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                }
                 PtyCommand::Kill => {
                     let _ = child.kill();
                     break;
@@ -865,6 +1169,7 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
         let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
         *exit_ctl.lock().unwrap() = Some(status);
         alive_ctl.store(false, Ordering::Release);
+        let _ = exit_tx.send(Some(status));
     });
 
     Ok(TerminalSession {
@@ -872,6 +1177,7 @@ fn spawn_piped_shell(shell: Option<&str>) -> Result<TerminalSession> {
         backend: "pipe".to_string(),
         alive,
         exit_code,
+        exit_watch,
         scrollback,
         output_tx,
         cmd_tx,
@@ -900,5 +1206,218 @@ mod tests {
         let snap = u8_ring.snapshot();
         assert!(std::str::from_utf8(&snap).is_ok(), "scrollback head must remain valid UTF-8");
         assert_eq!(std::str::from_utf8(&snap).unwrap(), "好世界");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_openpty_supports_tty_and_resize() {
+        let sess = spawn_pty_session(80, 24, Some("/bin/sh")).expect("spawn_pty_session");
+        assert_eq!(sess.backend, "unix_pty");
+        let mut rx = sess.output_tx.subscribe();
+
+        sess.cmd_tx
+            .send(PtyCommand::Resize(100, 35))
+            .expect("send resize");
+        sess.cmd_tx
+            .send(PtyCommand::Write(
+                b"test -t 0 && test -t 1 && echo QLINK_TTY_OK; stty size; exit\n".to_vec(),
+            ))
+            .expect("send command");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut collected = String::new();
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(chunk) => {
+                    collected.push_str(&String::from_utf8_lossy(&chunk));
+                    if collected.contains("QLINK_TTY_OK") && collected.contains("35 100") {
+                        break;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            collected.contains("QLINK_TTY_OK"),
+            "expected TTY check output, got: {collected:?}"
+        );
+        assert!(
+            collected.contains("35 100"),
+            "expected resized stty dimensions '35 100', got: {collected:?}"
+        );
+        let _ = sess.cmd_tx.send(PtyCommand::Kill);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_openpty_handles_zero_and_large_resize_ctrl_c_and_cleanup() {
+        let count_open_fds = || -> usize {
+            std::fs::read_dir("/dev/fd")
+                .map(|rd| rd.count())
+                .unwrap_or(0)
+        };
+
+        // 1. Spawn with 0x0 dimensions, resize to 0x0 then large 400x200
+        let sess = spawn_pty_session(0, 0, Some("/bin/sh")).expect("spawn 0x0 pty");
+        let mut rx = sess.output_tx.subscribe();
+        sess.cmd_tx.send(PtyCommand::Resize(0, 0)).unwrap();
+        sess.cmd_tx.send(PtyCommand::Resize(400, 200)).unwrap();
+        sess.cmd_tx
+            .send(PtyCommand::Write(b"stty size; printf 'RESIZE_%s\\n' OK\n".to_vec()))
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut out = String::new();
+        while std::time::Instant::now() < deadline && !out.contains("RESIZE_OK") {
+            match rx.try_recv() {
+                Ok(c) => out.push_str(&String::from_utf8_lossy(&c)),
+                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        assert!(out.contains("200 400"), "expected large stty size '200 400', got: {out:?}");
+
+        // 2. Ctrl+C (\x03) interrupts blocking foreground command while keeping shell alive
+        sess.cmd_tx
+            .send(PtyCommand::Write(b"sleep 30\n".to_vec()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        sess.cmd_tx.send(PtyCommand::Write(vec![0x03])).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        sess.cmd_tx
+            .send(PtyCommand::Write(b"printf 'AFTER_%s\\n' CTRL_C\n".to_vec()))
+            .unwrap();
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        let mut out2 = String::new();
+        while std::time::Instant::now() < deadline2 && !out2.contains("AFTER_CTRL_C") {
+            match rx.try_recv() {
+                Ok(c) => out2.push_str(&String::from_utf8_lossy(&c)),
+                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        assert!(
+            out2.contains("AFTER_CTRL_C"),
+            "expected shell alive after Ctrl+C, got: {out2:?}"
+        );
+
+        let pid = sess.pid as libc::pid_t;
+        let _ = sess.cmd_tx.send(PtyCommand::Kill);
+        drop(rx);
+        drop(sess);
+
+        // Wait briefly for reaper thread to waitpid() and close FDs
+        std::thread::sleep(Duration::from_millis(200));
+        let ps_out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let stat = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
+        assert!(
+            !stat.starts_with('Z'),
+            "PTY child pid {pid} remained zombie (stat={stat:?})"
+        );
+
+        // 3. Repeated spawn/exit cycle must not leak FDs
+        let fd_baseline = count_open_fds();
+        for _ in 0..8 {
+            let s = spawn_pty_session(80, 24, Some("/bin/sh")).unwrap();
+            let p = s.pid as libc::pid_t;
+            let _ = s.cmd_tx.send(PtyCommand::Write(b"exit 0\n".to_vec()));
+            let wait_dl = std::time::Instant::now() + Duration::from_secs(3);
+            while s.alive.load(Ordering::Acquire) && std::time::Instant::now() < wait_dl {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(30));
+            let ps_chk = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &p.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                !String::from_utf8_lossy(&ps_chk.stdout).trim().starts_with('Z'),
+                "child pid {p} became zombie after exit"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let fd_after = count_open_fds();
+        assert!(
+            fd_after <= fd_baseline + 2,
+            "FD leak detected after 8 PTY lifecycles: before={fd_baseline}, after={fd_after}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_registry_emits_op_exited_when_shell_exits() {
+        // Verify whether a connected RemoteTerminalClient receives TerminalEvent::Exited(42)
+        // when the remote shell exits cleanly (`exit 42`).
+        let (bound, _hub) = qlink_hub::start_hub(qlink_hub::HubArgs {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            stun_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            relay_max_mbps: 10,
+        })
+        .await
+        .unwrap();
+        let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+        let host_id = qlink_core::DeviceIdentity::generate();
+        let ctrl_id = qlink_core::DeviceIdentity::generate();
+
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(4);
+        let _host_task = tokio::spawn(qlink_core::host::run_host_agent(
+            host_id.clone(),
+            qlink_core::host::HostAgentConfig {
+                hub_ws_url: hub_ws_url.clone(),
+                hostname: "PtyExitHost".into(),
+                os_name: "macos".into(),
+                p2p_grace: Duration::from_millis(500),
+            },
+            peer_tx,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let ctrl = qlink_core::viewer::ViewerSession::connect(
+            &ctrl_id,
+            qlink_core::viewer::ViewerConnectOptions {
+                hub_ws_url,
+                stun_addr: Some(bound.stun_addr),
+                target_device_id: host_id.device_id.clone(),
+                force_relay: false,
+                p2p_grace: Duration::from_millis(500),
+            },
+        )
+        .await
+        .unwrap();
+        let host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ctx = Arc::new(crate::ToolHostContext::default());
+        let _disp = crate::spawn_host_tool_dispatcher(host_peer.conn.clone(), ctx);
+
+        let mut client = RemoteTerminalClient::attach(&ctrl.conn, "exit-probe", 80, 24, Some("/bin/sh".into()))
+            .await
+            .unwrap();
+        client.write_input(b"exit 42\n").await.unwrap();
+
+        let mut got_exited = None;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl {
+            match tokio::time::timeout(Duration::from_millis(200), client.recv_event()).await {
+                Ok(Ok(Some(TerminalEvent::Exited(code)))) => {
+                    got_exited = Some(code);
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(None)) => break,
+                _ => continue,
+            }
+        }
+        assert_eq!(
+            got_exited,
+            Some(42),
+            "RemoteTerminalClient never received OP_EXITED(42) after child exited"
+        );
     }
 }

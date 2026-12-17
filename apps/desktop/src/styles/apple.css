@@ -4276,6 +4276,19 @@ button:hover .qsvg-wave,
   overflow-x: auto;
   padding-bottom: 1px;
   flex: 1;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  user-select: none;
+  cursor: grab;
+}
+
+.ft-device-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.ft-device-scroll.is-dragging,
+.ft-device-scroll.is-dragging .ft-dev-pill {
+  cursor: grabbing;
 }
 
 .ft-dev-pill {

@@ -45,23 +45,64 @@ enum MobileFileAgent {
         let error: String?
     }
 
-    private static let pollSession: URLSession = {
+    private static let sessionLock = NSLock()
+    private static var _httpSession: URLSession = .shared
+    private static var _pollSession: URLSession = makePollSession(proxyDict: nil)
+    private static var _transferSession: URLSession = makeTransferSession(proxyDict: nil)
+
+    static var httpSession: URLSession {
+        get {
+            sessionLock.lock()
+            defer { sessionLock.unlock() }
+            return _httpSession
+        }
+        set {
+            let proxyDict = newValue.configuration.connectionProxyDictionary
+            let nextPoll = makePollSession(proxyDict: proxyDict)
+            let nextTransfer = makeTransferSession(proxyDict: proxyDict)
+            sessionLock.lock()
+            _httpSession = newValue
+            _pollSession = nextPoll
+            _transferSession = nextTransfer
+            sessionLock.unlock()
+        }
+    }
+
+    private static var pollSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return _pollSession
+    }
+
+    private static var transferSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return _transferSession
+    }
+
+    private static func makePollSession(proxyDict: [AnyHashable: Any]?) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 40
         cfg.timeoutIntervalForResource = 45
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
+        if let proxyDict, !proxyDict.isEmpty {
+            cfg.connectionProxyDictionary = proxyDict
+        }
         return URLSession(configuration: cfg)
-    }()
+    }
 
-    private static let transferSession: URLSession = {
+    private static func makeTransferSession(proxyDict: [AnyHashable: Any]?) -> URLSession {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.waitsForConnectivity = false
+        if let proxyDict, !proxyDict.isEmpty {
+            cfg.connectionProxyDictionary = proxyDict
+        }
         return URLSession(configuration: cfg)
-    }()
+    }
 
     static func isMobileOs(_ osName: String) -> Bool {
         let lower = osName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -415,7 +456,7 @@ enum MobileFileAgent {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: req)
+        _ = try? await httpSession.data(for: req)
     }
 
     // MARK: - Caller APIs (Browse / Transfer with another Android or iOS device)
@@ -578,7 +619,7 @@ enum MobileFileAgent {
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await httpSession.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 500
         guard (200...299).contains(status) else {
             throw makeError(parseErrorMessage(from: data) ?? "请求失败 (\(status))", code: status)

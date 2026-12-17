@@ -587,7 +587,7 @@ impl OtpStore {
         self.entries.lock().unwrap().remove(&key);
     }
 
-    pub fn verify_and_consume(
+    pub fn verify_without_consuming(
         &self,
         normalized_target: &str,
         purpose: OtpPurpose,
@@ -616,7 +616,17 @@ impl OtpStore {
             entry.attempts += 1;
             return Err(anyhow!("验证码错误"));
         }
-        guard.remove(&key);
+        Ok(())
+    }
+
+    pub fn verify_and_consume(
+        &self,
+        normalized_target: &str,
+        purpose: OtpPurpose,
+        code: &str,
+    ) -> Result<()> {
+        self.verify_without_consuming(normalized_target, purpose, code)?;
+        self.revoke(normalized_target, purpose);
         Ok(())
     }
 

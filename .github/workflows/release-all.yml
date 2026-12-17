@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: "Build target platform (all / ios / android / hub-linux)"
+        description: "Build target platform (all / ios / android / macos / hub-linux)"
         required: false
         default: "all"
         type: choice
@@ -12,6 +12,7 @@ on:
           - all
           - ios
           - android
+          - macos
           - hub-linux
       channel:
         description: "Build channel (prod = Release Qlink / dev = isolated Qlink Dev with full telemetry)"
@@ -23,9 +24,9 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.2.0"
-  DEV_RELEASE_VER: "2.2.0"
-  DEV_FILE_TAG: "2.2.0-dev"
+  RELEASE_VER: "2.2.1"
+  DEV_RELEASE_VER: "2.2.1"
+  DEV_FILE_TAG: "2.2.1-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -127,19 +128,24 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      - name: Show Xcode & Swift Versions
+      - name: Select Xcode 26+ (iOS 26 Liquid Glass SDK)
         run: |
+          XCODE_26=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_26" ]; then
+            sudo xcode-select -s "${XCODE_26}/Contents/Developer"
+          fi
           xcodebuild -version
           swift --version
+          xcodebuild -showsdks | grep iphoneos
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Compile Rust Core for iOS (aarch64-apple-ios)
+      - name: Compile Rust Core & XCFramework for iOS (aarch64-apple-ios)
         run: |
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
@@ -150,6 +156,11 @@ jobs:
           cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
           cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
           cp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
+          rm -rf mobile/ios/QlinkCore.xcframework
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libqlink_mobile_ffi.a \
+            -headers mobile/ios/QlinkCore \
+            -output mobile/ios/QlinkCore.xcframework
       - name: Generate Xcode Project & Build UNSIGNED iOS IPA (${{ env.QLINK_CHANNEL }})
         working-directory: mobile/ios
         run: |
@@ -169,17 +180,18 @@ jobs:
             build
           mkdir -p Payload
           cp -R "build/Build/Products/Release-iphoneos/${IOS_SCHEME}.app" Payload/
-          echo "=== Verifying iOS Bundle Integrity (${IOS_SCHEME}) ==="
+          echo "=== Verifying iOS Bundle Integrity & iOS 26 SDK (${IOS_SCHEME}) ==="
           file "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}"
           ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
           PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
-          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
+          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
           echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${EXPECTED_VER}\""
+          echo "$PLIST_DUMP" | grep -qE '"DTSDKName" => "iphoneos2[6-9]'
           echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
           echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSMicrophoneUsageDescription"'
-          echo "iOS Info.plist & AppIcon verification PASSED!"
+          echo "iOS Info.plist, iOS 26 Liquid Glass SDK & AppIcon verification PASSED!"
           zip -r -9 "../../${OUT_IPA}" Payload
           ls -lh "../../${OUT_IPA}"
           shasum -a 256 "../../${OUT_IPA}" > "../../${OUT_IPA}.sha256"
@@ -190,6 +202,57 @@ jobs:
           path: |
             ${{ env.OUT_IPA }}
             ${{ env.OUT_IPA }}.sha256
+
+  macos-dmg:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'macos' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Universal macOS Rust XCFramework
+        run: |
+          cargo build --release --target x86_64-apple-darwin -p qlink-mobile-ffi
+          cargo build --release --target aarch64-apple-darwin -p qlink-mobile-ffi
+          mkdir -p /tmp/qlink-mac-uni
+          lipo -create \
+            target/x86_64-apple-darwin/release/libqlink_mobile_ffi.a \
+            target/aarch64-apple-darwin/release/libqlink_mobile_ffi.a \
+            -output /tmp/qlink-mac-uni/libqlink_mobile_ffi.a
+          cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
+          cp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
+          rm -rf mobile/ios/QlinkCore.xcframework
+          xcodebuild -create-xcframework \
+            -library /tmp/qlink-mac-uni/libqlink_mobile_ffi.a \
+            -headers mobile/ios/QlinkCore \
+            -output mobile/ios/QlinkCore.xcframework
+      - name: Build QlinkMac Release & Package DMG
+        working-directory: mobile/ios
+        run: |
+          xcodegen generate
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath build ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          OUT_DMG="Qlink-macOS-${RELEASE_VER}.dmg"
+          STAGE=/tmp/qlink-dmg-stage
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          cp -R build/Build/Products/Release/Qlink.app "$STAGE/"
+          codesign --force --deep --sign - --entitlements ../../apps/macos/QlinkMac.entitlements "$STAGE/Qlink.app"
+          codesign --verify --deep --strict "$STAGE/Qlink.app"
+          lipo -info "$STAGE/Qlink.app/Contents/MacOS/Qlink"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Qlink ${RELEASE_VER}" -srcfolder "$STAGE" -ov -format UDZO "../../${OUT_DMG}"
+          shasum -a 256 "../../${OUT_DMG}" > "../../${OUT_DMG}.sha256"
+          echo "OUT_DMG=${OUT_DMG}" >> $GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qlink-${{ env.QLINK_CHANNEL }}-macOS-DMG
+          path: |
+            ${{ env.OUT_DMG }}
+            ${{ env.OUT_DMG }}.sha256
 
   hub-linux:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'hub-linux' }}

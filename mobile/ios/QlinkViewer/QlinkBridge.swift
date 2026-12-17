@@ -2,7 +2,11 @@ import AVFoundation
 import Foundation
 import Network
 import QlinkCore
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import VideoToolbox
 
 struct RemoteDirEntry: Codable, Identifiable, Equatable {
@@ -78,6 +82,54 @@ struct FileTransferProgress: Equatable {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(doneBytes) / Double(totalBytes)))
     }
+}
+
+struct StunProbeResult: Codable, Equatable {
+    let server: String
+    let mapped: String
+    let rtt_ms: Double
+}
+
+struct NetworkDiagReport: Codable, Equatable {
+    let nat_type: String
+    let is_symmetric_nat: Bool
+    let lan_v4: [String]
+    let public_v6: [String]
+    let physical_gateways: [String]
+    let upnp_mapped: String?
+    let stun_results: [StunProbeResult]
+    let overlay_nics_detected: [String]
+    let overlay_policy_enabled: Bool
+    let phone_hotspot: String?
+    let tun_bypass_if_index: UInt32?
+    let p2p_verdict: String
+    let recommendations: [String]
+}
+
+struct LocalNetworkInterface: Codable, Identifiable, Equatable {
+    let name: String
+    let mac: String
+    let ip: String
+    let ips: [String]
+    let is_physical: Bool
+
+    var id: String { "\(name):\(mac)" }
+}
+
+struct ProxyTestReport: Codable, Equatable {
+    let ok: Bool
+    let latency_ms: UInt64
+    let scheme: String
+    let proxy: String
+    let target: String
+    let detail: String
+}
+
+enum QlinkHostClipboardMode {
+    static let bidirectional = UInt32(QLINK_CLIPBOARD_BIDIRECTIONAL)
+    static let sendOnly = UInt32(QLINK_CLIPBOARD_SEND_ONLY)
+    static let receiveOnly = UInt32(QLINK_CLIPBOARD_RECEIVE_ONLY)
+    static let disabled = UInt32(QLINK_CLIPBOARD_DISABLED)
 }
 
 /// Thread-safe holder for high-frequency media callbacks invoked directly from Rust Tokio threads.
@@ -199,8 +251,14 @@ final class QlinkBridge: ObservableObject {
         DevTelemetry.start()
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         if let dir {
+            #if os(macOS)
+            let appDir = dir.appendingPathComponent("Qlink", isDirectory: true)
+            try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+            let path = appDir.appendingPathComponent("qlink-macos-identity.json").path
+            #else
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let path = dir.appendingPathComponent("qlink-ios-identity.json").path
+            #endif
             self.handle = path.withCString { qlink_client_create($0) }
         } else {
             self.handle = qlink_client_create(nil)
@@ -227,12 +285,23 @@ final class QlinkBridge: ObservableObject {
             // advertise 3840x2160 so UHD / Original / 4K are never clamped by iPhone short-edge (1179px)!
             let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
             let codecMask: UInt32 = hwHevc ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC)) : UInt32(QLINK_CODEC_MASK_H264)
+            #if os(iOS)
             let bounds = UIScreen.main.nativeBounds
             let dispLong = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
             let dispShort = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
             let capW: UInt32 = hwHevc ? 3840 : dispLong
             let capH: UInt32 = hwHevc ? 2160 : dispShort
             let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
+            #else
+            let screen = NSScreen.main
+            let scale = screen?.backingScaleFactor ?? 2.0
+            let size = screen?.frame.size ?? CGSize(width: 1920, height: 1080)
+            let dispLong = min(3840, max(1920, UInt32(max(size.width, size.height) * scale)))
+            let dispShort = min(2160, max(1080, UInt32(min(size.width, size.height) * scale)))
+            let capW: UInt32 = hwHevc ? 3840 : dispLong
+            let capH: UInt32 = hwHevc ? 2160 : dispShort
+            let maxFps: UInt32 = UInt32(max(60, min(144, screen?.maximumFramesPerSecond ?? 60)))
+            #endif
             qlink_client_set_video_caps(h, codecMask, capW, capH, maxFps)
             reportCurrentThermalState()
             NotificationCenter.default.addObserver(
@@ -670,19 +739,30 @@ final class QlinkBridge: ObservableObject {
             return
         }
         guard micCaptureEngine == nil else { return }
+        #if os(iOS)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             guard granted else { return }
             Task { @MainActor in
                 self?.startMicEngineInternal()
             }
         }
+        #else
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+            guard granted else { return }
+            Task { @MainActor in
+                self?.startMicEngineInternal()
+            }
+        }
+        #endif
     }
 
     private func startMicEngineInternal() {
         guard micCaptureEngine == nil else { return }
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
         try? session.setActive(true)
+        #endif
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hwFormat = input.inputFormat(forBus: 0)
@@ -835,7 +915,13 @@ final class QlinkBridge: ObservableObject {
         sendHostCommand(action: 14, enabled: visible)
     }
 
-    func openPty(hubUrl: String, targetId: String, sessionId: String = "ios-main", cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false) async -> Bool {
+    #if os(macOS)
+    nonisolated static let defaultPtySessionId = "mac-main"
+    #else
+    nonisolated static let defaultPtySessionId = "ios-main"
+    #endif
+
+    func openPty(hubUrl: String, targetId: String, sessionId: String = QlinkBridge.defaultPtySessionId, cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false) async -> Bool {
         guard let h = handle else {
             ptyError = "通信引擎未就绪"
             return false
@@ -1015,6 +1101,168 @@ final class QlinkBridge: ObservableObject {
         if let h = handle {
             qlink_client_file_pause(h)
         }
+    }
+
+    // MARK: - Network Diagnostics, WoL, Proxy & Host Policy FFI
+
+    nonisolated static func sendWol(mac: String, broadcastIp: String? = nil) async throws {
+        let trimmedMac = mac.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBroadcast = broadcastIp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var errBuf = [CChar](repeating: 0, count: 512)
+                let rc: Int32 = trimmedMac.withCString { cMac in
+                    if let b = trimmedBroadcast, !b.isEmpty {
+                        return b.withCString { cBcast in
+                            qlink_net_send_wol(cMac, cBcast, &errBuf, errBuf.count)
+                        }
+                    } else {
+                        return qlink_net_send_wol(cMac, nil, &errBuf, errBuf.count)
+                    }
+                }
+                if rc == 0 {
+                    cont.resume(returning: ())
+                } else {
+                    let msg = String(cString: errBuf)
+                    cont.resume(throwing: NSError(
+                        domain: "QlinkNet",
+                        code: Int(rc),
+                        userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "发送 WoL 魔术包失败" : msg]
+                    ))
+                }
+            }
+        }
+    }
+
+    func sendWol(mac: String, broadcastIp: String? = nil) async throws {
+        try await Self.sendWol(mac: mac, broadcastIp: broadcastIp)
+    }
+
+    nonisolated static func runNetworkDiagnostics(hubUrl: String, stunAddr: String? = nil) async throws -> NetworkDiagReport {
+        let trimmedHub = hubUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedStun = stunAddr?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let cap = 64 * 1024
+                var outBuf = [CChar](repeating: 0, count: cap)
+                let rc: Int32 = trimmedHub.withCString { cHub in
+                    if let s = trimmedStun, !s.isEmpty {
+                        return s.withCString { cStun in
+                            qlink_net_run_diagnostics(cHub, cStun, &outBuf, cap)
+                        }
+                    } else {
+                        return qlink_net_run_diagnostics(cHub, nil, &outBuf, cap)
+                    }
+                }
+                let text = String(cString: outBuf)
+                guard rc >= 0 else {
+                    cont.resume(throwing: NSError(
+                        domain: "QlinkNet",
+                        code: Int(rc),
+                        userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "网络诊断失败 (code=\(rc))" : text]
+                    ))
+                    return
+                }
+                guard let data = text.data(using: .utf8),
+                      let report = try? JSONDecoder().decode(NetworkDiagReport.self, from: data) else {
+                    cont.resume(throwing: NSError(
+                        domain: "QlinkNet",
+                        code: -10,
+                        userInfo: [NSLocalizedDescriptionKey: "网络诊断结果解析失败"]
+                    ))
+                    return
+                }
+                cont.resume(returning: report)
+            }
+        }
+    }
+
+    func runNetworkDiagnostics(hubUrl: String, stunAddr: String? = nil) async throws -> NetworkDiagReport {
+        try await Self.runNetworkDiagnostics(hubUrl: hubUrl, stunAddr: stunAddr)
+    }
+
+    nonisolated static func getLocalMacAddresses() -> [LocalNetworkInterface] {
+        let cap = 32 * 1024
+        var outBuf = [CChar](repeating: 0, count: cap)
+        let rc = qlink_net_get_local_macs(&outBuf, cap)
+        guard rc >= 0,
+              let data = String(cString: outBuf).data(using: .utf8),
+              let list = try? JSONDecoder().decode([LocalNetworkInterface].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    func getLocalMacAddresses() -> [LocalNetworkInterface] {
+        Self.getLocalMacAddresses()
+    }
+
+    nonisolated static func setProxyUrl(_ proxyUrl: String?) {
+        let trimmed = proxyUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            qlink_net_set_proxy_url(nil)
+        } else {
+            trimmed.withCString { qlink_net_set_proxy_url($0) }
+        }
+    }
+
+    func setProxyUrl(_ proxyUrl: String?) {
+        Self.setProxyUrl(proxyUrl)
+    }
+
+    nonisolated static func testProxyConnection(proxyUrl: String, targetWsUrl: String) async throws -> ProxyTestReport {
+        let trimmedProxy = proxyUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTarget = targetWsUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let cap = 16 * 1024
+                var outBuf = [CChar](repeating: 0, count: cap)
+                let rc: Int32 = trimmedProxy.withCString { cProxy in
+                    trimmedTarget.withCString { cTarget in
+                        qlink_net_test_proxy(cProxy, cTarget, &outBuf, cap)
+                    }
+                }
+                let text = String(cString: outBuf)
+                if let data = text.data(using: .utf8),
+                   let report = try? JSONDecoder().decode(ProxyTestReport.self, from: data) {
+                    cont.resume(returning: report)
+                    return
+                }
+                cont.resume(throwing: NSError(
+                    domain: "QlinkNet",
+                    code: Int(rc),
+                    userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "代理连通性测试失败 (code=\(rc))" : text]
+                ))
+            }
+        }
+    }
+
+    func testProxyConnection(proxyUrl: String, targetWsUrl: String) async throws -> ProxyTestReport {
+        try await Self.testProxyConnection(proxyUrl: proxyUrl, targetWsUrl: targetWsUrl)
+    }
+
+    nonisolated static func setHostPolicyFlags(
+        host: OpaquePointer?,
+        allowRemoteAssist: Bool,
+        allowFileTransfer: Bool,
+        clipboardMode: UInt32
+    ) {
+        guard let host else { return }
+        qlink_host_set_policy_flags(host, allowRemoteAssist, allowFileTransfer, clipboardMode)
+    }
+
+    func setHostPolicyFlags(
+        host: OpaquePointer?,
+        allowRemoteAssist: Bool,
+        allowFileTransfer: Bool,
+        clipboardMode: UInt32
+    ) {
+        Self.setHostPolicyFlags(
+            host: host,
+            allowRemoteAssist: allowRemoteAssist,
+            allowFileTransfer: allowFileTransfer,
+            clipboardMode: clipboardMode
+        )
     }
 
     func disconnect() {

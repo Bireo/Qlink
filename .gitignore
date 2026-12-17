@@ -14,6 +14,7 @@ apps/desktop/src-tauri/bin/
 apps/desktop/src-tauri/target/
 dist-release/
 dist-local-lab/
+release/
 .env
 .env.*
 !.env.example
@@ -30,6 +31,10 @@ mobile/ios/.build/
 mobile/ios/.bsp/
 mobile/ios/xtool/
 mobile/ios/libs/
+mobile/ios/Qlink.xcodeproj/
+mobile/ios/QlinkCore.xcframework/
+mobile/ios/build/
+mobile/ios/build-*/
 mobile/android/.gradle/
 mobile/android/app/.cxx/
 mobile/android/app/build/

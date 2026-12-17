@@ -973,25 +973,43 @@ impl AccountStore {
             return Err(anyhow!("账号或密码错误"));
         }
         let mut consumed_totp_step = None;
+        let mut consumed_recovery_hash: Option<String> = None;
         if rec_snapshot.totp_enabled {
             let Some(secret_b32) = rec_snapshot.totp_secret_b32.as_deref() else {
                 return Err(anyhow!("账号 2FA 配置异常"));
             };
             let code = totp_code.map(str::trim).unwrap_or("");
             if code.is_empty() {
-                return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码"));
+                return Err(anyhow!("TOTP_REQUIRED: 请输入 6 位动态验证码或恢复码"));
             }
-            let Some(step) = verify_totp_b32_step(secret_b32, code, now) else {
-                self.record_login_failure(&username);
-                self.record_login_failure(&rec_snapshot.id);
-                return Err(anyhow!("动态验证码不正确或已过期"));
-            };
-            if rec_snapshot.last_totp_step.is_some_and(|prev| step <= prev) {
-                self.record_login_failure(&username);
-                self.record_login_failure(&rec_snapshot.id);
-                return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+            if let Some(step) = verify_totp_b32_step(secret_b32, code, now) {
+                if rec_snapshot.last_totp_step.is_some_and(|prev| step <= prev) {
+                    self.record_login_failure(&username);
+                    self.record_login_failure(&rec_snapshot.id);
+                    return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
+                }
+                consumed_totp_step = Some(step);
+            } else {
+                let norm = normalize_recovery_code(code);
+                let expected_hash = (norm.len() == 8 && !rec_snapshot.recovery_code_hashes.is_empty())
+                    .then(|| hash_recovery_code(&norm));
+                let matched = expected_hash.as_ref().is_some_and(|eh| {
+                    rec_snapshot.recovery_code_hashes.iter().any(|h| {
+                        h.len() == eh.len()
+                            && h.as_bytes()
+                                .iter()
+                                .zip(eh.as_bytes())
+                                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                                == 0
+                    })
+                });
+                if !matched {
+                    self.record_login_failure(&username);
+                    self.record_login_failure(&rec_snapshot.id);
+                    return Err(anyhow!("动态验证码或恢复码不正确或已过期"));
+                }
+                consumed_recovery_hash = expected_hash;
             }
-            consumed_totp_step = Some(step);
         }
         let secret = decode_secret(&server_secret_hex);
         let (token, sid, exp_secs) = sign_token_with_sid(
@@ -1001,7 +1019,6 @@ impl AccountStore {
             rec_snapshot.token_version.max(1),
         );
         let matched_id = rec_snapshot.id.clone();
-        let public = rec_snapshot.to_public();
 
         // Pre-compute Argon2id upgrade OUTSIDE the write lock (`M-04`).
         let upgraded_phc = if needs_upgrade {
@@ -1017,7 +1034,8 @@ impl AccountStore {
             fails.remove(&matched_id);
         }
 
-        // Record active session, consume TOTP step & transparently migrate legacy BLAKE3 hash -> Argon2id
+        // Record active session, consume TOTP step or recovery code & transparently migrate legacy BLAKE3 hash -> Argon2id
+        let mut public = rec_snapshot.to_public();
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.accounts.get_mut(&matched_id) {
@@ -1026,6 +1044,18 @@ impl AccountStore {
                         return Err(anyhow!("动态验证码已使用，请等待下一周期验证码"));
                     }
                     rec.last_totp_step = Some(step);
+                } else if let Some(ref expected_hash) = consumed_recovery_hash {
+                    let Some(idx) = rec.recovery_code_hashes.iter().position(|h| {
+                        h.len() == expected_hash.len()
+                            && h.as_bytes()
+                                .iter()
+                                .zip(expected_hash.as_bytes())
+                                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                                == 0
+                    }) else {
+                        return Err(anyhow!("恢复码已被使用，请更换其他恢复码或使用动态码"));
+                    };
+                    rec.recovery_code_hashes.remove(idx);
                 }
                 record_active_session(rec, sid, exp_secs, now);
                 if let Some(phc) = upgraded_phc {
@@ -1033,6 +1063,7 @@ impl AccountStore {
                     rec.password_salt_hex.clear();
                     rec.password_hash_hex.clear();
                 }
+                public = rec.to_public();
             }
         }
         let _ = self.flush_if_needed();

@@ -1361,6 +1361,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bytes",
+ "libc",
  "qlink-core",
  "qlink-hub",
  "qlink-net",

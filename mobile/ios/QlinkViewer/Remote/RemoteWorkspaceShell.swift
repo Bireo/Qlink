@@ -2019,6 +2019,11 @@ struct IOSRemoteWorkspaceShell: View {
         .onChange(of: store.virtualMouseInTouch) { _ in
             syncHostCursorVisibility()
         }
+        .onChange(of: bridge.hasFirstVideoFrame) { hasFirst in
+            if hasFirst {
+                syncHostCursorVisibility()
+            }
+        }
         .onChange(of: bridge.mobileRotationDeg) { rot in
             guard bridge.isMobileHost, store.mobileOrientationLock == .autoFollow else { return }
             let wantLand = (rot == 90 || rot == 270)
