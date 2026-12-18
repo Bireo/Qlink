@@ -2015,18 +2015,26 @@ async fn serve_peer(
             };
             if !video_sender.is_lan() {
                 // Surgical non-LAN delay-gradient guard (LAN/wired stays 100% uncapped):
-                // Catch cellular/WAN FIFO buildup early (+55ms sustained 600ms, or +140ms severe)
-                // with gentle -12% steps so 5G never snowballs into 1982ms bufferbloat / 4fps stalls,
-                // while allowing clean recovery back up to full manual ceiling once queue < 25ms!
-                if tx_rtt_q >= 55.0 {
+                // Distinguish healthy low-RTT Wi-Fi/P2P links (base RTT <= 35ms, where 55-75ms bursts
+                // are normal Wi-Fi A-MPDU jitter) from WAN/5G/Relay (base RTT > 35ms).
+                let is_low_rtt_p2p = !live_tx_route.is_relay()
+                    && tx_base_rtt_ms > 0.0
+                    && tx_base_rtt_ms <= 35.0;
+                let high_q_thresh = if is_low_rtt_p2p { 85.0 } else { 55.0 };
+                let high_q_hold = if is_low_rtt_p2p {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(600)
+                };
+                if tx_rtt_q >= high_q_thresh {
                     high_q_since.get_or_insert_with(Instant::now);
                 } else if tx_rtt_q < 25.0 {
                     high_q_since = None;
                 }
-                let severe_queue = tx_rtt_q >= 140.0;
+                let severe_queue = tx_rtt_q >= if is_low_rtt_p2p { 170.0 } else { 140.0 };
                 let extreme_queue = tx_rtt_q >= 280.0;
                 let sustained_queue = high_q_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
+                    .is_some_and(|t| t.elapsed() >= high_q_hold);
                 if video_perms.is_controller() && (severe_queue || sustained_queue) {
                     let min_cd = if severe_queue {
                         Duration::from_millis(800)
@@ -2243,6 +2251,40 @@ async fn serve_peer(
                 .unwrap_or_else(|_| "DXGI".into());
             let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
             let vdd_snap = qlink_vdd::VirtualDisplayManager::global().status_snapshot();
+            let sr_packed = ctrl.super_res_target.load(Ordering::Acquire);
+            let (rep_w, rep_h, rep_enc_name) = if sr_packed != 0 {
+                let sr_w = (sr_packed >> 32) as u32;
+                let sr_h = (sr_packed & 0xFFFF_FFFF) as u32;
+                let enc_name = if st_now.encoder_name.contains("SuperRes")
+                    || st_now.encoder_name.contains("NIS")
+                    || st_now.encoder_name.contains("FSR")
+                    || st_now.encoder_name.contains("XeSS")
+                {
+                    st_now.encoder_name.clone()
+                } else {
+                    let sr_gpu = qlink_win_codec::gpu_convert::detect_best_super_res_gpu();
+                    if st_now.encoder_name.is_empty() {
+                        format!("{} SuperRes", sr_gpu.vendor.label())
+                    } else {
+                        format!("{} + {} SuperRes", st_now.encoder_name, sr_gpu.vendor.label())
+                    }
+                };
+                (
+                    if st_now.width >= sr_w { st_now.width } else { sr_w },
+                    if st_now.height >= sr_h { st_now.height } else { sr_h },
+                    enc_name,
+                )
+            } else {
+                // When Super-Res is explicitly OFF, strip any stale "+ ... SuperRes" suffix immediately
+                // so clients never misreport Super-Res as ON while the encoder finishes hot-resizing!
+                let clean_enc = st_now
+                    .encoder_name
+                    .split(" + ")
+                    .next()
+                    .unwrap_or(&st_now.encoder_name)
+                    .to_string();
+                (st_now.width, st_now.height, clean_enc)
+            };
             qlink_proto::control::HostStatus {
                 auth_accepted: true,
                 auth_message: "ok".into(),
@@ -2261,9 +2303,9 @@ async fn serve_peer(
                 supports_fast_mouse: true,
                 active_fps: st_now.fps,
                 active_bitrate_kbps: st_now.bitrate_kbps,
-                active_width: st_now.width,
-                active_height: st_now.height,
-                encoder_name: st_now.encoder_name.clone(),
+                active_width: rep_w,
+                active_height: rep_h,
+                encoder_name: rep_enc_name,
                 encoder_hw: st_now.encoder_hw,
                 protocol_version: 2,
                 supports_hw_cursor_passthrough: true,
@@ -2907,10 +2949,15 @@ async fn serve_peer(
                                 // Run synchronous Windows `ChangeDisplaySettingsExW` on a blocking thread
                                 // so the QUIC control/input/telemetry event loop NEVER stalls 400-1200ms!
                                 let trimmed = cmd.arg.trim().to_string();
-                                let restore_req = if trimmed.eq_ignore_ascii_case("restore") || trimmed.eq_ignore_ascii_case("follow") {
+                                let low_trimmed = trimmed.to_ascii_lowercase();
+                                let restore_req = if low_trimmed == "restore"
+                                    || low_trimmed == "follow"
+                                    || low_trimmed == "sr:off"
+                                {
                                     Some(target_display.load(Ordering::Relaxed))
                                 } else if let Some((idx_s, rest)) = trimmed.split_once(':') {
-                                    if rest.trim().eq_ignore_ascii_case("restore") || rest.trim().eq_ignore_ascii_case("follow") {
+                                    let rest_l = rest.trim().to_ascii_lowercase();
+                                    if rest_l == "restore" || rest_l == "follow" || rest_l == "off" {
                                         idx_s.trim().parse::<u32>().ok()
                                     } else {
                                         None
@@ -2918,9 +2965,24 @@ async fn serve_peer(
                                 } else {
                                     None
                                 };
+                                // Explicit pure-VRAM GPU Spatial Super-Resolution commands (`sr:2k` / `sr:4k` / `sr:WxH`):
+                                // Zero 6s black screen, zero 60Hz VDD downgrade, zero Windows chime, <15ms ON/OFF!
+                                let explicit_sr_dims: Option<(u32, u32)> = if low_trimmed == "sr:2k" {
+                                    Some((2560, 1440))
+                                } else if low_trimmed == "sr:4k" {
+                                    Some((3840, 2160))
+                                } else if let Some(rest) = low_trimmed.strip_prefix("sr:") {
+                                    rest.split_once('x').and_then(|(ws, hs)| {
+                                        let w = ws.trim().parse::<u32>().ok()?;
+                                        let h = hs.trim().parse::<u32>().ok()?;
+                                        Some((w, h))
+                                    })
+                                } else {
+                                    None
+                                };
                                 let applied_res = if let Some(idx) = restore_req {
-                                    // Instantly disable GPU Super-Resolution AND strictly restore physical display
-                                    // BEFORE unplugging any Solo Virtual Display ("先亮物理屏再拔虚拟屏", zero DPI mutation).
+                                    // Instantly disable GPU Super-Resolution AND cleanly exit any Solo VDD
+                                    // back to the native physical display ("先亮物理屏再拔虚拟屏", zero DPI mutation).
                                     let had_sr = producer_ctrl.super_res_target.swap(0, Ordering::AcqRel) != 0;
                                     let mgr = qlink_vdd::VirtualDisplayManager::global();
                                     let had_vdd = mgr.is_solo_mode_active()
@@ -2938,6 +3000,15 @@ async fn serve_peer(
                                             .or_else(|| displays_now.iter().find(|d| !d.is_virtual))
                                             .map(|d| d.index)
                                             .unwrap_or(0);
+                                        if had_sr && !had_vdd {
+                                            // Fast path: disabling GPU Spatial SR needs zero OS display mode reset!
+                                            let cur = displays_now
+                                                .iter()
+                                                .find(|d| d.index == restore_idx)
+                                                .map(|d| (d.width, d.height))
+                                                .unwrap_or((1920, 1080));
+                                            return Ok((restore_idx, cur.0, cur.1, displays_now, true));
+                                        }
                                         let res = system_ops::restore_display_resolution(restore_idx)
                                             .or_else(|_| {
                                                 let cur = displays_now
@@ -2952,17 +3023,59 @@ async fn serve_peer(
                                     })
                                     .await
                                     .ok()
+                                } else if let Some((req_w, req_h)) = explicit_sr_dims {
+                                    let idx = target_display.load(Ordering::Relaxed);
+                                    let sr_slot = producer_ctrl.super_res_target.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        // If a legacy Solo VDD is still active, exit it first so physical 120/144/240Hz
+                                        // DXGI capture drives pure-VRAM GPU Spatial Super-Res cleanly at full refresh rate!
+                                        let mgr = qlink_vdd::VirtualDisplayManager::global();
+                                        let had_vdd = mgr.is_solo_mode_active()
+                                            || !mgr.status_snapshot().active_monitor_uids.is_empty();
+                                        if had_vdd {
+                                            let _ = mgr.destroy_virtual_display("all");
+                                            std::thread::sleep(Duration::from_millis(200));
+                                        }
+                                        let displays_now = system_ops::enumerate_displays();
+                                        let phys_disp = displays_now
+                                            .iter()
+                                            .find(|d| d.index == idx && !d.is_virtual)
+                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual && d.is_primary))
+                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual));
+                                        let phys_idx = phys_disp.map(|d| d.index).unwrap_or(0);
+                                        let (sr_w, sr_h) = qlink_win_codec::color::align_even(
+                                            req_w.clamp(1280, 3840),
+                                            req_h.clamp(720, 2160),
+                                        );
+                                        let packed = (u64::from(sr_w) << 32) | u64::from(sr_h);
+                                        sr_slot.store(packed, Ordering::Release);
+                                        let sr_gpu = qlink_win_codec::gpu_convert::detect_best_super_res_gpu();
+                                        tracing::info!(
+                                            req_w,
+                                            req_h,
+                                            sr_w,
+                                            sr_h,
+                                            sr_backend = sr_gpu.vendor.label(),
+                                            gpu = %sr_gpu.adapter_name,
+                                            discrete = sr_gpu.is_discrete,
+                                            "Activated zero-downgrade pure-VRAM GPU Spatial Super-Resolution"
+                                        );
+                                        Ok((phys_idx, sr_w, sr_h, displays_now, !had_vdd))
+                                    })
+                                    .await
+                                    .ok()
                                 } else {
                                     match system_ops::parse_resolution_arg(&trimmed) {
                                         Ok((idx, w, h)) => {
                                             let sr_slot = producer_ctrl.super_res_target.clone();
                                             tokio::task::spawn_blocking(move || {
-                                                // If currently in Solo VDD and user explicitly chose a <=1080p physical mode,
-                                                // cleanly exit Solo VDD back to the physical display first ("先亮物理屏再拔虚拟屏")!
+                                                // If currently in Solo VDD and user explicitly chose ANY resolution supported
+                                                // by the physical monitor (including native 2560x1440!), exit Solo VDD cleanly
+                                                // instead of trapping the user inside 60Hz Solo VDD!
                                                 let mgr = qlink_vdd::VirtualDisplayManager::global();
                                                 let in_solo_vdd = mgr.is_solo_mode_active()
                                                     || !mgr.status_snapshot().active_monitor_uids.is_empty();
-                                                if in_solo_vdd && w <= 1920 && h <= 1080 {
+                                                if in_solo_vdd && w <= 2560 && h <= 1440 {
                                                     sr_slot.store(0, Ordering::Release);
                                                     let _ = mgr.destroy_virtual_display("all");
                                                     std::thread::sleep(Duration::from_millis(250));
@@ -2973,119 +3086,40 @@ async fn serve_peer(
                                                         .or_else(|| displays_now.iter().find(|d| !d.is_virtual))
                                                         .map(|d| d.index)
                                                         .unwrap_or(0);
-                                                    let (aw, ah) = system_ops::apply_display_resolution(phys_idx, w, h)
-                                                        .or_else(|_| system_ops::restore_display_resolution(phys_idx))
-                                                        .unwrap_or((w, h));
-                                                    return Ok((phys_idx, aw, ah, system_ops::enumerate_displays(), false));
+                                                    match system_ops::apply_display_resolution(phys_idx, w, h) {
+                                                        Ok((aw, ah)) => {
+                                                            return Ok((phys_idx, aw, ah, system_ops::enumerate_displays(), false));
+                                                        }
+                                                        Err(e) if e.to_string().contains("display_exceeds_edid") => {
+                                                            // Physical monitor is smaller (e.g. 1080p) and user asked for 2K:
+                                                            // engage zero-downgrade GPU Spatial SR on the restored physical monitor!
+                                                            let (sr_w, sr_h) = qlink_win_codec::color::align_even(
+                                                                w.clamp(1280, 3840),
+                                                                h.clamp(720, 2160),
+                                                            );
+                                                            sr_slot.store((u64::from(sr_w) << 32) | u64::from(sr_h), Ordering::Release);
+                                                            return Ok((phys_idx, sr_w, sr_h, system_ops::enumerate_displays(), false));
+                                                        }
+                                                        Err(_) => {
+                                                            let (aw, ah) = system_ops::restore_display_resolution(phys_idx).unwrap_or((w, h));
+                                                            return Ok((phys_idx, aw, ah, system_ops::enumerate_displays(), false));
+                                                        }
+                                                    }
                                                 }
+                                                let had_sr_before = sr_slot.load(Ordering::Acquire) != 0;
                                                 match system_ops::apply_display_resolution(idx, w, h) {
                                                     Ok((aw, ah)) => {
                                                         sr_slot.store(0, Ordering::Release);
-                                                        Ok((idx, aw, ah, system_ops::enumerate_displays(), false))
+                                                        // If we only turned off GPU Spatial SR onto the already-active native mode,
+                                                        // use instant hot-resize (`sr_toggled = true`) instead of full DXGI reload!
+                                                        Ok((idx, aw, ah, system_ops::enumerate_displays(), had_sr_before))
                                                     }
                                                     Err(e) if e.to_string().contains("display_exceeds_edid") => {
-                                                        // Track 1 (Primary): True native 2K/4K rendering via installed Parsec/Qlink VDD
-                                                        // in SOLO mode with scale_pct=100 (NEVER mutates physical monitor DPI!).
-                                                        // Track 2 (Fallback): Fixed-sign pure-VRAM discrete-GPU Spatial SR + gentle RCAS.
-                                                        let snap = mgr.status_snapshot();
-                                                        let host_phys_hz = system_ops::primary_physical_refresh_hz();
-                                                        let vdd_hz = if w >= 3840 {
-                                                            // Cap 4K VDD to 60Hz so RTX 3060 NVENC (10-11ms/frame) stays rock-solid
-                                                            host_phys_hz.clamp(60, 60)
-                                                        } else {
-                                                            host_phys_hz.clamp(60, 120)
-                                                        };
-                                                        if snap.backend != qlink_vdd::VddBackendKind::None {
-                                                            let vdd_res = if let Some(existing_uid) = snap.active_monitor_uids.first() {
-                                                                let cfg_req = qlink_vdd::ConfigureVirtualDisplayReq {
-                                                                    monitor_uid: Some(existing_uid.clone()),
-                                                                    width: Some(w),
-                                                                    height: Some(h),
-                                                                    refresh_hz: Some(vdd_hz),
-                                                                    scale_pct: None, // NEVER mutate DPI!
-                                                                    mode: Some(qlink_vdd::VirtualDisplayMode::Solo),
-                                                                    hdr: None,
-                                                                };
-                                                                mgr.configure_virtual_display(cfg_req).map(|d| (d.monitor_uid, d.gdi_device_name))
-                                                            } else {
-                                                                let req = qlink_vdd::CreateVirtualDisplayReq {
-                                                                    width: w,
-                                                                    height: h,
-                                                                    refresh_hz: vdd_hz,
-                                                                    scale_pct: 100, // Strict 100% — NEVER touch Windows DPI scaling!
-                                                                    mode: qlink_vdd::VirtualDisplayMode::Solo,
-                                                                    hdr: false,
-                                                                    auto_destroy_on_exit: true,
-                                                                };
-                                                                mgr.create_virtual_display(req).map(|o| (o.display.monitor_uid, o.display.gdi_device_name))
-                                                            };
-                                                            if let Ok((uid, gdi_name)) = vdd_res {
-                                                                std::thread::sleep(Duration::from_millis(200));
-                                                                let displays = system_ops::enumerate_displays();
-                                                                // STRICT: only accept a verified virtual display, NEVER silently fall back to physical idx 0!
-                                                                if let Some(v_disp) = displays
-                                                                    .iter()
-                                                                    .find(|d| {
-                                                                        d.is_virtual
-                                                                            && (d.monitor_uid == uid
-                                                                                || (!gdi_name.is_empty() && d.device_name == gdi_name))
-                                                                    })
-                                                                    .or_else(|| displays.iter().find(|d| d.is_virtual))
-                                                                {
-                                                                    let v_idx = v_disp.index;
-                                                                    if let Ok((aw, ah)) = system_ops::apply_display_resolution_with_hz(
-                                                                        v_idx,
-                                                                        w,
-                                                                        h,
-                                                                        Some(vdd_hz),
-                                                                    ) {
-                                                                        if aw >= w.min(2560) && ah >= h.min(1440) {
-                                                                            sr_slot.store(0, Ordering::Release);
-                                                                            let fresh = system_ops::enumerate_displays();
-                                                                            let final_idx = fresh
-                                                                                .iter()
-                                                                                .find(|d| d.is_virtual && d.width == aw && d.height == ah)
-                                                                                .map(|d| d.index)
-                                                                                .unwrap_or(v_idx);
-                                                                            tracing::info!(
-                                                                                req_w = w,
-                                                                                req_h = h,
-                                                                                vdd_idx = final_idx,
-                                                                                applied_w = aw,
-                                                                                applied_h = ah,
-                                                                                vdd_hz,
-                                                                                "Activated TRUE native 2K/4K Solo Virtual Display (zero physical DPI change)"
-                                                                            );
-                                                                            qlink_media::diagnostics::dev_telemetry().emit(
-                                                                                "INFO",
-                                                                                "CONNECTED",
-                                                                                "display.super_res",
-                                                                                "vdd_solo_activated",
-                                                                                "ok",
-                                                                                0,
-                                                                                "",
-                                                                                "",
-                                                                                &serde_json::json!({
-                                                                                    "req_w": w, "req_h": h,
-                                                                                    "applied_w": aw, "applied_h": ah,
-                                                                                    "vdd_idx": final_idx, "vdd_hz": vdd_hz,
-                                                                                }).to_string(),
-                                                                            );
-                                                                            return Ok((final_idx, aw, ah, fresh, false));
-                                                                        }
-                                                                    }
-                                                                }
-                                                                // VDD did not converge to true 2K/4K -> cleanly restore physical display before falling back!
-                                                                tracing::warn!(
-                                                                    req_w = w,
-                                                                    req_h = h,
-                                                                    "Solo Virtual Display failed to converge at requested 2K/4K; restoring physical monitor and falling back to GPU Spatial SR"
-                                                                );
-                                                                let _ = mgr.destroy_virtual_display("all");
-                                                                std::thread::sleep(Duration::from_millis(200));
-                                                            }
-                                                        }
-                                                        // Track 2 (Fallback): Pure-VRAM discrete-GPU Spatial SR + gentle RCAS
+                                                        // Primary Super-Resolution Track: Pure-VRAM discrete-GPU Spatial SR
+                                                        // (NVIDIA NIS / AMD FSR1 / Intel XeSS-Spatial + RCAS) in <15ms!
+                                                        // Preserves 100% of native 120/144/165/240Hz display refresh rate,
+                                                        // eliminates 6s Solo-VDD black screens / Windows chimes / 60Hz caps,
+                                                        // and guarantees instant clean turn-off for both 2K and 4K.
                                                         let (sr_w, sr_h) = qlink_win_codec::color::align_even(
                                                             w.clamp(1280, 3840),
                                                             h.clamp(720, 2160),
@@ -3101,7 +3135,24 @@ async fn serve_peer(
                                                             sr_backend = sr_gpu.vendor.label(),
                                                             gpu = %sr_gpu.adapter_name,
                                                             discrete = sr_gpu.is_discrete,
-                                                            "Activated discrete-GPU Spatial Super-Resolution fallback (no VDD / VDD unavailable)"
+                                                            "Activated primary pure-VRAM GPU Spatial Super-Resolution (zero Hz downgrade)"
+                                                        );
+                                                        qlink_media::diagnostics::dev_telemetry().emit(
+                                                            "INFO",
+                                                            "CONNECTED",
+                                                            "display.super_res",
+                                                            "gpu_spatial_sr_activated",
+                                                            "ok",
+                                                            0,
+                                                            "",
+                                                            "",
+                                                            &serde_json::json!({
+                                                                "req_w": w, "req_h": h,
+                                                                "sr_w": sr_w, "sr_h": sr_h,
+                                                                "sr_backend": sr_gpu.vendor.label(),
+                                                                "gpu": sr_gpu.adapter_name,
+                                                                "discrete": sr_gpu.is_discrete,
+                                                            }).to_string(),
                                                         );
                                                         Ok((idx, sr_w, sr_h, system_ops::enumerate_displays(), true))
                                                     }
@@ -3759,24 +3810,24 @@ async fn serve_peer(
                             // On WAN/5G P2P, enforce route-aware ceiling (16M/20M/24M) with smooth head-start.
                             manual_congestion_ceil = None;
                             let is_startup_sync = peer.session_elapsed() < Duration::from_secs(3);
-                            let init_br = if qi_route.is_lan() {
+                            let healthy_p2p = !qi_route.is_relay() && peer.rtt_ms() <= 50.0;
+                            let init_br = if qi_route.is_lan() || healthy_p2p {
+                                // Honor full user-selected manual bitrate immediately on LAN and healthy P2P!
                                 route_capped
                             } else if qi_route.is_relay() {
                                 route_capped
                             } else if is_startup_sync {
                                 if peer.path.hotspot_link {
-                                    route_capped.min(16_000)
+                                    route_capped.min(20_000)
                                 } else {
-                                    route_capped.min(32_000)
+                                    route_capped.min(36_000)
                                 }
                             } else if route_capped > prev_br_live {
-                                // Instant jump up to 36 Mbps (or 1.5x current) on explicit tier switch,
-                                // then smooth AIMD ramp up to user ceiling without cellular bufferbloat.
                                 let safe_jump = prev_br_live
                                     .max(24_000)
                                     .saturating_mul(3)
                                     / 2;
-                                route_capped.min(safe_jump.max(36_000))
+                                route_capped.min(safe_jump.max(40_000))
                             } else {
                                 route_capped
                             };
@@ -3808,7 +3859,7 @@ async fn serve_peer(
                                 } else if peer.path.route.is_relay() {
                                     5_000
                                 } else {
-                                    8_000
+                                    12_000
                                 };
                                 target_bitrate.store(route_init, Ordering::Relaxed);
                                 peer.on_manual_bitrate_change(route_init);
@@ -3817,6 +3868,22 @@ async fn serve_peer(
                                 }
                                 video_sender_ctrl.set_rate_hints(route_init, target_fps.load(Ordering::Relaxed));
                             }
+                        }
+                        // Push updated HostStatus right away so client HUD & quality controls stay in sync!
+                        {
+                            let mut st_now = stream_state_rx.borrow().clone();
+                            st_now.fps = target_fps.load(Ordering::Relaxed);
+                            st_now.bitrate_kbps = target_bitrate.load(Ordering::Relaxed);
+                            let _ = peer
+                                .send_control(qlink_proto::control::ControlMessage {
+                                    seq: ctrl_seq,
+                                    ts_ms: 0,
+                                    payload: Some(ControlPayload::HostStatus(
+                                        build_host_status(&st_now, &producer_ctrl),
+                                    )),
+                                })
+                                .await;
+                            ctrl_seq = ctrl_seq.wrapping_add(1);
                         }
                         qlink_media::diagnostics::dev_telemetry().emit(
                             "INFO",
@@ -4136,11 +4203,13 @@ async fn serve_peer(
                         // Only treat `local_drop_frames` as a true decode/render bottleneck when the
                         // Viewer actually shows elevated decode or present latency (never punish a
                         // sub-millisecond hardware decoder for transient WAN packet-burst clumping!).
-                        let genuine_local_decode_drops = if t.local_drop_frames >= 3
+                        let genuine_local_decode_drops = if (t.local_drop_frames >= 3
                             && (t.dec_p50_ms >= 10.0
                                 || t.dec_p99_ms >= 25.0
-                                || t.present_p50_ms >= 20.0
-                                || (t.dec_p50_ms == 0.0 && t.present_p50_ms == 0.0))
+                                || t.present_p50_ms >= 20.0))
+                            || (t.local_drop_frames >= 6
+                                && t.dec_p50_ms == 0.0
+                                && t.present_p50_ms == 0.0)
                         {
                             t.local_drop_frames
                         } else {
@@ -4428,17 +4497,17 @@ async fn serve_peer(
                             // ceiling for 15s (eliminates "stable then unstable" sawtooth!) and pace steps
                             // at +15% every 800ms (LAN: 400ms) instead of slamming +35% every 200ms!
                             let ramp_interval = if live_route.is_lan() {
-                                Duration::from_millis(400)
+                                Duration::from_millis(350)
                             } else {
-                                Duration::from_millis(800)
+                                Duration::from_millis(600)
                             };
                             if let Some((ceil_kbps, since)) = manual_congestion_ceil {
-                                if since.elapsed() >= Duration::from_secs(4)
+                                if since.elapsed() >= Duration::from_millis(2500)
                                     && rtt_queue_ms < 45.0
                                     && fec_unrec_1s <= 1
                                 {
-                                    // Lift congestion ceiling every 3-4s by +15% once link is clean
-                                    let probed = ((ceil_kbps as u64 * 115) / 100).min(br_cap as u64) as u32;
+                                    // Lift congestion ceiling every 2.5s by +20% once link is clean
+                                    let probed = ((ceil_kbps as u64 * 120) / 100).min(br_cap as u64) as u32;
                                     manual_congestion_ceil = if probed >= br_cap {
                                         None
                                     } else {
@@ -4453,9 +4522,9 @@ async fn serve_peer(
                                     .map_or(br_cap, |(c, _)| c.min(br_cap))
                             };
                             if cur_br < eff_aim && last_manual_ramp.elapsed() >= ramp_interval {
-                                let max_step = if live_route.is_lan() { 12_000 } else { 4_000 };
-                                let step = ((cur_br as u64 * 15) / 100)
-                                    .clamp(1_500, max_step);
+                                let max_step = if live_route.is_lan() { 14_000 } else { 8_000 };
+                                let step = ((cur_br as u64 * 20) / 100)
+                                    .clamp(2_000, max_step);
                                 let next_br = (cur_br as u64 + step).min(eff_aim as u64) as u32;
                                 if next_br > cur_br {
                                     last_manual_ramp = now_telem;
@@ -4476,19 +4545,24 @@ async fn serve_peer(
                             cur_fps,
                             fps_cap,
                         ) {
-                            // Never let adaptive FPS fight an explicit low-latency LAN session, and never
-                            // step UP more than once per 4 s: every FPS change rebuilds the encoder on MF,
-                            // and a rebuild emits an IDR. An unthrottled ladder would trade a stutter for
-                            // an IDR storm. Down-steps stay immediate because they relieve congestion.
+                            let stepping_up = next_fps > cur_fps;
+                            // CRITICAL: In Manual mode, NEVER block stepping UP back toward `fps_cap`
+                            // once the link is clean — otherwise any transient drop locks FPS low forever!
                             let allow = if is_auto_q {
                                 true
+                            } else if stepping_up {
+                                link_currently_clean && genuine_local_decode_drops == 0
                             } else {
                                 t.loss_percent >= 6.0 || rtt_queue_ms >= 120.0
                             };
-                            let stepping_up = next_fps > cur_fps;
+                            let up_cd = if live_route.is_lan() {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::from_secs(3)
+                            };
                             if allow
                                 && next_fps != cur_fps
-                                && (!stepping_up || last_fps_step.elapsed() >= Duration::from_secs(4))
+                                && (!stepping_up || last_fps_step.elapsed() >= up_cd)
                             {
                                 target_fps.store(next_fps, Ordering::Relaxed);
                                 // Re-read the bitrate: the Governor may have moved it earlier in this
@@ -4523,8 +4597,8 @@ async fn serve_peer(
                             && genuine_local_decode_drops == 0
                             && fec_unrec_1s == 0
                             && rtt_queue_ms < 50.0
-                            && last_local_step_down.elapsed() >= Duration::from_secs(6)
-                            && last_fps_step.elapsed() >= Duration::from_secs(4)
+                            && last_local_step_down.elapsed() >= Duration::from_secs(3)
+                            && last_fps_step.elapsed() >= Duration::from_secs(2)
                         {
                             // Symmetric FPS recovery: once a local decode/thermal step-down clears,
                             // smoothly climb back up the FPS ladder instead of locking at 30 FPS forever!
@@ -5033,7 +5107,10 @@ impl VramEncodeWorker {
                             measured_rc_fps = bucket;
                         }
                     }
-                    let rc_fps = measured_rc_fps.min(cur_enc_fps).max(30);
+                    // Keep NVENC RC frameRateNum close to target FPS (floored at min(60, cur_enc_fps))
+                    // so static-desktop -> sudden-motion transitions never over-allocate 4x bits/frame!
+                    let rc_floor = cur_enc_fps.min(60).max(30);
+                    let rc_fps = measured_rc_fps.clamp(rc_floor, cur_enc_fps.max(30));
 
                     // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
                     let new_br = target_bitrate.load(Ordering::Relaxed);
@@ -6442,17 +6519,20 @@ fn run_win_capture_encode_loop(
                         (pmw.max(2560), pmh.max(1440))
                     }
                 } else if eff_tier_br >= 20_000 {
+                    // UHD (20-33 Mbps): unlocks full native 2K (2560x1440), or 4K on desktop
                     if !is_mobile {
                         (pmw.max(3840), pmh.max(2160))
-                    } else if mobile_hw_4k {
-                        (pmw.max(3840), pmh.max(2160))
                     } else {
-                        (pmw.max(2560), pmh.max(1440))
+                        (pmw.min(2560).max(1920), pmh.min(1440).max(1080))
                     }
+                } else if eff_tier_br >= 11_000 && user_tier_br > 0 {
+                    // Explicit Manual HD (1080P, 11-19 Mbps): cleanly cap >1080p monitors to 1920x1080
+                    // so switching Original (1440p/4K) -> HD (1080P) produces an immediate, real change!
+                    (1920, 1080)
                 } else if eff_tier_br >= 11_000 {
                     (pmw.max(2560), pmh.max(1440))
                 } else {
-                    (pmw, pmh)
+                    (pmw.min(1920), pmh.min(1080))
                 };
                 let min_nonzero = |a: u32, b: u32| match (a, b) {
                     (0, x) | (x, 0) => x,
@@ -6476,17 +6556,16 @@ fn run_win_capture_encode_loop(
                 (sw, sh, cur_fps)
             }
         };
-        // Apply explicit GPU Super-Resolution target (e.g. 2560x1440 / 3840x2160) on top of native
+        // Apply explicit GPU Super-Resolution target (2560x1440 / 3840x2160) on top of native
         // capture dimensions so `GpuConverter` engages discrete-GPU-priority HLSL NIS/FSR1/XeSS + RCAS!
+        // Never silently shrink an explicit 4K Super-Res request back down to 2K due to default mobile caps.
         let (want_ew, want_eh) = {
             let sr_packed = super_res_target.load(Ordering::Acquire);
             if sr_packed != 0 {
                 let raw_w = (sr_packed >> 32) as u32;
                 let raw_h = (sr_packed & 0xFFFF_FFFF) as u32;
-                let pmw = peer_max_w.load(Ordering::Acquire);
-                let pmh = peer_max_h.load(Ordering::Acquire);
-                let cw = if pmw >= 1280 { raw_w.min(pmw) } else { raw_w }.clamp(1280, 3840);
-                let ch = if pmh >= 720 { raw_h.min(pmh) } else { raw_h }.clamp(720, 2160);
+                let cw = raw_w.clamp(1280, 3840);
+                let ch = raw_h.clamp(720, 2160);
                 qlink_win_codec::color::align_even(cw, ch)
             } else {
                 (want_ew, want_eh)

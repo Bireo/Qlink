@@ -234,6 +234,9 @@ final class RemoteSessionStore: ObservableObject {
     @Published var selectedScalePct = 100
     @Published var quickSwitchScreenInTopBar: Bool
     @Published var adaptiveNotchAvoidance: Bool
+    @Published var superResLoadingLabel: String? = nil
+    @Published var superResPendingAction: String? = nil
+    private var superResTimeoutTask: Task<Void, Never>? = nil
 
     // Peripherals
     @Published var micQuickBarVisible: Bool
@@ -562,14 +565,95 @@ final class RemoteSessionStore: ObservableObject {
         bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
     }
 
+    func isSuperResConfirmedActive(bridge: QlinkBridge) -> Bool {
+        let enc = bridge.telemetry.encoderName
+        if enc.localizedCaseInsensitiveContains("SuperRes")
+            || enc.contains("NIS")
+            || enc.contains("FSR")
+            || enc.contains("XeSS") {
+            return true
+        }
+        let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
+        let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
+        let streamW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
+        if (activeDisp?.is_virtual ?? false) && streamW >= 2560 {
+            return true
+        }
+        return hostNativeW > 0 && streamW > hostNativeW
+    }
+
+    func activeSuperResTierLabel(bridge: QlinkBridge) -> String? {
+        guard isSuperResConfirmedActive(bridge: bridge) else { return nil }
+        let streamW = Int(bridge.telemetry.activeWidth)
+        return streamW >= 3200 ? "4K" : "2K"
+    }
+
+    func requestSuperRes(_ mode: String, bridge: QlinkBridge) {
+        superResTimeoutTask?.cancel()
+        let cmdArg: String
+        let loadingText: String
+        switch mode {
+        case "4k":
+            cmdArg = "sr:4k"
+            loadingText = "正在开启 4K 超分..."
+            selectedResolution = "3840x2160"
+        case "2k":
+            cmdArg = "sr:2k"
+            loadingText = "正在开启 2K 超分..."
+            selectedResolution = "2560x1440"
+        default:
+            cmdArg = "sr:off"
+            loadingText = "正在还原原生分辨率..."
+            selectedResolution = "FOLLOW_HOST"
+        }
+        superResPendingAction = mode
+        superResLoadingLabel = loadingText
+        bridge.sendHostCommand(
+            action: QLINK_HOST_ACTION_SET_RESOLUTION,
+            enabled: true,
+            arg: cmdArg
+        )
+        superResTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            guard let self, !Task.isCancelled, self.superResPendingAction == mode else { return }
+            self.superResPendingAction = nil
+            self.superResLoadingLabel = nil
+            self.showTransientToast(mode == "off" ? "已请求还原原生分辨率" : "超分切换超时，请检查主机状态")
+        }
+    }
+
+    func reconcileSuperResConfirmation(bridge: QlinkBridge) {
+        guard let pending = superResPendingAction else { return }
+        let confirmed = isSuperResConfirmedActive(bridge: bridge)
+        let streamW = Int(bridge.telemetry.activeWidth)
+        let matched: Bool
+        switch pending {
+        case "4k":
+            matched = confirmed && streamW >= 3200
+        case "2k":
+            matched = confirmed && streamW >= 2400 && streamW < 3200
+        default:
+            matched = !confirmed
+        }
+        if matched {
+            superResTimeoutTask?.cancel()
+            superResTimeoutTask = nil
+            superResPendingAction = nil
+            superResLoadingLabel = nil
+            if pending == "4k" {
+                showTransientToast("已开启 4K 超分")
+            } else if pending == "2k" {
+                showTransientToast("已开启 2K 超分")
+            } else {
+                showTransientToast("已还原原生分辨率")
+            }
+        }
+    }
+
     func applyResolution(spec: String, width: Int, height: Int, bridge: QlinkBridge) {
         selectedResolution = spec
         if spec == "FOLLOW_HOST" {
-            bridge.sendHostCommand(
-                action: QLINK_HOST_ACTION_SET_RESOLUTION,
-                enabled: true,
-                arg: "\(bridge.activeDisplayIndex):restore"
-            )
+            requestSuperRes("off", bridge: bridge)
         } else {
             bridge.sendHostCommand(
                 action: QLINK_HOST_ACTION_SET_RESOLUTION,

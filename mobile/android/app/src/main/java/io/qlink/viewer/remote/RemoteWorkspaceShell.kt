@@ -376,18 +376,33 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    // Align Android LTPO display refresh rate (60/90/120Hz) with target streaming FPS so high-FPS
-    // sessions stay rock-solid without Android dropping the window back to 60Hz.
+    // Keep Android LTPO display unlocked at native high refresh rate (>=120Hz when supported)
+    // so UI overlays, virtual cursor, and remote stream never get clamped down to 60Hz.
     DisposableEffect(activity, isConnected, controller.targetFps) {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) activity.display else @Suppress("DEPRECATION") activity.windowManager.defaultDisplay
+        val maxHz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            activeDisplay?.supportedModes?.maxOfOrNull { it.refreshRate } ?: 120f
+        } else 60f
         val lp = activity.window.attributes
         if (isConnected) {
-            lp.preferredRefreshRate = controller.targetFps.coerceIn(60, 120).toFloat()
+            lp.preferredRefreshRate = maxOf(controller.targetFps.coerceIn(60, 144).toFloat(), maxHz)
             runCatching { activity.window.attributes = lp }
         }
         onDispose {
             val resetLp = activity.window.attributes
-            resetLp.preferredRefreshRate = 0f
+            resetLp.preferredRefreshRate = maxHz
             runCatching { activity.window.attributes = resetLp }
+        }
+    }
+
+    // Safety auto-clear for Super-Res loading pill if Host reply is delayed
+    LaunchedEffect(controller.superResPendingAction) {
+        val pending = controller.superResPendingAction ?: return@LaunchedEffect
+        delay(4500)
+        if (controller.superResPendingAction == pending) {
+            controller.superResPendingAction = null
+            controller.superResLoadingLabel = null
+            controller.inlineToast = if (pending == "off") "已请求还原原生分辨率" else "超分切换超时，请检查主机状态"
         }
     }
 
@@ -1576,6 +1591,37 @@ fun RemoteWorkspaceShell(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Unified Super-Resolution Switching Loading Pill (matches iOS / Windows / macOS)
+        controller.superResLoadingLabel?.let { srMsg ->
+            Surface(
+                shape = CircleShape,
+                color = Color(0xE014171E),
+                border = BorderStroke(1.dp, RemoteColors.PrimaryBlue.copy(alpha = 0.72f)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 14.dp, start = 20.dp, end = 20.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = srMsg,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }

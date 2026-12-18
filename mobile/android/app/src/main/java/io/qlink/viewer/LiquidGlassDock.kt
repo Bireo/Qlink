@@ -18,6 +18,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -27,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
@@ -263,44 +265,14 @@ fun Modifier.liquidGlassBackdropSource(
  */
 @Composable
 private fun Modifier.singleSoftGlassShadow(): Modifier {
-    val density = LocalDensity.current
-    val shadowPaint = remember(density) {
-        val blurPx = with(density) { 16.dp.toPx() }.coerceAtLeast(1f)
-        AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = Color(0x1F0F1C36).toArgb()
-            style = AndroidPaint.Style.FILL
-            maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
-        }
-    }
-    return this.drawBehind {
-        val radius = size.height * 0.5f
-        val innerPath = Path().apply {
-            addRoundRect(
-                RoundRect(
-                    left = 0f,
-                    top = 0f,
-                    right = size.width,
-                    bottom = size.height,
-                    cornerRadius = CornerRadius(radius, radius),
-                )
-            )
-        }
-        val yOffset = 5.dp.toPx()
-        val insetX = 2.dp.toPx()
-        clipPath(innerPath, clipOp = ClipOp.Difference) {
-            drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawRoundRect(
-                    insetX,
-                    yOffset,
-                    size.width - insetX,
-                    size.height + yOffset,
-                    radius,
-                    radius,
-                    shadowPaint,
-                )
-            }
-        }
-    }
+    // Hardware-accelerated RenderNode shadow eliminates per-frame software BlurMaskFilter raster stalls on 120Hz scrolling.
+    return this.shadow(
+        elevation = 14.dp,
+        shape = CircleShape,
+        clip = false,
+        ambientColor = Color(0x2A0F1C36),
+        spotColor = Color(0x280F1C36),
+    )
 }
 
 /**

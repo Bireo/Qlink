@@ -13,10 +13,12 @@ struct IOSRemoteNetworkHudView: View {
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
         let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
         let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
-        let resText = "\(String(encH))P · \(tierTag)"
+        let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
+        let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
         let relayWarn = t.isRelayOnly
         let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(max(30, store.targetFps)))
         let isStaticIdle = t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
+        let isPad = QlinkOrientationManager.isPad
 
         Button {
             withAnimation(.easeOut(duration: 0.16)) { compact.toggle() }
@@ -77,15 +79,18 @@ struct IOSRemoteNetworkHudView: View {
                             .foregroundStyle(Color.white.opacity(0.82))
                     }
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 5)
+                .padding(.horizontal, isPad ? 10 : 7)
+                .padding(.vertical, isPad ? 7 : 5)
                 .background(
-                    relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.82) : Color.black.opacity(0.46),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.84) : Color.black.opacity(isPad ? 0.56 : 0.46),
+                    in: RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.clear, lineWidth: 1.0)
+                    RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
+                        .strokeBorder(
+                            relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.white.opacity(isPad ? 0.14 : 0.0),
+                            lineWidth: relayWarn ? 1.0 : 0.6
+                        )
                 )
             }
         }

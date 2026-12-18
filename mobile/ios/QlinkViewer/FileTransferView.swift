@@ -103,85 +103,92 @@ struct IOSFileTransferView: View {
     }
 
     var body: some View {
-        ZStack {
-            bgCanvas.ignoresSafeArea()
-            VStack(spacing: 0) {
-            // Header
-            HStack(spacing: 10) {
-                Text("文件传输")
-                    .font(.system(size: onClose == nil ? 28 : 20, weight: .bold))
-                    .foregroundStyle(textPrimary)
-                Spacer()
-                if subTab == 0 && !activeDeviceId.isEmpty {
-                    if isActiveTargetMobile {
+        GeometryReader { ftGeo in
+            let isPadDualPane = QlinkOrientationManager.isPad && ftGeo.size.width > ftGeo.size.height && ftGeo.size.width >= 900
+            ZStack {
+                bgCanvas.ignoresSafeArea()
+                VStack(spacing: 0) {
+                // Header
+                HStack(spacing: 10) {
+                    Text("文件传输")
+                        .font(.system(size: onClose == nil ? (QlinkOrientationManager.isPad ? 30 : 28) : 20, weight: .bold))
+                        .foregroundStyle(textPrimary)
+                    Spacer()
+                    if (isPadDualPane || subTab == 0) && !activeDeviceId.isEmpty {
+                        if isActiveTargetMobile {
+                            Button {
+                                newFolderName = ""
+                                showCreateFolderAlert = true
+                            } label: {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(brandBlue)
+                                    .frame(width: 34, height: 34)
+                                    .liquidGlassCircle()
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busyText != nil)
+                        }
                         Button {
-                            newFolderName = ""
-                            showCreateFolderAlert = true
+                            showFileImporter = true
                         } label: {
-                            Image(systemName: "folder.badge.plus")
+                            Label("上传", systemImage: "arrow.up.doc")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(brandBlue, in: Capsule())
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+                        .disabled(busyText != nil)
+                    }
+                    if let onClose {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(textPrimary)
+                                .frame(width: 32, height: 32)
+                                .liquidGlassCircle()
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            if isPadDualPane {
+                                refreshLocalFiles()
+                                Task { await loadRemoteDir(currentPath) }
+                            } else if subTab == 0 {
+                                Task { await loadRemoteDir(currentPath) }
+                            } else {
+                                refreshLocalFiles()
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(brandBlue)
+                                .foregroundStyle(textPrimary)
                                 .frame(width: 34, height: 34)
                                 .liquidGlassCircle()
                         }
                         .buttonStyle(.plain)
-                        .disabled(busyText != nil)
                     }
-                    Button {
-                        showFileImporter = true
-                    } label: {
-                        Label("上传", systemImage: "arrow.up.doc")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(brandBlue, in: Capsule())
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-                    .disabled(busyText != nil)
                 }
-                if let onClose {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(textPrimary)
-                            .frame(width: 32, height: 32)
-                            .liquidGlassCircle()
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Button {
-                        if subTab == 0 {
-                            Task { await loadRemoteDir(currentPath) }
-                        } else {
-                            refreshLocalFiles()
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(textPrimary)
-                            .frame(width: 34, height: 34)
-                            .liquidGlassCircle()
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, onClose == nil ? 12 : 16)
-            .padding(.bottom, 10)
+                .padding(.horizontal, QlinkOrientationManager.isPad ? 24 : 16)
+                .padding(.top, onClose == nil ? 12 : 16)
+                .padding(.bottom, 10)
 
-            // Segmented Switch: Remote Device vs Local Downloads
-            HStack(spacing: 4) {
-                segmentPill("远程设备", active: subTab == 0) { subTab = 0 }
-                segmentPill("本地文件 (\(localFiles.count))", active: subTab == 1) {
-                    refreshLocalFiles()
-                    subTab = 1
+                // Segmented Switch on iPhone & iPad Portrait (hidden in iPad Landscape Dual-Pane)
+                if !isPadDualPane {
+                    HStack(spacing: 4) {
+                        segmentPill("远程设备", active: subTab == 0) { subTab = 0 }
+                        segmentPill("本地文件 (\(localFiles.count))", active: subTab == 1) {
+                            refreshLocalFiles()
+                            subTab = 1
+                        }
+                    }
+                    .padding(3)
+                    .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, QlinkOrientationManager.isPad ? 24 : 16)
+                    .padding(.bottom, 10)
                 }
-            }
-            .padding(3)
-            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
 
             if let prog = bridge.activeFileTransfer, (prog.state == "running" || busyText != nil) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -288,14 +295,47 @@ struct IOSFileTransferView: View {
                 .padding(.bottom, 8)
             }
 
-            if subTab == 1 {
-                localFilesList
-            } else {
-                remoteBrowserBody
+                if isPadDualPane {
+                    HStack(alignment: .top, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(brandBlue)
+                                Text("远程设备文件")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(textSecondary)
+                            }
+                            .padding(.horizontal, 18)
+                            remoteBrowserBody
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(brandBlue)
+                                Text("本机已下载 (\(localFiles.count))")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(textSecondary)
+                            }
+                            .padding(.horizontal, 18)
+                            localFilesList
+                        }
+                        .frame(width: min(390, ftGeo.size.width * 0.36))
+                        .frame(maxHeight: .infinity)
+                    }
+                    .padding(.horizontal, 8)
+                } else if subTab == 1 {
+                    localFilesList
+                } else {
+                    remoteBrowserBody
+                }
+                }
+                .frame(maxWidth: isPadDualPane ? 1280 : (QlinkOrientationManager.isPad ? 860 : .infinity))
+                .frame(maxWidth: .infinity)
             }
-            }
-            .frame(maxWidth: QlinkOrientationManager.isPad ? 980 : .infinity)
-            .padding(.horizontal, QlinkOrientationManager.isPad ? 14 : 0)
         }
         .onAppear {
             refreshLocalFiles()

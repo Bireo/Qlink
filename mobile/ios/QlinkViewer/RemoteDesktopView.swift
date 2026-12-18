@@ -1162,6 +1162,9 @@ struct RemoteDesktopView: View {
                                 selectedDevice = dev
                             }
                         },
+                        onQuickConnect: { dev in
+                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
+                        },
                         onNudge: { dev in nudgeDevice(dev) },
                         onScanQr: {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -1276,6 +1279,9 @@ struct RemoteDesktopView: View {
                                 selectedDevice = dev
                             }
                         },
+                        onQuickConnect: { dev in
+                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
+                        },
                         onNudge: { dev in nudgeDevice(dev) },
                         onScanQr: {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -1348,17 +1354,16 @@ struct RemoteDesktopView: View {
                     )
                 }
             }
-            .padding(.bottom, 84)
-            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: activeTab)
+            .padding(.bottom, 82)
+            // No crossfade animation on tab content Group: eliminates overlapping text ghosting
+            // ("远程协文件传输" / "可控设备 协助") while keeping the Dock glass lens spring buttery smooth!
 
             IOSLiquidGlassTabBar(activeTab: activeTab) { idx in
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
-                    activeTab = idx
-                }
+                activeTab = idx
             }
-            .frame(maxWidth: QlinkOrientationManager.isPad ? 460 : .infinity)
+            .frame(maxWidth: QlinkOrientationManager.isPad ? 440 : .infinity)
             .padding(.horizontal, 18)
-            .padding(.bottom, 12)
+            .padding(.bottom, QlinkOrientationManager.isPad ? 14 : 12)
             .ignoresSafeArea(.keyboard, edges: .bottom)
         }
     }
@@ -1411,6 +1416,157 @@ private struct IOSLoginView: View {
     @State private var countdown = 0
     @State private var sentHint: String?
     @State private var activeLegalDoc: IOSLegalDocKind? = nil
+    // iPad QR Code Login state
+    @State private var padPortraitUseQr = true
+    @State private var qrId: String? = nil
+    @State private var qrPollSecret: String? = nil
+    @State private var qrImage: UIImage? = nil
+    @State private var qrStatus: String = "loading" // loading | pending | scanned | expired | error
+    @State private var qrErrorText: String? = nil
+    @State private var qrSessionNonce: Int = 0
+
+    private static func makeQrImage(from text: String) -> UIImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 9, y: 9))
+        let context = CIContext()
+        guard let cgImg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImg)
+    }
+
+    private func startQrLoginSession() async {
+        qrStatus = "loading"
+        qrErrorText = nil
+        qrImage = nil
+        let devName = UIDevice.current.name.isEmpty ? "iPad" : UIDevice.current.name
+        do {
+            let res = try await HubAccountClient.qrCreate(hubHttp: hubHttp, deviceName: devName, osName: "iPadOS")
+            qrId = res.qr_id
+            qrPollSecret = res.poll_secret
+            qrImage = Self.makeQrImage(from: res.qr_uri)
+            qrStatus = "pending"
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { break }
+                guard let id = qrId, let sec = qrPollSecret else { break }
+                guard let st = try? await HubAccountClient.qrStatus(hubHttp: hubHttp, qrId: id, pollSecret: sec) else {
+                    continue
+                }
+                switch st.status {
+                case "confirmed":
+                    if let tok = st.token, let u = st.user {
+                        onLoggedIn(tok, u)
+                        return
+                    }
+                case "scanned":
+                    qrStatus = "scanned"
+                case "cancelled", "expired":
+                    qrStatus = "expired"
+                    return
+                default:
+                    qrStatus = "pending"
+                }
+            }
+        } catch {
+            qrStatus = "error"
+            qrErrorText = error.localizedDescription
+        }
+    }
+
+    private var iPadQrLoginCard: some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(qBrandBlue)
+                    Text("手机扫码登录")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(qTextPrimary)
+                }
+                Text("打开手机端 Qlink，点击右上角扫一扫快速授权")
+                    .font(.system(size: 13))
+                    .foregroundStyle(qTextSecondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(red: 0.97, green: 0.975, blue: 0.99))
+                    .frame(width: 204, height: 204)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.06), lineWidth: 1)
+                    )
+
+                if let img = qrImage {
+                    Image(uiImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 176, height: 176)
+                        .opacity(qrStatus == "expired" ? 0.2 : 1.0)
+                } else if qrStatus == "loading" {
+                    ProgressView()
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 26))
+                            .foregroundStyle(qTextSecondary)
+                        Text(qrErrorText ?? "二维码加载失败")
+                            .font(.caption)
+                            .foregroundStyle(qTextSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                    }
+                }
+
+                if qrStatus == "scanned" {
+                    VStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 34))
+                            .foregroundStyle(Color(red: 0.10, green: 0.68, blue: 0.34))
+                        Text("已扫描，请在手机确认")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(qTextPrimary)
+                    }
+                    .padding(14)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else if qrStatus == "expired" || qrStatus == "error" {
+                    Button {
+                        qrSessionNonce &+= 1
+                    } label: {
+                        Label("刷新二维码", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(qBrandBlue, in: Capsule())
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                }
+            }
+
+            Button {
+                qrSessionNonce &+= 1
+            } label: {
+                Label("重新生成二维码", systemImage: "arrow.clockwise")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(qBrandBlue)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: Color.black.opacity(0.04), radius: 14, y: 4)
+        .task(id: qrSessionNonce) {
+            await startQrLoginSession()
+        }
+    }
 
     private func validateEmailOnly(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1427,246 +1583,81 @@ private struct IOSLoginView: View {
 
     var body: some View {
         GeometryReader { loginGeo in
+            let isPad = QlinkOrientationManager.isPad
+            let isPadLandscape = isPad && loginGeo.size.width > loginGeo.size.height && loginGeo.size.width >= 780
             let isPadWide = loginGeo.size.width >= 600
             ZStack(alignment: .bottom) {
                 Color(red: 0.96, green: 0.965, blue: 0.98).ignoresSafeArea()
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 0) {
-                        // Top Brand Header (Image 6)
+                        // Top Brand Header
                         VStack(spacing: 12) {
-                            QlinkLogoView(size: isPadWide ? 84 : 76)
+                            QlinkLogoView(size: isPadWide ? 80 : 76)
                             Text("Qlink")
                                 .font(.system(size: isPadWide ? 32 : 29, weight: .bold))
                                 .foregroundStyle(qTextPrimary)
                             Text(
                                 resetMode
                                     ? "输入邮箱重置密码"
-                                    : (modeOtp ? "使用邮箱验证码继续" : (isRegister ? "使用邮箱创建 Qlink 账号" : "使用邮箱或账号密码继续"))
+                                    : (isPad && !isPadLandscape && padPortraitUseQr
+                                        ? "使用手机端扫码，快速安全登录 iPad"
+                                        : (modeOtp ? "使用邮箱验证码继续" : (isRegister ? "使用邮箱创建 Qlink 账号" : "使用邮箱或账号密码继续")))
                             )
                             .font(.system(size: 14.5))
                             .foregroundStyle(qTextSecondary)
                         }
                         .padding(.top, isPadWide ? 24 : 56)
-                        .padding(.bottom, 30)
+                        .padding(.bottom, isPad ? 24 : 30)
 
-                        // Unified Crisp White Grouped Card with Hairline Dividers (Image 6)
-                        VStack(spacing: 0) {
-                            TextField(
-                                modeOtp || resetMode || isRegister ? "请输入邮箱地址" : "邮箱或账号",
-                                text: $identifier
-                            )
-                            .font(.system(size: 16))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.emailAddress)
-                            .padding(.horizontal, 18)
-                            .frame(height: 54)
-
-                            Divider()
-                                .padding(.leading, 18)
-
-                            if modeOtp || resetMode {
-                                HStack(spacing: 0) {
-                                    TextField("验证码", text: $otpCode)
-                                        .font(.system(size: 16))
-                                        .keyboardType(.numberPad)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 54)
-
-                                    Rectangle()
-                                        .fill(Color.black.opacity(0.08))
-                                        .frame(width: 0.7, height: 22)
-
-                                    Button {
-                                        Task { await sendOtp() }
-                                    } label: {
-                                        Text(countdown > 0 ? "\(countdown)s" : "获取验证码")
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(countdown > 0 ? qTextSecondary : qBrandBlue)
-                                            .frame(width: 112, height: 54)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(busy || countdown > 0)
-                                }
-                            }
-
-                            if !modeOtp || resetMode {
-                                if resetMode {
-                                    Divider().padding(.leading, 18)
-                                }
-                                HStack(spacing: 8) {
-                                    Group {
-                                        if showPassword {
-                                            TextField(
-                                                resetMode ? "新密码（至少 6 位）" : (isRegister ? "设置密码（至少 6 位）" : "密码"),
-                                                text: $password
-                                            )
-                                        } else {
-                                            SecureField(
-                                                resetMode ? "新密码（至少 6 位）" : (isRegister ? "设置密码（至少 6 位）" : "密码"),
-                                                text: $password
-                                            )
-                                        }
-                                    }
-                                    .font(.system(size: 16))
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-
-                                    Button {
-                                        showPassword.toggle()
-                                    } label: {
-                                        Image(systemName: showPassword ? "eye.slash" : "eye")
-                                            .font(.system(size: 15))
-                                            .foregroundStyle(qTextSecondary)
-                                            .frame(width: 32, height: 32)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 18)
-                                .frame(height: 54)
-                            }
-
-                            if totpRequired {
-                                Divider().padding(.leading, 18)
-                                HStack(spacing: 10) {
-                                    Image(systemName: "lock.shield.fill")
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(qBrandBlue)
-                                    TextField("6 位动态验证码 / 恢复码 (XXXX-XXXX)", text: $totpCode)
-                                        .font(.system(size: 15.5, design: .monospaced))
-                                        .textInputAutocapitalization(.characters)
-                                        .autocorrectionDisabled()
-                                        .keyboardType(.asciiCapable)
-                                }
-                                .padding(.horizontal, 18)
-                                .frame(height: 54)
-                            }
-                        }
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-
-                        if !isRegister {
-                            HStack {
+                        if isPad && !isPadLandscape && !resetMode {
+                            HStack(spacing: 4) {
                                 Button {
-                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                        totpRequired.toggle()
-                                        if !totpRequired { totpCode = "" }
-                                    }
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { padPortraitUseQr = true }
                                 } label: {
-                                    Label(
-                                        totpRequired ? "收起两步验证码" : "已开启两步验证？点击提前填写动态码",
-                                        systemImage: totpRequired ? "checkmark.shield.fill" : "shield"
-                                    )
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(qBrandBlue)
+                                    Text("扫码登录")
+                                        .font(.subheadline.weight(padPortraitUseQr ? .semibold : .medium))
+                                        .foregroundStyle(padPortraitUseQr ? qBrandBlue : qTextSecondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 9)
+                                        .background(padPortraitUseQr ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.top, 8)
-                        }
 
-                        if totpRequired {
-                            Text("此账号已开启两步验证，请输入验证器 6 位动态码或 8 位一次性恢复码。")
-                                .font(.caption)
-                                .foregroundStyle(qBrandBlue)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 6)
-                                .padding(.top, 4)
-                                .transition(.opacity)
-                        }
-
-                        if let sentHint {
-                            Text(sentHint)
-                                .font(.caption)
-                                .foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 6)
-                                .padding(.top, 10)
-                                .transition(.opacity)
-                        }
-
-                        // Primary Full-Width Blue Button (Image 6)
-                        Button {
-                            Task { await submitAuth() }
-                        } label: {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(qBrandBlue)
-                                    .frame(height: 50)
-                                if busy {
-                                    ProgressView().tint(.white)
-                                } else {
-                                    Text(resetMode ? "确认重置" : (modeOtp ? "登录" : (isRegister ? "注册并登录" : "登录")))
-                                        .font(.system(size: 17, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                Button {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { padPortraitUseQr = false }
+                                } label: {
+                                    Text("邮箱登录")
+                                        .font(.subheadline.weight(!padPortraitUseQr ? .semibold : .medium))
+                                        .foregroundStyle(!padPortraitUseQr ? qBrandBlue : qTextSecondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 9)
+                                        .background(!padPortraitUseQr ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
+                                .buttonStyle(.plain)
                             }
+                            .padding(4)
+                            .background(Color.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .padding(.bottom, 20)
                         }
-                        .buttonStyle(AppleSpringButtonStyle())
-                        .disabled(busy)
-                        .padding(.top, 20)
 
-                        // Centered Mode Switch Link (Image 6: "使用密码登录")
-                        if resetMode {
-                            Button("返回登录") {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                    resetMode = false
-                                    sentHint = nil
-                                    totpRequired = false
-                                    totpCode = ""
+                        if isPad && !isPadLandscape && !resetMode && padPortraitUseQr {
+                            iPadQrLoginCard
+                        } else if isPadLandscape && !resetMode {
+                            HStack(alignment: .center, spacing: 26) {
+                                iPadQrLoginCard
+                                    .frame(width: 310)
+
+                                VStack(spacing: 0) {
+                                    emailAuthFormBody
                                 }
+                                .frame(maxWidth: 400)
                             }
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(qBrandBlue)
-                            .padding(.top, 20)
                         } else {
-                            Button(modeOtp ? "使用密码登录" : "使用验证码登录") {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                    modeOtp.toggle()
-                                    isRegister = false
-                                    sentHint = nil
-                                    totpRequired = false
-                                    totpCode = ""
-                                }
-                            }
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(qBrandBlue)
-                            .padding(.top, 20)
-
-                            if !modeOtp {
-                                HStack(spacing: 16) {
-                                    Button("忘记密码") {
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                            resetMode = true
-                                            sentHint = nil
-                                            totpRequired = false
-                                            totpCode = ""
-                                        }
-                                    }
-                                    .font(.footnote)
-                                    .foregroundStyle(qTextSecondary)
-
-                                    Text("·").foregroundStyle(qTextSecondary.opacity(0.5))
-
-                                    Button(isRegister ? "已有账号" : "创建账号") {
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                            isRegister.toggle()
-                                            totpRequired = false
-                                            totpCode = ""
-                                        }
-                                    }
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(qBrandBlue)
-                                }
-                                .padding(.top, 12)
-                            }
+                            emailAuthFormBody
                         }
                     }
-                    .frame(maxWidth: isPadWide ? 440 : .infinity)
+                    .frame(maxWidth: isPadLandscape && !resetMode ? 760 : (isPadWide ? 440 : .infinity))
                     .padding(.horizontal, 24)
                     .padding(.bottom, resetMode ? 28 : 72)
                     .frame(maxWidth: .infinity, minHeight: isPadWide ? max(420, loginGeo.size.height - (resetMode ? 32 : 84)) : 0, alignment: isPadWide ? .center : .top)
@@ -1718,6 +1709,222 @@ private struct IOSLoginView: View {
             if countdown > 0 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 countdown = max(0, countdown - 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emailAuthFormBody: some View {
+        VStack(spacing: 0) {
+            TextField(
+                modeOtp || resetMode || isRegister ? "请输入邮箱地址" : "邮箱或账号",
+                text: $identifier
+            )
+            .font(.system(size: 16))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.emailAddress)
+            .padding(.horizontal, 18)
+            .frame(height: 54)
+
+            Divider()
+                .padding(.leading, 18)
+
+            if modeOtp || resetMode {
+                HStack(spacing: 0) {
+                    TextField("验证码", text: $otpCode)
+                        .font(.system(size: 16))
+                        .keyboardType(.numberPad)
+                        .padding(.horizontal, 18)
+                        .frame(height: 54)
+
+                    Rectangle()
+                        .fill(Color.black.opacity(0.08))
+                        .frame(width: 0.7, height: 22)
+
+                    Button {
+                        Task { await sendOtp() }
+                    } label: {
+                        Text(countdown > 0 ? "\(countdown)s" : "获取验证码")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(countdown > 0 ? qTextSecondary : qBrandBlue)
+                            .frame(width: 112, height: 54)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy || countdown > 0)
+                }
+            }
+
+            if !modeOtp || resetMode {
+                if resetMode {
+                    Divider().padding(.leading, 18)
+                }
+                HStack(spacing: 8) {
+                    Group {
+                        if showPassword {
+                            TextField(
+                                resetMode ? "新密码（至少 6 位）" : (isRegister ? "设置密码（至少 6 位）" : "密码"),
+                                text: $password
+                            )
+                        } else {
+                            SecureField(
+                                resetMode ? "新密码（至少 6 位）" : (isRegister ? "设置密码（至少 6 位）" : "密码"),
+                                text: $password
+                            )
+                        }
+                    }
+                    .font(.system(size: 16))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                            .font(.system(size: 15))
+                            .foregroundStyle(qTextSecondary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 18)
+                .frame(height: 54)
+            }
+
+            if totpRequired {
+                Divider().padding(.leading, 18)
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(qBrandBlue)
+                    TextField("6 位动态验证码 / 恢复码 (XXXX-XXXX)", text: $totpCode)
+                        .font(.system(size: 15.5, design: .monospaced))
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .keyboardType(.asciiCapable)
+                }
+                .padding(.horizontal, 18)
+                .frame(height: 54)
+            }
+        }
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+
+        if !isRegister {
+            HStack {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        totpRequired.toggle()
+                        if !totpRequired { totpCode = "" }
+                    }
+                } label: {
+                    Label(
+                        totpRequired ? "收起两步验证码" : "已开启两步验证？点击提前填写动态码",
+                        systemImage: totpRequired ? "checkmark.shield.fill" : "shield"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(qBrandBlue)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 8)
+        }
+
+        if totpRequired {
+            Text("此账号已开启两步验证，请输入验证器 6 位动态码或 8 位一次性恢复码。")
+                .font(.caption)
+                .foregroundStyle(qBrandBlue)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.top, 4)
+                .transition(.opacity)
+        }
+
+        if let sentHint {
+            Text(sentHint)
+                .font(.caption)
+                .foregroundStyle(Color(red: 0.08, green: 0.50, blue: 0.24))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.top, 10)
+                .transition(.opacity)
+        }
+
+        Button {
+            Task { await submitAuth() }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(qBrandBlue)
+                    .frame(height: 50)
+                if busy {
+                    ProgressView().tint(.white)
+                } else {
+                    Text(resetMode ? "确认重置" : (modeOtp ? "登录" : (isRegister ? "注册并登录" : "登录")))
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .buttonStyle(AppleSpringButtonStyle())
+        .disabled(busy)
+        .padding(.top, 20)
+
+        if resetMode {
+            Button("返回登录") {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    resetMode = false
+                    sentHint = nil
+                    totpRequired = false
+                    totpCode = ""
+                }
+            }
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(qBrandBlue)
+            .padding(.top, 20)
+        } else {
+            Button(modeOtp ? "使用密码登录" : "使用验证码登录") {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    modeOtp.toggle()
+                    isRegister = false
+                    sentHint = nil
+                    totpRequired = false
+                    totpCode = ""
+                }
+            }
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(qBrandBlue)
+            .padding(.top, 20)
+
+            if !modeOtp {
+                HStack(spacing: 16) {
+                    Button("忘记密码") {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            resetMode = true
+                            sentHint = nil
+                            totpRequired = false
+                            totpCode = ""
+                        }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(qTextSecondary)
+
+                    Text("·").foregroundStyle(qTextSecondary.opacity(0.5))
+
+                    Button(isRegister ? "已有账号" : "创建账号") {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            isRegister.toggle()
+                            totpRequired = false
+                            totpCode = ""
+                        }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(qBrandBlue)
+                }
+                .padding(.top, 12)
             }
         }
     }
@@ -1809,6 +2016,7 @@ private struct IOSControllableDevicesTab: View {
     var nudgingDeviceId: String? = nil
     let onRefresh: () -> Void
     let onSelect: (AccountDevice) -> Void
+    var onQuickConnect: ((AccountDevice) -> Void)? = nil
     var onNudge: ((AccountDevice) -> Void)? = nil
     let onScanQr: () -> Void
 
@@ -1828,10 +2036,14 @@ private struct IOSControllableDevicesTab: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let colCount = w >= 1060 ? 3 : (w >= 640 ? 2 : 1)
-            let hPad: CGFloat = w >= 900 ? 32 : (w >= 640 ? 24 : 18)
-            let maxContentW: CGFloat = w >= 1060 ? 1240 : (w >= 640 ? 980 : .infinity)
+            let isLandscape = geo.size.width > geo.size.height
+            let isPad = QlinkOrientationManager.isPad
+            let colCount = (isLandscape && w >= 1020) ? 3 : (w >= 640 ? 2 : 1)
+            let hPad: CGFloat = isLandscape && w >= 900 ? 32 : (w >= 640 ? 24 : 18)
+            let maxContentW: CGFloat = isLandscape && w >= 1020 ? 1240 : (w >= 640 ? 940 : .infinity)
             let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: colCount)
+            let heroDesktop = isPad ? onlineList.first(where: { $0.isDesktop && $0.device_id != localDeviceId }) : nil
+            let remainingOnline = heroDesktop != nil ? onlineList.filter { $0.device_id != heroDesktop!.device_id } : onlineList
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -1901,9 +2113,121 @@ private struct IOSControllableDevicesTab: View {
                     } else {
                         sectionHeader("在线设备 \(onlineList.count)", expanded: $onlineExpanded)
                         if onlineExpanded {
-                            if colCount > 1 {
-                                LazyVGrid(columns: gridColumns, spacing: 14) {
-                                    ForEach(onlineList) { dev in
+                            // Native iPad Hero Spotlight Card for primary online desktop host (1-tap Enter Desktop)
+                            if let hero = heroDesktop {
+                                let busyHero = hero.isControlledByOther(localDeviceId: localDeviceId)
+                                HStack(spacing: 0) {
+                                    ZStack(alignment: .topLeading) {
+                                        DeviceRealWallpaperView(
+                                            wallpaperB64: hero.wallpaper_b64,
+                                            isDesktop: true,
+                                            online: true
+                                        )
+                                        HStack(spacing: 5) {
+                                            if busyHero {
+                                                Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                                Text("被控中").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                                            } else {
+                                                OnlinePulseDot(online: true, size: 6)
+                                                Text("在线 · 推荐直连").font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                                            }
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color.black.opacity(0.62), in: Capsule())
+                                        .padding(12)
+                                    }
+                                    .frame(width: isLandscape ? 320 : 240, height: isLandscape ? 168 : 150)
+                                    .clipShape(SelectiveCornerShape(corners: [.topLeft, .bottomLeft], radius: 20))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { onSelect(hero) }
+
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack(spacing: 8) {
+                                            Text(hero.displayLabel)
+                                                .font(.system(size: 20, weight: .bold))
+                                                .foregroundStyle(qTextPrimary)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text("ID \(hero.formattedShortId)")
+                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(qTextSecondary)
+                                        }
+                                        if let hw = hero.hardware {
+                                            let specSummary = [hw.cpu, hw.gpu, hw.screen]
+                                                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                                .filter { !$0.isEmpty }
+                                                .prefix(2)
+                                                .joined(separator: " · ")
+                                            if !specSummary.isEmpty {
+                                                Text(specSummary)
+                                                    .font(.system(size: 12.5))
+                                                    .foregroundStyle(qTextSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        HStack(spacing: 10) {
+                                            if busyHero, let onNudge {
+                                                Button { onNudge(hero) } label: {
+                                                    Label(nudgingDeviceId == hero.device_id ? "已提醒" : "提醒对方", systemImage: "bell.badge.fill")
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 16)
+                                                        .padding(.vertical, 9)
+                                                        .background(Color.orange, in: Capsule())
+                                                }
+                                                .buttonStyle(AppleSpringButtonStyle())
+                                            } else {
+                                                Button {
+                                                    if let onQuickConnect {
+                                                        onQuickConnect(hero)
+                                                    } else {
+                                                        onSelect(hero)
+                                                    }
+                                                } label: {
+                                                    Label("进入桌面", systemImage: "display")
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 18)
+                                                        .padding(.vertical, 9)
+                                                        .background(qBrandBlue, in: Capsule())
+                                                }
+                                                .buttonStyle(AppleSpringButtonStyle())
+                                            }
+                                            Button { onSelect(hero) } label: {
+                                                Text("设备详情")
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(qTextPrimary)
+                                                    .padding(.horizontal, 14)
+                                                    .padding(.vertical, 9)
+                                                    .background(qBgCanvas, in: Capsule())
+                                            }
+                                            .buttonStyle(AppleSpringButtonStyle())
+                                        }
+                                    }
+                                    .padding(18)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(height: isLandscape ? 168 : 150)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                .shadow(color: Color.black.opacity(0.045), radius: 12, y: 3)
+                            }
+                            if !remainingOnline.isEmpty {
+                                if colCount > 1 {
+                                    LazyVGrid(columns: gridColumns, spacing: 14) {
+                                        ForEach(remainingOnline) { dev in
+                                            IOSDeviceCard(
+                                                device: dev,
+                                                isSelf: dev.device_id == localDeviceId,
+                                                localDeviceId: localDeviceId,
+                                                isNudging: nudgingDeviceId == dev.device_id,
+                                                onNudge: onNudge.map { fn in { fn(dev) } }
+                                            ) { onSelect(dev) }
+                                        }
+                                    }
+                                } else {
+                                    ForEach(remainingOnline) { dev in
                                         IOSDeviceCard(
                                             device: dev,
                                             isSelf: dev.device_id == localDeviceId,
@@ -1912,16 +2236,6 @@ private struct IOSControllableDevicesTab: View {
                                             onNudge: onNudge.map { fn in { fn(dev) } }
                                         ) { onSelect(dev) }
                                     }
-                                }
-                            } else {
-                                ForEach(onlineList) { dev in
-                                    IOSDeviceCard(
-                                        device: dev,
-                                        isSelf: dev.device_id == localDeviceId,
-                                        localDeviceId: localDeviceId,
-                                        isNudging: nudgingDeviceId == dev.device_id,
-                                        onNudge: onNudge.map { fn in { fn(dev) } }
-                                    ) { onSelect(dev) }
                                 }
                             }
                         }
@@ -2313,11 +2627,13 @@ private struct IOSDeviceDetailView: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let isTwoCol = w >= 900
+            let isLandscape = geo.size.width > geo.size.height
+            // Only enter 2-column split in true iPad Landscape (prevents 12.9" iPad Portrait 1024pt squishing!)
+            let isTwoCol = isLandscape && w >= 900
             let isWide = w >= 640
             let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
-            let maxContentW: CGFloat = isTwoCol ? 1160 : (isWide ? 740 : .infinity)
-            let heroH: CGFloat = device.isDesktop ? (isWide ? 256 : 214) : (isWide ? 180 : 156)
+            let maxContentW: CGFloat = isTwoCol ? 1160 : (isWide ? 760 : .infinity)
+            let heroH: CGFloat = device.isDesktop ? (isWide ? 268 : 214) : (isWide ? 186 : 156)
 
             let hardwareSection = VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -3226,11 +3542,13 @@ private struct IOSRemoteAssistTab: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let isTwoCol = w >= 860
+            let isLandscape = geo.size.width > geo.size.height
+            let isPad = QlinkOrientationManager.isPad
+            let isTwoCol = isLandscape && w >= 860
             let isWide = w >= 640
             let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
-            let maxContentW: CGFloat = isTwoCol ? 1120 : (isWide ? 700 : .infinity)
-            let favCols = Array(repeating: GridItem(.flexible(), spacing: 14), count: w >= 1060 ? 3 : (isWide ? 2 : 1))
+            let maxContentW: CGFloat = isTwoCol ? 1120 : (isWide ? 740 : .infinity)
+            let favCols = Array(repeating: GridItem(.flexible(), spacing: 14), count: (isLandscape && w >= 1020) ? 3 : (isWide ? 2 : 1))
 
             let localCard = IOSLocalAssistDeviceCard(
                 localDeviceId: localDeviceId,
@@ -3309,12 +3627,84 @@ private struct IOSRemoteAssistTab: View {
 
                     if isTwoCol {
                         HStack(alignment: .top, spacing: 18) {
-                            localCard.frame(maxWidth: .infinity)
-                            partnerCard.frame(maxWidth: .infinity)
+                            localCard.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            partnerCard.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     } else {
                         localCard
                         partnerCard
+                    }
+
+                    // On iPad, surface Recent Connections inline below to eliminate bottom blank void
+                    if isPad {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("最近连接")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(qTextSecondary)
+                                Spacer()
+                                if !recentItems.isEmpty {
+                                    Text("\(recentItems.count) 条记录")
+                                        .font(.caption)
+                                        .foregroundStyle(qTextSecondary)
+                                }
+                            }
+                            if recentItems.isEmpty {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 18))
+                                        .foregroundStyle(qTextSecondary)
+                                    Text("连接过的伙伴设备会显示在这里，方便一键重连")
+                                        .font(.footnote)
+                                        .foregroundStyle(qTextSecondary)
+                                    Spacer()
+                                }
+                                .padding(16)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                            } else {
+                                LazyVGrid(columns: favCols, spacing: 12) {
+                                    ForEach(recentItems.prefix(6)) { item in
+                                        Button {
+                                            partnerId = item.deviceId
+                                            assistCode = item.assistCode ?? ""
+                                            onConnectPartner(item.deviceId, item.assistCode ?? "")
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: "desktopcomputer")
+                                                    .font(.system(size: 16, weight: .semibold))
+                                                    .foregroundStyle(qBrandBlue)
+                                                    .frame(width: 36, height: 36)
+                                                    .background(qBrandBlueSoft, in: Circle())
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(item.alias)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(qTextPrimary)
+                                                        .lineLimit(1)
+                                                    Text(item.deviceId)
+                                                        .font(.caption2.monospaced())
+                                                        .foregroundStyle(qTextSecondary)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer()
+                                                Text("直连")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(qBrandBlue)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(qBrandBlueSoft, in: Capsule())
+                                            }
+                                            .padding(14)
+                                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                                        }
+                                        .buttonStyle(AppleSpringButtonStyle())
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
                     }
 
                     if !favorites.isEmpty {
@@ -3338,6 +3728,9 @@ private struct IOSRemoteAssistTab: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                recentItems = IOSRecentConnectionStore.load()
+            }
         }
         .sheet(isPresented: $showRecentSheet) {
             NavigationStack {
@@ -3933,10 +4326,11 @@ private struct IOSProfileTab: View {
     private var profileMainView: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let isTwoCol = w >= 900
+            let isLandscape = geo.size.width > geo.size.height
+            let isTwoCol = isLandscape && w >= 900
             let isWide = w >= 640
             let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
-            let maxContentW: CGFloat = isTwoCol ? 980 : (isWide ? 680 : .infinity)
+            let maxContentW: CGFloat = isTwoCol ? 980 : (isWide ? 700 : .infinity)
 
             let group1And2 = VStack(spacing: 16) {
                 // Group 1: 账号与安全
@@ -3949,7 +4343,7 @@ private struct IOSProfileTab: View {
                     activeSubPage = .account
                 }
 
-                // Group 2: 远控与操控
+                // Group 2: 远控与操控 (3 balanced rows matching right column height on iPad Landscape)
                 VStack(spacing: 0) {
                     navEntryRow(
                         icon: "slider.horizontal.3",
@@ -3964,6 +4358,14 @@ private struct IOSProfileTab: View {
                         title: "操控与手势指南",
                         subtitle: "单指点击、双指右键、双指缩放与滚动"
                     ) { activeSubPage = .gestures }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
+                        icon: "qrcode.viewfinder",
+                        title: "扫码授权登录",
+                        subtitle: "快速扫描电脑端二维码完成安全登录"
+                    ) { onScanQr() }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -3983,14 +4385,6 @@ private struct IOSProfileTab: View {
                 // Group 4: 通用与关于
                 VStack(spacing: 0) {
                     navEntryRow(
-                        icon: "qrcode.viewfinder",
-                        title: "扫码授权登录",
-                        subtitle: "快速扫描电脑端二维码完成安全登录"
-                    ) { onScanQr() }
-
-                    Divider().padding(.leading, 64)
-
-                    navEntryRow(
                         icon: "internaldrive",
                         title: "缓存与存储管理",
                         subtitle: "临时下载与运行缓存",
@@ -4003,7 +4397,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.2")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.3")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -5065,42 +5459,50 @@ private struct IOSLiquidGlassTabBar: View {
     }
 
     var body: some View {
+        let isPad = QlinkOrientationManager.isPad
         GeometryReader { geo in
-            let inset: CGFloat = 5
+            let inset: CGFloat = isPad ? 5.5 : 5
             let innerW = max(1, geo.size.width - inset * 2)
             let itemW = innerW / CGFloat(items.count)
 
             ZStack(alignment: .leading) {
-                // High-contrast refractive Liquid Glass sliding thumb ("滑块")
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.96),
-                                Color.white.opacity(0.86)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white, Color.white.opacity(0.35)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1.2
+                // Simulated Liquid Glass luminous droplet thumb (translucent refraction + specular top arc, zero double indicator)
+                ZStack {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.82),
+                                    Color.white.opacity(0.46),
+                                    qBrandBlue.opacity(0.09)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
-                    )
-                    .shadow(color: Color.black.opacity(0.11), radius: 10, x: 0, y: 3)
-                    .shadow(color: qBrandBlue.opacity(0.12), radius: 4, x: 0, y: 1)
-                    .frame(width: itemW, height: geo.size.height - inset * 2)
-                    .scaleEffect(x: dragIndex != nil ? 1.06 : 1.0, y: dragIndex != nil ? 0.96 : 1.0)
-                    .offset(x: CGFloat(visualIndex) * itemW)
-                    .animation(.spring(response: 0.30, dampingFraction: 0.76), value: visualIndex)
-                    .animation(.spring(response: 0.22, dampingFraction: 0.75), value: dragIndex != nil)
+                        )
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.98),
+                                    Color.white.opacity(0.32),
+                                    qBrandBlue.opacity(0.20)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.0
+                        )
+                }
+                .shadow(color: Color(red: 0.08, green: 0.16, blue: 0.34).opacity(0.11), radius: 10, x: 0, y: 3)
+                .shadow(color: qBrandBlue.opacity(0.12), radius: 4, x: 0, y: 1)
+                .frame(width: itemW, height: geo.size.height - inset * 2)
+                .scaleEffect(x: dragIndex != nil ? 1.07 : 1.0, y: dragIndex != nil ? 0.94 : 1.0)
+                .offset(x: CGFloat(visualIndex) * itemW)
+                .animation(.spring(response: 0.28, dampingFraction: 0.78), value: visualIndex)
+                .animation(.spring(response: 0.22, dampingFraction: 0.76), value: dragIndex != nil)
 
                 HStack(spacing: 0) {
                     ForEach(items, id: \.0) { idx, title, icon, iconFill in
@@ -5109,14 +5511,26 @@ private struct IOSLiquidGlassTabBar: View {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             onSelect(idx)
                         } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: selected ? iconFill : icon)
-                                    .font(.system(size: 18, weight: selected ? .semibold : .medium))
-                                    .scaleEffect(selected ? 1.08 : 1.0)
-                                Text(title)
-                                    .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                            Group {
+                                if isPad {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: selected ? iconFill : icon)
+                                            .font(.system(size: 16.5, weight: selected ? .semibold : .medium))
+                                            .scaleEffect(selected ? 1.06 : 1.0)
+                                        Text(title)
+                                            .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                    }
+                                } else {
+                                    VStack(spacing: 3) {
+                                        Image(systemName: selected ? iconFill : icon)
+                                            .font(.system(size: 18, weight: selected ? .semibold : .medium))
+                                            .scaleEffect(selected ? 1.08 : 1.0)
+                                        Text(title)
+                                            .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                    }
+                                }
                             }
-                            .foregroundStyle(selected ? qBrandBlue : qTextPrimary.opacity(0.82))
+                            .foregroundStyle(selected ? qBrandBlue : qTextPrimary.opacity(0.76))
                             .frame(width: itemW, height: geo.size.height - inset * 2)
                             .contentShape(Rectangle())
                         }
@@ -5145,7 +5559,7 @@ private struct IOSLiquidGlassTabBar: View {
                     }
             )
         }
-        .frame(height: 62)
+        .frame(height: isPad ? 58 : 62)
         .liquidGlassCapsule()
     }
 }

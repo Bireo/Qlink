@@ -139,6 +139,19 @@ struct QrScanInfo: Codable, Identifiable {
     var id: String { qr_id }
 }
 
+struct QrCreateResult: Decodable {
+    let qr_id: String
+    let poll_secret: String
+    let qr_uri: String
+    let expires_at_ms: UInt64
+}
+
+struct QrStatusResult: Decodable {
+    let status: String
+    let token: String?
+    let user: AccountUser?
+}
+
 private struct AuthPayload: Codable {
     let token: String
     let user: AccountUser
@@ -632,6 +645,21 @@ enum HubAccountClient {
             if !cleaned.isEmpty { return cleaned }
         }
         return trimmed
+    }
+
+    static func qrCreate(hubHttp: String, deviceName: String, osName: String = "iPadOS") async throws -> QrCreateResult {
+        try await request(
+            hubHttp: hubHttp, method: "POST", path: "/api/auth/qr/create",
+            body: ["device_name": deviceName, "os_name": osName]
+        )
+    }
+
+    static func qrStatus(hubHttp: String, qrId: String, pollSecret: String) async throws -> QrStatusResult {
+        let qid = encodePathSegment(qrId)
+        let sec = encodePathSegment(pollSecret)
+        return try await request(
+            hubHttp: hubHttp, method: "GET", path: "/api/auth/qr/status?qr_id=\(qid)&poll_secret=\(sec)"
+        )
     }
 
     static func qrScan(hubHttp: String, token: String, qrRaw: String) async throws -> QrScanInfo {

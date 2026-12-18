@@ -565,10 +565,21 @@ func qVerifyClientPin(_ pin: String, storedHash: String) -> Bool {
     return actual == expected
 }
 
+private let qDecodedDataUriCache: NSCache<NSString, NSImage> = {
+    let cache = NSCache<NSString, NSImage>()
+    cache.countLimit = 48
+    return cache
+}()
+
 func qDecodeDataUriImage(_ raw: String) -> NSImage? {
+    let key = raw as NSString
+    if let cached = qDecodedDataUriCache.object(forKey: key) {
+        return cached
+    }
     let cleaned = raw.components(separatedBy: ",").last ?? raw
-    guard let data = Data(base64Encoded: cleaned) else { return nil }
-    return NSImage(data: data)
+    guard let data = Data(base64Encoded: cleaned), let img = NSImage(data: data) else { return nil }
+    qDecodedDataUriCache.setObject(img, forKey: key)
+    return img
 }
 
 func qParseAssistInvite(_ raw: String, selfShortId: String? = nil, selfDeviceId: String? = nil) -> (deviceId: String, assistCode: String?)? {

@@ -265,8 +265,8 @@ impl Default for MobileVideoCaps {
     fn default() -> Self {
         Self {
             codec_mask: QLINK_CODEC_MASK_H264,
-            max_width: 2560,
-            max_height: 1440,
+            max_width: 3840,
+            max_height: 2160,
             max_fps: 120,
         }
     }
@@ -990,9 +990,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.2.2-macos".into()
+                                "2.2.3-macos".into()
                             } else {
-                                "2.2.2-mobile".into()
+                                "2.2.3-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()

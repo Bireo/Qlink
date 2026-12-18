@@ -539,6 +539,44 @@ struct MacViewerControlHub: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
+                    let encName = bridge.telemetry.encoderName
+                    let isSrActive = encName.localizedCaseInsensitiveContains("SuperRes")
+                        || encName.contains("NIS")
+                        || encName.contains("FSR")
+                        || encName.contains("XeSS")
+                    let activeTier: String? = isSrActive ? (bridge.telemetry.activeWidth >= 3200 ? "4K" : "2K") : nil
+                    HStack(spacing: 6) {
+                        sectionTitle("GPU 无损超分")
+                        Spacer()
+                        Text(activeTier.map { "已开启 \($0)" } ?? "原生输出")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(isSrActive ? Color(hex: 0x6EBFFF) : Color.white.opacity(0.55))
+                    }
+                    HStack(spacing: 6) {
+                        ForEach([("原生", "sr:off", !isSrActive), ("2K 超分", "sr:2k", activeTier == "2K"), ("4K 超分", "sr:4k", activeTier == "4K")], id: \.1) { item in
+                            Button {
+                                actions.onSetResolution(item.1)
+                            } label: {
+                                Text(item.0)
+                                    .font(.system(size: 11, weight: item.2 ? .semibold : .medium))
+                                    .foregroundStyle(item.2 ? .white : Color.white.opacity(0.88))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 28)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(item.2 ? Color(hex: 0x0A84FF).opacity(0.85) : Color.white.opacity(0.065))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .strokeBorder(Color.white.opacity(item.2 ? 0.28 : 0.11), lineWidth: 0.85)
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
                     sectionTitle("远端分辨率切换")
                     let modes = availableResolutionModes()
                     HStack(spacing: 6) {

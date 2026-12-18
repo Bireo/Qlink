@@ -2301,9 +2301,17 @@ mod win_impl {
                 std::mem::size_of_val(&corner_pref) as u32,
             );
 
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeBeginPeriod(uPeriod: u32) -> u32;
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            // Request 1ms OS timer granularity so WM_TIMER runs smoothly on 120/144/240Hz monitors
+            // instead of Windows' default 15.625ms (~64Hz) tick clamp!
+            let _ = timeBeginPeriod(1);
             state.hwnd.store(hwnd.0 as isize, Ordering::Release);
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetTimer(hwnd, TIMER_ANIM, 8, None);
+            let _ = SetTimer(hwnd, TIMER_ANIM, 4, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -2311,6 +2319,7 @@ mod win_impl {
                 DispatchMessageW(&msg);
             }
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = timeEndPeriod(1);
             state.hwnd.store(0, Ordering::Release);
             if let Ok(mut g) = state.d2d.lock() {
                 *g = None;

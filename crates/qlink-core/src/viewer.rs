@@ -543,29 +543,39 @@ impl ViewerSession {
         } else {
             None
         };
-        if let Some(ref cf_url) = cf_relay_url {
-            match connect_cf_ws_relay(
-                cf_url,
-                'v',
-                Duration::from_millis(900),
-                mux_handle.ws_inbound_sender(),
+        let has_remote_lan = resp.candidates.iter().any(|c| {
+            matches!(
+                c.kind_enum(),
+                qlink_proto::signaling::CandidateKind::LanV4 | qlink_proto::signaling::CandidateKind::LanV6
             )
-            .await
-            {
-                Ok(cf_handle) => {
-                    let mut sid16 = [0u8; 16];
-                    sid16.copy_from_slice(session_id.as_bytes());
-                    mux_handle.set_ws_relay(Some(WsRelayRoute {
-                        sig_tx: cf_handle.sender.clone(),
-                        session_id_16: sid16,
-                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                    }));
-                    *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
-                    cf_relay_connected = true;
-                    tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+        });
+        // Skip blocking 900ms CF-WS pre-dial before P2P race when LAN candidates are already present
+        // (unless user forced relay), eliminating up to 900ms dead wait on every Wi-Fi/LAN connect!
+        if let Some(ref cf_url) = cf_relay_url {
+            if opts.force_relay || !has_remote_lan {
+                match connect_cf_ws_relay(
+                    cf_url,
+                    'v',
+                    Duration::from_millis(900),
+                    mux_handle.ws_inbound_sender(),
+                )
+                .await
+                {
+                    Ok(cf_handle) => {
+                        let mut sid16 = [0u8; 16];
+                        sid16.copy_from_slice(session_id.as_bytes());
+                        mux_handle.set_ws_relay(Some(WsRelayRoute {
+                            sig_tx: cf_handle.sender.clone(),
+                            session_id_16: sid16,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                        *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
+                        cf_relay_connected = true;
+                        tracing::info!("Armed CF-First independent WS relay (Aliyun UDP kept as backup)");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
+                    }
                 }
             }
         }

@@ -467,6 +467,21 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Unlock highest native display refresh rate (90/120/144Hz) for smooth Compose UI & remote stream
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+                val bestMode = activeDisplay?.supportedModes
+                    ?.filter { it.physicalWidth == activeDisplay.mode.physicalWidth && it.physicalHeight == activeDisplay.mode.physicalHeight }
+                    ?.maxByOrNull { it.refreshRate }
+                if (bestMode != null && bestMode.refreshRate > 60.5f) {
+                    val lp = window.attributes
+                    lp.preferredDisplayModeId = bestMode.modeId
+                    lp.preferredRefreshRate = bestMode.refreshRate
+                    window.attributes = lp
+                }
+            }
+        }
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
@@ -4822,7 +4837,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.2" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.3" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),

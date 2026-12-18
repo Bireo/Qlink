@@ -748,59 +748,105 @@ private fun QualitySubPage(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "预估流量：${controller.formattedEstimatedUsage}",
-                    color = RemoteColors.TextSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                val activeDispQ = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex }
-                    ?: controller.displays.firstOrNull()
-                val hostNativeW = activeDispQ?.nativeWidth?.takeIf { it > 0 } ?: activeDispQ?.width ?: 1920
-                val resLabel = controller.telemetry.resolutionLabel
-                val streamW = when {
-                    resLabel.startsWith("2160") -> 3840
-                    resLabel.startsWith("1440") -> 2560
-                    else -> activeDispQ?.width ?: 1920
-                }
-                val isSuperRes = (streamW >= 2560 && (activeDispQ?.isVirtual == true)) ||
-                    (streamW >= 2560 && streamW > hostNativeW) ||
-                    controller.selectedResolution == "2560x1440" ||
-                    controller.selectedResolution == "3840x2160"
-                val want4k = controller.effectiveBitrateKbps >= 40_000
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            if (isSuperRes) RemoteColors.PrimaryBlue.copy(alpha = 0.85f)
-                            else Color.White.copy(alpha = 0.09f)
+            Text(
+                text = "预估流量：${controller.formattedEstimatedUsage}",
+                color = RemoteColors.TextSecondary,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+
+            // Unified GPU Super-Resolution control bar (authoritative Host state + loading spinner)
+            val isSrActive = controller.isSuperResConfirmedActive()
+            val activeSrTier = controller.activeSuperResTierLabel()
+            val srBusy = controller.superResPendingAction != null
+            RemoteCardGroup {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "GPU 无损超分",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
                         )
-                        .clickable {
-                            if (isSuperRes) {
-                                val nw = activeDispQ?.nativeWidth?.takeIf { it > 0 } ?: 1920
-                                val nh = activeDispQ?.nativeHeight?.takeIf { it > 0 } ?: 1080
-                                controller.applyResolution("FOLLOW_HOST", nw, nh)
-                                controller.inlineToast = "正在恢复主机原生屏"
-                            } else if (want4k) {
-                                controller.applyResolution("3840x2160", 3840, 2160)
-                                controller.inlineToast = "正在启用 4K 虚拟超分屏"
-                            } else {
-                                controller.applyResolution("2560x1440", 2560, 1440)
-                                controller.inlineToast = "正在启用 2K 虚拟超分屏"
+                        if (controller.superResLoadingLabel != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 1.8.dp,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = controller.superResLoadingLabel ?: "",
+                                    color = Color(0xD9FFFFFF),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = activeSrTier?.let { "已开启 $it" } ?: "原生输出",
+                                color = if (isSrActive) RemoteColors.PrimaryBlue else RemoteColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSrActive) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        val pills = listOf(
+                            Triple("原生", "off", !isSrActive),
+                            Triple("2K 超分", "2k", activeSrTier == "2K"),
+                            Triple("4K 超分", "4k", activeSrTier == "4K"),
+                        )
+                        pills.forEach { (label, mode, active) ->
+                            val loading = controller.superResPendingAction == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (active) RemoteColors.PrimaryBlue.copy(alpha = 0.92f)
+                                        else Color.White.copy(alpha = 0.08f)
+                                    )
+                                    .clickable(enabled = !srBusy) {
+                                        val target = if (mode != "off" && active) "off" else mode
+                                        controller.requestSuperRes(target)
+                                    }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (loading) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 1.6.dp,
+                                            modifier = Modifier.size(11.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = label,
+                                        color = if (active) Color.White else Color.White.copy(alpha = if (srBusy && !loading) 0.5f else 0.85f),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    )
+                                }
                             }
                         }
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = if (isSuperRes) "已超分 · 还原" else if (want4k) "超分 4K" else "超分 2K",
-                        color = if (isSuperRes) Color.White else Color.White.copy(alpha = 0.85f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                    }
                 }
             }
 
@@ -979,8 +1025,14 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, scrollS
                             .fillMaxWidth()
                             .background(if (sel) RemoteColors.PrimaryBlue else Color.Transparent)
                             .clickable {
-                                controller.applyResolution(key, wh.first, wh.second)
-                                controller.inlineToast = "正在切换分辨率至 ${wh.first}×${wh.second}"
+                                when {
+                                    label.contains("4K 超分") -> controller.requestSuperRes("4k")
+                                    label.contains("2K 超分") -> controller.requestSuperRes("2k")
+                                    else -> {
+                                        controller.applyResolution(key, wh.first, wh.second)
+                                        controller.inlineToast = "正在切换分辨率至 ${wh.first}×${wh.second}"
+                                    }
+                                }
                                 onBack()
                             }
                             .padding(horizontal = 14.dp, vertical = 13.dp),

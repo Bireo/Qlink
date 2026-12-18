@@ -796,7 +796,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var scrollAccumY: CGFloat = 0
         private var scrollVelX: CGFloat = 0
         private var scrollVelY: CGFloat = 0
-        private var scrollInertiaTimer: Timer? = nil
+        private var scrollInertiaLink: CADisplayLink? = nil
+        private var scrollInertiaLastTs: CFTimeInterval = 0
         private var lastSingleViewPt: CGPoint? = nil
         private weak var activeSingleTouch: UITouch? = nil
         private enum TwoFingerMode { case undecided, pinch, scrollOrPan }
@@ -962,8 +963,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func stopScrollInertia() {
-            scrollInertiaTimer?.invalidate()
-            scrollInertiaTimer = nil
+            scrollInertiaLink?.invalidate()
+            scrollInertiaLink = nil
+            scrollInertiaLastTs = 0
             scrollVelX = 0
             scrollVelY = 0
         }
@@ -971,34 +973,52 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private func startScrollInertia(vx: CGFloat, vy: CGFloat) {
             stopScrollInertia()
             guard hypot(vx, vy) >= 120 else { return }
-            scrollVelX = vx * 0.016
-            scrollVelY = vy * 0.016
-            scrollInertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.scrollVelX *= 0.90
-                self.scrollVelY *= 0.90
-                if hypot(self.scrollVelX, self.scrollVelY) < 0.55 {
-                    self.stopScrollInertia()
-                    return
-                }
-                self.scrollAccumX += self.scrollVelX
-                self.scrollAccumY += self.scrollVelY
-                let step: CGFloat = 9.5
-                var wx: Int32 = 0
-                var wy: Int32 = 0
-                if abs(self.scrollAccumY) >= step {
-                    let ticks = Int32(self.scrollAccumY / step)
-                    wy = ticks * 40
-                    self.scrollAccumY -= CGFloat(ticks) * step
-                }
-                if abs(self.scrollAccumX) >= step {
-                    let ticks = Int32(self.scrollAccumX / step)
-                    wx = -ticks * 40
-                    self.scrollAccumX -= CGFloat(ticks) * step
-                }
-                if wx != 0 || wy != 0 {
-                    self.onTwoFingerScroll?(wx, wy)
-                }
+            scrollVelX = vx
+            scrollVelY = vy
+            scrollInertiaLastTs = 0
+            let link = CADisplayLink(target: self, selector: #selector(stepScrollInertia(_:)))
+            if #available(iOS 15.0, *) {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            }
+            link.add(to: .main, forMode: .common)
+            scrollInertiaLink = link
+        }
+
+        @objc private func stepScrollInertia(_ link: CADisplayLink) {
+            let dt: CGFloat
+            if scrollInertiaLastTs == 0 {
+                dt = 1.0 / 120.0
+            } else {
+                dt = CGFloat(min(0.033, max(0.004, link.timestamp - scrollInertiaLastTs)))
+            }
+            scrollInertiaLastTs = link.timestamp
+            // Frame-rate independent exponential decay equivalent to 0.90 per 16.6ms tick
+            let decay = pow(0.90, dt * 60.0)
+            scrollVelX *= decay
+            scrollVelY *= decay
+            let stepPxX = scrollVelX * dt
+            let stepPxY = scrollVelY * dt
+            if hypot(scrollVelX, scrollVelY) < 34.0 {
+                stopScrollInertia()
+                return
+            }
+            scrollAccumX += stepPxX
+            scrollAccumY += stepPxY
+            let step: CGFloat = 9.5
+            var wx: Int32 = 0
+            var wy: Int32 = 0
+            if abs(scrollAccumY) >= step {
+                let ticks = Int32(scrollAccumY / step)
+                wy = ticks * 40
+                scrollAccumY -= CGFloat(ticks) * step
+            }
+            if abs(scrollAccumX) >= step {
+                let ticks = Int32(scrollAccumX / step)
+                wx = -ticks * 40
+                scrollAccumX -= CGFloat(ticks) * step
+            }
+            if wx != 0 || wy != 0 {
+                onTwoFingerScroll?(wx, wy)
             }
         }
 

@@ -40,6 +40,8 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     private func fallbackGlass(_ content: Content) -> some View {
+        // High-craft optical Liquid Glass simulation for iOS/iPadOS 16-18:
+        // Translucent frosted lens + diagonal specular sheen + refractive top-lit rim + soft ambient drop shadow.
         content
             .background {
                 ZStack {
@@ -47,12 +49,20 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                     shape.fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.68),
-                                Color(red: 0.93, green: 0.95, blue: 0.99).opacity(0.56),
-                                tint.opacity(0.09)
+                                Color.white.opacity(0.46),
+                                Color.white.opacity(0.18),
+                                tint.opacity(0.08)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
+                        )
+                    )
+                    // Subtle top specular inner glow mimicking curved liquid glass refraction
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
                         )
                     )
                 }
@@ -61,18 +71,18 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.96),
-                            Color.white.opacity(0.46),
-                            Color(red: 0.68, green: 0.77, blue: 0.94).opacity(0.52)
+                            Color.white.opacity(0.94),
+                            Color.white.opacity(0.36),
+                            Color(red: 0.68, green: 0.78, blue: 0.96).opacity(0.44)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.15
+                    lineWidth: 1.05
                 )
             }
-            .shadow(color: Color.black.opacity(0.09), radius: 18, x: 0, y: 8)
-            .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
+            .shadow(color: Color(red: 0.08, green: 0.14, blue: 0.28).opacity(0.11), radius: 18, x: 0, y: 8)
+            .shadow(color: Color.black.opacity(0.03), radius: 2, x: 0, y: 1)
     }
 }
 

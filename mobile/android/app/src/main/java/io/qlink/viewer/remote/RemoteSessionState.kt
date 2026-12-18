@@ -94,6 +94,9 @@ data class ExtendedTelemetry(
     val clientIp: String = "-",
     val codecName: String = "H264",
     val captureMode: String = "DXGI",
+    val encoderName: String = "",
+    val activeWidth: Int = 0,
+    val activeHeight: Int = 0,
     val resolutionLabel: String = "1080P",
     val networkTypeLabel: String = "Wi-Fi",
 )
@@ -205,6 +208,8 @@ class RemoteSessionController(
     var selectedScalePct by mutableIntStateOf(100)
     var quickSwitchScreenInTopBar by mutableStateOf(prefs.getBoolean("quick_switch_screen", false))
     var adaptiveNotchAvoidance by mutableStateOf(prefs.getBoolean("adaptive_notch", true))
+    var superResLoadingLabel by mutableStateOf<String?>(null)
+    var superResPendingAction by mutableStateOf<String?>(null)
 
     // Peripherals
     var micQuickBarVisible by mutableStateOf(prefs.getBoolean("mic_quick_bar", false))
@@ -531,13 +536,80 @@ class RemoteSessionController(
         inlineToast = "已切换至 ${displays.getOrNull(next)?.friendlyName ?: "显示器 ${next + 1}"}"
     }
 
+    fun isSuperResConfirmedActive(): Boolean {
+        val enc = telemetry.encoderName
+        if (enc.contains("SuperRes", ignoreCase = true) ||
+            enc.contains("NIS") ||
+            enc.contains("FSR") ||
+            enc.contains("XeSS")
+        ) {
+            return true
+        }
+        val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex } ?: displays.firstOrNull()
+        val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
+        val streamW = if (telemetry.activeWidth >= 320) telemetry.activeWidth else (activeDisp?.width ?: 1920)
+        if (activeDisp?.isVirtual == true && streamW >= 2560) return true
+        return hostNativeW > 0 && streamW > hostNativeW
+    }
+
+    fun activeSuperResTierLabel(): String? {
+        if (!isSuperResConfirmedActive()) return null
+        val streamW = if (telemetry.activeWidth >= 320) telemetry.activeWidth else 0
+        return if (streamW >= 3200 || telemetry.resolutionLabel.startsWith("2160")) "4K" else "2K"
+    }
+
+    fun requestSuperRes(mode: String) {
+        val arg = when (mode) {
+            "4k" -> {
+                selectedResolution = "3840x2160"
+                superResLoadingLabel = "正在开启 4K 超分..."
+                "sr:4k"
+            }
+            "2k" -> {
+                selectedResolution = "2560x1440"
+                superResLoadingLabel = "正在开启 2K 超分..."
+                "sr:2k"
+            }
+            else -> {
+                selectedResolution = "FOLLOW_HOST"
+                superResLoadingLabel = "正在还原原生分辨率..."
+                "sr:off"
+            }
+        }
+        superResPendingAction = mode
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_RESOLUTION, true, arg)
+    }
+
+    fun reconcileSuperResConfirmation() {
+        val pending = superResPendingAction ?: return
+        val confirmed = isSuperResConfirmedActive()
+        val streamW = telemetry.activeWidth
+        val matched = when (pending) {
+            "4k" -> confirmed && (streamW >= 3200 || telemetry.resolutionLabel.startsWith("2160"))
+            "2k" -> confirmed && streamW in 2400..3199
+            else -> !confirmed
+        }
+        if (matched) {
+            superResPendingAction = null
+            superResLoadingLabel = null
+            inlineToast = when (pending) {
+                "4k" -> "已开启 4K 超分"
+                "2k" -> "已开启 2K 超分"
+                else -> "已还原原生分辨率"
+            }
+        }
+    }
+
     fun applyResolution(spec: String, width: Int, height: Int) {
         selectedResolution = spec
-        val arg = if (spec == "FOLLOW_HOST") "$activeDisplayIndex:restore" else "$activeDisplayIndex:${width}x$height"
+        if (spec == "FOLLOW_HOST") {
+            requestSuperRes("off")
+            return
+        }
         nativeClient.sendHostCommand(
             QlinkNative.HOST_ACTION_SET_RESOLUTION,
             true,
-            arg,
+            "$activeDisplayIndex:${width}x$height",
         )
     }
 
@@ -642,6 +714,16 @@ class RemoteSessionController(
                 gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
                 hostSessionLocked = obj.optBoolean("session_locked", hostSessionLocked)
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
+                val encName = obj.optString("encoder_name", telemetry.encoderName)
+                val aw = obj.optInt("active_width", telemetry.activeWidth)
+                val ah = obj.optInt("active_height", telemetry.activeHeight)
+                val resLbl = if (ah >= 240) "${ah}P" else telemetry.resolutionLabel
+                telemetry = telemetry.copy(
+                    encoderName = encName,
+                    activeWidth = if (aw >= 320) aw else telemetry.activeWidth,
+                    activeHeight = if (ah >= 240) ah else telemetry.activeHeight,
+                    resolutionLabel = resLbl,
+                )
                 val capModeStr = obj.optString("capture_mode", "")
                 val arr: JSONArray? = obj.optJSONArray("displays")
                 if (arr != null && arr.length() > 0) {
@@ -699,6 +781,7 @@ class RemoteSessionController(
                     displays.clear()
                     displays.addAll(parsed)
                 }
+                reconcileSuperResConfirmation()
             }
             "clipboard" -> {
                 val text = obj.optString("text", "")

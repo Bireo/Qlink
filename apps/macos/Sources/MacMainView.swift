@@ -183,7 +183,10 @@ struct MacMainView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .onReceive(clockTimer) { tick in
-            nowTick = tick
+            // Only mutate state when the elapsed clock is actually on screen (avoids 1Hz full-window SwiftUI re-renders!).
+            if isLocalControlled && controlledExpanded {
+                nowTick = tick
+            }
             if route == .assist && account.autoClipboardDetect {
                 checkClipboardForInvite()
             }

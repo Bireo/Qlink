@@ -19,8 +19,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink 远程"
-        CFBundleShortVersionString: "2.2.2"
-        CFBundleVersion: "22200"
+        CFBundleShortVersionString: "2.2.3"
+        CFBundleVersion: "22300"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -28,6 +28,7 @@ targets:
           - altstore
           - sidestore
         UIUserInterfaceStyle: Light
+        CADisableMinimumFrameRateOnPhone: true
         NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立超低延迟局域网直连远程控制。"
         NSCameraUsageDescription: "Qlink 需要使用相机扫描电脑端登录二维码，以安全授权电脑端登录您的账号。"
         NSMicrophoneUsageDescription: "Qlink 需要使用麦克风将您的语音低延迟实时传输至被控电脑。"
@@ -56,8 +57,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios
         PRODUCT_NAME: Qlink
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "2.2.2"
-        CURRENT_PROJECT_VERSION: "22200"
+        MARKETING_VERSION: "2.2.3"
+        CURRENT_PROJECT_VERSION: "22300"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
@@ -76,9 +77,9 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink Dev"
-        CFBundleShortVersionString: "2.2.2"
-        CFBundleVersion: "22200"
-        QlinkFullVersion: "2.2.2-dev"
+        CFBundleShortVersionString: "2.2.3"
+        CFBundleVersion: "22300"
+        QlinkFullVersion: "2.2.3-dev"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -86,6 +87,7 @@ targets:
           - altstore
           - sidestore
         UIUserInterfaceStyle: Light
+        CADisableMinimumFrameRateOnPhone: true
         NSLocalNetworkUsageDescription: "Qlink Dev 使用本地网络优先建立超低延迟局域网直连远程控制。"
         NSCameraUsageDescription: "Qlink Dev 需要使用相机扫描电脑端登录二维码。"
         NSMicrophoneUsageDescription: "Qlink Dev 需要使用麦克风将您的语音低延迟实时传输至被控电脑。"
@@ -114,8 +116,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios.dev
         PRODUCT_NAME: QlinkDev
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "2.2.2"
-        CURRENT_PROJECT_VERSION: "22200"
+        MARKETING_VERSION: "2.2.3"
+        CURRENT_PROJECT_VERSION: "22300"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
@@ -140,8 +142,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleName: "Qlink"
         CFBundleDisplayName: "Qlink"
-        CFBundleShortVersionString: "2.2.2"
-        CFBundleVersion: "22200"
+        CFBundleShortVersionString: "2.2.3"
+        CFBundleVersion: "22300"
         LSApplicationCategoryType: "public.app-category.utilities"
         NSHighResolutionCapable: true
         NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立超低延迟局域网直连远程控制。"
@@ -170,8 +172,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.macos
         PRODUCT_NAME: Qlink
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.2.2"
-        CURRENT_PROJECT_VERSION: "22200"
+        MARKETING_VERSION: "2.2.3"
+        CURRENT_PROJECT_VERSION: "22300"
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
         ENABLE_HARDENED_RUNTIME: NO

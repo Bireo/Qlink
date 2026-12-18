@@ -56,6 +56,7 @@ struct RemoteTelemetry: Equatable {
     var clientIp: String = "-"
     var codecName: String = "H264"
     var captureMode: String = "DXGI"
+    var encoderName: String = ""
 }
 
 struct PortForwardEntry: Identifiable, Equatable {
@@ -378,51 +379,57 @@ final class QlinkBridge: ObservableObject {
 
         case "host_status":
             if let accepted = obj["auth_accepted"] as? Bool, accepted {
-                authChallengeRequired = false
-                authRejectedMessage = nil
+                if authChallengeRequired { authChallengeRequired = false }
+                if authRejectedMessage != nil { authRejectedMessage = nil }
             }
-            if let m = obj["privacy_mode"] as? NSNumber { hostPrivacyMode = m.uint32Value }
-            if let m = obj["host_muted"] as? Bool { hostMuted = m }
+            if let m = obj["privacy_mode"] as? NSNumber, hostPrivacyMode != m.uint32Value { hostPrivacyMode = m.uint32Value }
+            if let m = obj["host_muted"] as? Bool, hostMuted != m { hostMuted = m }
             if let locked = obj["session_locked"] as? Bool, hostSessionLocked != locked {
                 hostSessionLocked = locked
             }
-            if let g = obj["gamepad_driver_ready"] as? Bool { gamepadDriverReady = g }
-            if let d = obj["active_display"] as? NSNumber { activeDisplayIndex = d.uint32Value }
-            if let cap = obj["capture_mode"] as? String, !cap.isEmpty { telemetry.captureMode = cap }
+            if let g = obj["gamepad_driver_ready"] as? Bool, gamepadDriverReady != g { gamepadDriverReady = g }
+            if let d = obj["active_display"] as? NSNumber, activeDisplayIndex != d.uint32Value { activeDisplayIndex = d.uint32Value }
+            var nextTel = telemetry
+            if let cap = obj["capture_mode"] as? String, !cap.isEmpty { nextTel.captureMode = cap }
             if let capStr = obj["capture_mode"] as? String, capStr.lowercased().hasPrefix("mobile:") {
                 let plat = String(capStr.dropFirst("mobile:".count)).lowercased()
-                if !plat.isEmpty { mobileHostPlatform = plat }
+                if !plat.isEmpty && mobileHostPlatform != plat { mobileHostPlatform = plat }
             } else if let capStr = obj["capture_mode"] as? String, !capStr.isEmpty {
-                mobileHostPlatform = ""
-                mobileHostCapabilities = 0
-                mobilePrivacyPaused = false
-                mobileSecureBlocked = false
+                if !mobileHostPlatform.isEmpty { mobileHostPlatform = "" }
+                if mobileHostCapabilities != 0 { mobileHostCapabilities = 0 }
+                if mobilePrivacyPaused { mobilePrivacyPaused = false }
+                if mobileSecureBlocked { mobileSecureBlocked = false }
             }
             if let dispRaw = obj["displays"] as? [[String: Any]],
                let firstMob = dispRaw.first?["mobile"] as? [String: Any] {
-                if let p = firstMob["platform"] as? String, !p.isEmpty {
+                if let p = firstMob["platform"] as? String, !p.isEmpty, mobileHostPlatform != p.lowercased() {
                     mobileHostPlatform = p.lowercased()
                 }
-                if let c = firstMob["capabilities"] as? NSNumber {
+                if let c = firstMob["capabilities"] as? NSNumber, mobileHostCapabilities != c.uint32Value {
                     mobileHostCapabilities = c.uint32Value
                 }
-                if let r = firstMob["rotation"] as? NSNumber {
+                if let r = firstMob["rotation"] as? NSNumber, mobileRotationDeg != r.uint32Value {
                     mobileRotationDeg = r.uint32Value
                 }
-                if let pp = firstMob["privacy_paused"] as? Bool {
+                if let pp = firstMob["privacy_paused"] as? Bool, mobilePrivacyPaused != pp {
                     mobilePrivacyPaused = pp
                 }
-                if let sb = firstMob["secure_blocked"] as? Bool {
+                if let sb = firstMob["secure_blocked"] as? Bool, mobileSecureBlocked != sb {
                     mobileSecureBlocked = sb
                 }
             }
-            if let cod = obj["codec_name"] as? String, !cod.isEmpty { telemetry.codecName = cod }
-            if let aw = obj["active_width"] as? NSNumber, aw.uint32Value >= 320 { telemetry.activeWidth = aw.uint32Value }
-            if let ah = obj["active_height"] as? NSNumber, ah.uint32Value >= 240 { telemetry.activeHeight = ah.uint32Value }
-            if let af = obj["active_fps"] as? NSNumber, af.uint32Value >= 15 { telemetry.activeFps = af.uint32Value }
+            if let cod = obj["codec_name"] as? String, !cod.isEmpty { nextTel.codecName = cod }
+            if let enc = obj["encoder_name"] as? String { nextTel.encoderName = enc }
+            if let aw = obj["active_width"] as? NSNumber, aw.uint32Value >= 320 { nextTel.activeWidth = aw.uint32Value }
+            if let ah = obj["active_height"] as? NSNumber, ah.uint32Value >= 240 { nextTel.activeHeight = ah.uint32Value }
+            if let af = obj["active_fps"] as? NSNumber, af.uint32Value >= 15 { nextTel.activeFps = af.uint32Value }
+            if telemetry != nextTel {
+                telemetry = nextTel
+            }
             if let dispArr = obj["displays"],
                let dispData = try? JSONSerialization.data(withJSONObject: dispArr),
-               let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData) {
+               let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData),
+               displays != parsed {
                 displays = parsed
             }
 

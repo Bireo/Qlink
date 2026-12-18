@@ -588,11 +588,13 @@ struct IOSRemoteActionDrawerHost: View {
                 VStack(alignment: .leading, spacing: 12) {
                     if let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first {
                         let hzLabel = curDisp.refresh_hz > 0 ? "\(String(curDisp.refresh_hz))Hz" : "60Hz"
+                        let liveW = bridge.telemetry.activeWidth >= 320 ? bridge.telemetry.activeWidth : curDisp.width
+                        let liveH = bridge.telemetry.activeHeight >= 240 ? bridge.telemetry.activeHeight : curDisp.height
                         HStack(spacing: 6) {
                             Image(systemName: "display")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(RemotePalette.textSecondary)
-                            Text("当前主机屏：\(String(curDisp.width))×\(String(curDisp.height)) · \(hzLabel)")
+                            Text("当前流：\(String(liveW))×\(String(liveH)) · 屏 \(hzLabel)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(RemotePalette.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -666,43 +668,70 @@ struct IOSRemoteActionDrawerHost: View {
                             .foregroundStyle(RemotePalette.textSecondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        let activeDispQ = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
-                        let hostNativeW = Int(activeDispQ?.native_width ?? activeDispQ?.width ?? 1920)
-                        let streamW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDispQ?.width ?? 1920)
-                        let isSuperResActive = (streamW >= 2560 && (activeDispQ?.is_virtual ?? false))
-                            || (streamW >= 2560 && streamW > hostNativeW)
-                            || (store.selectedResolution == "2560x1440" || store.selectedResolution == "3840x2160")
-                        let want4k = store.effectiveBitrateKbps >= 40_000
-                        Button {
-                            if isSuperResActive {
-                                let nw = Int(activeDispQ?.native_width ?? 1920)
-                                let nh = Int(activeDispQ?.native_height ?? 1080)
-                                store.applyResolution(spec: "FOLLOW_HOST", width: nw, height: nh, bridge: bridge)
-                                store.showTransientToast("正在恢复主机原生屏")
-                            } else if want4k {
-                                store.applyResolution(spec: "3840x2160", width: 3840, height: 2160, bridge: bridge)
-                                store.showTransientToast("正在启用 4K 虚拟超分屏")
-                            } else {
-                                store.applyResolution(spec: "2560x1440", width: 2560, height: 1440, bridge: bridge)
-                                store.showTransientToast("正在启用 2K 虚拟超分屏")
-                            }
-                        } label: {
-                            Text(isSuperResActive ? "已超分 · 还原" : (want4k ? "超分 4K" : "超分 2K"))
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(isSuperResActive ? Color.white : Color.white.opacity(0.85))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    isSuperResActive ? RemotePalette.primaryBlue.opacity(0.85) : Color.white.opacity(0.09),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(Color.white.opacity(isSuperResActive ? 0.28 : 0.14), lineWidth: 0.6)
-                                )
-                        }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 4)
+
+                    // Unified Super-Resolution Bar (authoritative Host state + loading spinner)
+                    let isSrActive = store.isSuperResConfirmedActive(bridge: bridge)
+                    let activeSrTier = store.activeSuperResTierLabel(bridge: bridge)
+                    let srBusy = store.superResPendingAction != nil
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(isSrActive ? RemotePalette.primaryBlue : RemotePalette.textSecondary)
+                            Text("GPU 无损超分")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            if let loading = store.superResLoadingLabel {
+                                HStack(spacing: 5) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(.white)
+                                    Text(loading)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.85))
+                                }
+                            } else if let tier = activeSrTier {
+                                Text("已开启 \(tier)")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(RemotePalette.primaryBlue)
+                            } else {
+                                Text("原生输出")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(RemotePalette.textSecondary)
+                            }
+                        }
+                        HStack(spacing: 7) {
+                            superResOptionPill(
+                                title: "原生",
+                                active: !isSrActive,
+                                loading: store.superResPendingAction == "off",
+                                disabled: srBusy
+                            ) {
+                                store.requestSuperRes("off", bridge: bridge)
+                            }
+                            superResOptionPill(
+                                title: "2K 超分",
+                                active: activeSrTier == "2K",
+                                loading: store.superResPendingAction == "2k",
+                                disabled: srBusy
+                            ) {
+                                store.requestSuperRes(activeSrTier == "2K" ? "off" : "2k", bridge: bridge)
+                            }
+                            superResOptionPill(
+                                title: "4K 超分",
+                                active: activeSrTier == "4K",
+                                loading: store.superResPendingAction == "4k",
+                                disabled: srBusy
+                            ) {
+                                store.requestSuperRes(activeSrTier == "4K" ? "off" : "4k", bridge: bridge)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .remoteCard()
 
                     VStack(spacing: 0) {
                         RemoteSwitchRowView(
@@ -881,8 +910,14 @@ struct IOSRemoteActionDrawerHost: View {
                     VStack(spacing: 0) {
                         ForEach(Array(hostModes.enumerated()), id: \.offset) { idx, it in
                             Button {
-                                store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
-                                store.showTransientToast("正在切换分辨率至 \(String(it.2))×\(String(it.3))")
+                                if it.1.contains("4K 超分") {
+                                    store.requestSuperRes("4k", bridge: bridge)
+                                } else if it.1.contains("2K 超分") {
+                                    store.requestSuperRes("2k", bridge: bridge)
+                                } else {
+                                    store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
+                                    store.showTransientToast("正在切换分辨率至 \(String(it.2))×\(String(it.3))")
+                                }
                                 pop()
                             } label: {
                                 HStack {
@@ -1432,5 +1467,44 @@ struct IOSRemoteActionDrawerHost: View {
             }
             .padding(14)
         }
+    }
+
+    @ViewBuilder
+    private func superResOptionPill(
+        title: String,
+        active: Bool,
+        loading: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Color.white : Color.white.opacity(0.84))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 7)
+            .background(
+                active ? RemotePalette.primaryBlue.opacity(0.92) : Color.white.opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        active ? Color.white.opacity(0.28) : Color.white.opacity(0.12),
+                        lineWidth: 0.7
+                    )
+            )
+            .opacity(disabled && !loading ? 0.55 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 }

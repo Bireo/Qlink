@@ -835,9 +835,16 @@ struct MacRemoteWindowView: View {
                 bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
             },
             onSetResolution: { mode in
-                let arg = "\(bridge.activeDisplayIndex):\(mode)"
+                let arg = mode.hasPrefix("sr:") ? mode : "\(bridge.activeDisplayIndex):\(mode)"
                 bridge.sendHostCommand(action: QLINK_HOST_ACTION_SET_RESOLUTION, enabled: true, arg: arg)
-                session.showFeedback(mode == "restore" ? "已请求恢复远端原生分辨率" : "已请求切换分辨率至 \(mode)")
+                let label: String
+                switch mode {
+                case "sr:4k": label = "正在开启 4K 超分..."
+                case "sr:2k": label = "正在开启 2K 超分..."
+                case "sr:off", "restore": label = "正在还原原生分辨率..."
+                default: label = "正在切换分辨率至 \(mode)..."
+                }
+                session.showFeedback(label)
             },
             onVddExtend: {
                 triggerVirtualDisplay(mode: "extend")
