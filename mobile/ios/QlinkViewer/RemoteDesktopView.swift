@@ -64,9 +64,15 @@ private enum IOSDeviceHardwareCollector {
         case "iPad14,3", "iPad14,4": return ("iPad Pro 11\" (M2)", "Apple M2")
         case "iPad14,5", "iPad14,6": return ("iPad Pro 12.9\" (M2)", "Apple M2")
         case "iPad13,16", "iPad13,17": return ("iPad Air (M1)", "Apple M1")
+        case "iPad13,18", "iPad13,19": return ("iPad (10th gen)", "Apple A14 Bionic")
         case "iPad13,4", "iPad13,5", "iPad13,6", "iPad13,7": return ("iPad Pro 11\" (M1)", "Apple M1")
         case "iPad13,8", "iPad13,9", "iPad13,10", "iPad13,11": return ("iPad Pro 12.9\" (M1)", "Apple M1")
+        case "iPad13,1", "iPad13,2": return ("iPad Air (4th gen)", "Apple A14 Bionic")
         case "iPad14,1", "iPad14,2": return ("iPad mini (6th gen)", "Apple A15 Bionic")
+        case "iPad8,9", "iPad8,10": return ("iPad Pro 11\" (2020)", "Apple A12Z Bionic")
+        case "iPad8,11", "iPad8,12": return ("iPad Pro 12.9\" (2020)", "Apple A12Z Bionic")
+        case "iPad8,1", "iPad8,2", "iPad8,3", "iPad8,4": return ("iPad Pro 11\" (2018)", "Apple A12X Bionic")
+        case "iPad8,5", "iPad8,6", "iPad8,7", "iPad8,8": return ("iPad Pro 12.9\" (2018)", "Apple A12X Bionic")
         default:
             if id.hasPrefix("iPad") { return (id, "Apple Silicon") }
             if id.hasPrefix("iPhone") { return (id, "Apple A-Series") }
@@ -257,7 +263,7 @@ struct RemoteDesktopView: View {
                 // Keep home TabShell mounted underneath pushed views so left-edge swipe back
                 // reveals the real home screen with authentic iOS parallax (zero white void!).
                 let hasOverlay = showQrScanner || pendingQrAuth != nil || selectedDevice != nil
-                let screenW = max(320, UIScreen.main.bounds.width)
+                let screenW = max(320, QlinkOrientationManager.currentWindowBounds().width)
                 let parallaxX: CGFloat = hasOverlay ? -screenW * 0.22 * (1 - detailPopProgress) : 0
                 let scrimAlpha: Double = hasOverlay ? 0.14 * Double(1 - detailPopProgress) : 0
 
@@ -1008,6 +1014,7 @@ struct RemoteDesktopView: View {
             remoteStore.isPipMode = false
             remoteStore.controlNudgeBanner = nil
             remoteStore.inlineToast = nil
+            remoteStore.isLandscape = QlinkOrientationManager.isPad ? QlinkOrientationManager.isCurrentWindowLandscape() : false
             remoteStore.toolbarCollapsed = (remoteStore.autoHideToolbar == .always)
             wireMediaPipelines()
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
@@ -1099,7 +1106,9 @@ struct RemoteDesktopView: View {
         remoteStore.forceRelayBoost = false
         UIApplication.shared.isIdleTimerDisabled = false
         bridge.audioEngine.stop()
-        if remoteStore.isLandscape {
+        if QlinkOrientationManager.isPad {
+            QlinkOrientationManager.resetToHomeDefault()
+        } else if remoteStore.isLandscape {
             remoteStore.isLandscape = false
             QlinkOrientationManager.setLandscape(false)
         }
@@ -1347,6 +1356,7 @@ struct RemoteDesktopView: View {
                     activeTab = idx
                 }
             }
+            .frame(maxWidth: QlinkOrientationManager.isPad ? 460 : .infinity)
             .padding(.horizontal, 18)
             .padding(.bottom, 12)
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -1416,16 +1426,18 @@ private struct IOSLoginView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color(red: 0.96, green: 0.965, blue: 0.98).ignoresSafeArea()
+        GeometryReader { loginGeo in
+            let isPadWide = loginGeo.size.width >= 600
+            ZStack(alignment: .bottom) {
+                Color(red: 0.96, green: 0.965, blue: 0.98).ignoresSafeArea()
 
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 0) {
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
                         // Top Brand Header (Image 6)
                         VStack(spacing: 12) {
-                            QlinkLogoView(size: 76)
+                            QlinkLogoView(size: isPadWide ? 84 : 76)
                             Text("Qlink")
-                                .font(.system(size: 29, weight: .bold))
+                                .font(.system(size: isPadWide ? 32 : 29, weight: .bold))
                                 .foregroundStyle(qTextPrimary)
                             Text(
                                 resetMode
@@ -1435,7 +1447,7 @@ private struct IOSLoginView: View {
                             .font(.system(size: 14.5))
                             .foregroundStyle(qTextSecondary)
                         }
-                        .padding(.top, 56)
+                        .padding(.top, isPadWide ? 24 : 56)
                         .padding(.bottom, 30)
 
                         // Unified Crisp White Grouped Card with Hairline Dividers (Image 6)
@@ -1654,10 +1666,12 @@ private struct IOSLoginView: View {
                             }
                         }
                     }
-                .padding(.horizontal, 24)
-                .padding(.bottom, resetMode ? 28 : 72)
-            }
-            .scrollDismissesKeyboard(.interactively)
+                    .frame(maxWidth: isPadWide ? 440 : .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, resetMode ? 28 : 72)
+                    .frame(maxWidth: .infinity, minHeight: isPadWide ? max(420, loginGeo.size.height - (resetMode ? 32 : 84)) : 0, alignment: isPadWide ? .center : .top)
+                }
+                .scrollDismissesKeyboard(.interactively)
 
             // Bottom Anchored Agreement Bar (stays pinned at screen bottom behind keyboard)
             if !resetMode {
@@ -1691,6 +1705,7 @@ private struct IOSLoginView: View {
                 .frame(maxWidth: .infinity)
                 .background(Color(red: 0.96, green: 0.965, blue: 0.98))
                 .ignoresSafeArea(.keyboard, edges: .bottom)
+            }
             }
         }
         .sheet(item: $activeLegalDoc) { kind in
@@ -1811,95 +1826,140 @@ private struct IOSControllableDevicesTab: View {
     private var offlineList: [AccountDevice] { visibleDevices.filter { !isEffectivelyOnline($0) } }
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Text("可控设备")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(qTextPrimary)
-                    Spacer()
-                    Button {
-                        showAll.toggle()
-                    } label: {
-                        Label(showAll ? "仅远端" : "全部设备", systemImage: "laptopcomputer.and.iphone")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(qTextPrimary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .liquidGlassCapsule()
-                    }
-                    .buttonStyle(.plain)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let colCount = w >= 1060 ? 3 : (w >= 640 ? 2 : 1)
+            let hPad: CGFloat = w >= 900 ? 32 : (w >= 640 ? 24 : 18)
+            let maxContentW: CGFloat = w >= 1060 ? 1240 : (w >= 640 ? 980 : .infinity)
+            let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: colCount)
 
-                    Button(action: onScanQr) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 14, weight: .semibold))
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Text("可控设备")
+                            .font(.system(size: w >= 640 ? 30 : 28, weight: .bold))
                             .foregroundStyle(qTextPrimary)
-                            .frame(width: 34, height: 34)
-                            .liquidGlassCircle()
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.top, 8)
+                        Spacer()
+                        Button {
+                            showAll.toggle()
+                        } label: {
+                            Label(showAll ? "仅远端" : "全部设备", systemImage: "laptopcomputer.and.iphone")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(qTextPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .liquidGlassCapsule()
+                        }
+                        .buttonStyle(.plain)
 
-                if !hasLoadedOnce && visibleDevices.isEmpty {
-                    VStack(spacing: 12) {
-                        DeviceCardSkeletonView()
-                        DeviceCardSkeletonView()
-                    }
-                } else if visibleDevices.isEmpty && !refreshing {
-                    VStack(spacing: 12) {
-                        Image(systemName: "desktopcomputer")
-                            .font(.system(size: 38))
-                            .foregroundStyle(qBrandBlue)
-                        Text("暂无设备")
-                            .font(.headline)
-                            .foregroundStyle(qTextPrimary)
                         Button(action: onScanQr) {
-                            Label("扫码登录电脑", systemImage: "qrcode.viewfinder")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 10)
-                                .background(qBrandBlue, in: Capsule())
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(qTextPrimary)
+                                .frame(width: 34, height: 34)
+                                .liquidGlassCircle()
                         }
-                        .buttonStyle(AppleSpringButtonStyle())
+                        .buttonStyle(.plain)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(26)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                } else {
-                    sectionHeader("在线设备 \(onlineList.count)", expanded: $onlineExpanded)
-                    if onlineExpanded {
-                        ForEach(onlineList) { dev in
-                            IOSDeviceCard(
-                                device: dev,
-                                isSelf: dev.device_id == localDeviceId,
-                                localDeviceId: localDeviceId,
-                                isNudging: nudgingDeviceId == dev.device_id,
-                                onNudge: onNudge.map { fn in { fn(dev) } }
-                            ) { onSelect(dev) }
-                        }
-                    }
+                    .padding(.top, 8)
 
-                    if !offlineList.isEmpty {
-                        sectionHeader("离线设备 \(offlineList.count)", expanded: $offlineExpanded)
-                            .padding(.top, 6)
-                        if offlineExpanded {
-                            ForEach(offlineList) { dev in
-                                IOSDeviceCard(
-                                    device: dev,
-                                    isSelf: dev.device_id == localDeviceId,
-                                    localDeviceId: localDeviceId
-                                ) { onSelect(dev) }
+                    if !hasLoadedOnce && visibleDevices.isEmpty {
+                        if colCount > 1 {
+                            LazyVGrid(columns: gridColumns, spacing: 14) {
+                                ForEach(0..<(colCount * 2), id: \.self) { _ in
+                                    DeviceCardSkeletonView()
+                                }
+                            }
+                        } else {
+                            VStack(spacing: 12) {
+                                DeviceCardSkeletonView()
+                                DeviceCardSkeletonView()
+                            }
+                        }
+                    } else if visibleDevices.isEmpty && !refreshing {
+                        VStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 38))
+                                .foregroundStyle(qBrandBlue)
+                            Text("暂无设备")
+                                .font(.headline)
+                                .foregroundStyle(qTextPrimary)
+                            Button(action: onScanQr) {
+                                Label("扫码登录电脑", systemImage: "qrcode.viewfinder")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(qBrandBlue, in: Capsule())
+                            }
+                            .buttonStyle(AppleSpringButtonStyle())
+                        }
+                        .frame(maxWidth: w >= 640 ? 460 : .infinity)
+                        .padding(26)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        sectionHeader("在线设备 \(onlineList.count)", expanded: $onlineExpanded)
+                        if onlineExpanded {
+                            if colCount > 1 {
+                                LazyVGrid(columns: gridColumns, spacing: 14) {
+                                    ForEach(onlineList) { dev in
+                                        IOSDeviceCard(
+                                            device: dev,
+                                            isSelf: dev.device_id == localDeviceId,
+                                            localDeviceId: localDeviceId,
+                                            isNudging: nudgingDeviceId == dev.device_id,
+                                            onNudge: onNudge.map { fn in { fn(dev) } }
+                                        ) { onSelect(dev) }
+                                    }
+                                }
+                            } else {
+                                ForEach(onlineList) { dev in
+                                    IOSDeviceCard(
+                                        device: dev,
+                                        isSelf: dev.device_id == localDeviceId,
+                                        localDeviceId: localDeviceId,
+                                        isNudging: nudgingDeviceId == dev.device_id,
+                                        onNudge: onNudge.map { fn in { fn(dev) } }
+                                    ) { onSelect(dev) }
+                                }
+                            }
+                        }
+
+                        if !offlineList.isEmpty {
+                            sectionHeader("离线设备 \(offlineList.count)", expanded: $offlineExpanded)
+                                .padding(.top, 6)
+                            if offlineExpanded {
+                                if colCount > 1 {
+                                    LazyVGrid(columns: gridColumns, spacing: 14) {
+                                        ForEach(offlineList) { dev in
+                                            IOSDeviceCard(
+                                                device: dev,
+                                                isSelf: dev.device_id == localDeviceId,
+                                                localDeviceId: localDeviceId
+                                            ) { onSelect(dev) }
+                                        }
+                                    }
+                                } else {
+                                    ForEach(offlineList) { dev in
+                                        IOSDeviceCard(
+                                            device: dev,
+                                            isSelf: dev.device_id == localDeviceId,
+                                            localDeviceId: localDeviceId
+                                        ) { onSelect(dev) }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                .frame(maxWidth: maxContentW, alignment: .leading)
+                .padding(.horizontal, hPad)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 20)
+            .refreshable { onRefresh() }
         }
-        .refreshable { onRefresh() }
     }
 
     private func sectionHeader(_ title: String, expanded: Binding<Bool>) -> some View {
@@ -2251,76 +2311,126 @@ private struct IOSDeviceDetailView: View {
     }
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                // Header with iOS 26 Liquid Glass circular Back button + 3-dots Device Info button next to name (Req 10)
-                HStack(spacing: 10) {
-                    LiquidGlassBackButton(action: onBack)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let isTwoCol = w >= 900
+            let isWide = w >= 640
+            let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
+            let maxContentW: CGFloat = isTwoCol ? 1160 : (isWide ? 740 : .infinity)
+            let heroH: CGFloat = device.isDesktop ? (isWide ? 256 : 214) : (isWide ? 180 : 156)
 
-                    HStack(spacing: 5) {
-                        if busyByOther {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 7, height: 7)
-                            Text("被控中")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                        } else {
-                            OnlinePulseDot(online: effectiveOnline, size: 7)
-                            Text(effectiveOnline ? "在线" : "离线")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(effectiveOnline ? .white : qTextSecondary)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        busyByOther
-                            ? Color(red: 0.22, green: 0.14, blue: 0.06)
-                            : (effectiveOnline ? Color(red: 0.10, green: 0.12, blue: 0.17) : Color(red: 0.86, green: 0.88, blue: 0.92)),
-                        in: Capsule()
-                    )
-
-                    Text(device.displayLabel)
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(qTextPrimary)
-                        .lineLimit(1)
-
+            let hardwareSection = VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("设备配置")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(qTextSecondary)
                     Spacer()
-
-                    // Item 6 (iOS only): 3-dots Device Info button positioned directly to the left of Favorite Star
                     Button {
-                        showMoreSheet = true
+                        UIPasteboard.general.string = device.short_id ?? device.device_id
+                        onToast("已复制设备编号")
                     } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(qTextSecondary)
-                            .frame(width: 40, height: 40)
-                            .liquidGlassCircle()
+                        HStack(spacing: 4) {
+                            Text("ID \(device.formattedShortId)")
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10))
+                        }
+                        .foregroundStyle(qBrandBlue)
                     }
-                    .buttonStyle(AppleSpringButtonStyle())
-                    .accessibilityLabel("设备信息")
-
-                    Button(action: onToggleFavorite) {
-                        Image(systemName: (device.is_favorite ?? false) ? "star.fill" : "star")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle((device.is_favorite ?? false) ? Color.orange : qTextSecondary)
-                            .frame(width: 40, height: 40)
-                            .liquidGlassCircle()
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
+                    .buttonStyle(.plain)
                 }
-                .padding(.top, 6)
 
-                // Hero Card (Desktop: wallpaper + Enter Desktop + 4-Action Bar; Mobile: clean status badge, no PC CTA)
-                VStack(spacing: 0) {
-                    ZStack {
-                        DeviceRealWallpaperView(
-                            wallpaperB64: device.wallpaper_b64,
-                            isDesktop: device.isDesktop,
-                            online: effectiveOnline
+                let hw = resolvedHardware
+                VStack(spacing: 11) {
+                    kvRow(device.isDesktop ? "处理器" : "芯片", hw?.cpu?.isEmpty == false ? hw!.cpu! : "—")
+                    Divider()
+                    kvRow(device.isDesktop ? "显卡" : "机型", hw?.gpu?.isEmpty == false ? hw!.gpu! : "—")
+                    Divider()
+                    kvRow("内存", (hw?.ram_gb ?? 0) > 0 ? "\(hw!.ram_gb!) GB" : "—")
+                    Divider()
+                    kvRow(device.isDesktop ? "显示器" : "屏幕", hw?.screen?.isEmpty == false ? hw!.screen! : "—")
+                    Divider()
+                    kvRow(device.isDesktop ? "操作系统" : "系统", hw?.os_version?.isEmpty == false ? hw!.os_version! : device.os_name.uppercased())
+                    Divider()
+                    kvRow("局域网 IP", hw?.lan_ip?.isEmpty == false ? hw!.lan_ip! : "—")
+                    Divider()
+                    kvRow(device.isDesktop ? "主机名" : "设备名称", device.hostname)
+                }
+                .padding(16)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Header with iOS 26 Liquid Glass circular Back button + 3-dots Device Info button next to name (Req 10)
+                    HStack(spacing: 10) {
+                        LiquidGlassBackButton(action: onBack)
+
+                        HStack(spacing: 5) {
+                            if busyByOther {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 7, height: 7)
+                                Text("被控中")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            } else {
+                                OnlinePulseDot(online: effectiveOnline, size: 7)
+                                Text(effectiveOnline ? "在线" : "离线")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(effectiveOnline ? .white : qTextSecondary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            busyByOther
+                                ? Color(red: 0.22, green: 0.14, blue: 0.06)
+                                : (effectiveOnline ? Color(red: 0.10, green: 0.12, blue: 0.17) : Color(red: 0.86, green: 0.88, blue: 0.92)),
+                            in: Capsule()
                         )
-                        .frame(height: device.isDesktop ? 214 : 156)
+
+                        Text(device.displayLabel)
+                            .font(.system(size: isWide ? 22 : 20, weight: .bold))
+                            .foregroundStyle(qTextPrimary)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        // Item 6 (iOS only): 3-dots Device Info button positioned directly to the left of Favorite Star
+                        Button {
+                            showMoreSheet = true
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(qTextSecondary)
+                                .frame(width: 40, height: 40)
+                                .liquidGlassCircle()
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+                        .accessibilityLabel("设备信息")
+
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: (device.is_favorite ?? false) ? "star.fill" : "star")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle((device.is_favorite ?? false) ? Color.orange : qTextSecondary)
+                                .frame(width: 40, height: 40)
+                                .liquidGlassCircle()
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+                    }
+                    .padding(.top, 6)
+
+                    let primaryColumn = VStack(alignment: .leading, spacing: 16) {
+                        // Hero Card (Desktop: wallpaper + Enter Desktop + 4-Action Bar; Mobile: clean status badge, no PC CTA)
+                        VStack(spacing: 0) {
+                            ZStack {
+                                DeviceRealWallpaperView(
+                                    wallpaperB64: device.wallpaper_b64,
+                                    isDesktop: device.isDesktop,
+                                    online: effectiveOnline
+                                )
+                                .frame(height: heroH)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             guard device.isDesktop else { return }
@@ -2565,49 +2675,25 @@ private struct IOSDeviceDetailView: View {
                         }
                     }
                 }
-
-                // Detailed Hardware Configuration Section
-                HStack {
-                    Text("设备配置")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(qTextSecondary)
-                    Spacer()
-                    Button {
-                        UIPasteboard.general.string = device.short_id ?? device.device_id
-                        onToast("已复制设备编号")
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("ID \(device.formattedShortId)")
-                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10))
-                        }
-                        .foregroundStyle(qBrandBlue)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                let hw = resolvedHardware
-                VStack(spacing: 11) {
-                    kvRow(device.isDesktop ? "处理器" : "芯片", hw?.cpu?.isEmpty == false ? hw!.cpu! : "—")
-                    Divider()
-                    kvRow(device.isDesktop ? "显卡" : "机型", hw?.gpu?.isEmpty == false ? hw!.gpu! : "—")
-                    Divider()
-                    kvRow("内存", (hw?.ram_gb ?? 0) > 0 ? "\(hw!.ram_gb!) GB" : "—")
-                    Divider()
-                    kvRow(device.isDesktop ? "显示器" : "屏幕", hw?.screen?.isEmpty == false ? hw!.screen! : "—")
-                    Divider()
-                    kvRow(device.isDesktop ? "操作系统" : "系统", hw?.os_version?.isEmpty == false ? hw!.os_version! : device.os_name.uppercased())
-                    Divider()
-                    kvRow("局域网 IP", hw?.lan_ip?.isEmpty == false ? hw!.lan_ip! : "—")
-                    Divider()
-                    kvRow(device.isDesktop ? "主机名" : "设备名称", device.hostname)
+                    if isTwoCol {
+                        HStack(alignment: .top, spacing: 20) {
+                            primaryColumn
+                                .frame(maxWidth: .infinity)
+                            hardwareSection
+                                .frame(width: min(400, max(320, (w - hPad * 2) * 0.37)))
+                        }
+                    } else {
+                        primaryColumn
+                        hardwareSection
+                    }
                 }
-                .padding(16)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(maxWidth: maxContentW, alignment: .leading)
+                .padding(.horizontal, hPad)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 28)
         }
         .sheet(isPresented: $showMoreSheet) {
             DeviceInfoActionSheet(
@@ -2647,7 +2733,7 @@ private struct IOSDeviceDetailView: View {
         }
         // Req 5: Exact Image-5 "添加应用" Desktop App Picker Sheet
         .sheet(isPresented: $showAddAppSheet) {
-            NavigationView {
+            NavigationStack {
                 VStack(spacing: 0) {
                     // Search Bar ("查找应用")
                     HStack(spacing: 8) {
@@ -2745,7 +2831,7 @@ private struct IOSDeviceDetailView: View {
         }
         // Req 11 & 1: Dedicated "应用管理" sheet with native iOS left-swipe delete!
         .sheet(isPresented: $showManageAppsSheet) {
-            NavigationView {
+            NavigationStack {
                 Group {
                     if savedApps.isEmpty {
                         VStack(spacing: 12) {
@@ -3138,93 +3224,123 @@ private struct IOSRemoteAssistTab: View {
     @State private var recentItems: [IOSRecentConnection] = []
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("远程协助")
-                    .font(.system(size: 28, weight: .bold))
-                    .foregroundStyle(qTextPrimary)
-                    .padding(.top, 8)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let isTwoCol = w >= 860
+            let isWide = w >= 640
+            let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
+            let maxContentW: CGFloat = isTwoCol ? 1120 : (isWide ? 700 : .infinity)
+            let favCols = Array(repeating: GridItem(.flexible(), spacing: 14), count: w >= 1060 ? 3 : (isWide ? 2 : 1))
 
-                IOSLocalAssistDeviceCard(
-                    localDeviceId: localDeviceId,
-                    localShortId: localShortId.isEmpty ? (favorites.first(where: { $0.device_id == localDeviceId })?.short_id ?? "") : localShortId
-                )
+            let localCard = IOSLocalAssistDeviceCard(
+                localDeviceId: localDeviceId,
+                localShortId: localShortId.isEmpty ? (favorites.first(where: { $0.device_id == localDeviceId })?.short_id ?? "") : localShortId
+            )
 
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("连接伙伴设备").font(.headline).foregroundStyle(qTextPrimary)
-                    TextField("输入 9 位设备编号或永久 ID", text: $partnerId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(13)
-                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 12))
-                    TextField("协助验证码 (同账号直连可留空)", text: $assistCode)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .padding(13)
-                        .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 12))
+            let partnerCard = VStack(alignment: .leading, spacing: 12) {
+                Text("连接伙伴设备").font(.headline).foregroundStyle(qTextPrimary)
+                TextField("输入 9 位设备编号或永久 ID", text: $partnerId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(13)
+                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 12))
+                TextField("协助验证码 (同账号直连可留空)", text: $assistCode)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .padding(13)
+                    .background(qBgCanvas, in: RoundedRectangle(cornerRadius: 12))
+                Button {
+                    let cleaned = partnerId.replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanCode = assistCode.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty { onConnectPartner(cleaned, cleanCode) }
+                } label: {
+                    Text("开始远控")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(
+                            partnerId.trimmingCharacters(in: .whitespaces).isEmpty ? qBrandBlue.opacity(0.48) : qBrandBlue,
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                }
+                .buttonStyle(AppleSpringButtonStyle())
+                .disabled(partnerId.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                // Req 4: Exact Image-4 "最近连接 | 收藏设备" blue action links
+                HStack(spacing: 18) {
+                    Spacer()
                     Button {
-                        let cleaned = partnerId.replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        let cleanCode = assistCode.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleaned.isEmpty { onConnectPartner(cleaned, cleanCode) }
+                        recentItems = IOSRecentConnectionStore.load()
+                        showRecentSheet = true
                     } label: {
-                        Text("开始远控")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(
-                                partnerId.trimmingCharacters(in: .whitespaces).isEmpty ? qBrandBlue.opacity(0.48) : qBrandBlue,
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            )
+                        Text("最近连接")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(qBrandBlue)
                     }
-                    .buttonStyle(AppleSpringButtonStyle())
-                    .disabled(partnerId.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .buttonStyle(.plain)
 
-                    // Req 4: Exact Image-4 "最近连接 | 收藏设备" blue action links
-                    HStack(spacing: 18) {
-                        Spacer()
-                        Button {
-                            recentItems = IOSRecentConnectionStore.load()
-                            showRecentSheet = true
-                        } label: {
-                            Text("最近连接")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(qBrandBlue)
-                        }
-                        .buttonStyle(.plain)
+                    Rectangle()
+                        .fill(Color(white: 0.84))
+                        .frame(width: 1, height: 14)
 
-                        Rectangle()
-                            .fill(Color(white: 0.84))
-                            .frame(width: 1, height: 14)
-
-                        Button {
-                            showFavoritesSheet = true
-                        } label: {
-                            Text("收藏设备")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(qBrandBlue)
-                        }
-                        .buttonStyle(.plain)
-                        Spacer()
+                    Button {
+                        showFavoritesSheet = true
+                    } label: {
+                        Text("收藏设备")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(qBrandBlue)
                     }
-                    .padding(.top, 4)
+                    .buttonStyle(.plain)
+                    Spacer()
                 }
-                .padding(18)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
-
-                if !favorites.isEmpty {
-                    Text("常用收藏").font(.subheadline.weight(.semibold)).foregroundStyle(qTextSecondary)
-                    ForEach(favorites) { dev in
-                        IOSDeviceCard(device: dev, isSelf: dev.device_id == localDeviceId, localDeviceId: localDeviceId) { onOpenDevice(dev) }
-                    }
-                }
+                .padding(.top, 4)
             }
-            .padding(.horizontal, 18)
+            .padding(18)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("远程协助")
+                        .font(.system(size: isWide ? 30 : 28, weight: .bold))
+                        .foregroundStyle(qTextPrimary)
+                        .padding(.top, 8)
+
+                    if isTwoCol {
+                        HStack(alignment: .top, spacing: 18) {
+                            localCard.frame(maxWidth: .infinity)
+                            partnerCard.frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        localCard
+                        partnerCard
+                    }
+
+                    if !favorites.isEmpty {
+                        Text("常用收藏").font(.subheadline.weight(.semibold)).foregroundStyle(qTextSecondary)
+                        if isWide {
+                            LazyVGrid(columns: favCols, spacing: 14) {
+                                ForEach(favorites) { dev in
+                                    IOSDeviceCard(device: dev, isSelf: dev.device_id == localDeviceId, localDeviceId: localDeviceId) { onOpenDevice(dev) }
+                                }
+                            }
+                        } else {
+                            ForEach(favorites) { dev in
+                                IOSDeviceCard(device: dev, isSelf: dev.device_id == localDeviceId, localDeviceId: localDeviceId) { onOpenDevice(dev) }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: maxContentW, alignment: .leading)
+                .padding(.horizontal, hPad)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
         .sheet(isPresented: $showRecentSheet) {
-            NavigationView {
+            NavigationStack {
                 Group {
                     if recentItems.isEmpty {
                         VStack(spacing: 10) {
@@ -3297,7 +3413,7 @@ private struct IOSRemoteAssistTab: View {
             .applyRoundedFont()
         }
         .sheet(isPresented: $showFavoritesSheet) {
-            NavigationView {
+            NavigationStack {
                 Group {
                     if favorites.isEmpty {
                         VStack(spacing: 10) {
@@ -3553,7 +3669,7 @@ private struct IOSProfileTab: View {
             Text("此操作将立即注销当前账号在所有电脑与手机上的登录态，本机也将退出登录。")
         }
         .sheet(isPresented: $showRecoveryCodesSheet) {
-            NavigationView {
+            NavigationStack {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(spacing: 10) {
@@ -3618,7 +3734,7 @@ private struct IOSProfileTab: View {
             .applyRoundedFont()
         }
         .sheet(isPresented: $showPersonalInfoSheet) {
-            NavigationView {
+            NavigationStack {
                 List {
                     // Avatar & Header
                     Section {
@@ -3815,75 +3931,14 @@ private struct IOSProfileTab: View {
     }
 
     private var profileMainView: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
-                // Top-right Apple-style floating "编辑" capsule button
-                HStack {
-                    Spacer()
-                    Button {
-                        displayDraft = displayName
-                        bioDraft = effectiveBio
-                        avatarDraft = effectiveAvatar
-                        profileSheetError = nil
-                        editingPersonalInfo = true
-                        showPersonalInfoSheet = true
-                    } label: {
-                        Text("编辑")
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(qTextPrimary)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 8)
-                            .background(Color.white, in: Capsule())
-                            .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-                }
-                .padding(.top, 6)
+        GeometryReader { geo in
+            let w = geo.size.width
+            let isTwoCol = w >= 900
+            let isWide = w >= 640
+            let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
+            let maxContentW: CGFloat = isTwoCol ? 980 : (isWide ? 680 : .infinity)
 
-                // Centered Hero Avatar + Name + Bio/Username + Role Badge
-                VStack(spacing: 10) {
-                    Button {
-                        displayDraft = displayName
-                        bioDraft = effectiveBio
-                        avatarDraft = effectiveAvatar
-                        profileSheetError = nil
-                        editingPersonalInfo = false
-                        showPersonalInfoSheet = true
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(Color.white)
-                                .frame(width: 92, height: 92)
-                                .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
-                            if !effectiveAvatar.isEmpty {
-                                Text(effectiveAvatar).font(.system(size: 42))
-                            } else {
-                                QlinkLogoView(size: 62)
-                            }
-                        }
-                    }
-                    .buttonStyle(AppleSpringButtonStyle())
-
-                    Text(displayName.isEmpty ? "Qlink" : displayName)
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
-                        .foregroundStyle(qTextPrimary)
-                        .padding(.top, 2)
-
-                    HStack(spacing: 8) {
-                        Text(!effectiveBio.isEmpty ? effectiveBio : username)
-                            .font(.system(size: 14))
-                            .foregroundStyle(qTextSecondary)
-                            .lineLimit(1)
-                        Text(user?.isAdminAccount == true ? "管理员" : "个人版")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(user?.isAdminAccount == true ? Color(red: 0.25, green: 0.34, blue: 0.48) : qTextSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(red: 0.91, green: 0.93, blue: 0.96), in: Capsule())
-                    }
-                }
-                .padding(.bottom, 6)
-
+            let group1And2 = VStack(spacing: 16) {
                 // Group 1: 账号与安全
                 navEntryCard(
                     icon: "person.badge.shield.checkmark",
@@ -3913,7 +3968,9 @@ private struct IOSProfileTab: View {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+            }
 
+            let group3And4 = VStack(spacing: 16) {
                 // Group 3: 网络与本机
                 navEntryCard(
                     icon: "globe",
@@ -3952,25 +4009,108 @@ private struct IOSProfileTab: View {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-
-                // Independent Clean Logout Capsule Card
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    showLogoutConfirm = true
-                } label: {
-                    Text("退出登录")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
-                }
-                .buttonStyle(AppleSpringButtonStyle())
-                .padding(.top, 2)
             }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 28)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    // Top-right Apple-style floating "编辑" capsule button
+                    HStack {
+                        Spacer()
+                        Button {
+                            displayDraft = displayName
+                            bioDraft = effectiveBio
+                            avatarDraft = effectiveAvatar
+                            profileSheetError = nil
+                            editingPersonalInfo = true
+                            showPersonalInfoSheet = true
+                        } label: {
+                            Text("编辑")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundStyle(qTextPrimary)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color.white, in: Capsule())
+                                .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+                    }
+                    .padding(.top, 6)
+
+                    // Centered Hero Avatar + Name + Bio/Username + Role Badge
+                    VStack(spacing: 10) {
+                        Button {
+                            displayDraft = displayName
+                            bioDraft = effectiveBio
+                            avatarDraft = effectiveAvatar
+                            profileSheetError = nil
+                            editingPersonalInfo = false
+                            showPersonalInfoSheet = true
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 92, height: 92)
+                                    .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
+                                if !effectiveAvatar.isEmpty {
+                                    Text(effectiveAvatar).font(.system(size: 42))
+                                } else {
+                                    QlinkLogoView(size: 62)
+                                }
+                            }
+                        }
+                        .buttonStyle(AppleSpringButtonStyle())
+
+                        Text(displayName.isEmpty ? "Qlink" : displayName)
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .foregroundStyle(qTextPrimary)
+                            .padding(.top, 2)
+
+                        HStack(spacing: 8) {
+                            Text(!effectiveBio.isEmpty ? effectiveBio : username)
+                                .font(.system(size: 14))
+                                .foregroundStyle(qTextSecondary)
+                                .lineLimit(1)
+                            Text(user?.isAdminAccount == true ? "管理员" : "个人版")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(user?.isAdminAccount == true ? Color(red: 0.25, green: 0.34, blue: 0.48) : qTextSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 0.91, green: 0.93, blue: 0.96), in: Capsule())
+                        }
+                    }
+                    .padding(.bottom, 6)
+
+                    if isTwoCol {
+                        HStack(alignment: .top, spacing: 18) {
+                            group1And2.frame(maxWidth: .infinity)
+                            group3And4.frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        group1And2
+                        group3And4
+                    }
+
+                    // Independent Clean Logout Capsule Card
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        showLogoutConfirm = true
+                    } label: {
+                        Text("退出登录")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
+                            .frame(maxWidth: isTwoCol ? 420 : .infinity)
+                            .frame(height: 54)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                    .padding(.top, 2)
+                }
+                .frame(maxWidth: maxContentW)
+                .padding(.horizontal, hPad)
+                .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
+            }
         }
     }
 
@@ -4010,6 +4150,7 @@ private struct IOSProfileTab: View {
                     Spacer()
                 }
             }
+            .frame(maxWidth: QlinkOrientationManager.isPad ? 760 : .infinity)
             .padding(.horizontal, 18)
             .padding(.top, 8)
             .padding(.bottom, 12)
@@ -4801,8 +4942,10 @@ private struct IOSProfileTab: View {
                         }
                     }
                 }
+                .frame(maxWidth: QlinkOrientationManager.isPad ? 760 : .infinity)
                 .padding(.horizontal, 18)
                 .padding(.bottom, 28)
+                .frame(maxWidth: .infinity)
             }
         }
     }

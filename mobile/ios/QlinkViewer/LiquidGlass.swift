@@ -1130,7 +1130,7 @@ struct EdgeSwipeBackModifier: ViewModifier {
     @State private var isPopping = false
 
     func body(content: Content) -> some View {
-        let screenW = max(320, UIScreen.main.bounds.width)
+        let screenW = max(320, QlinkOrientationManager.currentWindowBounds().width)
         content
             .offset(x: dragOffset)
             .transaction { tx in

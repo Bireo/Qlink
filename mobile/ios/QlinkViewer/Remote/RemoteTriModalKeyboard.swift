@@ -363,8 +363,9 @@ struct IOSTriModalKeyboardPanel: View {
                     imeShouldFocus = true
                 }
             } else {
-                let fixedHeaderH: CGFloat = isLandscape ? 34 : 38
-                let fixedBodyH: CGFloat = isLandscape ? 174 : 184
+                let isPad = QlinkOrientationManager.isPad
+                let fixedHeaderH: CGFloat = isPad ? 42 : (isLandscape ? 34 : 38)
+                let fixedBodyH: CGFloat = isPad ? (isLandscape ? 236 : 244) : (isLandscape ? 174 : 184)
                 VStack(spacing: 0) {
                     // Unified Fixed Header: Morphs cleanly into compact key-picker bar when customPickMode is active (0pt height jump!)
                     if customPickMode && activeTab == 2 {
@@ -526,7 +527,7 @@ struct IOSTriModalKeyboardPanel: View {
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous),
                     fill: RemotePalette.drawerBg.opacity(0.97)
                 )
-                .frame(maxWidth: isLandscape ? 680 : .infinity)
+                .frame(maxWidth: isPad ? (isLandscape ? 860 : 720) : (isLandscape ? 680 : .infinity))
                 .alert("重命名快捷键", isPresented: Binding(
                     get: { renamingTile != nil },
                     set: { if !$0 { renamingTile = nil } }
@@ -557,8 +558,9 @@ struct IOSTriModalKeyboardPanel: View {
             IOSShortcutTile(id: "exp", topLabel: "Win+E", subLabel: "资源管理", vks: [0x5B, 0x45]),
             IOSShortcutTile(id: "snip", topLabel: "Win+Shift+S", subLabel: "截图", vks: [0x5B, 0x10, 0x53]),
         ]
-        let colCount = isLandscape ? 6 : 4
-        let perPage = isLandscape ? 18 : 12
+        let isPad = QlinkOrientationManager.isPad
+        let colCount = isPad ? (isLandscape ? 6 : 5) : (isLandscape ? 6 : 4)
+        let perPage = isPad ? (isLandscape ? 18 : 15) : (isLandscape ? 18 : 12)
         let pages: [[IOSShortcutTile]] = {
             if shortcuts.isEmpty { return [[]] }
             return stride(from: 0, to: shortcuts.count, by: perPage).map {
@@ -566,8 +568,8 @@ struct IOSTriModalKeyboardPanel: View {
             }
         }()
         let safePageCount = max(1, pages.count)
-        let gridCols = Array(repeating: GridItem(.flexible(), spacing: 5), count: colCount)
-        let tileH: CGFloat = isLandscape ? 37 : 40
+        let gridCols = Array(repeating: GridItem(.flexible(), spacing: isPad ? 7 : 5), count: colCount)
+        let tileH: CGFloat = isPad ? 48 : (isLandscape ? 37 : 40)
         return VStack(spacing: 5) {
             HStack(spacing: 6) {
                 Button {
@@ -910,8 +912,8 @@ struct IOSTriModalKeyboardPanel: View {
                                 .font(.system(size: 10, weight: .medium))
                         }
                         .foregroundStyle(lockModifiers ? .white : RemotePalette.textSecondary)
-                        .padding(.horizontal, 6)
-                        .frame(height: 29)
+                        .padding(.horizontal, QlinkOrientationManager.isPad ? 10 : 6)
+                        .frame(height: QlinkOrientationManager.isPad ? 40 : 29)
                         .background(
                             lockModifiers ? RemotePalette.primaryBlue : RemotePalette.cardSurface,
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -926,10 +928,10 @@ struct IOSTriModalKeyboardPanel: View {
                         customPickMode = true
                     } label: {
                         Text("+快捷")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: QlinkOrientationManager.isPad ? 11.5 : 9.5, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .frame(height: 29)
+                            .padding(.horizontal, QlinkOrientationManager.isPad ? 10 : 6)
+                            .frame(height: QlinkOrientationManager.isPad ? 40 : 29)
                             .background(RemotePalette.primaryBlue.opacity(0.9), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -993,20 +995,21 @@ struct IOSTriModalKeyboardPanel: View {
     }
 
     private func pcCap(_ label: String, active: Bool = false, accent: Bool = false, badge: Int? = nil, action: @escaping () -> Void) -> some View {
+        let isPad = QlinkOrientationManager.isPad
         let fill: Color = active
             ? RemotePalette.primaryBlue
             : (accent ? RemotePalette.cardSurfaceAlt : RemotePalette.cardSurface)
         return Button(action: action) {
             ZStack(alignment: .topTrailing) {
                 Text(label)
-                    .font(.system(size: label.count > 3 ? 9.5 : 11.5, weight: .medium))
+                    .font(.system(size: isPad ? (label.count > 3 ? 11.5 : 14) : (label.count > 3 ? 9.5 : 11.5), weight: .medium))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 29)
-                    .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .frame(height: isPad ? 40 : 29)
+                    .background(fill, in: RoundedRectangle(cornerRadius: isPad ? 8 : 6, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: isPad ? 8 : 6, style: .continuous)
                             .strokeBorder(active ? Color.white.opacity(0.35) : RemotePalette.border, lineWidth: 0.6)
                     )
                 if let b = badge {

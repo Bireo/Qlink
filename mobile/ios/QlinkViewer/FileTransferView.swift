@@ -103,7 +103,9 @@ struct IOSFileTransferView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack {
+            bgCanvas.ignoresSafeArea()
+            VStack(spacing: 0) {
             // Header
             HStack(spacing: 10) {
                 Text("文件传输")
@@ -291,8 +293,10 @@ struct IOSFileTransferView: View {
             } else {
                 remoteBrowserBody
             }
+            }
+            .frame(maxWidth: QlinkOrientationManager.isPad ? 980 : .infinity)
+            .padding(.horizontal, QlinkOrientationManager.isPad ? 14 : 0)
         }
-        .background(bgCanvas.ignoresSafeArea())
         .onAppear {
             refreshLocalFiles()
             if !activeDeviceId.isEmpty {

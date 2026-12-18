@@ -342,15 +342,31 @@ private final class QRCameraController: UIViewController, AVCaptureMetadataOutpu
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         previewLayer = preview
+        updatePreviewOrientation()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.session.startRunning()
         }
     }
 
+    private func updatePreviewOrientation() {
+        guard let conn = previewLayer?.connection, conn.isVideoOrientationSupported else { return }
+        let io = view.window?.windowScene?.interfaceOrientation
+            ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.interfaceOrientation
+            ?? .portrait
+        switch io {
+        case .portrait: conn.videoOrientation = .portrait
+        case .portraitUpsideDown: conn.videoOrientation = .portraitUpsideDown
+        case .landscapeLeft: conn.videoOrientation = .landscapeLeft
+        case .landscapeRight: conn.videoOrientation = .landscapeRight
+        default: conn.videoOrientation = .portrait
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewOrientation()
     }
 
     override func viewWillDisappear(_ animated: Bool) {

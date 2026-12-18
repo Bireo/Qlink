@@ -447,7 +447,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var keyboardPanY: CGFloat = 0
     @State private var preKeyboardPan: CGPoint? = nil
     @State private var liveAspect: CGFloat = 16.0 / 9.0
-    @State private var stageSize: CGSize = UIScreen.main.bounds.size
+    @State private var stageSize: CGSize = QlinkOrientationManager.currentWindowBounds().size
     @State private var resetZoomTick: Int = 0
     @State private var zoomPillDimmed: Bool = false
     @State private var zoomPillIdleTick: Int = 0
@@ -994,20 +994,26 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     var body: some View {
-        let imeActive = imeKeyboardHeight > 24
-        let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
-        let bottomReserve: CGFloat = (!store.isLandscape && showControlBars) ? 44 : 0
-        let rightReserve: CGFloat = (store.isLandscape && showControlBars) ? 48 : 0
-        let screenLong = max(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
-        let landscapeDrawerWidth: CGFloat = min(336, max(308, screenLong * 0.39))
-        let winSafe = Self.currentWindowSafeInsets()
-        // Real Dynamic Island / Notch anti-occlusion: when enabled, inset the remote video stage
-        // cleanly away from hardware cutouts (left/right in landscape, top in portrait).
-        let notchLead: CGFloat = (store.adaptiveNotchAvoidance && store.isLandscape) ? winSafe.left : 0
-        let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && store.isLandscape) ? winSafe.right : 0
-        let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !store.isLandscape) ? winSafe.top : 0
+        GeometryReader { shellGeo in
+            let shellSize = shellGeo.size
+            let isPad = QlinkOrientationManager.isPad
+            let effectiveLandscape = isPad ? (shellSize.width > shellSize.height) : store.isLandscape
+            let imeActive = imeKeyboardHeight > 24
+            let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
+            let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? (isPad ? 52 : 44) : 0
+            let rightReserve: CGFloat = (effectiveLandscape && showControlBars) ? (isPad ? 58 : 48) : 0
+            let screenLong = max(shellSize.width, shellSize.height)
+            let landscapeDrawerWidth: CGFloat = isPad
+                ? min(392, max(348, shellSize.width * 0.32))
+                : min(336, max(308, screenLong * 0.39))
+            let winSafe = Self.currentWindowSafeInsets()
+            // Real Dynamic Island / Notch anti-occlusion: when enabled, inset the remote video stage
+            // cleanly away from hardware cutouts (left/right in landscape, top in portrait).
+            let notchLead: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? winSafe.left : 0
+            let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? winSafe.right : 0
+            let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !effectiveLandscape) ? winSafe.top : 0
 
-        ZStack {
+            ZStack {
             Color.black.ignoresSafeArea()
 
             ZStack {
@@ -1076,7 +1082,7 @@ struct IOSRemoteWorkspaceShell: View {
                     bridge.hasFirstVideoFrame {
                     IOSFloatingMouseOrbsView(
                         store: store,
-                        isLandscape: store.isLandscape,
+                        isLandscape: effectiveLandscape,
                         onButton: { btn, pressed in
                             if btn == 3 { middleButtonHeld = pressed }
                             if !store.viewOnly {
@@ -1098,7 +1104,7 @@ struct IOSRemoteWorkspaceShell: View {
                         .ignoresSafeArea()
                         .transition(.opacity)
                         .onTapGesture {
-                            if store.isLandscape {
+                            if effectiveLandscape {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                     store.showDrawer = false
                                     drawerExpanded = false
@@ -1110,10 +1116,10 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                         }
 
-                    if !store.isLandscape {
-                        let screenH = max(480, UIScreen.main.bounds.height)
-                        let compactH = screenH * 0.36
-                        let expandedH = screenH * 0.68
+                    if !effectiveLandscape {
+                        let screenH = max(480, shellSize.height)
+                        let compactH = isPad ? min(460, screenH * 0.40) : (screenH * 0.36)
+                        let expandedH = isPad ? min(760, screenH * 0.68) : (screenH * 0.68)
                         let effectiveExpanded = drawerCanExpand && drawerExpanded
                         let baseH = effectiveExpanded ? expandedH : compactH
                         let rawDelta = drawerDragOffset
@@ -1279,6 +1285,7 @@ struct IOSRemoteWorkspaceShell: View {
                                     )
                                 }
                             }
+                            .frame(maxWidth: isPad ? min(shellSize.width - 32, 560) : .infinity)
                             .frame(height: liveH, alignment: .top)
                             .remoteFlatSurface(
                                 in: RoundedRectangle(cornerRadius: 18, style: .continuous),
@@ -1290,7 +1297,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 if drawerDragging { tx.animation = nil }
                             }
                             .padding(.horizontal, 8)
-                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? 58 : 8)
+                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? (isPad ? 64 : 58) : 8)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     } else {
@@ -1350,7 +1357,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 )
                                 .frame(width: landscapeDrawerWidth)
                                 .padding(.vertical, 6)
-                                .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? 56 : 6)
+                                .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? (isPad ? 66 : 56) : 6)
                                 .transition(.move(edge: .trailing).combined(with: .opacity))
                             }
                         }
@@ -1364,7 +1371,7 @@ struct IOSRemoteWorkspaceShell: View {
                         IOSTriModalKeyboardPanel(
                             bridge: bridge,
                             store: store,
-                            isLandscape: store.isLandscape
+                            isLandscape: effectiveLandscape
                         ) {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                 store.showKeyboard = false
@@ -1384,7 +1391,7 @@ struct IOSRemoteWorkspaceShell: View {
                                     }
                             }
                         )
-                        .padding(.horizontal, store.isLandscape ? 10 : 6)
+                        .padding(.horizontal, effectiveLandscape ? 10 : 6)
                         .padding(.bottom, 2)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -1415,7 +1422,7 @@ struct IOSRemoteWorkspaceShell: View {
                             IOSMobileInlineTextBar(bridge: bridge) {
                                 store.mobileTextBarOpen = false
                             }
-                        } else if !store.isLandscape {
+                        } else if !effectiveLandscape {
                             IOSMobileNavCapsuleBar(
                                 bridge: bridge,
                                 store: store,
@@ -1430,7 +1437,7 @@ struct IOSRemoteWorkspaceShell: View {
                             .padding(.bottom, 10)
                         }
                     }
-                    if store.isLandscape && !store.mobileTextBarOpen {
+                    if effectiveLandscape && !store.mobileTextBarOpen {
                         HStack {
                             Spacer()
                             IOSMobileNavCapsuleBar(
@@ -1450,7 +1457,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Portrait Bottom Action Bar (hidden when Keyboard/IME is active, Watch-Only, collapsed, Keymap Editor, or Mobile Host)
-                if !bridge.isMobileHost && !store.viewOnly && !store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                if !bridge.isMobileHost && !store.viewOnly && !effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     VStack {
                         Spacer()
                         IOSPortraitBottomActionBar(
@@ -1487,7 +1494,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Landscape Right Action Rail (hidden when Keyboard/IME is active or Mobile Host)
-                if !bridge.isMobileHost && !store.viewOnly && store.isLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                if !bridge.isMobileHost && !store.viewOnly && effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     HStack {
                         Spacer()
                         IOSLandscapeRightActionRail(
@@ -1582,7 +1589,7 @@ struct IOSRemoteWorkspaceShell: View {
                     GeometryReader { orbGeo in
                         IOSFloatingControlOrb(
                             canvasSize: orbGeo.size,
-                            isLandscape: store.isLandscape,
+                            isLandscape: effectiveLandscape,
                             avoidKeyboardBottom: store.showKeyboard || imeActive,
                             onExpandToolbar: {
                                 if store.viewOnly {
@@ -1594,7 +1601,7 @@ struct IOSRemoteWorkspaceShell: View {
                                         store.toolbarCollapsed = false
                                     }
                                     bumpUiActivity()
-                                } else if store.isLandscape {
+                                } else if effectiveLandscape {
                                     // In landscape collapsed floating-orb mode, tapping the orb expands BOTH
                                     // the right toolbar rail and the action drawer simultaneously.
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -1791,7 +1798,7 @@ struct IOSRemoteWorkspaceShell: View {
         .persistentSystemOverlays(.hidden)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            let screenH = UIScreen.main.bounds.height
+            let screenH = max(shellSize.height, QlinkOrientationManager.currentWindowBounds().height)
             let h = max(0, screenH - endFrame.minY)
             imeKeyboardHeight = h > 20 ? h : 0
             updateKeyboardViewportPan()
@@ -1816,6 +1823,12 @@ struct IOSRemoteWorkspaceShell: View {
             Text("确认断开与「\(targetName)」的远程桌面连接？")
         }
         .onAppear {
+            if isPad {
+                let actualLand = shellSize.width > shellSize.height
+                if store.isLandscape != actualLand {
+                    store.isLandscape = actualLand
+                }
+            }
             liveAspect = videoController.videoAspect
             videoController.onVideoAspectChanged = { aspect in
                 liveAspect = aspect
@@ -2092,11 +2105,20 @@ struct IOSRemoteWorkspaceShell: View {
             store.canvasExtraTouchActive = false
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
-            if store.isLandscape { toggleOrientation() }
+            if !QlinkOrientationManager.isPad && store.isLandscape { toggleOrientation() }
+        }
+        .onChange(of: shellSize) { newSize in
+            if isPad {
+                let actualLand = newSize.width > newSize.height
+                if store.isLandscape != actualLand {
+                    store.isLandscape = actualLand
+                }
+            }
         }
         .onChange(of: store.isLandscape) { _ in
             drawerExpanded = false
             drawerDragOffset = 0
+        }
         }
     }
 

@@ -185,9 +185,10 @@ jobs:
           file "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}"
           ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
           PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
-          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
+          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIDeviceFamily|UIRequiresFullScreen|UISupportedInterfaceOrientations|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
           echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${EXPECTED_VER}\""
           echo "$PLIST_DUMP" | grep -qE '"DTSDKName" => "iphoneos2[6-9]'
+          echo "$PLIST_DUMP" | grep -q '"UISupportedInterfaceOrientations~ipad"'
           echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
           echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'

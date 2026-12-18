@@ -1,14 +1,39 @@
 import SwiftUI
 import UIKit
 
-/// Global programmatic orientation manager for Qlink iOS (Portrait by default; Landscape toggle in Remote Session).
+/// Global programmatic orientation manager for Qlink iOS / iPadOS.
+/// - iPhone: Portrait on Home; explicit Portrait / Landscape toggle inside Remote Session.
+/// - iPad: Native free rotation (Portrait, UpsideDown, LandscapeLeft, LandscapeRight) across both Home and Remote Session.
 final class QlinkOrientationManager {
-    static var mask: UIInterfaceOrientationMask = .portrait
+    @MainActor
+    static var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    static var mask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+
+    @MainActor
+    static func currentWindowBounds() -> CGRect {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let win = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        if let bounds = win?.bounds, bounds.width > 0, bounds.height > 0 {
+            return bounds
+        }
+        return UIScreen.main.bounds
+    }
+
+    @MainActor
+    static func isCurrentWindowLandscape() -> Bool {
+        let b = currentWindowBounds()
+        return b.width > b.height
+    }
 
     @MainActor
     static func setLandscape(_ landscape: Bool) {
         let target: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
-        mask = target
+        // On iPad, always keep `.all` supported so physical rotation & Stage Manager never lock up,
+        // while still honoring explicit rotation requests when supported by the scene.
+        mask = isPad ? .all : target
         if #available(iOS 16.0, *) {
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
@@ -16,10 +41,25 @@ final class QlinkOrientationManager {
                 windowScene.requestGeometryUpdate(prefs) { _ in }
                 windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             }
-        } else {
+        } else if !isPad {
             let val = landscape ? UIInterfaceOrientation.landscapeRight.rawValue : UIInterfaceOrientation.portrait.rawValue
             UIDevice.current.setValue(val, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+
+    @MainActor
+    static func resetToHomeDefault() {
+        if isPad {
+            mask = .all
+            if #available(iOS 16.0, *) {
+                for scene in UIApplication.shared.connectedScenes {
+                    guard let windowScene = scene as? UIWindowScene else { continue }
+                    windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                }
+            }
+        } else {
+            setLandscape(false)
         }
     }
 }

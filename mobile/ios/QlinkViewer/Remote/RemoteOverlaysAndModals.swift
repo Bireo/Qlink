@@ -104,35 +104,37 @@ struct IOSPortraitBottomActionBar: View {
     let onToggleDrawer: () -> Void
 
     var body: some View {
+        let isPad = QlinkOrientationManager.isPad
         HStack(spacing: 0) {
-            railItem(icon: "rectangle.3.group", label: "展开所有窗口", active: false, action: onExpandWindows)
-            railItem(icon: "desktopcomputer", label: "显示桌面", active: false, action: onShowDesktop)
-            railItem(icon: "keyboard", label: "键盘", active: keyboardOpen, action: onToggleKeyboard)
-            railItem(icon: "switch.2", label: "操作", active: drawerOpen, action: onToggleDrawer)
+            railItem(icon: "rectangle.3.group", label: "展开所有窗口", active: false, isPad: isPad, action: onExpandWindows)
+            railItem(icon: "desktopcomputer", label: "显示桌面", active: false, isPad: isPad, action: onShowDesktop)
+            railItem(icon: "keyboard", label: "键盘", active: keyboardOpen, isPad: isPad, action: onToggleKeyboard)
+            railItem(icon: "switch.2", label: "操作", active: drawerOpen, isPad: isPad, action: onToggleDrawer)
         }
-        .padding(.horizontal, 6)
-        .padding(.top, 4)
-        .padding(.bottom, 2)
+        .frame(maxWidth: isPad ? 520 : .infinity)
+        .padding(.horizontal, isPad ? 16 : 6)
+        .padding(.top, isPad ? 6 : 4)
+        .padding(.bottom, isPad ? 4 : 2)
         .frame(maxWidth: .infinity)
         .background(Color.black.ignoresSafeArea(edges: .bottom))
         .ignoresSafeArea(.keyboard)
     }
 
-    private func railItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func railItem(icon: String, label: String, active: Bool, isPad: Bool, action: @escaping () -> Void) -> some View {
         let tint: Color = active ? RemotePalette.primaryBlue : Color.white.opacity(0.86)
         return Button(action: action) {
-            VStack(spacing: 2.5) {
+            VStack(spacing: isPad ? 3.5 : 2.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 15.5, weight: .regular))
+                    .font(.system(size: isPad ? 17.5 : 15.5, weight: .regular))
                     .foregroundStyle(tint)
                 Text(label)
-                    .font(.system(size: 9.5, weight: .regular))
+                    .font(.system(size: isPad ? 11 : 9.5, weight: .regular))
                     .foregroundStyle(tint)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 36)
+            .frame(height: isPad ? 42 : 36)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -150,26 +152,31 @@ struct IOSLandscapeRightActionRail: View {
     let onExpandWindows: () -> Void
 
     var body: some View {
+        let isPad = QlinkOrientationManager.isPad
         VStack(spacing: 0) {
-            railItem(icon: "switch.2", label: "操作", active: drawerOpen, action: onToggleDrawer)
-            railItem(icon: "keyboard", label: "键盘", active: keyboardOpen, action: onToggleKeyboard)
-            railItem(icon: "desktopcomputer", label: "桌面", active: false, action: onShowDesktop)
-            railItem(icon: "rectangle.3.group", label: "窗口", active: false, action: onExpandWindows)
+            railItem(icon: "switch.2", label: "操作", active: drawerOpen, isPad: isPad, action: onToggleDrawer)
+            railItem(icon: "keyboard", label: "键盘", active: keyboardOpen, isPad: isPad, action: onToggleKeyboard)
+            railItem(icon: "desktopcomputer", label: "桌面", active: false, isPad: isPad, action: onShowDesktop)
+            railItem(icon: "rectangle.3.group", label: "窗口", active: false, isPad: isPad, action: onExpandWindows)
         }
-        .padding(.vertical, 5)
-        .frame(width: 44)
-        .frame(maxHeight: .infinity)
-        .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(.vertical, isPad ? 10 : 5)
+        .frame(width: isPad ? 54 : 44)
+        .frame(maxHeight: isPad ? 360 : .infinity)
+        .background(Color.black.opacity(0.9), in: RoundedRectangle(cornerRadius: isPad ? 16 : 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: isPad ? 16 : 11, style: .continuous)
+                .strokeBorder(Color.white.opacity(isPad ? 0.12 : 0.0), lineWidth: 0.6)
+        )
         .ignoresSafeArea(.keyboard)
     }
 
-    private func railItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func railItem(icon: String, label: String, active: Bool, isPad: Bool, action: @escaping () -> Void) -> some View {
         let tint = active ? RemotePalette.primaryBlue : Color.white.opacity(0.86)
         return Button(action: action) {
-            VStack(spacing: 2.5) {
-                Image(systemName: icon).font(.system(size: 14.5, weight: .regular)).foregroundStyle(tint)
+            VStack(spacing: isPad ? 4 : 2.5) {
+                Image(systemName: icon).font(.system(size: isPad ? 17 : 14.5, weight: .regular)).foregroundStyle(tint)
                 Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: isPad ? 10.5 : 9.5, weight: .medium))
                     .foregroundStyle(tint)
                     .lineLimit(1)
             }
@@ -238,6 +245,9 @@ struct IOSFloatingControlOrb: View {
         let px = min(w - 28, max(28, posNorm.x * w))
         let py = min(h - 32, max(32, effectiveYNorm * h))
 
+        let isPad = QlinkOrientationManager.isPad
+        let visualD: CGFloat = isPad ? 46 : 38
+        let hitD: CGFloat = isPad ? 52 : 44
         ZStack {
             Circle()
                 .fill(isDragArmed ? Color(white: 0.24).opacity(0.92) : Color(white: 0.14).opacity(0.84))
@@ -247,12 +257,12 @@ struct IOSFloatingControlOrb: View {
                         lineWidth: isDragArmed ? 1.5 : 0.8
                     )
                 )
-                .frame(width: 38, height: 38)
+                .frame(width: visualD, height: visualD)
             Image(systemName: "switch.2")
-                .font(.system(size: 15.5, weight: .medium))
+                .font(.system(size: isPad ? 18 : 15.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.92))
         }
-        .frame(width: 44, height: 44)
+        .frame(width: hitD, height: hitD)
         .contentShape(Circle())
         .opacity(isDragArmed ? 1.0 : (idleDimmed ? 0.45 : 0.94))
         .scaleEffect(isDragArmed ? 1.08 : 1.0)
@@ -325,13 +335,14 @@ struct IOSFloatingMouseOrbsView: View {
     var body: some View {
         let opacity = max(0.15, min(1.0, store.mouseButtonsOpacity))
         let _ = store.mouseControlPosVersion
+        let orbBtnSize: CGFloat = QlinkOrientationManager.isPad ? 48 : 40
         GeometryReader { geo in
             ZStack {
                 IOSFloatingMouseOrbButton(
                     controlId: .middle,
                     zone: .middle,
                     btn: 3,
-                    size: 40,
+                    size: orbBtnSize,
                     opacity: opacity,
                     store: store,
                     isLandscape: isLandscape,
@@ -353,7 +364,7 @@ struct IOSFloatingMouseOrbsView: View {
                     controlId: .left,
                     zone: .left,
                     btn: 1,
-                    size: 40,
+                    size: orbBtnSize,
                     opacity: opacity,
                     store: store,
                     isLandscape: isLandscape,
@@ -366,7 +377,7 @@ struct IOSFloatingMouseOrbsView: View {
                     controlId: .right,
                     zone: .right,
                     btn: 2,
-                    size: 40,
+                    size: orbBtnSize,
                     opacity: opacity,
                     store: store,
                     isLandscape: isLandscape,
