@@ -425,6 +425,7 @@ final class IOSLivePiPManager: NSObject, ObservableObject, AVPictureInPictureCon
     }
 }
 
+@MainActor
 private final class IOSCursorModelBox {
     let model = IOSCursorPositionModel()
 }
@@ -996,7 +997,7 @@ struct IOSRemoteWorkspaceShell: View {
         default:
             edgePanDriver.endPointer()
             releaseHeldDragIfNeeded()
-            isPotentialDoubleTapDrag = false
+            touchScratch.isPotentialDoubleTapDrag = false
         }
     }
 
