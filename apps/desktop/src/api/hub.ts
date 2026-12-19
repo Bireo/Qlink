@@ -495,16 +495,9 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
   }
   const isDev = Boolean(ch?.is_dev || isDevChannelSync());
   const endpoint = isDev ? "/api/update/dev" : "/api/update/latest";
-  // Hard rule: production OTA pulls strictly from GitHub Releases (never Aliyun ECS).
-  const manifestCandidates = isDev
-    ? [`${base}${endpoint}`]
-    : [
-        "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
-        "https://typeflow.l.cd/api/qlink/update/latest",
-      ];
-  for (const candidateUrl of manifestCandidates) {
+  if (isDev) {
     try {
-      const res = await fetch(candidateUrl, { method: "GET", cache: "no-store" });
+      const res = await fetch(`${base}${endpoint}`, { method: "GET", cache: "no-store" });
       if (res.ok) {
         const data = (await res.json()) as UpdateManifest;
         if (data && typeof data.version === "string" && data.version.trim()) {
@@ -512,12 +505,76 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
         }
       }
     } catch {
-      // Try next mirror
+      // ignore
     }
-  }
-  if (isDev) {
     return { version: "", notes: "当前无 Dev 通道新版本", mandatory: false };
   }
+
+  // Hard rule: production OTA pulls strictly from GitHub Releases (never Aliyun ECS).
+  // 1. Primary: Native Rust WinHTTP fetch — bypasses WebView2 CORS on GitHub Releases 302 redirects
+  //    and honors Windows system proxy settings automatically!
+  const githubManifestUrl =
+    "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
+  try {
+    const rawJson = await invoke<string>("fetch_update_manifest", {
+      urls: [githubManifestUrl],
+    });
+    const data = JSON.parse(rawJson) as UpdateManifest;
+    if (data && typeof data.version === "string" && data.version.trim()) {
+      return data;
+    }
+  } catch {
+    // Fall through to GitHub REST API (CORS-enabled)
+  }
+
+  // 2. Secondary: Official GitHub Releases REST API (supports CORS directly in WebView2)
+  const parseGithubReleaseApi = (rel: {
+    tag_name?: string;
+    body?: string;
+    assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+  }): UpdateManifest | null => {
+    const ver = (rel.tag_name || "").replace(/^v/i, "").trim();
+    if (!ver) return null;
+    const winAsset = (rel.assets || []).find(
+      (a) => typeof a.name === "string" && /^Qlink_.*_x64-setup\.exe$/i.test(a.name)
+    );
+    return {
+      version: ver,
+      notes: (rel.body || "").trim(),
+      mandatory: false,
+      windows: winAsset?.browser_download_url
+        ? {
+            url: winAsset.browser_download_url,
+            size: winAsset.size,
+          }
+        : undefined,
+    };
+  };
+
+  try {
+    const rawApi = await invoke<string>("fetch_update_manifest", {
+      urls: ["https://api.github.com/repos/Bireo/Qlink/releases/latest"],
+    });
+    const parsed = parseGithubReleaseApi(JSON.parse(rawApi));
+    if (parsed) return parsed;
+  } catch {
+    // Try browser fetch as last resort (GitHub API sends Access-Control-Allow-Origin: *)
+  }
+
+  try {
+    const res = await fetch("https://api.github.com/repos/Bireo/Qlink/releases/latest", {
+      method: "GET",
+      cache: "no-store",
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (res.ok) {
+      const parsed = parseGithubReleaseApi(await res.json());
+      if (parsed) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+
   throw new Error("无法连接 GitHub 更新源，请检查网络后重试");
 }
 

@@ -5241,6 +5241,302 @@ fn winhttp_download_to_file(
     Ok(received)
 }
 
+#[cfg(windows)]
+fn winhttp_get_text(url: &str, max_bytes: usize) -> Result<String, String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct UrlComponentsW {
+        dw_struct_size: u32,
+        lpsz_scheme: *mut u16,
+        dw_scheme_length: u32,
+        n_scheme: i32,
+        lpsz_host_name: *mut u16,
+        dw_host_name_length: u32,
+        n_port: u16,
+        lpsz_user_name: *mut u16,
+        dw_user_name_length: u32,
+        lpsz_password: *mut u16,
+        dw_password_length: u32,
+        lpsz_url_path: *mut u16,
+        dw_url_path_length: u32,
+        lpsz_extra_info: *mut u16,
+        dw_extra_info_length: u32,
+    }
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            agent: *const u16,
+            access_type: u32,
+            proxy: *const u16,
+            proxy_bypass: *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSetTimeouts(
+            handle: *mut c_void,
+            resolve_timeout: i32,
+            connect_timeout: i32,
+            send_timeout: i32,
+            receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpCrackUrl(
+            url: *const u16,
+            url_len: u32,
+            flags: u32,
+            components: *mut UrlComponentsW,
+        ) -> i32;
+        fn WinHttpConnect(
+            session: *mut c_void,
+            server_name: *const u16,
+            server_port: u16,
+            reserved: u32,
+        ) -> *mut c_void;
+        fn WinHttpOpenRequest(
+            connect: *mut c_void,
+            verb: *const u16,
+            object_name: *const u16,
+            version: *const u16,
+            referrer: *const u16,
+            accept_types: *const *const u16,
+            flags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSendRequest(
+            request: *mut c_void,
+            headers: *const u16,
+            headers_len: u32,
+            optional: *const c_void,
+            optional_len: u32,
+            total_len: u32,
+            context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            request: *mut c_void,
+            info_level: u32,
+            name: *const u16,
+            buffer: *mut c_void,
+            buffer_len: *mut u32,
+            index: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            request: *mut c_void,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct WinHttpGuard(*mut c_void);
+    impl Drop for WinHttpGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_SCHEME_HTTPS: i32 = 2;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut host_buf = vec![0u16; 512];
+    let mut path_buf = vec![0u16; 2048];
+    let mut extra_buf = vec![0u16; 2048];
+    let mut comps = UrlComponentsW {
+        dw_struct_size: std::mem::size_of::<UrlComponentsW>() as u32,
+        lpsz_scheme: std::ptr::null_mut(),
+        dw_scheme_length: 0,
+        n_scheme: 0,
+        lpsz_host_name: host_buf.as_mut_ptr(),
+        dw_host_name_length: host_buf.len() as u32,
+        n_port: 0,
+        lpsz_user_name: std::ptr::null_mut(),
+        dw_user_name_length: 0,
+        lpsz_password: std::ptr::null_mut(),
+        dw_password_length: 0,
+        lpsz_url_path: path_buf.as_mut_ptr(),
+        dw_url_path_length: path_buf.len() as u32,
+        lpsz_extra_info: extra_buf.as_mut_ptr(),
+        dw_extra_info_length: extra_buf.len() as u32,
+    };
+    if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut comps) } == 0 {
+        return Err("无效的更新清单地址".into());
+    }
+    let host_w: Vec<u16> = host_buf[..comps.dw_host_name_length as usize]
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut object_w: Vec<u16> = path_buf[..comps.dw_url_path_length as usize].to_vec();
+    if comps.dw_extra_info_length > 0 {
+        object_w.extend_from_slice(&extra_buf[..comps.dw_extra_info_length as usize]);
+    }
+    if object_w.is_empty() {
+        object_w.push(b'/' as u16);
+    }
+    object_w.push(0);
+
+    let agent_w: Vec<u16> = "Qlink-Updater/2.2\0".encode_utf16().collect();
+    let mut h_session = unsafe {
+        WinHttpOpen(
+            agent_w.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if h_session.is_null() {
+        h_session = unsafe {
+            WinHttpOpen(
+                agent_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if h_session.is_null() {
+        return Err("初始化系统网络组件失败".into());
+    }
+    let _session_guard = WinHttpGuard(h_session);
+    unsafe {
+        WinHttpSetTimeouts(h_session, 8_000, 10_000, 15_000, 15_000);
+    }
+
+    let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
+    if h_conn.is_null() {
+        return Err("无法连接更新服务器".into());
+    }
+    let _conn_guard = WinHttpGuard(h_conn);
+
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let req_flags = if comps.n_scheme == INTERNET_SCHEME_HTTPS {
+        WINHTTP_FLAG_SECURE
+    } else {
+        0
+    };
+    let h_req = unsafe {
+        WinHttpOpenRequest(
+            h_conn,
+            verb_w.as_ptr(),
+            object_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            req_flags,
+        )
+    };
+    if h_req.is_null() {
+        return Err("创建更新请求失败".into());
+    }
+    let _req_guard = WinHttpGuard(h_req);
+
+    if unsafe {
+        WinHttpSendRequest(
+            h_req,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+        )
+    } == 0
+    {
+        return Err(format!("连接更新服务器失败 ({})", std::io::Error::last_os_error()));
+    }
+    if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
+        return Err(format!("等待更新服务器响应超时 ({})", std::io::Error::last_os_error()));
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            &mut status_code as *mut u32 as *mut c_void,
+            &mut status_sz,
+            std::ptr::null_mut(),
+        );
+    }
+    if status_code != 200 {
+        return Err(format!("更新源返回异常状态 (HTTP {status_code})"));
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                h_req,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut bytes_read,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("读取更新清单失败 ({})", std::io::Error::last_os_error()));
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        if out.len().saturating_add(bytes_read as usize) > max_bytes {
+            return Err("更新清单体积异常".into());
+        }
+        out.extend_from_slice(&buf[..bytes_read as usize]);
+    }
+    String::from_utf8(out).map_err(|_| "更新清单编码无效".to_string())
+}
+
+#[tauri::command]
+async fn fetch_update_manifest(urls: Vec<String>) -> Result<String, String> {
+    let valid_urls: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| {
+            u.starts_with("https://github.com/Bireo/Qlink/")
+                || u.starts_with("https://api.github.com/repos/Bireo/Qlink/")
+        })
+        .collect();
+    if valid_urls.is_empty() {
+        return Err("未提供有效的官方 GitHub 更新源".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let mut last_err = String::from("无法连接 GitHub 更新源");
+            for url in valid_urls {
+                match winhttp_get_text(&url, 256 * 1024) {
+                    Ok(body) if !body.trim().is_empty() => return Ok(body),
+                    Ok(_) => last_err = "更新清单内容为空".into(),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = valid_urls;
+            Err("当前平台请使用浏览器拉取更新清单".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("检查更新线程异常: {e}"))?
+}
+
 #[tauri::command]
 async fn download_update_file(
     app: AppHandle,
@@ -6264,6 +6560,7 @@ pub fn run() {
             dev_export_zip_bundle,
             sign_api_request,
             security_devtool_triggered,
+            fetch_update_manifest,
             download_update_file,
             open_external_url,
             begin_update_download,

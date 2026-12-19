@@ -3061,9 +3061,15 @@ async fn serve_peer(
                                         if !in_solo {
                                             if let Ok((aw, ah)) = system_ops::apply_display_resolution(phys_idx, w, h) {
                                                 if aw >= w.saturating_sub(16) && ah >= h.saturating_sub(16) {
-                                                    sr_slot.store(0, Ordering::Release);
-                                                    let _ = sr_status_tx.send(format!("sr_progress:ready:{aw}x{ah}"));
-                                                    return Ok((phys_idx, aw, ah, system_ops::enumerate_displays(), false));
+                                                    // Physical display natively supports requested 2K/4K (e.g. 2560x1440 panel):
+                                                    // lock encoder output to full native WxH via `super_res_target` (zero
+                                                    // downscaling by auto/manual tiers, 1:1 native capture with zero blur
+                                                    // and full native 120/144/240Hz refresh rate, instant client confirmation).
+                                                    let (sr_w, sr_h) = qlink_win_codec::color::align_even(aw, ah);
+                                                    let packed = (u64::from(sr_w) << 32) | u64::from(sr_h);
+                                                    sr_slot.store(packed, Ordering::Release);
+                                                    let _ = sr_status_tx.send(format!("sr_progress:ready:{sr_w}x{sr_h}"));
+                                                    return Ok((phys_idx, sr_w, sr_h, system_ops::enumerate_displays(), true));
                                                 }
                                             }
                                         }
@@ -7685,6 +7691,7 @@ fn activate_solo_vdd_super_res(
 
         let v_idx = v_disp.index;
         let apply_res = system_ops::apply_display_resolution_with_hz(v_idx, w, h, Some(vdd_hz))
+            .or_else(|_| system_ops::apply_display_resolution_with_hz(v_idx, w, h, Some(60)))
             .or_else(|_| system_ops::apply_display_resolution_with_hz(v_idx, w, h, None));
         match apply_res {
             Ok((aw, ah)) if aw >= min_w && ah >= min_h => {
