@@ -210,6 +210,8 @@ final class QlinkBridge: ObservableObject {
     @Published var portForwards: [PortForwardEntry] = []
     @Published var authChallengeRequired = false
     @Published var authRejectedMessage: String? = nil
+    @Published var lastHostStatusMessage: String = ""
+    @Published var hostStatusMessageSeq: UInt64 = 0
     @Published var cursorShapeId: Int = 0
     @Published var remoteCursorVisible: Bool = true
     @Published var activeFileTransfer: FileTransferProgress? = nil
@@ -381,6 +383,10 @@ final class QlinkBridge: ObservableObject {
             if let accepted = obj["auth_accepted"] as? Bool, accepted {
                 if authChallengeRequired { authChallengeRequired = false }
                 if authRejectedMessage != nil { authRejectedMessage = nil }
+            }
+            if let authMsg = obj["auth_message"] as? String, !authMsg.isEmpty, authMsg != "ok" {
+                lastHostStatusMessage = authMsg
+                hostStatusMessageSeq &+= 1
             }
             if let m = obj["privacy_mode"] as? NSNumber, hostPrivacyMode != m.uint32Value { hostPrivacyMode = m.uint32Value }
             if let m = obj["host_muted"] as? Bool, hostMuted != m { hostMuted = m }

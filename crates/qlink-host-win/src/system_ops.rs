@@ -447,7 +447,7 @@ pub fn apply_display_resolution_with_hz(
         };
         let high_res = apply_exact_mode(&dev_wide, mw, mh, Some(try_primary))
             .or_else(|_| apply_exact_mode(&dev_wide, mw, mh, Some(max_hz)));
-        if orig_hz >= 120 && max_hz >= 120 {
+        if orig_hz >= 120 && max_hz >= 120 && !target.is_virtual && requested_hz.is_none() {
             return high_res;
         }
         return high_res.or_else(|_| apply_exact_mode(&dev_wide, mw, mh, None));

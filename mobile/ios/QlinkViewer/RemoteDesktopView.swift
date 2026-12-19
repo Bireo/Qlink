@@ -4397,7 +4397,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.3")"
+                        trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.4")"
                     ) { activeSubPage = .about }
                 }
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -5439,12 +5439,17 @@ private struct IOSProfileTab: View {
     }
 }
 
-// MARK: - 6. iOS 26 Liquid Glass Floating Tab Bar with Optical Sliding Thumb & Drag Scrubbing
+// MARK: - 6. iOS 26 Liquid Glass Floating Tab Bar with Single-Pass Blur, Continuous Scrubbing & Elastic Background
 private struct IOSLiquidGlassTabBar: View {
     let activeTab: Int
     let onSelect: (Int) -> Void
 
-    @State private var dragIndex: Int? = nil
+    @State private var dragFraction: CGFloat? = nil
+    @State private var lastDragIndex: Int? = nil
+    @State private var isPressing: Bool = false
+    @State private var dragStretch: CGFloat = 0
+    @State private var outerOverscrollX: CGFloat = 0
+    @State private var outerPulse: Bool = false
 
     private let items: [(Int, String, String, String)] = [
         (0, "设备", "laptopcomputer.and.iphone", "laptopcomputer.and.iphone"),
@@ -5453,62 +5458,86 @@ private struct IOSLiquidGlassTabBar: View {
         (3, "我的", "person", "person.fill")
     ]
 
-    private var visualIndex: Int {
-        if let d = dragIndex { return d }
-        return max(0, min(items.count - 1, activeTab))
+    private var clampedActive: Int {
+        max(0, min(items.count - 1, activeTab))
+    }
+
+    private var visualFraction: CGFloat {
+        if let f = dragFraction { return f }
+        return CGFloat(clampedActive)
+    }
+
+    private var highlightedIndex: Int {
+        max(0, min(items.count - 1, Int(round(visualFraction))))
+    }
+
+    private func triggerOuterBounce() {
+        outerPulse = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            outerPulse = false
+        }
     }
 
     var body: some View {
         let isPad = QlinkOrientationManager.isPad
+        let outerScaleX: CGFloat = isPressing ? 1.032 : (outerPulse ? 1.024 : 1.0)
+        let outerScaleY: CGFloat = isPressing ? 0.968 : (outerPulse ? 0.978 : 1.0)
+        let thumbStretchX: CGFloat = isPressing ? (1.06 + min(0.08, dragStretch)) : 1.0
+        let thumbStretchY: CGFloat = isPressing ? (0.93 - min(0.05, dragStretch * 0.5)) : 1.0
+
         GeometryReader { geo in
             let inset: CGFloat = isPad ? 5.5 : 5
             let innerW = max(1, geo.size.width - inset * 2)
             let itemW = innerW / CGFloat(items.count)
 
             ZStack(alignment: .leading) {
-                // Simulated Liquid Glass luminous droplet thumb (translucent refraction + specular top arc, zero double indicator)
-                ZStack {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.82),
-                                    Color.white.opacity(0.46),
-                                    qBrandBlue.opacity(0.09)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
+                // Single-layer luminous glass droplet lens (NO nested .ultraThinMaterial inside the outer glass blur!)
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.92),
+                                Color.white.opacity(0.68),
+                                qBrandBlue.opacity(0.11)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.98),
+                                        Color.white.opacity(0.38),
+                                        qBrandBlue.opacity(0.18)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.0
                             )
-                        )
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.98),
-                                    Color.white.opacity(0.32),
-                                    qBrandBlue.opacity(0.20)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.0
-                        )
-                }
-                .shadow(color: Color(red: 0.08, green: 0.16, blue: 0.34).opacity(0.11), radius: 10, x: 0, y: 3)
-                .shadow(color: qBrandBlue.opacity(0.12), radius: 4, x: 0, y: 1)
-                .frame(width: itemW, height: geo.size.height - inset * 2)
-                .scaleEffect(x: dragIndex != nil ? 1.07 : 1.0, y: dragIndex != nil ? 0.94 : 1.0)
-                .offset(x: CGFloat(visualIndex) * itemW)
-                .animation(.spring(response: 0.28, dampingFraction: 0.78), value: visualIndex)
-                .animation(.spring(response: 0.22, dampingFraction: 0.76), value: dragIndex != nil)
+                    }
+                    .shadow(color: Color(red: 0.08, green: 0.16, blue: 0.34).opacity(0.11), radius: 7, x: 0, y: 2.5)
+                    .frame(width: itemW, height: geo.size.height - inset * 2)
+                    .scaleEffect(x: thumbStretchX, y: thumbStretchY)
+                    .offset(x: visualFraction * itemW)
+                    .animation(
+                        dragFraction != nil
+                            ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                            : .spring(response: 0.32, dampingFraction: 0.68, blendDuration: 0.08),
+                        value: visualFraction
+                    )
+                    .animation(.spring(response: 0.24, dampingFraction: 0.62), value: isPressing)
 
                 HStack(spacing: 0) {
                     ForEach(items, id: \.0) { idx, title, icon, iconFill in
-                        let selected = visualIndex == idx
+                        let selected = highlightedIndex == idx
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            triggerOuterBounce()
                             onSelect(idx)
                         } label: {
                             Group {
@@ -5516,7 +5545,7 @@ private struct IOSLiquidGlassTabBar: View {
                                     HStack(spacing: 6) {
                                         Image(systemName: selected ? iconFill : icon)
                                             .font(.system(size: 16.5, weight: selected ? .semibold : .medium))
-                                            .scaleEffect(selected ? 1.06 : 1.0)
+                                            .scaleEffect(selected ? 1.07 : 1.0)
                                         Text(title)
                                             .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
                                     }
@@ -5524,7 +5553,7 @@ private struct IOSLiquidGlassTabBar: View {
                                     VStack(spacing: 3) {
                                         Image(systemName: selected ? iconFill : icon)
                                             .font(.system(size: 18, weight: selected ? .semibold : .medium))
-                                            .scaleEffect(selected ? 1.08 : 1.0)
+                                            .scaleEffect(selected ? 1.09 : 1.0)
                                         Text(title)
                                             .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
                                     }
@@ -5533,6 +5562,7 @@ private struct IOSLiquidGlassTabBar: View {
                             .foregroundStyle(selected ? qBrandBlue : qTextPrimary.opacity(0.76))
                             .frame(width: itemW, height: geo.size.height - inset * 2)
                             .contentShape(Rectangle())
+                            .animation(.spring(response: 0.26, dampingFraction: 0.62), value: selected)
                         }
                         .buttonStyle(.plain)
                     }
@@ -5542,25 +5572,51 @@ private struct IOSLiquidGlassTabBar: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .contentShape(Capsule())
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: 6)
                     .onChanged { val in
-                        let relX = val.location.x - inset
-                        let clamped = max(0, min(items.count - 1, Int(relX / itemW)))
-                        if dragIndex != clamped {
-                            dragIndex = clamped
+                        if !isPressing {
+                            isPressing = true
+                        }
+                        let maxIdx = CGFloat(items.count - 1)
+                        let rawFrac = (val.location.x - inset - itemW * 0.5) / max(1, itemW)
+                        let clampedFrac = max(0, min(maxIdx, rawFrac))
+                        // Subtle elastic rubber-band drift of the outer Dock background capsule
+                        let edgeOverflow: CGFloat = rawFrac < 0 ? rawFrac : (rawFrac > maxIdx ? rawFrac - maxIdx : 0)
+                        let centerDrift = (clampedFrac - maxIdx * 0.5) * 2.2
+                        outerOverscrollX = max(-9.0, min(9.0, centerDrift + edgeOverflow * 10.0))
+                        dragStretch = min(0.08, abs(val.predictedEndTranslation.width - val.translation.width) / 260.0)
+                        dragFraction = clampedFrac
+
+                        let snapped = max(0, min(items.count - 1, Int(round(clampedFrac))))
+                        if lastDragIndex != snapped {
+                            lastDragIndex = snapped
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                     }
-                    .onEnded { _ in
-                        if let chosen = dragIndex {
-                            dragIndex = nil
+                    .onEnded { val in
+                        let finalFrac = dragFraction ?? CGFloat(clampedActive)
+                        let chosen = max(0, min(items.count - 1, Int(round(finalFrac))))
+                        dragFraction = nil
+                        lastDragIndex = nil
+                        isPressing = false
+                        dragStretch = 0
+                        outerOverscrollX = 0
+                        if chosen != activeTab {
+                            triggerOuterBounce()
                             onSelect(chosen)
+                        } else if abs(val.translation.width) > 4 {
+                            triggerOuterBounce()
                         }
                     }
             )
         }
         .frame(height: isPad ? 58 : 62)
         .liquidGlassCapsule()
+        .scaleEffect(x: outerScaleX, y: outerScaleY)
+        .offset(x: outerOverscrollX)
+        .animation(.spring(response: 0.30, dampingFraction: 0.56), value: isPressing)
+        .animation(.spring(response: 0.30, dampingFraction: 0.56), value: outerPulse)
+        .animation(.spring(response: 0.34, dampingFraction: 0.58), value: outerOverscrollX)
     }
 }
 

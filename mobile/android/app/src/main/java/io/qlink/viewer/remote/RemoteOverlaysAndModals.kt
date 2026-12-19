@@ -223,6 +223,194 @@ fun BlackConnectingOverlay(
 }
 
 /**
+ * Clean pure-black Remote Host Update progress overlay matching BlackConnectingOverlay aesthetic.
+ */
+@Composable
+fun BlackHostUpdateOverlay(
+    statusText: String,
+    progress: Float,
+    stageIndex: Int,
+    failed: Boolean,
+    onDismiss: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val inf = rememberInfiniteTransition(label = "host_upd_spin")
+    val angle by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "host_upd_angle",
+    )
+    val smoothProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0.02f, 1f),
+        animationSpec = tween(220),
+        label = "host_upd_progress",
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier.size(40.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (failed) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = Color(0xFFFF7366),
+                        modifier = Modifier.size(30.dp),
+                    )
+                } else {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                        val pad = 2.5.dp.toPx()
+                        val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
+                        drawArc(
+                            color = Color.White,
+                            startAngle = angle,
+                            sweepAngle = 135f,
+                            useCenter = false,
+                            topLeft = Offset(pad, pad),
+                            size = arcSize,
+                            style = stroke,
+                        )
+                        drawArc(
+                            color = Color.White,
+                            startAngle = angle + 180f,
+                            sweepAngle = 135f,
+                            useCenter = false,
+                            topLeft = Offset(pad, pad),
+                            size = arcSize,
+                            style = stroke,
+                        )
+                    }
+                    val stageIcon = when (stageIndex) {
+                        0 -> Icons.Rounded.Search
+                        1 -> Icons.Rounded.Download
+                        2 -> Icons.Rounded.VerifiedUser
+                        3 -> Icons.Rounded.Settings
+                        else -> Icons.Rounded.Sync
+                    }
+                    Icon(
+                        imageVector = stageIcon,
+                        contentDescription = null,
+                        tint = Color(0xEBFFFFFF),
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = statusText.ifBlank { "正在准备更新被控端..." },
+                color = Color(0xE6FFFFFF),
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 30.dp),
+            )
+
+            if (!failed) {
+                Spacer(Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .width(176.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x29FFFFFF)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(smoothProgress)
+                            .clip(CircleShape)
+                            .background(RemoteColors.PrimaryBlue),
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(5) { idx ->
+                        val isCurrent = idx == stageIndex
+                        val isDone = idx < stageIndex
+                        Box(
+                            modifier = Modifier
+                                .height(4.dp)
+                                .width(if (isCurrent) 14.dp else 4.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        isCurrent -> RemoteColors.PrimaryBlue
+                                        isDone -> Color(0xB3FFFFFF)
+                                        else -> Color(0x33FFFFFF)
+                                    }
+                                )
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 68.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (failed) {
+                Surface(
+                    onClick = onDismiss,
+                    shape = CircleShape,
+                    color = RemoteColors.PrimaryBlue,
+                    modifier = Modifier.width(136.dp).height(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "返回桌面",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            } else {
+                Surface(
+                    onClick = onExit,
+                    shape = CircleShape,
+                    color = Color(0xFF363638),
+                    modifier = Modifier.width(136.dp).height(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "退出远控",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Top-left stacked monospace telemetry HUD matching Image 6 (tap to toggle compact/full).
  */
 @Composable

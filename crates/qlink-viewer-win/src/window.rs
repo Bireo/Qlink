@@ -96,6 +96,7 @@ pub enum ViewerShortcutAction {
     LaunchSettings,
     RebootHost,
     ShutdownHost,
+    UpdateHost,
     /// Release all held keys/buttons on Host (Viewer focus loss / escape hotkey).
     ReleaseAllInput,
     /// Toggle RawInput mouse lock mode for Fullscreen Exclusive Games (escaped via Ctrl+Alt+Shift).
@@ -556,6 +557,7 @@ mod win_impl {
         LockWorkstation,
         RebootHost,
         ShutdownHost,
+        UpdateHost,
         ToggleAutoTest,
     }
 
@@ -2804,7 +2806,7 @@ mod win_impl {
             UiHitId::SendCad => send_sc(ViewerShortcutAction::SendCad),
             UiHitId::SwitchWindow => send_sc(ViewerShortcutAction::SwitchWindow),
             UiHitId::LockWorkstation => send_sc(ViewerShortcutAction::LockWorkstation),
-            UiHitId::RebootHost | UiHitId::ShutdownHost => {
+            UiHitId::RebootHost | UiHitId::ShutdownHost | UiHitId::UpdateHost => {
                 let mut confirmed = false;
                 if let Ok(mut ov) = state.interact.lock() {
                     let now = Instant::now();
@@ -2820,10 +2822,13 @@ mod win_impl {
                     }
                 }
                 if confirmed {
-                    send_sc(if id == UiHitId::RebootHost {
-                        ViewerShortcutAction::RebootHost
-                    } else {
-                        ViewerShortcutAction::ShutdownHost
+                    if let Ok(mut ov) = state.interact.lock() {
+                        ov.active_popup = ActivePopup::None;
+                    }
+                    send_sc(match id {
+                        UiHitId::RebootHost => ViewerShortcutAction::RebootHost,
+                        UiHitId::ShutdownHost => ViewerShortcutAction::ShutdownHost,
+                        _ => ViewerShortcutAction::UpdateHost,
                     });
                 }
             }

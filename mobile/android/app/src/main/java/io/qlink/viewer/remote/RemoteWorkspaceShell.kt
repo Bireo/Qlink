@@ -395,14 +395,62 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    // Safety auto-clear for Super-Res loading pill if Host reply is delayed
+    // Safety auto-clear for Super-Res loading pill if Host reply is delayed (15s for real Solo VDD startup)
     LaunchedEffect(controller.superResPendingAction) {
         val pending = controller.superResPendingAction ?: return@LaunchedEffect
-        delay(4500)
+        delay(15_000)
         if (controller.superResPendingAction == pending) {
             controller.superResPendingAction = null
             controller.superResLoadingLabel = null
-            controller.inlineToast = if (pending == "off") "已请求还原原生分辨率" else "超分切换超时，请检查主机状态"
+            controller.inlineToast = if (pending == "off") "已请求还原原生分辨率" else "超分启动超时，请检查被控端虚拟屏驱动状态"
+        }
+    }
+
+    // Remote Host Update: detect unresponsive legacy Host (no ack within 12s)
+    LaunchedEffect(controller.hostUpdateActive, controller.hostUpdateStageIndex, controller.hostUpdateAwaitingReconnect, controller.hostUpdateFailed) {
+        if (controller.hostUpdateActive && controller.hostUpdateStageIndex == 0 && !controller.hostUpdateAwaitingReconnect && !controller.hostUpdateFailed) {
+            delay(12_000)
+            if (controller.hostUpdateActive && controller.hostUpdateStageIndex == 0 && !controller.hostUpdateAwaitingReconnect && !controller.hostUpdateFailed) {
+                controller.hostUpdateFailed = true
+                controller.hostUpdateStatusText = "被控端未响应更新指令（旧版被控端需先手动升级一次）"
+            }
+        }
+    }
+
+    // Remote Host Update: track disconnect during restart & automatically restore connection on first frame
+    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect) {
+        if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) return@LaunchedEffect
+        if (!isConnected) {
+            controller.hostUpdateSawDisconnect = true
+            controller.hostUpdateStageIndex = 4
+            controller.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+        } else if (hasFirstVideoFrame && controller.hostUpdateSawDisconnect) {
+            controller.dismissRemoteHostUpdate()
+            controller.inlineToast = "被控端更新完成，已自动恢复连接"
+        }
+    }
+
+    // Remote Host Update: auto-reconnect loop while Host installs update and restarts
+    val latestIsConnected by rememberUpdatedState(isConnected)
+    val latestOnReconnect by rememberUpdatedState(onToggleRelayReconnect)
+    LaunchedEffect(controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect) {
+        if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) return@LaunchedEffect
+        val startedMs = android.os.SystemClock.elapsedRealtime()
+        while (controller.hostUpdateActive && controller.hostUpdateAwaitingReconnect) {
+            delay(3500)
+            if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) break
+            if (android.os.SystemClock.elapsedRealtime() - startedMs > 120_000L) {
+                controller.hostUpdateFailed = true
+                controller.hostUpdateAwaitingReconnect = false
+                controller.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                break
+            }
+            if (!latestIsConnected) {
+                controller.hostUpdateSawDisconnect = true
+                controller.hostUpdateStageIndex = 4
+                controller.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
+                latestOnReconnect(controller.forceRelayBoost)
+            }
         }
     }
 
@@ -2871,7 +2919,20 @@ private fun RemoteVideoTouchStage(
 
         // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect button
         // Never flash connecting overlay during exit dissolve!
-        if (!controller.isExiting && (!isConnected || !hasFirstVideoFrame)) {
+        // Pure-black Remote Host Update overlay (keeps connection/session alive & auto-reconnects)
+        if (!controller.isExiting && controller.hostUpdateActive) {
+            BlackHostUpdateOverlay(
+                statusText = controller.hostUpdateStatusText,
+                progress = controller.hostUpdateProgress,
+                stageIndex = controller.hostUpdateStageIndex,
+                failed = controller.hostUpdateFailed,
+                onDismiss = { controller.dismissRemoteHostUpdate() },
+                onExit = {
+                    controller.dismissRemoteHostUpdate()
+                    onExit()
+                },
+            )
+        } else if (!controller.isExiting && (!isConnected || !hasFirstVideoFrame)) {
             val isDisconnectedOrFailed = !isConnected && (statusText.contains("断开") || statusText.contains("失败") || statusText.contains("超时") || statusText.contains("不在线"))
             BlackConnectingOverlay(
                 statusText = when {

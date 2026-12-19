@@ -50,6 +50,7 @@ struct MacRemoteActionHandler {
     var onLaunchRemoteApp: (String, String) -> Void
     var onRebootHost: () -> Void
     var onShutdownHost: () -> Void
+    var onUpdateHost: () -> Void
     var onToggleAutoTest: () -> Void
     var onSelectLayoutChoice: (MacBarLayoutChoice) -> Void
     var onSelectTopBarAlign: (MacTopBarAlign) -> Void
@@ -881,6 +882,19 @@ struct MacViewerControlHub: View {
                         cardDivider
                         navRow(icon: "rectangle.on.rectangle", title: "切换窗口", hint: "Alt+Tab") {
                             actions.onSendShortcutChord([0xA4, 0x09])
+                        }
+                        cardDivider
+                        let updateArmed = (session.pendingPowerConfirm == "update_host")
+                        navRow(
+                            icon: "arrow.down.circle",
+                            iconColor: updateArmed ? Color(hex: 0x0A84FF) : Color.white.opacity(0.85),
+                            title: updateArmed ? "再次点击确认一键更新被控端" : "一键更新被控端",
+                            titleColor: updateArmed ? Color(hex: 0x64B5F6) : Color.white.opacity(0.95),
+                            hint: updateArmed ? "确认" : "自动重连"
+                        ) {
+                            if session.armOrConfirmPower("update_host") {
+                                actions.onUpdateHost()
+                            }
                         }
                         cardDivider
                         let rebootArmed = (session.pendingPowerConfirm == "reboot")

@@ -90,6 +90,7 @@ fun RemoteActionDrawerHost(
     BackHandler { pop() }
 
     var confirmPowerAction by remember { mutableStateOf<String?>(null) }
+    var showHostUpdateConfirm by remember { mutableStateOf(false) }
     var showAutoUnlockPwdDialog by remember { mutableStateOf(false) }
 
     Surface(
@@ -215,6 +216,7 @@ fun RemoteActionDrawerHost(
                 controller = controller,
                 scrollState = scrollStates.getValue(DrawerRoute.MORE),
                 onPush = ::push,
+                onRequestHostUpdate = { showHostUpdateConfirm = true },
                 onCloseDrawer = onCloseDrawer,
                 onBack = ::pop,
             )
@@ -235,6 +237,7 @@ fun RemoteActionDrawerHost(
                 controller = controller,
                 scrollState = scrollStates.getValue(DrawerRoute.SYSTEM_ACTIONS),
                 onRequestPowerConfirm = { confirmPowerAction = it },
+                onRequestHostUpdate = { showHostUpdateConfirm = true },
                 onBack = ::pop,
             )
         }
@@ -256,6 +259,23 @@ fun RemoteActionDrawerHost(
             },
             secondaryLabel = "取消",
             onSecondary = { confirmPowerAction = null },
+        )
+    }
+
+    if (showHostUpdateConfirm) {
+        AppleModalSheetDialog(
+            onDismiss = { showHostUpdateConfirm = false },
+            title = "一键更新被控端？",
+            subtitle = "被控电脑将从官方发布源下载并安装最新版 Qlink，期间画面将显示更新进度，完成后自动恢复连接。",
+            darkTheme = true,
+            primaryLabel = "立即更新",
+            onPrimary = {
+                showHostUpdateConfirm = false
+                onCloseDrawer()
+                controller.startRemoteHostUpdate()
+            },
+            secondaryLabel = "取消",
+            onSecondary = { showHostUpdateConfirm = false },
         )
     }
 
@@ -1436,6 +1456,7 @@ private fun MoreSubPage(
     controller: RemoteSessionController,
     scrollState: ScrollState,
     onPush: (DrawerRoute) -> Unit,
+    onRequestHostUpdate: () -> Unit,
     onCloseDrawer: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -1470,6 +1491,10 @@ private fun MoreSubPage(
                     onCloseDrawer()
                     controller.guideStep = 0
                     controller.showGuideOverlay = true
+                }
+                RemoteRowDivider()
+                RemoteNavRow("一键更新被控端") {
+                    onRequestHostUpdate()
                 }
             }
         }
@@ -1571,6 +1596,7 @@ private fun SystemActionsSubPage(
     controller: RemoteSessionController,
     scrollState: ScrollState,
     onRequestPowerConfirm: (String) -> Unit,
+    onRequestHostUpdate: () -> Unit,
     onBack: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1590,6 +1616,10 @@ private fun SystemActionsSubPage(
                 RemoteNavRow("任务管理器", icon = Icons.Rounded.DeveloperBoard) {
                     controller.triggerTaskManager()
                     controller.inlineToast = "已打开任务管理器"
+                }
+                RemoteRowDivider()
+                RemoteNavRow("一键更新被控端", icon = Icons.Rounded.SystemUpdateAlt) {
+                    onRequestHostUpdate()
                 }
             }
         }

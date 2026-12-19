@@ -54,6 +54,7 @@ struct IOSRemoteActionDrawerHost: View {
 
     @State private var stack: [IOSDrawerRoute] = [.main]
     @State private var powerConfirmAction: String? = nil
+    @State private var showHostUpdateConfirm = false
     @State private var showUnlockPwdAlert = false
     @State private var pwdDraft = ""
     @State private var showCreateProfileAlert = false
@@ -169,6 +170,15 @@ struct IOSRemoteActionDrawerHost: View {
             }
         } message: {
             Text("该操作将直接下发至被控电脑立即执行，请确认无未保存文档。")
+        }
+        .alert("一键更新被控端？", isPresented: $showHostUpdateConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("立即更新") {
+                onCloseDrawer()
+                store.startRemoteHostUpdate(bridge: bridge)
+            }
+        } message: {
+            Text("被控电脑将从官方发布源下载并安装最新版 Qlink，期间画面将显示更新进度，完成后自动恢复连接。")
         }
         .alert("设置本地自动解锁密码", isPresented: $showUnlockPwdAlert) {
             SecureField("Windows 锁屏密码 / PIN", text: $pwdDraft)
@@ -1348,6 +1358,10 @@ struct IOSRemoteActionDrawerHost: View {
                         store.guideStep = 0
                         store.showGuideOverlay = true
                     }
+                    RemoteRowDividerView()
+                    RemoteNavRowView(title: "一键更新被控端", icon: "arrow.down.circle") {
+                        showHostUpdateConfirm = true
+                    }
                 }
                 .remoteCard()
                 .padding(14)
@@ -1460,6 +1474,10 @@ struct IOSRemoteActionDrawerHost: View {
                     RemoteNavRowView(title: "任务管理器", icon: "cpu") {
                         bridge.sendHostCommand(action: QLINK_HOST_ACTION_OPEN_TASK_MANAGER, enabled: true)
                         store.showTransientToast("已打开任务管理器")
+                    }
+                    RemoteRowDividerView()
+                    RemoteNavRowView(title: "一键更新被控端", icon: "arrow.down.circle") {
+                        showHostUpdateConfirm = true
                     }
                 }
                 .remoteCard()

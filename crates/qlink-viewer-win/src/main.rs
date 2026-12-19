@@ -1309,7 +1309,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-            client_version: "2.2.3".into(),
+            client_version: "2.2.4".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,
@@ -2768,6 +2768,19 @@ async fn main() -> Result<()> {
                             })).await;
                         }
                     }
+                    ViewerShortcutAction::UpdateHost => {
+                        if !live_view_only {
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.clear_frame_for_reconnect("正在向被控端请求更新...");
+                            }
+                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                                action: HostActionKind::UpdateHost as i32,
+                                enabled: true,
+                                arg: String::new(),
+                            })).await;
+                        }
+                    }
                     ViewerShortcutAction::RequestIdr => {
                         last_idr_sent = Instant::now();
                         let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
@@ -3021,6 +3034,56 @@ async fn main() -> Result<()> {
                             }
                             auth_rejected_fatal = true;
                             break;
+                        }
+                        if st.auth_message.starts_with("host_update:") {
+                            let parts: Vec<&str> = st.auth_message.splitn(4, ':').collect();
+                            let phase = parts.get(1).copied().unwrap_or("");
+                            let pct = parts.get(2).copied().unwrap_or("0");
+                            let detail = parts.get(3).copied().unwrap_or("");
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                match phase {
+                                    "checking" => w.clear_frame_for_reconnect("正在检查被控端最新版本..."),
+                                    "up_to_date" => {
+                                        w.show_nudge_pill(if detail.is_empty() {
+                                            "被控端已是最新版本".to_string()
+                                        } else {
+                                            format!("被控端已是最新版本 v{detail}")
+                                        });
+                                        let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
+                                            last_received_frame_id: 0,
+                                        })).await;
+                                    }
+                                    "downloading" => w.clear_frame_for_reconnect(if detail.is_empty() {
+                                        format!("正在下载被控端更新 ({pct}%)")
+                                    } else {
+                                        format!("正在下载被控端更新 v{detail} ({pct}%)")
+                                    }),
+                                    "verifying" => w.clear_frame_for_reconnect("正在校验安装包完整性..."),
+                                    "installing" => w.clear_frame_for_reconnect(if detail.is_empty() {
+                                        "正在安装被控端更新...".to_string()
+                                    } else {
+                                        format!("正在安装被控端更新 v{detail}...")
+                                    }),
+                                    "restarting" => w.clear_frame_for_reconnect("被控端重启中，完成后自动恢复连接..."),
+                                    "error" => {
+                                        w.show_nudge_pill(if detail.is_empty() {
+                                            "被控端更新失败".to_string()
+                                        } else {
+                                            format!("被控端更新失败：{detail}")
+                                        });
+                                        let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
+                                            last_received_frame_id: 0,
+                                        })).await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if let Some(err_reason) = st.auth_message.strip_prefix("resolution_error:") {
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.show_nudge_pill(err_reason.trim().to_string());
+                            }
                         }
                         if !startup_prefs_sent {
                             startup_prefs_sent = true;

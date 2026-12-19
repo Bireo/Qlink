@@ -142,7 +142,8 @@ pub const fn required_cap_for_host_action(action: HostActionKind) -> Option<u32>
         HostActionKind::SetPrivacyScreen => Some(CAP_PRIVACY),
         HostActionKind::Reboot
         | HostActionKind::Shutdown
-        | HostActionKind::TurnOffMonitor => Some(CAP_POWER_ACTION),
+        | HostActionKind::TurnOffMonitor
+        | HostActionKind::UpdateHost => Some(CAP_POWER_ACTION),
         HostActionKind::LockWorkstation
         | HostActionKind::UnlockSession
         | HostActionKind::OpenTaskManager

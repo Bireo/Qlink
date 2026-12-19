@@ -899,6 +899,7 @@ unsafe fn paint_active_popup(
                         (UiHitId::ShowAllWindows, IconKind::Grid, "多任务", "Win+Tab"),
                         (UiHitId::ShowDesktop, IconKind::Desktop, "显示桌面", "Win+D"),
                         (UiHitId::SwitchWindow, IconKind::Displays, "切换窗口", "Alt+Tab"),
+                        (UiHitId::UpdateHost, IconKind::Refresh, if pending_power == Some(UiHitId::UpdateHost) { "再次点击更新被控端" } else { "一键更新被控端" }, if pending_power == Some(UiHitId::UpdateHost) { "确认" } else { "自动重连" }),
                         (UiHitId::RebootHost, IconKind::Refresh, if pending_power == Some(UiHitId::RebootHost) { "再次点击重启" } else { "重启电脑" }, if pending_power == Some(UiHitId::RebootHost) { "确认" } else { "" }),
                         (UiHitId::ShutdownHost, IconKind::Power, if pending_power == Some(UiHitId::ShutdownHost) { "再次点击关机" } else { "关机" }, if pending_power == Some(UiHitId::ShutdownHost) { "确认" } else { "" }),
                     ];

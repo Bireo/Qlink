@@ -40,8 +40,8 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
     }
 
     private func fallbackGlass(_ content: Content) -> some View {
-        // High-craft optical Liquid Glass simulation for iOS/iPadOS 16-18:
-        // Translucent frosted lens + diagonal specular sheen + refractive top-lit rim + soft ambient drop shadow.
+        // High-craft single-pass optical Liquid Glass simulation for iOS/iPadOS 16-18:
+        // One frosted blur layer + merged specular tint gradient + refractive rim + light shadow.
         content
             .background {
                 ZStack {
@@ -49,20 +49,12 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                     shape.fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.46),
-                                Color.white.opacity(0.18),
+                                Color.white.opacity(0.56),
+                                Color.white.opacity(0.20),
                                 tint.opacity(0.08)
                             ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    // Subtle top specular inner glow mimicking curved liquid glass refraction
-                    shape.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.32), Color.clear],
                             startPoint: .top,
-                            endPoint: .center
+                            endPoint: .bottom
                         )
                     )
                 }
@@ -73,16 +65,15 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         colors: [
                             Color.white.opacity(0.94),
                             Color.white.opacity(0.36),
-                            Color(red: 0.68, green: 0.78, blue: 0.96).opacity(0.44)
+                            Color(red: 0.68, green: 0.78, blue: 0.96).opacity(0.42)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.05
+                    lineWidth: 1.0
                 )
             }
-            .shadow(color: Color(red: 0.08, green: 0.14, blue: 0.28).opacity(0.11), radius: 18, x: 0, y: 8)
-            .shadow(color: Color.black.opacity(0.03), radius: 2, x: 0, y: 1)
+            .shadow(color: Color(red: 0.08, green: 0.14, blue: 0.28).opacity(0.11), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -715,6 +706,127 @@ struct IOSBlackConnectingOverlay: View {
                             .background(Color(white: 0.22), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                }
+                .padding(.bottom, 72)
+            }
+        }
+    }
+}
+
+/// Clean pure-black overlay for one-click Remote Host Update (matches IOSBlackConnectingOverlay aesthetic).
+struct IOSBlackHostUpdateOverlay: View {
+    let statusText: String
+    let progress: Double // 0.0 ... 1.0
+    let stageIndex: Int  // 0 checking, 1 downloading, 2 verifying, 3 installing, 4 restarting
+    let failed: Bool
+    let onDismiss: () -> Void
+    let onExit: () -> Void
+    @State private var spinning = false
+
+    private var stageIconName: String {
+        switch stageIndex {
+        case 0: return "magnifyingglass"
+        case 1: return "arrow.down"
+        case 2: return "checkmark.shield"
+        case 3: return "gearshape"
+        default: return "arrow.triangle.2.circlepath"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                Spacer()
+
+                ZStack {
+                    if failed {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 30, weight: .medium))
+                            .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.40))
+                    } else {
+                        ZStack {
+                            Circle()
+                                .trim(from: 0.04, to: 0.42)
+                                .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                            Circle()
+                                .trim(from: 0.54, to: 0.92)
+                                .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                        }
+                        .rotationEffect(.degrees(spinning ? 360 : 0))
+
+                        Image(systemName: stageIconName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .onAppear {
+                    withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                        spinning = true
+                    }
+                }
+
+                Text(statusText.isEmpty ? "正在准备更新被控端..." : statusText)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 16)
+                    .padding(.horizontal, 30)
+
+                if !failed {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.16))
+                            Capsule()
+                                .fill(Color(red: 0.22, green: 0.56, blue: 1.0))
+                                .frame(width: max(8, geo.size.width * min(1.0, max(0.02, progress))))
+                        }
+                    }
+                    .frame(width: 176, height: 4)
+                    .padding(.top, 14)
+                    .animation(.easeOut(duration: 0.22), value: progress)
+
+                    HStack(spacing: 6) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            let isCurrent = idx == stageIndex
+                            let isDone = idx < stageIndex
+                            Capsule()
+                                .fill(
+                                    isCurrent
+                                        ? Color(red: 0.22, green: 0.56, blue: 1.0)
+                                        : (isDone ? Color.white.opacity(0.75) : Color.white.opacity(0.22))
+                                )
+                                .frame(width: isCurrent ? 16 : 5, height: 5)
+                        }
+                    }
+                    .padding(.top, 12)
+                    .animation(.easeInOut(duration: 0.22), value: stageIndex)
+                }
+
+                Spacer()
+
+                VStack(spacing: 10) {
+                    if failed {
+                        Button(action: onDismiss) {
+                            Text("返回桌面")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 136, height: 40)
+                                .background(Color(red: 0.0, green: 0.48, blue: 1.0), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button(action: onExit) {
+                            Text("退出远控")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 136, height: 40)
+                                .background(Color(white: 0.22), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.bottom, 72)
             }

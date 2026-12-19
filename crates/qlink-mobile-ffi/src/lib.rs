@@ -990,9 +990,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.2.3-macos".into()
+                                "2.2.4-macos".into()
                             } else {
-                                "2.2.3-mobile".into()
+                                "2.2.4-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -3345,7 +3345,7 @@ pub unsafe extern "C" fn qlink_client_request_codec_fallback(
     );
 }
 
-/// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`, ..., `19=UnlockSession`).
+/// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`, ..., `19=UnlockSession`, `20=UpdateHost`).
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_send_host_command(
     client: *mut QlinkClient,
@@ -3358,6 +3358,7 @@ pub unsafe extern "C" fn qlink_client_send_host_command(
     }
     let resolved_action = match action {
         19 => qlink_proto::control::HostActionKind::UnlockSession as i32,
+        20 => qlink_proto::control::HostActionKind::UpdateHost as i32,
         other => qlink_proto::control::HostActionKind::try_from(other)
             .map(|k| k as i32)
             .unwrap_or(other),

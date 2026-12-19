@@ -743,9 +743,120 @@ final class MacRemoteSessionState: ObservableObject {
 
     // Subtle inline toast feedback & power double-click arming
     @Published var feedbackBanner: String? = nil
-    @Published var pendingPowerConfirm: String? = nil // "reboot" | "shutdown"
+    @Published var pendingPowerConfirm: String? = nil // "reboot" | "shutdown" | "update_host"
+    @Published var hostUpdateActive: Bool = false
+    @Published var hostUpdateStatusText: String = ""
+    @Published var hostUpdateProgress: Double = 0.0
+    @Published var hostUpdateStageIndex: Int = 0
+    @Published var hostUpdateFailed: Bool = false
+    @Published var hostUpdateAwaitingReconnect: Bool = false
+    @Published var hostUpdateSawDisconnect: Bool = false
     private var feedbackClearTask: Task<Void, Never>?
     private var powerConfirmClearTask: Task<Void, Never>?
+    private var hostUpdateAckTask: Task<Void, Never>?
+
+    func startRemoteHostUpdate(bridge: QlinkBridge) {
+        hostUpdateAckTask?.cancel()
+        hostUpdateActive = true
+        hostUpdateFailed = false
+        hostUpdateAwaitingReconnect = false
+        hostUpdateSawDisconnect = false
+        hostUpdateStageIndex = 0
+        hostUpdateProgress = 0.04
+        hostUpdateStatusText = "正在向被控端请求更新..."
+        closePopup()
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_UPDATE_HOST, enabled: true, arg: "")
+        hostUpdateAckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, self.hostUpdateActive, self.hostUpdateStageIndex == 0, !self.hostUpdateAwaitingReconnect, !self.hostUpdateFailed else { return }
+            self.hostUpdateFailed = true
+            self.hostUpdateStatusText = "被控端未响应更新指令（旧版被控端需先手动升级一次）"
+        }
+    }
+
+    func dismissRemoteHostUpdate() {
+        hostUpdateAckTask?.cancel()
+        hostUpdateAckTask = nil
+        hostUpdateActive = false
+        hostUpdateFailed = false
+        hostUpdateAwaitingReconnect = false
+        hostUpdateSawDisconnect = false
+        hostUpdateStatusText = ""
+        hostUpdateProgress = 0
+        hostUpdateStageIndex = 0
+    }
+
+    func handleHostStatusMessage(_ msg: String) {
+        if msg.hasPrefix("sr_progress:") {
+            let body = String(msg.dropFirst("sr_progress:".count))
+            if body.hasPrefix("creating") {
+                showFeedback("正在启动虚拟超级屏...")
+            } else if body.hasPrefix("switching") {
+                showFeedback("正在切换超分分辨率...")
+            } else if body.hasPrefix("encoding") {
+                showFeedback("正在同步高清画面...")
+            }
+            return
+        }
+        if msg.hasPrefix("resolution_error:") {
+            let reason = String(msg.dropFirst("resolution_error:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            showFeedback(reason.isEmpty ? "分辨率切换失败" : reason)
+            return
+        }
+        if msg.hasPrefix("host_update:") {
+            hostUpdateAckTask?.cancel()
+            hostUpdateAckTask = nil
+            let parts = msg.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+            let phase = parts.count > 1 ? parts[1] : ""
+            let pct = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+            let detail = parts.count > 3 ? parts[3] : ""
+            switch phase {
+            case "checking":
+                hostUpdateActive = true
+                hostUpdateFailed = false
+                hostUpdateStageIndex = 0
+                hostUpdateProgress = 0.08
+                hostUpdateStatusText = "正在检查最新版本..."
+            case "up_to_date":
+                dismissRemoteHostUpdate()
+                showFeedback(detail.isEmpty ? "被控端已是最新版本" : "被控端已是最新版本 v\(detail)")
+            case "downloading":
+                hostUpdateActive = true
+                hostUpdateFailed = false
+                hostUpdateStageIndex = 1
+                hostUpdateProgress = max(0.08, min(0.90, pct / 100.0))
+                let pctInt = Int(pct.rounded())
+                hostUpdateStatusText = detail.isEmpty ? "正在下载更新包 (\(pctInt)%)" : "正在下载 v\(detail) (\(pctInt)%)"
+            case "verifying":
+                hostUpdateActive = true
+                hostUpdateFailed = false
+                hostUpdateStageIndex = 2
+                hostUpdateProgress = 0.92
+                hostUpdateStatusText = "正在校验安装包..."
+            case "installing":
+                hostUpdateActive = true
+                hostUpdateFailed = false
+                hostUpdateStageIndex = 3
+                hostUpdateProgress = 0.95
+                hostUpdateAwaitingReconnect = true
+                hostUpdateStatusText = detail.isEmpty ? "正在安装更新..." : "正在安装 v\(detail)..."
+            case "restarting":
+                hostUpdateActive = true
+                hostUpdateFailed = false
+                hostUpdateStageIndex = 4
+                hostUpdateProgress = 0.98
+                hostUpdateAwaitingReconnect = true
+                hostUpdateStatusText = "被控端重启中，完成后自动恢复连接..."
+            case "error":
+                hostUpdateActive = true
+                hostUpdateFailed = true
+                hostUpdateAwaitingReconnect = false
+                hostUpdateStatusText = detail.isEmpty ? "更新失败，请稍后重试" : "更新失败：\(detail)"
+            default:
+                break
+            }
+        }
+    }
 
     init(uiConfig: MacViewerUiConfig = MacViewerUiConfig.load()) {
         self.uiConfig = uiConfig

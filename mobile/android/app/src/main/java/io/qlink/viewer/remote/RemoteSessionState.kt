@@ -211,6 +211,15 @@ class RemoteSessionController(
     var superResLoadingLabel by mutableStateOf<String?>(null)
     var superResPendingAction by mutableStateOf<String?>(null)
 
+    // One-click Remote Host Update state (pure-black progress overlay + auto-reconnect)
+    var hostUpdateActive by mutableStateOf(false)
+    var hostUpdateStatusText by mutableStateOf("")
+    var hostUpdateProgress by mutableFloatStateOf(0f)
+    var hostUpdateStageIndex by mutableIntStateOf(0)
+    var hostUpdateFailed by mutableStateOf(false)
+    var hostUpdateAwaitingReconnect by mutableStateOf(false)
+    var hostUpdateSawDisconnect by mutableStateOf(false)
+
     // Peripherals
     var micQuickBarVisible by mutableStateOf(prefs.getBoolean("mic_quick_bar", false))
     var micActive by mutableStateOf(false)
@@ -580,6 +589,103 @@ class RemoteSessionController(
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_RESOLUTION, true, arg)
     }
 
+    fun startRemoteHostUpdate() {
+        hostUpdateActive = true
+        hostUpdateFailed = false
+        hostUpdateAwaitingReconnect = false
+        hostUpdateSawDisconnect = false
+        hostUpdateStageIndex = 0
+        hostUpdateProgress = 0.04f
+        hostUpdateStatusText = "正在向被控端请求更新..."
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_UPDATE_HOST, true, "")
+    }
+
+    fun dismissRemoteHostUpdate() {
+        hostUpdateActive = false
+        hostUpdateFailed = false
+        hostUpdateAwaitingReconnect = false
+        hostUpdateSawDisconnect = false
+        hostUpdateStatusText = ""
+        hostUpdateProgress = 0f
+        hostUpdateStageIndex = 0
+    }
+
+    fun handleHostStatusMessage(msg: String) {
+        if (msg.startsWith("sr_progress:")) {
+            val body = msg.removePrefix("sr_progress:")
+            superResLoadingLabel = when {
+                body.startsWith("creating") -> "正在启动虚拟超级屏..."
+                body.startsWith("switching") -> "正在切换超分分辨率..."
+                body.startsWith("encoding") -> "正在同步高清画面..."
+                else -> superResLoadingLabel
+            }
+            return
+        }
+        if (msg.startsWith("resolution_error:")) {
+            val reason = msg.removePrefix("resolution_error:").trim()
+            superResPendingAction = null
+            superResLoadingLabel = null
+            inlineToast = reason.ifBlank { "分辨率切换失败" }
+            return
+        }
+        if (msg.startsWith("host_update:")) {
+            val parts = msg.split(":", limit = 4)
+            val phase = parts.getOrNull(1).orEmpty()
+            val pct = parts.getOrNull(2)?.toFloatOrNull() ?: 0f
+            val detail = parts.getOrNull(3).orEmpty()
+            when (phase) {
+                "checking" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = false
+                    hostUpdateStageIndex = 0
+                    hostUpdateProgress = 0.08f
+                    hostUpdateStatusText = "正在检查最新版本..."
+                }
+                "up_to_date" -> {
+                    dismissRemoteHostUpdate()
+                    inlineToast = if (detail.isBlank()) "被控端已是最新版本" else "被控端已是最新版本 v$detail"
+                }
+                "downloading" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = false
+                    hostUpdateStageIndex = 1
+                    hostUpdateProgress = (pct / 100f).coerceIn(0.08f, 0.90f)
+                    val pctInt = pct.toInt().coerceIn(0, 100)
+                    hostUpdateStatusText = if (detail.isBlank()) "正在下载更新包 ($pctInt%)" else "正在下载 v$detail ($pctInt%)"
+                }
+                "verifying" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = false
+                    hostUpdateStageIndex = 2
+                    hostUpdateProgress = 0.92f
+                    hostUpdateStatusText = "正在校验安装包..."
+                }
+                "installing" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = false
+                    hostUpdateStageIndex = 3
+                    hostUpdateProgress = 0.95f
+                    hostUpdateAwaitingReconnect = true
+                    hostUpdateStatusText = if (detail.isBlank()) "正在安装更新..." else "正在安装 v$detail..."
+                }
+                "restarting" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = false
+                    hostUpdateStageIndex = 4
+                    hostUpdateProgress = 0.98f
+                    hostUpdateAwaitingReconnect = true
+                    hostUpdateStatusText = "被控端重启中，完成后自动恢复连接..."
+                }
+                "error" -> {
+                    hostUpdateActive = true
+                    hostUpdateFailed = true
+                    hostUpdateAwaitingReconnect = false
+                    hostUpdateStatusText = if (detail.isBlank()) "更新失败，请稍后重试" else "更新失败：$detail"
+                }
+            }
+        }
+    }
+
     fun reconcileSuperResConfirmation() {
         val pending = superResPendingAction ?: return
         val confirmed = isSuperResConfirmedActive()
@@ -707,6 +813,10 @@ class RemoteSessionController(
                 if (obj.optBoolean("auth_accepted", true)) {
                     authChallengeRequired = false
                     authRejectedMessage = null
+                }
+                val authMsg = obj.optString("auth_message", "")
+                if (authMsg.isNotBlank() && authMsg != "ok") {
+                    handleHostStatusMessage(authMsg)
                 }
                 val pMode = obj.optInt("privacy_mode", privacyMode.code)
                 privacyMode = PrivacyMode.entries.firstOrNull { it.code == pMode } ?: privacyMode

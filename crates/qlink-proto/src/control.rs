@@ -371,6 +371,8 @@ pub enum HostActionKind {
     ConfigureVirtualDisplay = 18,
     /// Wake Windows lock screen and unlock session with credential in `arg` (requires Winlogon/SYSTEM access when locked).
     UnlockSession = 19,
+    /// Trigger Host to download & install the latest official release from GitHub Releases and restart cleanly.
+    UpdateHost = 20,
 }
 
 #[derive(Clone, PartialEq, Message)]

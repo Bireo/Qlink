@@ -1926,10 +1926,45 @@ struct IOSRemoteWorkspaceShell: View {
         .onChange(of: bridge.telemetry) { _ in
             store.reconcileSuperResConfirmation(bridge: bridge)
         }
+        .onChange(of: bridge.hostStatusMessageSeq) { _ in
+            store.handleHostStatusMessage(bridge.lastHostStatusMessage, bridge: bridge)
+        }
+        .onChange(of: bridge.isConnected) { connected in
+            if store.hostUpdateActive && store.hostUpdateAwaitingReconnect && !connected {
+                store.hostUpdateSawDisconnect = true
+                store.hostUpdateStageIndex = 4
+                store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+            }
+        }
         .onChange(of: bridge.hasFirstVideoFrame) { ready in
             if ready && !connectHapticPlayed {
                 connectHapticPlayed = true
                 store.triggerHapticSuccess()
+            }
+            if ready && bridge.isConnected && store.hostUpdateActive && store.hostUpdateAwaitingReconnect && store.hostUpdateSawDisconnect {
+                store.dismissRemoteHostUpdate()
+                store.triggerHapticSuccess()
+                store.showTransientToast("被控端更新完成，已自动恢复连接")
+            }
+        }
+        .task(id: store.hostUpdateAwaitingReconnect) {
+            guard store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
+            let startedAt = Date()
+            while !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                guard !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { break }
+                if Date().timeIntervalSince(startedAt) > 120 {
+                    store.hostUpdateFailed = true
+                    store.hostUpdateAwaitingReconnect = false
+                    store.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                    break
+                }
+                if !bridge.isConnected {
+                    store.hostUpdateSawDisconnect = true
+                    store.hostUpdateStageIndex = 4
+                    store.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
+                    onToggleRelayReconnect(store.forceRelayBoost)
+                }
             }
         }
         .onChange(of: zoomScale) { z in
@@ -2376,7 +2411,20 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option
                 // Never flash connecting/disconnected overlay during exit dissolve!
-                if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
+                // Pure-black Remote Host Update overlay (keeps connection/session alive & auto-reconnects)
+                if !store.isExiting && store.hostUpdateActive {
+                    IOSBlackHostUpdateOverlay(
+                        statusText: store.hostUpdateStatusText,
+                        progress: store.hostUpdateProgress,
+                        stageIndex: store.hostUpdateStageIndex,
+                        failed: store.hostUpdateFailed,
+                        onDismiss: { store.dismissRemoteHostUpdate() },
+                        onExit: {
+                            store.dismissRemoteHostUpdate()
+                            onExit()
+                        }
+                    )
+                } else if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
                     let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
                     let stageText: String = bridge.authChallengeRequired
                         ? "等待输入协助验证码"

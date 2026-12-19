@@ -108,7 +108,20 @@ struct MacRemoteWindowView: View {
                         )
                         .opacity((!bridge.hasFirstVideoFrame && isAuditCapsuleMode) ? 0.01 : 1.0)
 
-                        if !bridge.hasFirstVideoFrame && !isAuditCapsuleMode {
+                        if session.hostUpdateActive && !isAuditCapsuleMode {
+                            MacBlackHostUpdateOverlay(
+                                statusText: session.hostUpdateStatusText,
+                                progress: session.hostUpdateProgress,
+                                stageIndex: session.hostUpdateStageIndex,
+                                failed: session.hostUpdateFailed,
+                                onDismiss: { session.dismissRemoteHostUpdate() },
+                                onExit: {
+                                    session.dismissRemoteHostUpdate()
+                                    exitRemoteSession()
+                                }
+                            )
+                            .transition(.opacity)
+                        } else if !bridge.hasFirstVideoFrame && !isAuditCapsuleMode {
                             MacRemoteConnectingOverlay(
                                 statusText: bridge.statusText,
                                 targetDeviceId: targetDeviceId,
@@ -205,6 +218,46 @@ struct MacRemoteWindowView: View {
         .onChange(of: bridge.isConnected) { connected in
             if connected {
                 applyInitialRemoteActionsIfConnected()
+            } else if session.hostUpdateActive && session.hostUpdateAwaitingReconnect {
+                session.hostUpdateSawDisconnect = true
+                session.hostUpdateStageIndex = 4
+                session.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+            }
+        }
+        .onChange(of: bridge.hostStatusMessageSeq) { _ in
+            session.handleHostStatusMessage(bridge.lastHostStatusMessage)
+        }
+        .onChange(of: bridge.hasFirstVideoFrame) { ready in
+            if ready && bridge.isConnected && session.hostUpdateActive && session.hostUpdateAwaitingReconnect && session.hostUpdateSawDisconnect {
+                session.dismissRemoteHostUpdate()
+                session.showFeedback("被控端更新完成，已自动恢复连接")
+            }
+        }
+        .task(id: session.hostUpdateAwaitingReconnect) {
+            guard session.hostUpdateActive && session.hostUpdateAwaitingReconnect && !isAuditCapsuleMode else { return }
+            let startedAt = Date()
+            while !Task.isCancelled && session.hostUpdateActive && session.hostUpdateAwaitingReconnect {
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                guard !Task.isCancelled && session.hostUpdateActive && session.hostUpdateAwaitingReconnect else { break }
+                if Date().timeIntervalSince(startedAt) > 120 {
+                    session.hostUpdateFailed = true
+                    session.hostUpdateAwaitingReconnect = false
+                    session.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                    break
+                }
+                if !bridge.isConnected {
+                    session.hostUpdateSawDisconnect = true
+                    session.hostUpdateStageIndex = 4
+                    session.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
+                    bridge.disconnect()
+                    bridge.connect(
+                        hubUrl: HubAccountClient.httpToWs(account.hubHttp),
+                        targetId: targetDeviceId,
+                        forceRelay: forceRelay,
+                        relayAssist: session.relayAssist,
+                        allowPureRelay: account.allowPureRelayFromHub
+                    )
+                }
             }
         }
         .onChange(of: bridge.hostSessionLocked) { locked in
@@ -914,6 +967,10 @@ struct MacRemoteWindowView: View {
                 bridge.sendHostCommand(action: QLINK_HOST_ACTION_SHUTDOWN, enabled: true)
                 session.showFeedback("已发送远程关机指令")
             },
+            onUpdateHost: {
+                guard !session.viewOnly else { return }
+                session.startRemoteHostUpdate(bridge: bridge)
+            },
             onToggleAutoTest: {
                 #if QLINK_DEV_CHANNEL
                 if session.autoTestRunning {
@@ -1042,6 +1099,111 @@ struct MacRemoteWindowView: View {
             hardware: nil,
             installed_apps: nil
         )
+    }
+}
+
+private struct MacBlackHostUpdateOverlay: View {
+    let statusText: String
+    let progress: Double
+    let stageIndex: Int
+    let failed: Bool
+    let onDismiss: () -> Void
+    let onExit: () -> Void
+    @State private var spinning = false
+
+    private var stageIconName: String {
+        switch stageIndex {
+        case 0: return "magnifyingglass"
+        case 1: return "arrow.down"
+        case 2: return "checkmark.shield"
+        case 3: return "gearshape"
+        default: return "arrow.triangle.2.circlepath"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                Spacer()
+                ZStack {
+                    if failed {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 30, weight: .medium))
+                            .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.40))
+                    } else {
+                        ZStack {
+                            Circle()
+                                .trim(from: 0.04, to: 0.42)
+                                .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                            Circle()
+                                .trim(from: 0.54, to: 0.92)
+                                .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                        }
+                        .rotationEffect(.degrees(spinning ? 360 : 0))
+
+                        Image(systemName: stageIconName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .onAppear {
+                    withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                        spinning = true
+                    }
+                }
+
+                Text(statusText.isEmpty ? "正在准备更新被控端..." : statusText)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 16)
+                    .padding(.horizontal, 30)
+
+                if !failed {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.16))
+                            Capsule()
+                                .fill(Color(red: 0.22, green: 0.56, blue: 1.0))
+                                .frame(width: max(8, geo.size.width * min(1.0, max(0.02, progress))))
+                        }
+                    }
+                    .frame(width: 196, height: 4)
+                    .padding(.top, 14)
+                    .animation(.easeOut(duration: 0.22), value: progress)
+
+                    HStack(spacing: 6) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            let isCurrent = idx == stageIndex
+                            let isDone = idx < stageIndex
+                            Capsule()
+                                .fill(
+                                    isCurrent
+                                        ? Color(red: 0.22, green: 0.56, blue: 1.0)
+                                        : (isDone ? Color.white.opacity(0.75) : Color.white.opacity(0.22))
+                                )
+                                .frame(width: isCurrent ? 16 : 5, height: 5)
+                        }
+                    }
+                    .padding(.top, 12)
+                    .animation(.easeInOut(duration: 0.22), value: stageIndex)
+                }
+
+                Spacer()
+
+                Button(action: failed ? onDismiss : onExit) {
+                    Text(failed ? "返回桌面" : "退出远控")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 136, height: 38)
+                        .background(failed ? Color(red: 0.0, green: 0.48, blue: 1.0) : Color(white: 0.22), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 64)
+            }
+        }
     }
 }
 
