@@ -664,6 +664,7 @@ final class RemoteSessionStore: ObservableObject {
 
     func handleHostStatusMessage(_ msg: String, bridge: QlinkBridge) {
         if msg.hasPrefix("sr_progress:") {
+            guard superResPendingAction != nil else { return }
             let body = String(msg.dropFirst("sr_progress:".count))
             if body.hasPrefix("creating") {
                 superResLoadingLabel = "正在启动虚拟超级屏..."

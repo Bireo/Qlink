@@ -612,6 +612,7 @@ class RemoteSessionController(
 
     fun handleHostStatusMessage(msg: String) {
         if (msg.startsWith("sr_progress:")) {
+            if (superResPendingAction == null) return
             val body = msg.removePrefix("sr_progress:")
             superResLoadingLabel = when {
                 body.startsWith("creating") -> "正在启动虚拟超级屏..."

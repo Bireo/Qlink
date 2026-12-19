@@ -3040,41 +3040,14 @@ async fn serve_peer(
                                     .await
                                     .ok()
                                 } else if let Some((req_w, req_h)) = explicit_sr_dims {
-                                    let idx = target_display.load(Ordering::Relaxed);
                                     let sr_slot = producer_ctrl.super_res_target.clone();
                                     let sr_status_tx = host_status_msg_tx.clone();
                                     let (w, h) = (req_w.clamp(1280, 3840), req_h.clamp(720, 2160));
                                     tokio::task::spawn_blocking(move || {
-                                        // 1. If the physical monitor already supports this resolution natively,
-                                        //    switch directly without spinning up a virtual display.
-                                        let displays_now = system_ops::enumerate_displays();
-                                        let phys_idx = displays_now
-                                            .iter()
-                                            .find(|d| d.index == idx && !d.is_virtual)
-                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual && d.is_primary))
-                                            .or_else(|| displays_now.iter().find(|d| !d.is_virtual))
-                                            .map(|d| d.index)
-                                            .unwrap_or(0);
-                                        let mgr = qlink_vdd::VirtualDisplayManager::global();
-                                        let in_solo = mgr.is_solo_mode_active()
-                                            || !mgr.status_snapshot().active_monitor_uids.is_empty();
-                                        if !in_solo {
-                                            if let Ok((aw, ah)) = system_ops::apply_display_resolution(phys_idx, w, h) {
-                                                if aw >= w.saturating_sub(16) && ah >= h.saturating_sub(16) {
-                                                    // Physical display natively supports requested 2K/4K (e.g. 2560x1440 panel):
-                                                    // lock encoder output to full native WxH via `super_res_target` (zero
-                                                    // downscaling by auto/manual tiers, 1:1 native capture with zero blur
-                                                    // and full native 120/144/240Hz refresh rate, instant client confirmation).
-                                                    let (sr_w, sr_h) = qlink_win_codec::color::align_even(aw, ah);
-                                                    let packed = (u64::from(sr_w) << 32) | u64::from(sr_h);
-                                                    sr_slot.store(packed, Ordering::Release);
-                                                    let _ = sr_status_tx.send(format!("sr_progress:ready:{sr_w}x{sr_h}"));
-                                                    return Ok((phys_idx, sr_w, sr_h, system_ops::enumerate_displays(), true));
-                                                }
-                                            }
-                                        }
-                                        // 2. Primary true-resolution Super-Resolution: Solo Virtual Display (VDD).
-                                        //    NEVER silently fake 2K/4K by stretching 1080p with a blurry GPU shader!
+                                        // Explicit `sr:2k` / `sr:4k` ALWAYS engages true Solo Virtual Display
+                                        // (`scale_pct = 100`, dedicated WGC virtual screen, zero physical DPI
+                                        // scaling), matching 4K and 4K->2K transitions identically even on a
+                                        // native 2560x1440 physical monitor!
                                         activate_solo_vdd_super_res(w, h, &sr_slot, &sr_status_tx)
                                     })
                                     .await
@@ -3149,7 +3122,12 @@ async fn serve_peer(
                                     }
                                     let mut st_now = stream_state_rx.borrow().clone();
                                     let mut hs = build_host_status(&st_now, &producer_ctrl);
-                                    if sr_toggled || (st_now.width == aw && st_now.height == ah) {
+                                    if restore_req.is_some() {
+                                        // Turning Super-Res OFF: NEVER emit `sr_progress:encoding` (which can race
+                                        // with client-side confirmation and leave a stuck loading pill once
+                                        // `isSuperResConfirmedActive` drops to false!). Always send clean `"ok"`.
+                                        hs.auth_message = "ok".into();
+                                    } else if sr_toggled || (st_now.width == aw && st_now.height == ah) {
                                         st_now.width = aw;
                                         st_now.height = ah;
                                         hs = build_host_status(&st_now, &producer_ctrl);
@@ -6269,24 +6247,16 @@ fn run_win_capture_encode_loop(
             }
         }
 
-        if want_disp != active_disp || reload_capture.swap(false, Ordering::AcqRel) {
+        let explicit_reload = reload_capture.swap(false, Ordering::AcqRel);
+        if want_disp != active_disp || explicit_reload {
             dxgi_retry_interval = Duration::from_secs(3);
-            // Skip redundant DXGI reopen + NVENC teardown when DXGI_ERROR_ACCESS_LOST already
-            // fast-recovered onto the exact same display and fresh OS resolution!
-            let dxgi_on_vdd = matches!(capturer, capture::WinCapturer::Dxgi(_))
-                && capture::WinCapturer::prefers_wgc_for_display(want_disp);
-            let already_matched = want_disp == active_disp
-                && !capturer.is_gdi()
-                && !dxgi_on_vdd
-                && vram_worker.is_some()
-                && capture::GdiCapturer::query_display_rect(want_disp)
-                    .is_some_and(|(rx, ry, rw, rh)| (rx, ry, rw as u32, rh as u32) == cur_rect);
-            if !already_matched {
-                if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
-                    active_disp = want_disp;
-                    capturer = new_cap;
-                    capturer_replaced = true;
-                }
+            // Always reopen capturer on explicit display/VDD/resolution reload so switching between
+            // a 2560x1440 physical DXGI monitor and a 2560x1440 Solo Virtual Display (WGC) NEVER
+            // gets skipped by identical `cur_rect` dimensions!
+            if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
+                active_disp = want_disp;
+                capturer = new_cap;
+                capturer_replaced = true;
             }
         } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
             last_dxgi_retry = Instant::now();
