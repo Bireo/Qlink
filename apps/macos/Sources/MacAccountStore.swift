@@ -998,7 +998,7 @@ final class MacAccountStore: ObservableObject {
 
     private func startDevicePolling() {
         stopDevicePolling()
-        devicePollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        devicePollTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.token.isEmpty, self.user != nil else { return }
                 await self.refreshDevices(silent: true, retryCount: 1)
@@ -1210,7 +1210,7 @@ final class MacAccountStore: ObservableObject {
 
     private func startHeartbeat() {
         heartbeatTimer?.invalidate()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 40.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.token.isEmpty, let bridge = self.bridgeRef else { return }
                 let devId = bridge.localDeviceId

@@ -91,12 +91,12 @@ struct AccountDevice: Codable, Identifiable, Equatable {
     let controlled_by_name: String?
     let control_since_ms: Int64?
     let wallpaper_b64: String?
-    var assets_hash: String? = nil
     let hardware: DeviceHardware?
     let installed_apps: [InstalledDesktopApp]?
     var mac_address: String? = nil
     var bound_at_ms: UInt64? = nil
     var last_seen_ms: UInt64? = nil
+    var assets_hash: String? = nil
 
     var id: String { device_id }
     var displayLabel: String { alias.isEmpty ? hostname : alias }
@@ -967,12 +967,12 @@ enum HubAccountClient {
                     controlled_by_name: dev.controlled_by_name,
                     control_since_ms: dev.control_since_ms,
                     wallpaper_b64: (assets.wallpaper?.isEmpty == false) ? assets.wallpaper : dev.wallpaper_b64,
-                    assets_hash: dev.assets_hash,
                     hardware: dev.hardware,
                     installed_apps: (assets.apps?.isEmpty == false) ? assets.apps : dev.installed_apps,
                     mac_address: dev.mac_address,
                     bound_at_ms: dev.bound_at_ms,
-                    last_seen_ms: dev.last_seen_ms
+                    last_seen_ms: dev.last_seen_ms,
+                    assets_hash: dev.assets_hash
                 ))
             } else {
                 hydrated.append(dev)
