@@ -130,7 +130,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-26
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -138,10 +138,12 @@ jobs:
           targets: aarch64-apple-ios
       - name: Select Xcode 26+ (iOS 26 Liquid Glass SDK)
         run: |
-          XCODE_26=$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$XCODE_26" ]; then
-            sudo xcode-select -s "${XCODE_26}/Contents/Developer"
+          XCODE_26=$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE_26" ]; then
+            XCODE_26="/Applications/Xcode.app"
           fi
+          echo "Selected Xcode: $XCODE_26"
+          sudo xcode-select -s "${XCODE_26}/Contents/Developer"
           xcodebuild -version
           swift --version
           xcodebuild -showsdks | grep iphoneos
