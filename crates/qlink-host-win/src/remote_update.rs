@@ -33,7 +33,7 @@ pub fn current_app_version() -> &'static str {
                 }
             }
         }
-        "2.2.4".to_string()
+        "2.2.5".to_string()
     })
     .as_str()
 }

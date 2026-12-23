@@ -26,9 +26,9 @@ on:
 
 env:
   RELEASE_VER: "2.2.5"
-  RELEASE_FILE_TAG: "2.2.5-rc2"
-  DEV_RELEASE_VER: "2.2.4"
-  DEV_FILE_TAG: "2.2.4-dev"
+  RELEASE_FILE_TAG: "2.2.5"
+  DEV_RELEASE_VER: "2.2.5"
+  DEV_FILE_TAG: "2.2.5-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -130,7 +130,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-15-intel
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

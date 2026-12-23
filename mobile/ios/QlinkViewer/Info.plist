@@ -19,9 +19,9 @@
 	<key>CFBundleShortVersionString</key>
 	<string>2.2.5</string>
 	<key>CFBundleVersion</key>
-	<string>22502</string>
+	<string>22503</string>
 	<key>QlinkFullVersion</key>
-	<string>2.2.5-rc2</string>
+	<string>2.2.5</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>altstore</string>

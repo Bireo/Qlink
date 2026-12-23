@@ -1,7 +1,7 @@
 {
   "name": "qlink-desktop",
   "private": true,
-  "version": "2.2.5-rc2",
+  "version": "2.2.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
