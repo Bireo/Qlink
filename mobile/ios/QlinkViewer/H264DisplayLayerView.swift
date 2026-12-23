@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import SwiftUI
 #if os(iOS)
+import GameController
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -88,9 +89,10 @@ final class H264DisplayLayerController {
             self.recoverAfterInterruption()
             self.stateLock.lock()
             let want = self.proMotionWanted
+            let fps = self.userPreferredFps
             self.stateLock.unlock()
             if want {
-                self.setProMotionActive(true)
+                self.setProMotionActive(true, preferredFps: fps)
             }
         }
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -128,29 +130,34 @@ final class H264DisplayLayerController {
         setProMotionActive(true, preferredFps: clamped)
     }
 
-    /// Dynamically matches iOS ProMotion LTPO display cadence to the live video frame rate
-    /// without hard-capping `maximum` to 30Hz (prevents 750ms stutter when a static desktop
-    /// suddenly resumes 60/120fps motion); pauses after 1s of static desktop so LTPO drops to 10Hz.
+    /// Dynamically matches iOS ProMotion LTPO display cadence ONLY when `preferredFps > 68`
+    /// (`CAFrameRateRange(minimum: 80, maximum: hwMax, preferred: hwMax)`). When `preferredFps <= 68`
+    /// or paused/inactive, invalidates and nils `proMotionLink` so iPadOS drives UI/scrolls/drawers
+    /// at native 120Hz without holding a 60Hz/30Hz CADisplayLink clamp on `.main`.
     private func setProMotionActive(_ active: Bool, preferredFps: Float = 60) {
         #if os(iOS)
         let hwMax = Float(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
-        let clampedTier: Float = preferredFps > 68 ? hwMax : (preferredFps <= 34 ? 30 : 60)
+        let shouldRunLink = active && preferredFps > 68 && hwMax > 68
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if active {
+            if shouldRunLink {
                 if self.proMotionLink == nil {
                     let link = CADisplayLink(target: ProMotionTicker.shared, selector: #selector(ProMotionTicker.noop))
                     link.add(to: .main, forMode: .common)
                     self.proMotionLink = link
                 }
-                if #available(iOS 15.0, *), self.proMotionActiveFps != clampedTier {
-                    let minFps: Float = clampedTier >= 120 ? 80 : (clampedTier <= 30 ? 24 : 30)
+                self.stateLock.lock()
+                let activeTier = self.proMotionActiveFps
+                self.stateLock.unlock()
+                if #available(iOS 15.0, *), activeTier != hwMax {
                     self.proMotionLink?.preferredFrameRateRange = CAFrameRateRange(
-                        minimum: minFps,
+                        minimum: 80,
                         maximum: hwMax,
-                        preferred: clampedTier
+                        preferred: hwMax
                     )
-                    self.proMotionActiveFps = clampedTier
+                    self.stateLock.lock()
+                    self.proMotionActiveFps = hwMax
+                    self.stateLock.unlock()
                 }
                 self.proMotionLink?.isPaused = false
                 self.scheduleIdleProMotionPause()
@@ -158,6 +165,11 @@ final class H264DisplayLayerController {
                 self.idlePauseWorkItem?.cancel()
                 self.idlePauseWorkItem = nil
                 self.proMotionLink?.isPaused = true
+                self.proMotionLink?.invalidate()
+                self.proMotionLink = nil
+                self.stateLock.lock()
+                self.proMotionActiveFps = 0
+                self.stateLock.unlock()
             }
         }
         #endif
@@ -169,7 +181,10 @@ final class H264DisplayLayerController {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - self.lastFrameWallTime >= 1.5 {
+            self.stateLock.lock()
+            let lastWall = self.lastFrameWallTime
+            self.stateLock.unlock()
+            if now - lastWall >= 1.5 {
                 self.proMotionLink?.isPaused = true
             }
         }
@@ -188,10 +203,21 @@ final class H264DisplayLayerController {
         sessionResetRequested = true
         recoveryRequested = false
         proMotionWanted = false
+        proMotionActiveFps = 0
+        lastFrameWallTime = 0
         let schedule = !pumpScheduled
         pumpScheduled = true
         stateLock.unlock()
-        setProMotionActive(false)
+        #if os(iOS)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.idlePauseWorkItem?.cancel()
+            self.idlePauseWorkItem = nil
+            self.proMotionLink?.isPaused = true
+            self.proMotionLink?.invalidate()
+            self.proMotionLink = nil
+        }
+        #endif
         if schedule {
             queue.async { [weak self] in self?.drainPendingUnits() }
         }
@@ -632,7 +658,10 @@ final class H264DisplayLayerController {
         let vsyncHalfMs: Float = 500.0 / activeHz
         let handoffMs = Float(max(0.0, (afterEnqueue - enqueueStart) * 1000.0))
         lastPresentAt = afterEnqueue
+        stateLock.lock()
         lastFrameWallTime = afterEnqueue
+        let currentActiveFps = proMotionActiveFps
+        stateLock.unlock()
         onDecodePresent?(decMs, handoffMs + vsyncHalfMs * 0.5)
         if isIdr {
             waitingForKeyframe = false
@@ -649,12 +678,17 @@ final class H264DisplayLayerController {
             lastDisplayRateUpdate = afterEnqueue
             setProMotionActive(true, preferredFps: max(liveFps, floorFps))
             onFirstFrameDisplayed?()
-        } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75) || (liveFps > proMotionActiveFps + 15) {
+        } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75)
+            || (currentActiveFps > 0 && liveFps > currentActiveFps + 15)
+            || (currentActiveFps == 0 && liveFps > 68) {
             stateLock.lock()
             let floorFps = userPreferredFps
             stateLock.unlock()
+            let targetFps = max(liveFps, floorFps)
             lastDisplayRateUpdate = afterEnqueue
-            setProMotionActive(true, preferredFps: max(liveFps, floorFps))
+            if targetFps > 68 || currentActiveFps > 0 {
+                setProMotionActive(true, preferredFps: targetFps)
+            }
         }
     }
 
@@ -731,6 +765,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
     let onTwoFingerRightClick: () -> Void
     var onThreeFingerMiddleClick: (() -> Void)? = nil
     var onCanvasTouchActiveChanged: ((Bool) -> Void)? = nil
+    var isTouchMode: Bool = false
+    var allowOneFingerInertiaScroll: Bool = false
+    var onTwoFingerPrecisionToggle: (() -> Void)? = nil
+    var onOneFingerScroll: ((_ dx: Int32, _ dy: Int32) -> Void)? = nil
+    var canStartOneFingerInertia: (() -> Bool)? = nil
 
     func makeUIView(context: Context) -> TouchDisplayView {
         let v = TouchDisplayView(controller: controller)
@@ -740,6 +779,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
         v.onTwoFingerRightClick = onTwoFingerRightClick
         v.onThreeFingerMiddleClick = onThreeFingerMiddleClick
         v.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
+        v.isTouchMode = isTouchMode
+        v.allowOneFingerInertiaScroll = allowOneFingerInertiaScroll
+        v.onTwoFingerPrecisionToggle = onTwoFingerPrecisionToggle
+        v.onOneFingerScroll = onOneFingerScroll
+        v.canStartOneFingerInertia = canStartOneFingerInertia
         v.onViewportChanged = { scale, pan in
             DispatchQueue.main.async {
                 if abs(zoomScale - scale) > 0.005 {
@@ -761,6 +805,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.onTwoFingerRightClick = onTwoFingerRightClick
         uiView.onThreeFingerMiddleClick = onThreeFingerMiddleClick
         uiView.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
+        uiView.isTouchMode = isTouchMode
+        uiView.allowOneFingerInertiaScroll = allowOneFingerInertiaScroll
+        uiView.onTwoFingerPrecisionToggle = onTwoFingerPrecisionToggle
+        uiView.onOneFingerScroll = onOneFingerScroll
+        uiView.canStartOneFingerInertia = canStartOneFingerInertia
         if uiView.lastResetTick != resetZoomTick {
             uiView.lastResetTick = resetZoomTick
             uiView.resetZoom(animated: true)
@@ -780,6 +829,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
         var onThreeFingerMiddleClick: (() -> Void)?
         var onCanvasTouchActiveChanged: ((Bool) -> Void)?
         var onViewportChanged: ((CGFloat, CGPoint) -> Void)?
+        var isTouchMode: Bool = false
+        var allowOneFingerInertiaScroll: Bool = false
+        var onTwoFingerPrecisionToggle: (() -> Void)?
+        var onOneFingerScroll: ((Int32, Int32) -> Void)?
+        var canStartOneFingerInertia: (() -> Bool)?
         var lastResetTick: Int = 0
 
         private var scale: CGFloat = 1.0
@@ -798,6 +852,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var scrollVelY: CGFloat = 0
         private var scrollInertiaLink: CADisplayLink? = nil
         private var scrollInertiaLastTs: CFTimeInterval = 0
+        private var scrollInertiaUsesOneFinger: Bool = false
+        private var oneFingerScrollLastPt: CGPoint? = nil
+        private var oneFingerScrollLastTs: CFTimeInterval = 0
+        private var oneFingerScrollLastMoveWallTs: CFTimeInterval = 0
+        private var oneFingerScrollVelX: CGFloat = 0
+        private var oneFingerScrollVelY: CGFloat = 0
+        private var twoFingerChordFirstDownTs: CFTimeInterval = 0
+        private var twoFingerChordSecondDownTs: CFTimeInterval = 0
+        private var twoFingerChordPeakCount: Int = 0
+        private var twoFingerChordValid: Bool = false
+        private var twoFingerChordStarts: [ObjectIdentifier: CGPoint] = [:]
         private var lastSingleViewPt: CGPoint? = nil
         private weak var activeSingleTouch: UITouch? = nil
         private enum TwoFingerMode { case undecided, pinch, scrollOrPan }
@@ -855,6 +920,16 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            if GCMouse.current != nil && touch.type == .indirectPointer {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             // Only combine pinch + two-finger pan; never recognize taps simultaneously with pan/pinch!
@@ -863,6 +938,25 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 return false
             }
             return true
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            super.willMove(toWindow: newWindow)
+            if newWindow == nil {
+                stopScrollInertia()
+            }
+        }
+
+        deinit {
+            let link = scrollInertiaLink
+            scrollInertiaLink = nil
+            if let link {
+                if Thread.isMainThread {
+                    link.invalidate()
+                } else {
+                    DispatchQueue.main.async { link.invalidate() }
+                }
+            }
         }
 
         override func didMoveToWindow() {
@@ -943,16 +1037,28 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func cancelActiveSingleTouch() {
+            let hadActive = activeSingleTouch != nil || lastSingleViewPt != nil
             activeSingleTouch = nil
             lastSingleViewPt = nil
-            onTouch?(0, 0, 0, 0, .zero, .cancelled)
+            if hadActive {
+                onTouch?(0, 0, 0, 0, .zero, .cancelled)
+            }
         }
 
         @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
-            if gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated {
-                cancelActiveSingleTouch()
-                onTwoFingerRightClick?()
+            guard gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated else { return }
+            if isTouchMode {
+                let gap = twoFingerChordSecondDownTs - twoFingerChordFirstDownTs
+                let withinGap = twoFingerChordPeakCount == 2 && gap >= 0 && gap <= 0.100
+                if twoFingerChordValid && withinGap {
+                    cancelActiveSingleTouch()
+                    onTwoFingerPrecisionToggle?()
+                }
+                // Strictly suppress right-click in touch mode
+                return
             }
+            cancelActiveSingleTouch()
+            onTwoFingerRightClick?()
         }
 
         @objc private func handleThreeFingerTap(_ gr: UITapGestureRecognizer) {
@@ -968,15 +1074,20 @@ struct H264DisplayLayerView: UIViewRepresentable {
             scrollInertiaLastTs = 0
             scrollVelX = 0
             scrollVelY = 0
+            scrollInertiaUsesOneFinger = false
         }
 
-        private func startScrollInertia(vx: CGFloat, vy: CGFloat) {
+        private func startScrollInertia(vx: CGFloat, vy: CGFloat, useOneFinger: Bool = false) {
             stopScrollInertia()
             guard hypot(vx, vy) >= 120 else { return }
             scrollVelX = vx
             scrollVelY = vy
+            scrollAccumX = 0
+            scrollAccumY = 0
+            scrollInertiaUsesOneFinger = useOneFinger
             scrollInertiaLastTs = 0
-            let link = CADisplayLink(target: self, selector: #selector(stepScrollInertia(_:)))
+            let proxy = ScrollInertiaLinkProxy(owner: self)
+            let link = CADisplayLink(target: proxy, selector: #selector(ScrollInertiaLinkProxy.tick(_:)))
             if #available(iOS 15.0, *) {
                 link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             }
@@ -984,7 +1095,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             scrollInertiaLink = link
         }
 
-        @objc private func stepScrollInertia(_ link: CADisplayLink) {
+        @objc fileprivate func stepScrollInertia(_ link: CADisplayLink) {
             let dt: CGFloat
             if scrollInertiaLastTs == 0 {
                 dt = 1.0 / 120.0
@@ -1018,7 +1129,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 scrollAccumX -= CGFloat(ticks) * step
             }
             if wx != 0 || wy != 0 {
-                onTwoFingerScroll?(wx, wy)
+                if scrollInertiaUsesOneFinger {
+                    (onOneFingerScroll ?? onTwoFingerScroll)?(wx, wy)
+                } else {
+                    onTwoFingerScroll?(wx, wy)
+                }
             }
         }
 
@@ -1049,12 +1164,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 if twoFingerMode == .undecided {
                     guard abs(gr.scale - 1.0) >= 0.10 else { return }
                     twoFingerMode = .pinch
+                    twoFingerChordValid = false
                     pinchStartScale = scale
                     pinchStartPan = panOffset
                     pinchAnchor = gr.location(in: self)
                     gr.scale = 1.0
                 }
                 twoFingerMoved = true
+                twoFingerChordValid = false
                 let nextScale = max(1.0, min(5.0, pinchStartScale * gr.scale))
                 let ratio = nextScale / max(1.0, pinchStartScale)
                 scale = nextScale
@@ -1102,6 +1219,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 // 12pt deadzone protects 2-finger tap right-click while engaging trackpad scroll cleanly
                 if !twoFingerMoved && hypot(tr.x, tr.y) >= 12.0 {
                     twoFingerMoved = true
+                    twoFingerChordValid = false
                     if twoFingerMode == .undecided {
                         twoFingerMode = .scrollOrPan
                     }
@@ -1235,28 +1353,64 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
         }
 
-        private func dispatch(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+        private func filterIndirectPointerTouches(_ touches: Set<UITouch>) -> Set<UITouch> {
+            guard GCMouse.current != nil else { return touches }
+            return touches.filter { $0.type != .indirectPointer }
+        }
+
+        private func dispatch(_ rawTouches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+            let touches = filterIndirectPointerTouches(rawTouches)
+            guard !touches.isEmpty else { return }
+
+            let selfActiveCount = event?.touches(for: self)?.filter {
+                (GCMouse.current == nil || $0.type != .indirectPointer)
+                    && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
+            }.count ?? (phase == .ended || phase == .cancelled ? 0 : touches.count)
+
             if phase == .began {
                 stopScrollInertia()
+                oneFingerScrollLastPt = nil
+                oneFingerScrollLastTs = 0
+                oneFingerScrollLastMoveWallTs = 0
+                oneFingerScrollVelX = 0
+                oneFingerScrollVelY = 0
                 if trackedTouchStarts.isEmpty {
                     gestureContaminated = false
                     twoFingerMoved = false
                     threeFingerMoved = false
+                    twoFingerChordFirstDownTs = CACurrentMediaTime()
+                    twoFingerChordSecondDownTs = touches.count == 2 ? twoFingerChordFirstDownTs : 0
+                    twoFingerChordPeakCount = touches.count
+                    twoFingerChordValid = touches.count <= 2
+                    twoFingerChordStarts.removeAll()
+                } else if selfActiveCount == 2 && twoFingerChordPeakCount < 2 {
+                    let now = CACurrentMediaTime()
+                    twoFingerChordPeakCount = 2
+                    twoFingerChordSecondDownTs = now
+                    if (now - twoFingerChordFirstDownTs) > 0.100 {
+                        twoFingerChordValid = false
+                    }
+                } else if selfActiveCount >= 3 {
+                    twoFingerChordPeakCount = selfActiveCount
+                    twoFingerChordValid = false
                 }
                 for t in touches {
-                    trackedTouchStarts[ObjectIdentifier(t)] = t.location(in: self)
+                    let pt = t.location(in: self)
+                    trackedTouchStarts[ObjectIdentifier(t)] = pt
+                    twoFingerChordStarts[ObjectIdentifier(t)] = pt
                 }
             }
-
-            let selfActiveCount = event?.touches(for: self)?.filter {
-                $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
-            }.count ?? (phase == .ended || phase == .cancelled ? 0 : touches.count)
 
             if phase == .moved {
                 for t in touches {
                     let key = ObjectIdentifier(t)
+                    let cur = t.location(in: self)
+                    if let chordStart = twoFingerChordStarts[key] {
+                        if hypot(cur.x - chordStart.x, cur.y - chordStart.y) > 5.0 {
+                            twoFingerChordValid = false
+                        }
+                    }
                     if let start = trackedTouchStarts[key] {
-                        let cur = t.location(in: self)
                         let disp = hypot(cur.x - start.x, cur.y - start.y)
                         if selfActiveCount <= 1 && disp >= 8.0 {
                             gestureContaminated = true
@@ -1274,7 +1428,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     trackedTouchStarts.removeValue(forKey: ObjectIdentifier(t))
                 }
                 let remaining = event?.touches(for: self)?.filter {
-                    !touches.contains($0) && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
+                    !touches.contains($0)
+                        && (GCMouse.current == nil || $0.type != .indirectPointer)
+                        && ($0.phase == .began || $0.phase == .moved || $0.phase == .stationary)
                 }.count ?? 0
                 reportCanvasTouchActive(remaining > 0)
                 if multiTouchWaitingZero && remaining == 0 {
@@ -1287,6 +1443,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
             if phase == .cancelled {
                 cancelActiveSingleTouch()
+                oneFingerScrollLastPt = nil
+                oneFingerScrollVelX = 0
+                oneFingerScrollVelY = 0
                 return
             }
             if isMultiTouchGestureActive { return }
@@ -1301,7 +1460,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 activeSingleTouch = targetTouch
             } else if let cur = activeSingleTouch, touches.contains(cur) {
                 targetTouch = cur
-            } else if activeSingleTouch == nil {
+            } else if activeSingleTouch == nil && phase == .moved {
+                // Only re-anchor an orphaned single touch on active movement; never synthesize an orphan .ended!
                 targetTouch = touches.first
             } else {
                 return
@@ -1313,26 +1473,79 @@ struct H264DisplayLayerView: UIViewRepresentable {
             let (_, _, vidW, vidH) = fittedVideoSize()
             var relDx: Float = 0
             var relDy: Float = 0
+            var effectivePhase = phase
             if phase == .began {
                 lastSingleViewPt = p
-            } else if phase == .moved, let prev = lastSingleViewPt {
-                // Unclamped isotropic delta: works anywhere on screen including portrait letterbox margins!
-                let denomW = max(140, vidW * max(1.0, scale))
-                let denomH = max(140, vidH * max(1.0, scale))
-                relDx = Float((p.x - prev.x) / denomW)
-                relDy = Float((p.y - prev.y) / denomH)
-                lastSingleViewPt = p
+                oneFingerScrollLastPt = p
+                oneFingerScrollLastTs = t.timestamp
+                oneFingerScrollLastMoveWallTs = CACurrentMediaTime()
+                oneFingerScrollVelX = 0
+                oneFingerScrollVelY = 0
+            } else if phase == .moved {
+                if let prev = lastSingleViewPt {
+                    // Unclamped isotropic delta: works anywhere on screen including portrait letterbox margins!
+                    let denomW = max(140, vidW * max(1.0, scale))
+                    let denomH = max(140, vidH * max(1.0, scale))
+                    relDx = Float((p.x - prev.x) / denomW)
+                    relDy = Float((p.y - prev.y) / denomH)
+                    lastSingleViewPt = p
+                    let dt = t.timestamp - oneFingerScrollLastTs
+                    if let prevScroll = oneFingerScrollLastPt, dt > 0.001 && dt < 0.1 {
+                        let instVx = (p.x - prevScroll.x) / CGFloat(dt)
+                        let instVy = (p.y - prevScroll.y) / CGFloat(dt)
+                        oneFingerScrollVelX = oneFingerScrollVelX == 0 ? instVx : (oneFingerScrollVelX * 0.45 + instVx * 0.55)
+                        oneFingerScrollVelY = oneFingerScrollVelY == 0 ? instVy : (oneFingerScrollVelY * 0.45 + instVy * 0.55)
+                    }
+                    oneFingerScrollLastPt = p
+                    oneFingerScrollLastTs = t.timestamp
+                    oneFingerScrollLastMoveWallTs = CACurrentMediaTime()
+                } else {
+                    // Re-anchor cleanly when a single touch resumes moving after multi-touch cancellation
+                    activeSingleTouch = t
+                    lastSingleViewPt = p
+                    oneFingerScrollLastPt = p
+                    oneFingerScrollLastTs = t.timestamp
+                    oneFingerScrollLastMoveWallTs = CACurrentMediaTime()
+                    oneFingerScrollVelX = 0
+                    oneFingerScrollVelY = 0
+                    effectivePhase = .began
+                }
             } else {
                 activeSingleTouch = nil
                 lastSingleViewPt = nil
             }
-            onTouch?(nx, ny, relDx, relDy, p, phase)
+            onTouch?(nx, ny, relDx, relDy, p, effectivePhase)
+            if effectivePhase == .ended {
+                if allowOneFingerInertiaScroll,
+                   (canStartOneFingerInertia?() ?? false),
+                   (CACurrentMediaTime() - oneFingerScrollLastMoveWallTs) <= 0.08 {
+                    var vx = oneFingerScrollVelX
+                    var vy = oneFingerScrollVelY
+                    if abs(vy) > abs(vx) * 2.2 {
+                        vx = 0
+                    } else if abs(vx) > abs(vy) * 2.2 {
+                        vy = 0
+                    }
+                    startScrollInertia(vx: vx, vy: vy, useOneFinger: true)
+                }
+                oneFingerScrollLastPt = nil
+                oneFingerScrollVelX = 0
+                oneFingerScrollVelY = 0
+            }
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .began) }
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .moved) }
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .ended) }
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { dispatch(touches, event: event, phase: .cancelled) }
+    }
+}
+
+private final class ScrollInertiaLinkProxy: NSObject {
+    weak var owner: H264DisplayLayerView.TouchDisplayView?
+    init(owner: H264DisplayLayerView.TouchDisplayView) { self.owner = owner }
+    @objc func tick(_ link: CADisplayLink) {
+        owner?.stepScrollInertia(link)
     }
 }
 #endif

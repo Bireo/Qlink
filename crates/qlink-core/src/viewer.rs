@@ -116,6 +116,7 @@ pub struct ViewerSession {
     latency: Arc<Mutex<SegmentedLatencyTracker>>,
     net_metrics: Arc<Mutex<ViewerNetMetrics>>,
     external_local_drops: Arc<AtomicU32>,
+    thermal_level: Arc<AtomicU32>,
     seq: AtomicU64,
     mouse_seq: AtomicU32,
     input_seq: AtomicU32,
@@ -1189,6 +1190,8 @@ impl ViewerSession {
         let dg_net_metrics = net_metrics.clone();
         let external_local_drops = Arc::new(AtomicU32::new(0));
         let dg_ext_local_drops = external_local_drops.clone();
+        let thermal_level = Arc::new(AtomicU32::new(0));
+        let dg_thermal = thermal_level.clone();
         tokio::spawn(async move {
             // File-transfer workers install no media pipeline: no FEC reassembly, no IDR
             // requests, no blackhole watchdog. Flush QUIC Stream 0 with a no-op ControlMessage
@@ -1568,7 +1571,7 @@ impl ViewerSession {
                                     local_drop_frames: total_local_drops,
                                     present_fps,
                                     transport_sent_packets: total_dl_shards,
-                                    thermal_level: 0,
+                                    thermal_level: dg_thermal.load(Ordering::Relaxed),
                                     telemetry_schema_ver: qlink_proto::control::TELEMETRY_SCHEMA_V2,
                                 })),
                             });
@@ -2201,6 +2204,7 @@ impl ViewerSession {
             latency,
             net_metrics,
             external_local_drops,
+            thermal_level,
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),
@@ -2218,6 +2222,11 @@ impl ViewerSession {
     /// Reports a local decoder/render queue drop without polluting network congestion loss.
     pub fn record_local_drop(&self) {
         self.external_local_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a live atomic handle for reporting mobile thermal level (`0..=3`) in `TelemetryFeedback`.
+    pub fn thermal_level_handle(&self) -> Arc<AtomicU32> {
+        self.thermal_level.clone()
     }
 
     /// Shared 10us-resolution segmented latency tracker (also fed by Viewer decoder & presenter).
@@ -2546,6 +2555,7 @@ impl ViewerSession {
             latency,
             net_metrics: Arc::new(Mutex::new(ViewerNetMetrics::default())),
             external_local_drops: Arc::new(AtomicU32::new(0)),
+            thermal_level: Arc::new(AtomicU32::new(0)),
             seq: AtomicU64::new(1),
             mouse_seq: AtomicU32::new(1),
             input_seq: AtomicU32::new(1),

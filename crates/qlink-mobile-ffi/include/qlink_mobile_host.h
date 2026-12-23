@@ -20,22 +20,13 @@ typedef struct QlinkHost QlinkHost;
 #define QLINK_HOST_STATE_IN_SESSION   3
 #define QLINK_HOST_STATE_ERROR        4
 
-/* Mobile Host capability bitmask flags (matches `qlink_proto::mobile::MOBILE_CAP_*`) */
+/* Host capability bitmask flags (used by desktop macOS/Linux Host) */
 #define QLINK_MOBILE_CAP_TOUCH_INJECT        (1u << 0)
-#define QLINK_MOBILE_CAP_MOBILE_NAV          (1u << 1)
 #define QLINK_MOBILE_CAP_AUDIO_CAPTURE       (1u << 2)
-#define QLINK_MOBILE_CAP_ANNOTATION_OVERLAY  (1u << 3)
-#define QLINK_MOBILE_CAP_EXTERNAL_HID        (1u << 5)
 
 /* Session role constants passed to `qlink_host_respond_request` */
 #define QLINK_ROLE_CONTROLLER 1
 #define QLINK_ROLE_VIEWER     2
-
-/* Multi-touch action codes passed to `qlink_client_send_mobile_touch` */
-#define QLINK_TOUCH_DOWN   0
-#define QLINK_TOUCH_MOVE   1
-#define QLINK_TOUCH_UP     2
-#define QLINK_TOUCH_CANCEL 3
 
 typedef void (*QlinkHostOnStateFn)(
     void *user_data,
@@ -56,20 +47,9 @@ typedef void (*QlinkHostOnSessionEventFn)(
     const char *event_json_utf8
 );
 
-typedef void (*QlinkHostOnTouchJsonFn)(
-    void *user_data,
-    const char *touch_json_utf8
-);
-
 typedef void (*QlinkHostOnTextInputFn)(
     void *user_data,
     const char *utf8_text
-);
-
-typedef void (*QlinkHostOnMobileActionFn)(
-    void *user_data,
-    const char *action_utf8,
-    bool enabled
 );
 
 typedef void (*QlinkHostOnAnnotationJsonFn)(
@@ -102,9 +82,7 @@ typedef struct QlinkHostCallbacks {
     QlinkHostOnStateFn on_host_state;
     QlinkHostOnIncomingRequestFn on_incoming_request;
     QlinkHostOnSessionEventFn on_session_event;
-    QlinkHostOnTouchJsonFn on_touch_json;
     QlinkHostOnTextInputFn on_text_input;
-    QlinkHostOnMobileActionFn on_mobile_action;
     QlinkHostOnAnnotationJsonFn on_annotation_json;
     QlinkHostOnClipboardFn on_clipboard;
     QlinkHostOnViewerAudioPcmFn on_viewer_audio_pcm;
@@ -257,28 +235,6 @@ void qlink_host_set_policy_flags(
     bool allow_remote_assist,
     bool allow_file_transfer,
     uint32_t clipboard_mode
-);
-
-/* ---- Viewer-side Mobile-to-Mobile Helpers (reuse existing QlinkClient handle) ---- */
-
-/* Sends a normalized multi-touch event (up to 10 pointers) to a mobile Host. */
-void qlink_client_send_mobile_touch(
-    QlinkClient *client,
-    uint8_t action,
-    uint32_t action_index,
-    uint32_t seq,
-    const uint32_t *pointer_ids,
-    const float *xs,
-    const float *ys,
-    const float *pressures,
-    size_t pointer_count
-);
-
-/* Sends a mobile navigation/system command (e.g. "nav_back", "nav_home", "nav_recents", "notifications", "vol_up", "lock"). */
-void qlink_client_send_mobile_action(
-    QlinkClient *client,
-    const char *action_name_utf8,
-    bool enabled
 );
 
 #ifdef __cplusplus

@@ -575,6 +575,33 @@ impl MfH264Encoder {
         }
     }
 
+    pub(crate) fn mf_quality_tuning_for_bitrate(bitrate_bps: u32) -> (u32, u32, u32) {
+        let qvs = if bitrate_bps >= 50_000_000 {
+            48
+        } else if bitrate_bps >= 34_000_000 {
+            45
+        } else if bitrate_bps >= 20_000_000 {
+            42
+        } else if bitrate_bps >= 11_000_000 {
+            40
+        } else {
+            28
+        };
+        let quality_level = if bitrate_bps >= 50_000_000 {
+            95
+        } else if bitrate_bps >= 34_000_000 {
+            92
+        } else if bitrate_bps >= 20_000_000 {
+            88
+        } else if bitrate_bps >= 11_000_000 {
+            84
+        } else {
+            68
+        };
+        let rc_mode = if bitrate_bps >= 11_000_000 { 1 } else { 0 };
+        (qvs, quality_level, rc_mode)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn configure_mft(
         codec: VideoCodecKind,
@@ -677,26 +704,9 @@ impl MfH264Encoder {
         try_set_codec_bool(&mft, &CODECAPI_AV_LOW_LATENCY_MODE, true);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_MPV_GOP_SIZE, gop_size);
-        let qvs = if bitrate_bps >= 34_000_000 {
-            45
-        } else if bitrate_bps >= 20_000_000 {
-            42
-        } else {
-            38
-        };
-        let quality_level = if bitrate_bps >= 50_000_000 {
-            95
-        } else if bitrate_bps >= 34_000_000 {
-            92
-        } else if bitrate_bps >= 20_000_000 {
-            86
-        } else {
-            78
-        };
+        let (qvs, quality_level, rc_mode) = Self::mf_quality_tuning_for_bitrate(bitrate_bps);
         // Windows SDK `codecapi.h`: 0=CBR, 1=PeakConstrainedVBR, 2=UnconstrainedVBR, 3=Quality, 4=LowDelayVBR.
-        // High-bitrate tiers (>=20M) MUST use PeakConstrainedVBR (1), NOT 2 (UnconstrainedVBR),
-        // so AMD/Intel MFTs honor MaxBitrate/VBV and deliver full sharpness instead of starving!
-        let rc_mode = if bitrate_bps >= 20_000_000 { 1 } else { 0 };
+        // HD and above (>=11M) use PeakConstrainedVBR (1), while Smooth (<11M) uses CBR (0).
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, rc_mode);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, qvs);
         try_set_codec_u32(&mft, &CODECAPI_AV_ENC_COMMON_QUALITY, quality_level);
@@ -2996,5 +3006,33 @@ mod tests {
         );
         let p720 = last_720.unwrap();
         assert_eq!((p720.width, p720.height), (1280, 720));
+    }
+
+    #[test]
+    fn mf_quality_tuning_differentiates_smooth_hd_uhd_original_4k() {
+        assert_eq!(MfH264Encoder::mf_quality_tuning_for_bitrate(6_000_000), (28, 68, 0));
+        assert_eq!(MfH264Encoder::mf_quality_tuning_for_bitrate(14_000_000), (40, 84, 1));
+        assert_eq!(MfH264Encoder::mf_quality_tuning_for_bitrate(24_000_000), (42, 88, 1));
+        assert_eq!(MfH264Encoder::mf_quality_tuning_for_bitrate(40_000_000), (45, 92, 1));
+        assert_eq!(MfH264Encoder::mf_quality_tuning_for_bitrate(60_000_000), (48, 95, 1));
+    }
+
+    #[test]
+    fn probe_mf_sw_and_hw_set_rate_and_qp_acceptance() {
+        ensure_mf_started().unwrap();
+        let bgra = vec![128u8; 1280 * 720 * 4];
+        if let Ok(mut sw_enc) = MfH264Encoder::new(1280, 720, 60, 14_000, false) {
+            assert!(!sw_enc.supports_instant_bitrate_reconfigure());
+            let _ = sw_enc.encode_bgra(&bgra, 1280, 720, 1280 * 4, true);
+            let accepted_same = <MfH264Encoder as VideoEncoder>::set_rate_and_qp(&sw_enc, 14_000, 4, 18, 45, false);
+            let accepted_new = <MfH264Encoder as VideoEncoder>::set_rate_and_qp(&sw_enc, 8_000, 10, 30, 45, false);
+            println!("[MF SW MFT {}] instant={} post_frame_set_same={} post_frame_set_new={}", sw_enc.name, sw_enc.supports_instant_bitrate_reconfigure(), accepted_same, accepted_new);
+        }
+        if let Ok(mut hw_enc) = MfH264Encoder::new(1280, 720, 60, 14_000, true) {
+            assert!(!hw_enc.supports_instant_bitrate_reconfigure());
+            let _ = hw_enc.encode_bgra(&bgra, 1280, 720, 1280 * 4, true);
+            let accepted_same = <MfH264Encoder as VideoEncoder>::set_rate_and_qp(&hw_enc, 14_000, 4, 18, 45, false);
+            println!("[MF HW MFT {}] instant={} post_frame_set_same={}", hw_enc.name, hw_enc.supports_instant_bitrate_reconfigure(), accepted_same);
+        }
     }
 }

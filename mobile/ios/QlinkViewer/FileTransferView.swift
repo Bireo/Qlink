@@ -5,6 +5,7 @@ import UIKit
 /// Apple-minimalist iOS File Transfer screen (works both as Dock tab "文件" and as an in-session sheet).
 struct IOSFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     let hubHttp: String
     var authToken: String = ""
     let devices: [AccountDevice]
@@ -13,6 +14,29 @@ struct IOSFileTransferView: View {
     var lockedTargetName: String? = nil
     var onClose: (() -> Void)? = nil
     let onToast: (String) -> Void
+
+    init(
+        bridge: QlinkBridge,
+        hubHttp: String,
+        authToken: String = "",
+        devices: [AccountDevice],
+        localDeviceId: String,
+        lockedTargetId: String? = nil,
+        lockedTargetName: String? = nil,
+        onClose: (() -> Void)? = nil,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.hubHttp = hubHttp
+        self.authToken = authToken
+        self.devices = devices
+        self.localDeviceId = localDeviceId
+        self.lockedTargetId = lockedTargetId
+        self.lockedTargetName = lockedTargetName
+        self.onClose = onClose
+        self.onToast = onToast
+    }
 
     @State private var selectedTargetId: String = ""
     @State private var currentPath: String = "DESKTOP"
@@ -115,32 +139,36 @@ struct IOSFileTransferView: View {
                         .foregroundStyle(textPrimary)
                     Spacer()
                     if (isPadDualPane || subTab == 0) && !activeDeviceId.isEmpty {
-                        if isActiveTargetMobile {
-                            Button {
-                                newFolderName = ""
-                                showCreateFolderAlert = true
-                            } label: {
-                                Image(systemName: "folder.badge.plus")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(brandBlue)
-                                    .frame(width: 34, height: 34)
-                                    .liquidGlassCircle()
+                        AdaptiveGlassContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                if isActiveTargetMobile {
+                                    Button {
+                                        newFolderName = ""
+                                        showCreateFolderAlert = true
+                                    } label: {
+                                        Image(systemName: "folder.badge.plus")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(brandBlue)
+                                            .frame(width: 34, height: 34)
+                                            .liquidGlassCircle()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(busyText != nil)
+                                }
+                                Button {
+                                    showFileImporter = true
+                                } label: {
+                                    Label("上传", systemImage: "arrow.up.doc")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(brandBlue, in: Capsule())
+                                }
+                                .buttonStyle(AppleSpringButtonStyle())
+                                .disabled(busyText != nil)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(busyText != nil)
                         }
-                        Button {
-                            showFileImporter = true
-                        } label: {
-                            Label("上传", systemImage: "arrow.up.doc")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(brandBlue, in: Capsule())
-                        }
-                        .buttonStyle(AppleSpringButtonStyle())
-                        .disabled(busyText != nil)
                     }
                     if let onClose {
                         Button(action: onClose) {
@@ -190,7 +218,7 @@ struct IOSFileTransferView: View {
                     .padding(.bottom, 10)
                 }
 
-            if let prog = bridge.activeFileTransfer, (prog.state == "running" || busyText != nil) {
+            if let prog = telemetryStore.activeFileTransfer, (prog.state == "running" || busyText != nil) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.8)
@@ -228,8 +256,11 @@ struct IOSFileTransferView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
             } else if let paused = pausedTransfer {
@@ -276,8 +307,11 @@ struct IOSFileTransferView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+                )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
             } else if let busy = busyText {

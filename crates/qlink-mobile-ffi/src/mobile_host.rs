@@ -9,7 +9,7 @@
 //! - Translates legacy desktop `MouseAbs`/`MouseButton`/`MouseWheel` inputs into normalized
 //!   touch gestures so Windows Desktop Qlink controls Android phones seamlessly.
 
-use crate::{read_c_str, try_send_cmd, write_c_buf, OutboundCmd, QlinkClient};
+use crate::{read_c_str, write_c_buf};
 use qlink_advanced::assist_auth::{normalize_code, AssistCodeStore};
 use qlink_core::host::{
     run_host_agent_with_power, HostAgentConfig, HostAudioSender, HostPeer, HostPeerCloseHandle,
@@ -22,10 +22,8 @@ use qlink_proto::control::{
     HostStatus, InputEvent, InputKind, SessionRole,
 };
 use qlink_proto::media::{MEDIA_AUDIO_ADPCM, MEDIA_AUDIO_OPUS};
-use qlink_proto::mobile::{
-    encode_mobile_touch_arg, parse_mobile_touch_arg, MobileHostAction, MobileHostMeta,
-    MobileTouchAction, MobileTouchEvent, MobileTouchPointer, MOBILE_CAP_TOUCH_INJECT,
-};
+
+const HOST_CAP_CONTROL_INJECT: u32 = 1 << 0;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
@@ -146,10 +144,7 @@ pub type QlinkHostOnStateFn = Option<unsafe extern "C" fn(*mut c_void, i32, *con
 pub type QlinkHostOnIncomingRequestFn =
     Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char, bool)>;
 pub type QlinkHostOnSessionEventFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
-pub type QlinkHostOnTouchJsonFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 pub type QlinkHostOnTextInputFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
-pub type QlinkHostOnMobileActionFn =
-    Option<unsafe extern "C" fn(*mut c_void, *const c_char, bool)>;
 pub type QlinkHostOnAnnotationJsonFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 pub type QlinkHostOnClipboardFn = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 pub type QlinkHostOnViewerAudioPcmFn =
@@ -163,9 +158,7 @@ pub struct QlinkHostCallbacks {
     pub on_host_state: QlinkHostOnStateFn,
     pub on_incoming_request: QlinkHostOnIncomingRequestFn,
     pub on_session_event: QlinkHostOnSessionEventFn,
-    pub on_touch_json: QlinkHostOnTouchJsonFn,
     pub on_text_input: QlinkHostOnTextInputFn,
-    pub on_mobile_action: QlinkHostOnMobileActionFn,
     pub on_annotation_json: QlinkHostOnAnnotationJsonFn,
     pub on_clipboard: QlinkHostOnClipboardFn,
     pub on_viewer_audio_pcm: QlinkHostOnViewerAudioPcmFn,
@@ -194,75 +187,29 @@ struct MobileHostStatusSnapshot {
 
 impl MobileHostStatusSnapshot {
     fn to_host_status(&self, auth_accepted: bool, auth_message: String, role: SessionRole) -> HostStatus {
-        if is_desktop_platform(&self.platform) {
-            let displays_json = self.displays_json.clone().unwrap_or_else(|| {
-                serde_json::json!([{
-                    "index": 0,
-                    "device_name": "display0",
-                    "friendly_name": self.device_name,
-                    "width": self.width,
-                    "height": self.height,
-                    "refresh_hz": self.fps.max(60),
-                    "scale_pct": 200,
-                    "is_primary": true
-                }])
-                .to_string()
-            });
-            return HostStatus {
-                auth_accepted,
-                auth_message,
-                displays_json,
-                active_display: self.active_display,
-                capture_mode: if self.platform == "macos" || self.platform == "darwin" {
-                    "screencapturekit".to_string()
-                } else {
-                    format!("desktop:{}", self.platform)
-                },
-                codec_name: if self.codec_name.is_empty() {
-                    "h264".to_string()
-                } else {
-                    self.codec_name.clone()
-                },
-                active_fps: self.fps,
-                active_bitrate_kbps: self.bitrate_kbps,
-                active_width: self.width,
-                active_height: self.height,
-                encoder_name: if self.platform == "macos" || self.platform == "darwin" {
-                    "VideoToolbox".to_string()
-                } else {
-                    "Hardware".to_string()
-                },
-                encoder_hw: true,
-                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
-                supports_fast_input_v2: true,
-                assigned_role: role as i32,
-                privacy_screen_active: self.privacy_paused,
-                supports_fast_mouse: true,
-                ..Default::default()
-            };
-        }
-
-        let meta = MobileHostMeta {
-            platform: self.platform.clone(),
-            capabilities: self.capabilities,
-            rotation: self.rotation,
-            privacy_paused: self.privacy_paused,
-            secure_blocked: self.secure_blocked,
-        };
-        let displays = serde_json::json!([{
-            "index": 0,
-            "name": self.device_name,
-            "width": self.width,
-            "height": self.height,
-            "primary": true,
-            "mobile": meta,
-        }]);
+        let displays_json = self.displays_json.clone().unwrap_or_else(|| {
+            serde_json::json!([{
+                "index": 0,
+                "device_name": "display0",
+                "friendly_name": self.device_name,
+                "width": self.width,
+                "height": self.height,
+                "refresh_hz": self.fps.max(60),
+                "scale_pct": 200,
+                "is_primary": true
+            }])
+            .to_string()
+        });
         HostStatus {
             auth_accepted,
             auth_message,
-            displays_json: displays.to_string(),
-            active_display: 0,
-            capture_mode: format!("mobile:{}", self.platform),
+            displays_json,
+            active_display: self.active_display,
+            capture_mode: if self.platform == "macos" || self.platform == "darwin" {
+                "screencapturekit".to_string()
+            } else {
+                format!("desktop:{}", self.platform)
+            },
             codec_name: if self.codec_name.is_empty() {
                 "h264".to_string()
             } else {
@@ -272,15 +219,17 @@ impl MobileHostStatusSnapshot {
             active_bitrate_kbps: self.bitrate_kbps,
             active_width: self.width,
             active_height: self.height,
-            encoder_name: if self.platform == "ios" {
+            encoder_name: if self.platform == "macos" || self.platform == "darwin" {
                 "VideoToolbox".to_string()
             } else {
-                "MediaCodec".to_string()
+                "Hardware".to_string()
             },
             encoder_hw: true,
             protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
             supports_fast_input_v2: true,
             assigned_role: role as i32,
+            privacy_screen_active: self.privacy_paused,
+            supports_fast_mouse: true,
             ..Default::default()
         }
     }
@@ -444,75 +393,6 @@ fn emit_session_event(
     });
 }
 
-fn emit_touch_event(slot: &Arc<RwLock<Option<QlinkHostCallbacks>>>, ev: &MobileTouchEvent) {
-    if let Ok(json) = serde_json::to_string(ev) {
-        with_host_cb(slot, |cb| {
-            if let Some(f) = cb.on_touch_json {
-                if let Ok(c) = CString::new(json) {
-                    unsafe { f(cb.user_data, c.as_ptr()) };
-                }
-            }
-        });
-    }
-}
-
-/// Bridges legacy desktop mouse inputs (`MouseAbs` / `MouseButton` / `MouseWheel`)
-/// into synthetic single-finger touch gestures so Windows Desktop Qlink can control Android.
-#[derive(Default)]
-struct MouseToTouchBridge {
-    last_x: f32,
-    last_y: f32,
-    left_down: bool,
-    seq: u32,
-}
-
-impl MouseToTouchBridge {
-    fn handle_input(&mut self, kind: &InputKind) -> Option<MobileTouchEvent> {
-        match kind {
-            InputKind::MouseAbs(m) => {
-                self.last_x = m.x.clamp(0.0, 1.0);
-                self.last_y = m.y.clamp(0.0, 1.0);
-                if self.left_down {
-                    self.seq = self.seq.wrapping_add(1);
-                    Some(MobileTouchEvent {
-                        action: MobileTouchAction::Move,
-                        action_index: 0,
-                        seq: self.seq,
-                        pointers: vec![MobileTouchPointer {
-                            id: 0,
-                            x: self.last_x,
-                            y: self.last_y,
-                            pressure: 1.0,
-                        }],
-                    })
-                } else {
-                    None
-                }
-            }
-            InputKind::MouseButton(b) if b.button == 1 => {
-                self.left_down = b.pressed;
-                self.seq = self.seq.wrapping_add(1);
-                Some(MobileTouchEvent {
-                    action: if b.pressed {
-                        MobileTouchAction::Down
-                    } else {
-                        MobileTouchAction::Up
-                    },
-                    action_index: 0,
-                    seq: self.seq,
-                    pointers: vec![MobileTouchPointer {
-                        id: 0,
-                        x: self.last_x,
-                        y: self.last_y,
-                        pressure: if b.pressed { 1.0 } else { 0.0 },
-                    }],
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
 async fn handle_host_peer(
     mut peer: HostPeer,
     local_device_id: String,
@@ -666,7 +546,7 @@ async fn handle_host_peer(
     //    - Otherwise -> notify host UI via `on_incoming_request` and await manual choice (30s)
     let host_can_control = status_snap
         .lock()
-        .map(|s| (s.capabilities & MOBILE_CAP_TOUCH_INJECT) != 0)
+        .map(|s| (s.capabilities & HOST_CAP_CONTROL_INJECT) != 0)
         .unwrap_or(false);
     let requested_watch_only = hello.requested_role == SessionRole::Viewer as i32;
 
@@ -969,7 +849,6 @@ async fn handle_host_peer(
     let mut fast_mouse_rx = peer.take_fast_mouse_rx();
     let mut fast_input_rx = peer.take_fast_input_rx();
     let mut mic_rx = peer.take_mic_rx();
-    let mut mouse_bridge = MouseToTouchBridge::default();
     let mut opus_dec = qlink_media::audio::OpusStereoDecoder::new().ok();
 
     let can_inject = granted_role == SessionRole::Controller;
@@ -992,8 +871,8 @@ async fn handle_host_peer(
 
             Ok(()) = fast_mouse_rx.changed() => {
                 if can_inject && allow_remote_assist.load(Ordering::Acquire) {
-                    if let Some((seq, x, y)) = *fast_mouse_rx.borrow_and_update() {
-                        if !emit_desktop_input(
+                    if let Some((_seq, x, y)) = *fast_mouse_rx.borrow_and_update() {
+                        let _ = emit_desktop_input(
                             &desktop_input_cb,
                             QLINK_DESKTOP_INPUT_MOUSE_ABS,
                             x.clamp(0.0, 1.0),
@@ -1002,22 +881,14 @@ async fn handle_host_peer(
                             0,
                             false,
                             None,
-                        ) {
-                            let ev = InputEvent {
-                                event: Some(InputKind::MouseAbs(qlink_proto::control::MouseMoveAbs { x, y, seq })),
-                                ..Default::default()
-                            };
-                            if let Some(touch) = mouse_bridge.handle_input(ev.event.as_ref().unwrap()) {
-                                emit_touch_event(&cb_slot, &touch);
-                            }
-                        }
+                        );
                     }
                 }
             }
 
             Some(fast_ev) = fast_input_rx.recv() => {
                 if can_inject && allow_remote_assist.load(Ordering::Acquire) {
-                    dispatch_input_event(&fast_ev, &mut mouse_bridge, &cb_slot, &desktop_input_cb);
+                    dispatch_input_event(&fast_ev, &cb_slot, &desktop_input_cb);
                 }
             }
 
@@ -1045,7 +916,7 @@ async fn handle_host_peer(
                 match msg.payload {
                     Some(ControlPayload::Input(ev)) => {
                         if can_inject && allow_remote_assist.load(Ordering::Acquire) {
-                            dispatch_input_event(&ev, &mut mouse_bridge, &cb_slot, &desktop_input_cb);
+                            dispatch_input_event(&ev, &cb_slot, &desktop_input_cb);
                         }
                     }
                     Some(ControlPayload::HostCommand(cmd)) => {
@@ -1145,11 +1016,12 @@ async fn handle_host_peer(
                             .lock()
                             .map(|s| (s.bitrate_kbps.max(800), s.fps.clamp(15, 144)))
                             .unwrap_or((initial_br_kbps, initial_fps));
-                        // In manual full-throttle mode on clean LAN (loss < 1%), hold user's explicit bitrate steady.
+                        // Hold explicit manual bitrate on healthy links (both LAN and clean direct Wi-Fi/WAN);
+                        // only yield under sustained loss and recover promptly back to the manual target.
+                        let severe_loss = t.loss_percent >= 3.0 || t.transport_loss_percent >= 5.0;
                         let hold_manual = manual_bitrate_cap.is_some()
-                            && is_lan
-                            && t.loss_percent < 1.0
-                            && t.transport_loss_percent < 1.5;
+                            && ((is_lan && t.loss_percent < 1.5 && t.transport_loss_percent < 2.5)
+                                || (!severe_loss && cur_br >= effective_cap.saturating_sub(400)));
                         let dec = peer.apply_telemetry(
                             t.loss_percent.max(t.transport_loss_percent),
                             if t.rtt_ms > 0.0 { Some(f64::from(t.rtt_ms)) } else { None },
@@ -1161,7 +1033,13 @@ async fn handle_host_peer(
                         );
                         let req_idr = peer.take_idr_request();
                         if !hold_manual {
-                            if let Some(next_br) = dec.bitrate_kbps {
+                            let target_br = if manual_bitrate_cap.is_some() && !severe_loss && cur_br < effective_cap {
+                                let step = ((effective_cap - cur_br) / 2).max(1_000);
+                                Some((cur_br + step).min(effective_cap))
+                            } else {
+                                dec.bitrate_kbps
+                            };
+                            if let Some(next_br) = target_br {
                                 let clamped = next_br.clamp(1_200, effective_cap);
                                 if clamped.abs_diff(cur_br) >= 400 || req_idr {
                                     if let Ok(mut s) = status_snap.lock() {
@@ -1259,7 +1137,6 @@ async fn handle_host_peer(
 
 fn dispatch_input_event(
     ev: &InputEvent,
-    mouse_bridge: &mut MouseToTouchBridge,
     cb_slot: &Arc<RwLock<Option<QlinkHostCallbacks>>>,
     desktop_input_cb: &DesktopInputSlot,
 ) {
@@ -1280,7 +1157,7 @@ fn dispatch_input_event(
     }
 
     // Desktop Host mode: forward native mouse/keyboard/wheel events with zero allocation.
-    let handled_by_desktop = match kind {
+    let _ = match kind {
         InputKind::MouseAbs(m) => emit_desktop_input(
             desktop_input_cb,
             QLINK_DESKTOP_INPUT_MOUSE_ABS,
@@ -1333,51 +1210,6 @@ fn dispatch_input_event(
         ),
         _ => false,
     };
-    if handled_by_desktop {
-        return;
-    }
-
-    match kind {
-        InputKind::Key(k) if k.pressed => {
-            // Map common desktop keys (Esc -> Back, Home/Win -> Home, Backspace/Enter -> text/nav)
-            let action = match k.vk_code {
-                0x1B => Some("mobile:nav_back"), // VK_ESCAPE
-                0x5B | 0x5C => Some("mobile:nav_home"), // VK_LWIN / VK_RWIN
-                0x08 => Some("mobile:key_backspace"),
-                0x0D => Some("mobile:key_enter"),
-                _ => None,
-            };
-            if let Some(act) = action {
-                with_host_cb(cb_slot, |cb| {
-                    if let Some(f) = cb.on_mobile_action {
-                        if let Ok(c) = CString::new(act) {
-                            unsafe { f(cb.user_data, c.as_ptr(), true) };
-                        }
-                    }
-                });
-            }
-        }
-        InputKind::MouseWheel(w) if w.dy != 0 => {
-            // Translate desktop scroll wheel into a short vertical swipe event hint for Android Host
-            let act = if w.dy > 0 {
-                "mobile:scroll_up"
-            } else {
-                "mobile:scroll_down"
-            };
-            with_host_cb(cb_slot, |cb| {
-                if let Some(f) = cb.on_mobile_action {
-                    if let Ok(c) = CString::new(act) {
-                        unsafe { f(cb.user_data, c.as_ptr(), true) };
-                    }
-                }
-            });
-        }
-        other => {
-            if let Some(touch) = mouse_bridge.handle_input(other) {
-                emit_touch_event(cb_slot, &touch);
-            }
-        }
-    }
 }
 
 fn handle_host_command(
@@ -1391,62 +1223,41 @@ fn handle_host_command(
     let max_br_kbps: u32 = if is_desktop { 60_000 } else { 16_000 };
     let max_fps_cap: u32 = if is_desktop { 144 } else { 60 };
 
-    if cmd.action == HostActionKind::Unspecified as i32 {
-        if cmd.arg.starts_with("quality:") {
-            let delta = qlink_proto::quality::parse_quality_command(&cmd.arg);
-            let mut next_br = if is_desktop { 12_000u32 } else { 4_000u32 };
-            let mut next_fps = 60u32;
-            if let Ok(mut s) = status_snap.lock() {
-                if let Some(b) = delta.bitrate {
-                    s.bitrate_kbps = b.clamp(800, max_br_kbps);
-                }
-                if let Some(f) = delta.fps {
-                    s.fps = f.clamp(15, max_fps_cap);
-                }
-                next_br = s.bitrate_kbps;
-                next_fps = s.fps;
+    if cmd.action == HostActionKind::Unspecified as i32 && cmd.arg.starts_with("quality:") {
+        let delta = qlink_proto::quality::parse_quality_command(&cmd.arg);
+        let mut next_br = if is_desktop { 12_000u32 } else { 4_000u32 };
+        let mut next_fps = 60u32;
+        if let Ok(mut s) = status_snap.lock() {
+            if let Some(b) = delta.bitrate {
+                s.bitrate_kbps = b.clamp(800, max_br_kbps);
             }
-            emit_session_event(
-                cb_slot,
-                &serde_json::json!({
-                    "type": "quality_intent",
-                    "bitrate_kbps": next_br,
-                    "fps": next_fps,
-                    "scale_pct": 100u32,
-                    "allow_444": false,
-                    "is_auto": false,
-                }),
-            );
-            with_host_cb(cb_slot, |cb| {
-                if let Some(f) = cb.on_encoder_config {
-                    unsafe { f(cb.user_data, next_br, next_fps, false) };
-                }
-            });
-            return;
-        }
-        if let Some(touch) = parse_mobile_touch_arg(&cmd.arg) {
-            if can_inject {
-                emit_touch_event(cb_slot, &touch);
+            if let Some(f) = delta.fps {
+                s.fps = f.clamp(15, max_fps_cap);
             }
-            return;
+            next_br = s.bitrate_kbps;
+            next_fps = s.fps;
         }
-        if let Some(act) = MobileHostAction::parse_wire_arg(&cmd.arg) {
-            if can_inject {
-                let wire = act.to_wire_arg();
-                with_host_cb(cb_slot, |cb| {
-                    if let Some(f) = cb.on_mobile_action {
-                        if let Ok(c) = CString::new(wire) {
-                            unsafe { f(cb.user_data, c.as_ptr(), cmd.enabled) };
-                        }
-                    }
-                });
+        emit_session_event(
+            cb_slot,
+            &serde_json::json!({
+                "type": "quality_intent",
+                "bitrate_kbps": next_br,
+                "fps": next_fps,
+                "scale_pct": 100u32,
+                "allow_444": false,
+                "is_auto": false,
+            }),
+        );
+        with_host_cb(cb_slot, |cb| {
+            if let Some(f) = cb.on_encoder_config {
+                unsafe { f(cb.user_data, next_br, next_fps, true) };
             }
-            return;
-        }
+        });
+        return;
     }
 
     if can_inject {
-        if emit_desktop_input(
+        let _ = emit_desktop_input(
             desktop_input_cb,
             QLINK_DESKTOP_INPUT_HOST_CMD,
             0.0,
@@ -1455,19 +1266,7 @@ fn handle_host_command(
             0,
             cmd.enabled,
             if cmd.arg.is_empty() { None } else { Some(cmd.arg.as_str()) },
-        ) {
-            return;
-        }
-    }
-
-    if can_inject && cmd.action == HostActionKind::LockWorkstation as i32 {
-        with_host_cb(cb_slot, |cb| {
-            if let Some(f) = cb.on_mobile_action {
-                if let Ok(c) = CString::new("mobile:lock") {
-                    unsafe { f(cb.user_data, c.as_ptr(), true) };
-                }
-            }
-        });
+        );
     }
 }
 
@@ -2097,100 +1896,6 @@ pub unsafe extern "C" fn qlink_host_set_policy_flags(
     if let Some(close_handle) = kick_handle {
         close_handle.close(b"remote_assist_disabled");
     }
-}
-
-/* ---- Viewer-side Mobile-to-Mobile Helpers ---- */
-
-#[no_mangle]
-pub unsafe extern "C" fn qlink_client_send_mobile_touch(
-    client: *mut QlinkClient,
-    action: u8,
-    action_index: u32,
-    seq: u32,
-    pointer_ids: *const u32,
-    xs: *const f32,
-    ys: *const f32,
-    pressures: *const f32,
-    pointer_count: usize,
-) {
-    if client.is_null()
-        || pointer_ids.is_null()
-        || xs.is_null()
-        || ys.is_null()
-        || pointer_count == 0
-    {
-        return;
-    }
-    let Some(act) = MobileTouchAction::from_u8(action) else {
-        return;
-    };
-    let n = pointer_count.min(10);
-    let ids = std::slice::from_raw_parts(pointer_ids, n);
-    let x_slice = std::slice::from_raw_parts(xs, n);
-    let y_slice = std::slice::from_raw_parts(ys, n);
-    let p_slice = if pressures.is_null() {
-        None
-    } else {
-        Some(std::slice::from_raw_parts(pressures, n))
-    };
-
-    let mut pointers = Vec::with_capacity(n);
-    for i in 0..n {
-        if !x_slice[i].is_finite() || !y_slice[i].is_finite() {
-            continue;
-        }
-        pointers.push(MobileTouchPointer {
-            id: ids[i],
-            x: x_slice[i].clamp(0.0, 1.0),
-            y: y_slice[i].clamp(0.0, 1.0),
-            pressure: p_slice.map(|p| p[i]).unwrap_or(1.0).clamp(0.0, 1.0),
-        });
-    }
-    if pointers.is_empty() {
-        return;
-    }
-
-    let wire_arg = encode_mobile_touch_arg(&MobileTouchEvent {
-        action: act,
-        action_index,
-        seq,
-        pointers,
-    });
-    try_send_cmd(
-        &*client,
-        OutboundCmd::HostCommand(HostCommand {
-            action: HostActionKind::Unspecified as i32,
-            enabled: true,
-            arg: wire_arg,
-        }),
-    );
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qlink_client_send_mobile_action(
-    client: *mut QlinkClient,
-    action_name_utf8: *const c_char,
-    enabled: bool,
-) {
-    if client.is_null() {
-        return;
-    }
-    let Some(name) = read_c_str(action_name_utf8).filter(|s| !s.trim().is_empty()) else {
-        return;
-    };
-    let wire_arg = if name.starts_with("mobile:") {
-        name
-    } else {
-        format!("mobile:{}", name.trim())
-    };
-    try_send_cmd(
-        &*client,
-        OutboundCmd::HostCommand(HostCommand {
-            action: HostActionKind::Unspecified as i32,
-            enabled,
-            arg: wire_arg,
-        }),
-    );
 }
 
 #[cfg(test)]

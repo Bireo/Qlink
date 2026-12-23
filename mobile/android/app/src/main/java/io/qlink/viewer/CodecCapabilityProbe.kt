@@ -1,12 +1,15 @@
 package io.qlink.viewer
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.PowerManager
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
+import kotlin.math.roundToInt
 
 /**
  * Probes real hardware video decode capabilities, physical display bounds, and thermal severity
@@ -45,7 +48,7 @@ object CodecCapabilityProbe {
             codecMask = mask,
             maxWidth = capW,
             maxHeight = capH,
-            maxFps = maxFps.coerceIn(60, 120),
+            maxFps = maxFps.coerceIn(60, 165),
             hwHevcDecoderName = hwHevcName,
         )
     }
@@ -114,11 +117,33 @@ object CodecCapabilityProbe {
     private fun readDisplayBounds(context: Context): Triple<Int, Int, Int> {
         return runCatching {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            val fps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                context.display?.refreshRate?.toInt() ?: 60
+            val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { context.display }.getOrNull()
+                    ?: (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                        ?.getDisplay(Display.DEFAULT_DISPLAY)
+                    ?: wm?.defaultDisplay
             } else {
-                wm?.defaultDisplay?.refreshRate?.toInt() ?: 60
+                (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                    ?.getDisplay(Display.DEFAULT_DISPLAY)
+                    ?: wm?.defaultDisplay
             }
+            val currentFps = display?.refreshRate?.roundToInt() ?: 60
+            val modeMaxFps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val currentMode = display?.mode
+                val modes = display?.supportedModes
+                val sameResMax = if (currentMode != null && modes != null) {
+                    modes.filter {
+                        it.physicalWidth == currentMode.physicalWidth &&
+                            it.physicalHeight == currentMode.physicalHeight
+                    }.maxOfOrNull { it.refreshRate.roundToInt() }
+                } else {
+                    null
+                }
+                sameResMax ?: modes?.maxOfOrNull { it.refreshRate.roundToInt() } ?: currentFps
+            } else {
+                currentFps
+            }
+            val fps = maxOf(currentFps, modeMaxFps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
                 val bounds = wm.currentWindowMetrics.bounds
                 Triple(bounds.width(), bounds.height(), fps)

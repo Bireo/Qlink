@@ -52,6 +52,12 @@ pub struct VideoProducerControl {
     pub max_encode_h: Arc<AtomicU32>,
     pub peer_max_w: Arc<AtomicU32>,
     pub peer_max_h: Arc<AtomicU32>,
+    /// Peer advertised display refresh rate ceiling (`0` = unknown/unbounded, `>= 30` = cap target FPS).
+    pub peer_max_fps: Arc<AtomicU32>,
+    /// Monotonic epoch bumped strictly on explicit user FPS changes (prevents guard state clobbering).
+    pub user_fps_epoch: Arc<AtomicU64>,
+    /// Optional FPS cap set by `headroom_fps_guard` so telemetry recovery never fights GPU headroom guard (`0` = none).
+    pub headroom_fps_cap: Arc<AtomicU32>,
     /// True when the active controller is a mobile client (`android`/`ios`), so manual UHD/Original
     /// unlocks crisp 2K (2560x1440) without forcing 4K beyond the phone's hardware decoder budget.
     pub peer_is_mobile: Arc<AtomicBool>,
@@ -119,6 +125,9 @@ impl VideoProducerControl {
             max_encode_h: Arc::new(AtomicU32::new(max_h)),
             peer_max_w: Arc::new(AtomicU32::new(0)),
             peer_max_h: Arc::new(AtomicU32::new(0)),
+            peer_max_fps: Arc::new(AtomicU32::new(0)),
+            user_fps_epoch: Arc::new(AtomicU64::new(0)),
+            headroom_fps_cap: Arc::new(AtomicU32::new(0)),
             peer_is_mobile: Arc::new(AtomicBool::new(false)),
             auto_quality: Arc::new(AtomicBool::new(auto_quality)),
             manual_tier_kbps: Arc::new(AtomicU32::new(if auto_quality { 0 } else { init_bitrate_kbps })),

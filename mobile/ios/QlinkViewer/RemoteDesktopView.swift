@@ -108,7 +108,7 @@ private enum IOSDeviceHardwareCollector {
     }
 
     @MainActor
-    static func collectHardware() -> DeviceHardware {
+    static let cachedHardware: DeviceHardware = {
         let machine = machineIdentifier()
         let (model, chip) = modelAndChip(for: machine)
         let ramGb = max(1, Int(round(Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0)))
@@ -127,6 +127,11 @@ private enum IOSDeviceHardwareCollector {
             screen: screen,
             lan_ip: lanIp
         )
+    }()
+
+    @MainActor
+    static func collectHardware() -> DeviceHardware {
+        cachedHardware
     }
 
     @MainActor
@@ -149,6 +154,10 @@ private let qBrandBlueSoft = Color(red: 0.91, green: 0.949, blue: 1.0)
 private let qOnlineGreen = Color(red: 0.188, green: 0.82, blue: 0.345)
 private let qTextPrimary = Color(red: 0.114, green: 0.114, blue: 0.122)
 private let qTextSecondary = Color(red: 0.431, green: 0.431, blue: 0.451)
+
+private final class RefreshFlightFlag {
+    var inFlight = false
+}
 
 /// Qlink iOS application with Apple iOS 26 Native Liquid Glass & full modular remote suite.
 struct RemoteDesktopView: View {
@@ -178,6 +187,7 @@ struct RemoteDesktopView: View {
     @State private var devices: [AccountDevice] = []
     @State private var hasLoadedOnce = false
     @State private var refreshing = false
+    private let refreshFlight = RefreshFlightFlag()
     @State private var toastMsg: String?
 
     @State private var activeTab = 0 // 0=设备 1=协助 2=文件 3=我的
@@ -202,7 +212,6 @@ struct RemoteDesktopView: View {
     @State private var pendingLaunchAppTarget: String? = nil
     @State private var boundSessionKey: String = ""
     @State private var recentlyRemovedDeviceIds: [String: Date] = [:]
-    @State private var detailPopProgress: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -261,11 +270,9 @@ struct RemoteDesktopView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.97)))
             } else {
                 // Keep home TabShell mounted underneath pushed views so left-edge swipe back
-                // reveals the real home screen with authentic iOS parallax (zero white void!).
+                // reveals the real home screen without 120Hz root state mutations.
                 let hasOverlay = showQrScanner || pendingQrAuth != nil || selectedDevice != nil
-                let screenW = max(320, QlinkOrientationManager.currentWindowBounds().width)
-                let parallaxX: CGFloat = hasOverlay ? -screenW * 0.22 * (1 - detailPopProgress) : 0
-                let scrimAlpha: Double = hasOverlay ? 0.14 * Double(1 - detailPopProgress) : 0
+                let scrimAlpha: Double = hasOverlay ? 0.12 : 0
 
                 ZStack {
                     Group {
@@ -279,7 +286,6 @@ struct RemoteDesktopView: View {
                         legacyTabShell
                         #endif
                     }
-                    .offset(x: parallaxX)
                     .allowsHitTesting(!hasOverlay)
 
                     if hasOverlay {
@@ -299,7 +305,6 @@ struct RemoteDesktopView: View {
                             onBack: {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     selectedDevice = nil
-                                    detailPopProgress = 0
                                 }
                             },
                             onEnterDesktop: { viewOnly, muteOverride, relayOverride, launchAppTarget in
@@ -343,7 +348,6 @@ struct RemoteDesktopView: View {
                                     devices.removeAll { $0.device_id == targetId }
                                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                         selectedDevice = nil
-                                        detailPopProgress = 0
                                     }
                                     showToast("已从账号中移除设备")
                                     Task { await refreshDevices(silent: true) }
@@ -368,11 +372,9 @@ struct RemoteDesktopView: View {
                         )
                         .background(qBgCanvas.ignoresSafeArea())
                         .edgeSwipeBack(
-                            enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil && pendingQrAuth == nil && !showQrScanner,
-                            onProgress: { p in detailPopProgress = p }
+                            enabled: detailFileTarget == nil && detailTerminalTarget == nil && detailMoreToolsTarget == nil && pendingQrAuth == nil && !showQrScanner
                         ) {
                             selectedDevice = nil
-                            detailPopProgress = 0
                         }
                         .alert(
                             "确认强制接管",
@@ -514,7 +516,6 @@ struct RemoteDesktopView: View {
                                         try await HubAccountClient.qrConfirm(hubHttp: hubHttp, token: authToken, qrId: qr.qr_id)
                                         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                             pendingQrAuth = nil
-                                            detailPopProgress = 0
                                         }
                                         showToast("已授权登录")
                                         try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -528,16 +529,14 @@ struct RemoteDesktopView: View {
                                 let qid = qr.qr_id
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                     pendingQrAuth = nil
-                                    detailPopProgress = 0
                                 }
                                 Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
                             }
                         )
                         .background(qBgCanvas.ignoresSafeArea())
-                        .edgeSwipeBack(onProgress: { p in detailPopProgress = p }) {
+                        .edgeSwipeBack {
                             let qid = qr.qr_id
                             pendingQrAuth = nil
-                            detailPopProgress = 0
                             Task { await HubAccountClient.qrCancel(hubHttp: hubHttp, token: authToken, qrId: qid) }
                         }
                         .transition(.move(edge: .trailing))
@@ -548,19 +547,16 @@ struct RemoteDesktopView: View {
                         QRScannerView(
                             onDetected: { raw in
                                 showQrScanner = false
-                                detailPopProgress = 0
                                 handleQrDetected(raw)
                             },
                             onClose: {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                     showQrScanner = false
-                                    detailPopProgress = 0
                                 }
                             }
                         )
-                        .edgeSwipeBack(onProgress: { p in detailPopProgress = p }) {
+                        .edgeSwipeBack {
                             showQrScanner = false
-                            detailPopProgress = 0
                         }
                         .transition(.move(edge: .trailing))
                         .zIndex(4)
@@ -802,9 +798,13 @@ struct RemoteDesktopView: View {
 
     private func refreshDevices(silent: Bool) async {
         guard !authToken.isEmpty else { return }
-        if refreshing { return }
-        refreshing = true
-        defer { refreshing = false }
+        if refreshFlight.inFlight { return }
+        refreshFlight.inFlight = true
+        if !silent { refreshing = true }
+        defer {
+            refreshFlight.inFlight = false
+            if !silent && refreshing { refreshing = false }
+        }
         _ = await ensureDeviceBound()
         do {
             let now = Date()
@@ -1181,8 +1181,6 @@ struct RemoteDesktopView: View {
                     qBgCanvas.ignoresSafeArea()
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
-                        localDeviceId: bridge.localDeviceId,
-                        localShortId: devices.first(where: { $0.device_id == bridge.localDeviceId })?.short_id ?? "",
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1293,8 +1291,6 @@ struct RemoteDesktopView: View {
                 } else if activeTab == 1 {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
-                        localDeviceId: bridge.localDeviceId,
-                        localShortId: devices.first(where: { $0.device_id == bridge.localDeviceId })?.short_id ?? "",
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1562,8 +1558,11 @@ private struct IOSLoginView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity)
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: Color.black.opacity(0.04), radius: 14, y: 4)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color.white)
+                .shadow(color: Color.black.opacity(0.04), radius: 14, y: 4)
+        )
         .task(id: qrSessionNonce) {
             await startQrLoginSession()
         }
@@ -1809,8 +1808,11 @@ private struct IOSLoginView: View {
                 .frame(height: 54)
             }
         }
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.white)
+                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+        )
 
         if !isRegister {
             HStack {
@@ -2046,35 +2048,45 @@ private struct IOSControllableDevicesTab: View {
             let heroDesktop = isPad ? onlineList.first(where: { $0.isDesktop && $0.device_id != localDeviceId }) : nil
             let remainingOnline = heroDesktop != nil ? onlineList.filter { $0.device_id != heroDesktop!.device_id } : onlineList
 
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 10) {
-                        Text("可控设备")
-                            .font(.system(size: w >= 640 ? 30 : 28, weight: .bold))
-                            .foregroundStyle(qTextPrimary)
-                        Spacer()
-                        Button {
-                            showAll.toggle()
-                        } label: {
-                            Label(showAll ? "仅远端" : "全部设备", systemImage: "laptopcomputer.and.iphone")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(qTextPrimary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .liquidGlassCapsule()
-                        }
-                        .buttonStyle(.plain)
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text("可控设备")
+                        .font(.system(size: w >= 640 ? 30 : 28, weight: .bold))
+                        .foregroundStyle(qTextPrimary)
+                    Spacer()
+                    AdaptiveGlassContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button {
+                                showAll.toggle()
+                            } label: {
+                                Label(showAll ? "仅远端" : "全部设备", systemImage: "laptopcomputer.and.iphone")
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(qTextPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .liquidGlassCapsule()
+                            }
+                            .buttonStyle(.plain)
 
-                        Button(action: onScanQr) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(qTextPrimary)
-                                .frame(width: 34, height: 34)
-                                .liquidGlassCircle()
+                            Button(action: onScanQr) {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(qTextPrimary)
+                                    .frame(width: 34, height: 34)
+                                    .liquidGlassCircle()
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(.top, 8)
+                }
+                .frame(maxWidth: maxContentW, alignment: .leading)
+                .padding(.horizontal, hPad)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
 
                     if !hasLoadedOnce && visibleDevices.isEmpty {
                         if colCount > 1 {
@@ -2211,8 +2223,11 @@ private struct IOSControllableDevicesTab: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(height: isLandscape ? 168 : 150)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                                .shadow(color: Color.black.opacity(0.045), radius: 12, y: 3)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                        .fill(Color.white)
+                                        .shadow(color: Color.black.opacity(0.045), radius: 12, y: 3)
+                                )
                             }
                             if !remainingOnline.isEmpty {
                                 if colCount > 1 {
@@ -2274,6 +2289,7 @@ private struct IOSControllableDevicesTab: View {
                 .frame(maxWidth: .infinity)
             }
             .refreshable { onRefresh() }
+            }
         }
     }
 
@@ -2335,16 +2351,9 @@ private struct IOSDeviceCard: View {
                         .background(Color.black.opacity(0.68), in: Capsule())
                         .padding(8)
                     } else if effectiveOnline {
-                        let osLow = device.os_name.lowercased()
-                        let statusBadge: String = {
-                            if device.isDesktop { return "在线" }
-                            if osLow.contains("android") && (device.host_online ?? false) { return "可操控" }
-                            if osLow.contains("ios") && (device.host_online ?? false) { return "投屏协作" }
-                            return "在线"
-                        }()
                         HStack(spacing: 5) {
                             OnlinePulseDot(online: true, size: 6)
-                            Text(statusBadge)
+                            Text("在线")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.white)
                         }
@@ -2418,8 +2427,11 @@ private struct IOSDeviceCard: View {
                 .padding(.horizontal, 14)
             }
             .frame(height: 92)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
+            )
         }
         .buttonStyle(AppleSpringButtonStyle())
     }
@@ -2508,61 +2520,102 @@ private final class DesktopAppIconImageCache {
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 180
+        c.totalCostLimit = 8 * 1024 * 1024
         return c
     }()
+    private let decodeQueue = DispatchQueue(label: "io.qlink.ios.appicon.decode", qos: .utility)
 
-    func image(for raw: String?) -> UIImage? {
+    private func cacheKey(for raw: String) -> NSString {
+        NSString(string: "\(raw.count)_\(raw.prefix(48))")
+    }
+
+    func cachedImage(for raw: String?) -> UIImage? {
         guard let raw, !raw.isEmpty else { return nil }
-        let key = NSString(string: "\(raw.count)_\(raw.prefix(48))")
-        if let hit = cache.object(forKey: key) { return hit }
-        var b64: String
-        if let range = raw.range(of: "base64,") {
-            b64 = String(raw[range.upperBound...])
-        } else if let comma = raw.firstIndex(of: ",") {
-            b64 = String(raw[raw.index(after: comma)...])
-        } else {
-            b64 = raw
+        return cache.object(forKey: cacheKey(for: raw))
+    }
+
+    func decodeAsync(for raw: String?, completion: @escaping @Sendable (UIImage?) -> Void) {
+        guard let raw, !raw.isEmpty else {
+            completion(nil)
+            return
         }
-        b64 = b64.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-        let rem = b64.count % 4
-        if rem != 0 {
-            b64 += String(repeating: "=", count: 4 - rem)
+        let key = cacheKey(for: raw)
+        if let hit = cache.object(forKey: key) {
+            completion(hit)
+            return
         }
-        guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
-              let img = UIImage(data: data) else {
-            return nil
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            var b64: String
+            if let range = raw.range(of: "base64,") {
+                b64 = String(raw[range.upperBound...])
+            } else if let comma = raw.firstIndex(of: ",") {
+                b64 = String(raw[raw.index(after: comma)...])
+            } else {
+                b64 = raw
+            }
+            b64 = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            let rem = b64.count % 4
+            if rem != 0 {
+                b64 += String(repeating: "=", count: 4 - rem)
+            }
+            guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                  let img = UIImage(data: data) else {
+                completion(nil)
+                return
+            }
+            let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+            self.cache.setObject(img, forKey: key, cost: cost)
+            completion(img)
         }
-        cache.setObject(img, forKey: key)
-        return img
     }
 }
 
 private struct DesktopAppIconBadge: View {
     let app: InstalledDesktopApp
     var size: CGFloat = 34
+    @State private var decodedImage: UIImage?
 
     var body: some View {
-        if let img = DesktopAppIconImageCache.shared.image(for: app.icon) {
-            Image(uiImage: img)
-                .renderingMode(.original)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
+        let activeImage = decodedImage ?? DesktopAppIconImageCache.shared.cachedImage(for: app.icon)
+        Group {
+            if let img = activeImage {
+                Image(uiImage: img)
+                    .renderingMode(.original)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+            } else {
+                let palette: [Color] = [.blue, .orange, .purple, .green, .red, .teal, .indigo]
+                let idx = abs(app.name.hashValue) % palette.count
+                ZStack {
+                    RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                        .fill(palette[idx].opacity(0.16))
+                    Text(String(app.name.prefix(1)).uppercased())
+                        .font(.system(size: size * 0.44, weight: .bold))
+                        .foregroundStyle(palette[idx])
+                }
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-        } else {
-            let palette: [Color] = [.blue, .orange, .purple, .green, .red, .teal, .indigo]
-            let idx = abs(app.name.hashValue) % palette.count
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
-                    .fill(palette[idx].opacity(0.16))
-                Text(String(app.name.prefix(1)).uppercased())
-                    .font(.system(size: size * 0.44, weight: .bold))
-                    .foregroundStyle(palette[idx])
             }
-            .frame(width: size, height: size)
+        }
+        .task(id: app.icon) {
+            if let hit = DesktopAppIconImageCache.shared.cachedImage(for: app.icon) {
+                decodedImage = hit
+                return
+            }
+            let rawIcon = app.icon
+            let img: UIImage? = await withCheckedContinuation { cont in
+                DesktopAppIconImageCache.shared.decodeAsync(for: rawIcon) { result in
+                    cont.resume(returning: result)
+                }
+            }
+            if !Task.isCancelled {
+                decodedImage = img
+            }
         }
     }
 }
@@ -2677,9 +2730,9 @@ private struct IOSDeviceDetailView: View {
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Header with iOS 26 Liquid Glass circular Back button + 3-dots Device Info button next to name (Req 10)
+            VStack(spacing: 0) {
+                // Pinned top chrome batched in AdaptiveGlassContainer (zero .glassEffect inside ScrollView)
+                AdaptiveGlassContainer(spacing: 10) {
                     HStack(spacing: 10) {
                         LiquidGlassBackButton(action: onBack)
 
@@ -2714,7 +2767,6 @@ private struct IOSDeviceDetailView: View {
 
                         Spacer()
 
-                        // Item 6 (iOS only): 3-dots Device Info button positioned directly to the left of Favorite Star
                         Button {
                             showMoreSheet = true
                         } label: {
@@ -2736,20 +2788,32 @@ private struct IOSDeviceDetailView: View {
                         }
                         .buttonStyle(AppleSpringButtonStyle())
                     }
-                    .padding(.top, 6)
+                }
+                .frame(maxWidth: maxContentW, alignment: .leading)
+                .padding(.horizontal, hPad)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity)
 
-                    let primaryColumn = VStack(alignment: .leading, spacing: 16) {
-                        // Hero Card (Desktop: wallpaper + Enter Desktop + 4-Action Bar; Mobile: clean status badge, no PC CTA)
-                        VStack(spacing: 0) {
-                            ZStack {
-                                DeviceRealWallpaperView(
-                                    wallpaperB64: device.wallpaper_b64,
-                                    isDesktop: device.isDesktop,
-                                    online: effectiveOnline
-                                )
-                                .frame(height: heroH)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        let primaryColumn = VStack(alignment: .leading, spacing: 16) {
+                            // Hero Card (Desktop: wallpaper + Enter Desktop + 4-Action Bar; Mobile: clean status badge, no PC CTA)
+                            VStack(spacing: 0) {
+                                ZStack {
+                                    DeviceRealWallpaperView(
+                                        wallpaperB64: device.wallpaper_b64,
+                                        isDesktop: device.isDesktop,
+                                        online: effectiveOnline
+                                    )
+                                    .frame(height: heroH)
+                                    .clipShape(
+                                        device.isDesktop
+                                            ? SelectiveCornerShape(corners: [.topLeft, .topRight], radius: 20)
+                                            : SelectiveCornerShape(corners: [.topLeft, .topRight, .bottomLeft, .bottomRight], radius: 20)
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
                             guard device.isDesktop else { return }
                             if busyByOther {
                                 onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
@@ -2799,8 +2863,11 @@ private struct IOSDeviceDetailView: View {
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 16)
                                             .padding(.vertical, 8)
-                                            .background(Color.orange.opacity(isNudging ? 0.62 : 0.94), in: Capsule())
-                                            .shadow(color: Color.orange.opacity(0.35), radius: 10, y: 3)
+                                            .background(
+                                                Capsule()
+                                                    .fill(Color.orange.opacity(isNudging ? 0.62 : 0.94))
+                                                    .shadow(color: Color.orange.opacity(0.35), radius: 10, y: 3)
+                                            )
                                         }
                                         .buttonStyle(AppleSpringButtonStyle())
                                         .disabled(isNudging)
@@ -2816,8 +2883,11 @@ private struct IOSDeviceDetailView: View {
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 16)
                                             .padding(.vertical, 8)
-                                            .background(Color.red.opacity(0.92), in: Capsule())
-                                            .shadow(color: Color.red.opacity(0.35), radius: 10, y: 3)
+                                            .background(
+                                                Capsule()
+                                                    .fill(Color.red.opacity(0.92))
+                                                    .shadow(color: Color.red.opacity(0.35), radius: 10, y: 3)
+                                            )
                                         }
                                         .buttonStyle(AppleSpringButtonStyle())
                                     }
@@ -2889,9 +2959,11 @@ private struct IOSDeviceDetailView: View {
                         .padding(.vertical, 14)
                     }
                 }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .shadow(color: Color.black.opacity(0.05), radius: 12, y: 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.05), radius: 12, y: 4)
+                )
 
                 // Quick Launch Section (Desktop hosts only)
                 if device.isDesktop {
@@ -2912,7 +2984,8 @@ private struct IOSDeviceDetailView: View {
                             .foregroundStyle(qTextSecondary)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .liquidGlassCapsule()
+                            .background(Color.white, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.black.opacity(0.07), lineWidth: 0.7))
                         }
                         .buttonStyle(AppleSpringButtonStyle())
                     }
@@ -2928,7 +3001,7 @@ private struct IOSDeviceDetailView: View {
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(qTextSecondary)
                                     .frame(width: 40, height: 40)
-                                    .liquidGlassCircle()
+                                    .background(qBgCanvas, in: Circle())
                                 Text("添加应用")
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(qTextSecondary)
@@ -3008,8 +3081,10 @@ private struct IOSDeviceDetailView: View {
                 }
                 .frame(maxWidth: maxContentW, alignment: .leading)
                 .padding(.horizontal, hPad)
+                .padding(.top, 6)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
+            }
             }
         }
         .sheet(isPresented: $showMoreSheet) {
@@ -3530,8 +3605,6 @@ private struct IOSQrAuthConfirmView: View {
 // MARK: - 5. Remote Assist & Clean Folded "我的" Tab
 private struct IOSRemoteAssistTab: View {
     let favorites: [AccountDevice]
-    var localDeviceId: String = ""
-    var localShortId: String = ""
     let onConnectPartner: (String, String) -> Void
     let onOpenDevice: (AccountDevice) -> Void
     @State private var partnerId = ""
@@ -3550,11 +3623,6 @@ private struct IOSRemoteAssistTab: View {
             let hPad: CGFloat = isTwoCol ? 32 : (isWide ? 24 : 18)
             let maxContentW: CGFloat = isTwoCol ? 1120 : (isWide ? 740 : .infinity)
             let favCols = Array(repeating: GridItem(.flexible(), spacing: 14), count: (isLandscape && w >= 1020) ? 3 : (isWide ? 2 : 1))
-
-            let localCard = IOSLocalAssistDeviceCard(
-                localDeviceId: localDeviceId,
-                localShortId: localShortId.isEmpty ? (favorites.first(where: { $0.device_id == localDeviceId })?.short_id ?? "") : localShortId
-            )
 
             let partnerCard = VStack(alignment: .leading, spacing: 12) {
                 Text("连接伙伴设备").font(.headline).foregroundStyle(qTextPrimary)
@@ -3616,8 +3684,11 @@ private struct IOSRemoteAssistTab: View {
                 .padding(.top, 4)
             }
             .padding(18)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+            )
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -3626,16 +3697,7 @@ private struct IOSRemoteAssistTab: View {
                         .foregroundStyle(qTextPrimary)
                         .padding(.top, 8)
 
-                    if isTwoCol {
-                        HStack(alignment: .top, spacing: 18) {
-                            localCard.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                            partnerCard.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        localCard
-                        partnerCard
-                    }
+                    partnerCard
 
                     // On iPad, surface Recent Connections inline below to eliminate bottom blank void
                     if isPad {
@@ -3662,8 +3724,11 @@ private struct IOSRemoteAssistTab: View {
                                     Spacer()
                                 }
                                 .padding(16)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(Color.white)
+                                        .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                                )
                             } else {
                                 LazyVGrid(columns: favCols, spacing: 12) {
                                     ForEach(recentItems.prefix(6)) { item in
@@ -3697,8 +3762,11 @@ private struct IOSRemoteAssistTab: View {
                                                     .background(qBrandBlueSoft, in: Capsule())
                                             }
                                             .padding(14)
-                                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                            .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                    .fill(Color.white)
+                                                    .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
+                                            )
                                         }
                                         .buttonStyle(AppleSpringButtonStyle())
                                     }
@@ -4368,9 +4436,12 @@ private struct IOSProfileTab: View {
                         subtitle: "快速扫描电脑端二维码完成安全登录"
                     ) { onScanQr() }
                 }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                )
             }
 
             let group3And4 = VStack(spacing: 16) {
@@ -4401,9 +4472,12 @@ private struct IOSProfileTab: View {
                         trailingValue: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.4")"
                     ) { activeSubPage = .about }
                 }
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                )
             }
 
             ScrollView(showsIndicators: false) {
@@ -4424,8 +4498,11 @@ private struct IOSProfileTab: View {
                                 .foregroundStyle(qTextPrimary)
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 8)
-                                .background(Color.white, in: Capsule())
-                                .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white)
+                                        .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                                )
                         }
                         .buttonStyle(AppleSpringButtonStyle())
                     }
@@ -4445,7 +4522,7 @@ private struct IOSProfileTab: View {
                                 Circle()
                                     .fill(Color.white)
                                     .frame(width: 92, height: 92)
-                                    .shadow(color: Color.black.opacity(0.08), radius: 16, y: 6)
+                                    .shadow(color: Color.black.opacity(0.08), radius: 14, y: 5)
                                 if !effectiveAvatar.isEmpty {
                                     Text(effectiveAvatar).font(.system(size: 42))
                                 } else {
@@ -4495,8 +4572,11 @@ private struct IOSProfileTab: View {
                             .foregroundStyle(Color(red: 0.78, green: 0.22, blue: 0.20))
                             .frame(maxWidth: isTwoCol ? 420 : .infinity)
                             .frame(height: 54)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .fill(Color.white)
+                                    .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+                            )
                     }
                     .buttonStyle(AppleSpringButtonStyle())
                     .padding(.top, 2)
@@ -4537,8 +4617,11 @@ private struct IOSProfileTab: View {
                         .foregroundStyle(qTextPrimary)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(Color.white, in: Capsule())
-                        .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                        .background(
+                            Capsule()
+                                .fill(Color.white)
+                                .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                        )
                     }
                     .buttonStyle(AppleSpringButtonStyle())
 
@@ -5350,8 +5433,11 @@ private struct IOSProfileTab: View {
         content()
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+            )
     }
 
     @ViewBuilder
@@ -5363,9 +5449,12 @@ private struct IOSProfileTab: View {
         action: @escaping () -> Void
     ) -> some View {
         navEntryRow(icon: icon, title: title, subtitle: subtitle, trailingValue: trailingValue, action: action)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.035), radius: 10, y: 3)
+            )
     }
 
     @ViewBuilder
@@ -5440,7 +5529,7 @@ private struct IOSProfileTab: View {
     }
 }
 
-// MARK: - 6. iOS 26 Liquid Glass Floating Tab Bar with Single-Pass Blur, Continuous Scrubbing & Elastic Background
+// MARK: - 6. iOS 26 Liquid Glass Floating Tab Bar with Single-Pass Blur & Stationary Outer Capsule
 private struct IOSLiquidGlassTabBar: View {
     let activeTab: Int
     let onSelect: (Int) -> Void
@@ -5449,8 +5538,6 @@ private struct IOSLiquidGlassTabBar: View {
     @State private var lastDragIndex: Int? = nil
     @State private var isPressing: Bool = false
     @State private var dragStretch: CGFloat = 0
-    @State private var outerOverscrollX: CGFloat = 0
-    @State private var outerPulse: Bool = false
 
     private let items: [(Int, String, String, String)] = [
         (0, "设备", "laptopcomputer.and.iphone", "laptopcomputer.and.iphone"),
@@ -5472,18 +5559,8 @@ private struct IOSLiquidGlassTabBar: View {
         max(0, min(items.count - 1, Int(round(visualFraction))))
     }
 
-    private func triggerOuterBounce() {
-        outerPulse = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 140_000_000)
-            outerPulse = false
-        }
-    }
-
     var body: some View {
         let isPad = QlinkOrientationManager.isPad
-        let outerScaleX: CGFloat = isPressing ? 1.032 : (outerPulse ? 1.024 : 1.0)
-        let outerScaleY: CGFloat = isPressing ? 0.968 : (outerPulse ? 0.978 : 1.0)
         let thumbStretchX: CGFloat = isPressing ? (1.06 + min(0.08, dragStretch)) : 1.0
         let thumbStretchY: CGFloat = isPressing ? (0.93 - min(0.05, dragStretch * 0.5)) : 1.0
 
@@ -5493,7 +5570,7 @@ private struct IOSLiquidGlassTabBar: View {
             let itemW = innerW / CGFloat(items.count)
 
             ZStack(alignment: .leading) {
-                // Single-layer luminous glass droplet lens (NO nested .ultraThinMaterial inside the outer glass blur!)
+                // Single-layer luminous glass droplet lens (animates ONLY the inner thumb, keeping outer glass capsule stationary)
                 Capsule()
                     .fill(
                         LinearGradient(
@@ -5521,7 +5598,11 @@ private struct IOSLiquidGlassTabBar: View {
                                 lineWidth: 1.0
                             )
                     }
-                    .shadow(color: Color(red: 0.08, green: 0.16, blue: 0.34).opacity(0.11), radius: 7, x: 0, y: 2.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.65))
+                            .shadow(color: Color(red: 0.08, green: 0.16, blue: 0.34).opacity(0.11), radius: 7, x: 0, y: 2.5)
+                    )
                     .frame(width: itemW, height: geo.size.height - inset * 2)
                     .scaleEffect(x: thumbStretchX, y: thumbStretchY)
                     .offset(x: visualFraction * itemW)
@@ -5538,7 +5619,6 @@ private struct IOSLiquidGlassTabBar: View {
                         let selected = highlightedIndex == idx
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            triggerOuterBounce()
                             onSelect(idx)
                         } label: {
                             Group {
@@ -5581,10 +5661,6 @@ private struct IOSLiquidGlassTabBar: View {
                         let maxIdx = CGFloat(items.count - 1)
                         let rawFrac = (val.location.x - inset - itemW * 0.5) / max(1, itemW)
                         let clampedFrac = max(0, min(maxIdx, rawFrac))
-                        // Subtle elastic rubber-band drift of the outer Dock background capsule
-                        let edgeOverflow: CGFloat = rawFrac < 0 ? rawFrac : (rawFrac > maxIdx ? rawFrac - maxIdx : 0)
-                        let centerDrift = (clampedFrac - maxIdx * 0.5) * 2.2
-                        outerOverscrollX = max(-9.0, min(9.0, centerDrift + edgeOverflow * 10.0))
                         dragStretch = min(0.08, abs(val.predictedEndTranslation.width - val.translation.width) / 260.0)
                         dragFraction = clampedFrac
 
@@ -5594,30 +5670,21 @@ private struct IOSLiquidGlassTabBar: View {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                     }
-                    .onEnded { val in
+                    .onEnded { _ in
                         let finalFrac = dragFraction ?? CGFloat(clampedActive)
                         let chosen = max(0, min(items.count - 1, Int(round(finalFrac))))
                         dragFraction = nil
                         lastDragIndex = nil
                         isPressing = false
                         dragStretch = 0
-                        outerOverscrollX = 0
                         if chosen != activeTab {
-                            triggerOuterBounce()
                             onSelect(chosen)
-                        } else if abs(val.translation.width) > 4 {
-                            triggerOuterBounce()
                         }
                     }
             )
         }
         .frame(height: isPad ? 58 : 62)
         .liquidGlassCapsule()
-        .scaleEffect(x: outerScaleX, y: outerScaleY)
-        .offset(x: outerOverscrollX)
-        .animation(.spring(response: 0.30, dampingFraction: 0.56), value: isPressing)
-        .animation(.spring(response: 0.30, dampingFraction: 0.56), value: outerPulse)
-        .animation(.spring(response: 0.34, dampingFraction: 0.58), value: outerOverscrollX)
     }
 }
 

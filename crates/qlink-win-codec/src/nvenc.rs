@@ -18,6 +18,7 @@ use crate::nvenc_ffi::*;
 use anyhow::{anyhow, ensure, Result};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{Interface, PCWSTR, s};
 use windows::Win32::Foundation::HMODULE;
@@ -235,6 +236,7 @@ pub struct NvencEncoder {
     staging_nv12: Option<ID3D11Texture2D>,
     staging_bgra: Option<ID3D11Texture2D>,
     reconfig: Mutex<NvencReconfigState>,
+    pending_clarity_idr: AtomicBool,
     codec: VideoCodecKind,
     chroma: NvencChromaMode,
     intra_refresh_active: bool,
@@ -292,13 +294,13 @@ fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
     if bitrate_kbps >= 50_000 {
         (1, 10)
     } else if bitrate_kbps >= 34_000 {
-        (2, 13)
+        (2, 12)
     } else if bitrate_kbps >= 20_000 {
-        (3, 16)
+        (3, 15)
     } else if bitrate_kbps >= 11_000 {
-        (5, 20)
+        (4, 18)
     } else {
-        (8, 26)
+        (10, 30)
     }
 }
 
@@ -620,6 +622,7 @@ impl NvencEncoder {
                 current_fps: fps,
                 current_tight_vbv: false,
             }),
+            pending_clarity_idr: AtomicBool::new(false),
             codec: opts.codec,
             chroma: opts.chroma,
             intra_refresh_active,
@@ -794,12 +797,13 @@ impl NvencEncoder {
         };
 
         let encode_res = (|| -> Result<Vec<EncodedPacket>> {
+            let clarity_idr = self.pending_clarity_idr.swap(false, Ordering::AcqRel);
             let mut pic = NV_ENC_PIC_PARAMS {
                 version: NV_ENC_PIC_PARAMS_VER,
                 inputWidth: self.width,
                 inputHeight: self.height,
                 inputPitch: self.width,
-                encodePicFlags: if force_idr || self.frame_idx == 0 {
+                encodePicFlags: if force_idr || clarity_idr || self.frame_idx == 0 {
                     NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
                 } else {
                     0
@@ -969,29 +973,49 @@ impl VideoEncoder for NvencEncoder {
             || (clamped_kbps >= st_guard.current_bitrate_kbps.saturating_mul(13) / 10);
         let (avg_bps, max_bps, vbv_buf) =
             compute_nvenc_rc_params(clamped_kbps, clamped_fps, tight_vbv);
-        st_guard.enc_config.rcParams.averageBitRate = avg_bps;
-        st_guard.enc_config.rcParams.maxBitRate = max_bps;
-        st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
-        st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
-        st_guard.enc_config.rcParams.set_qp_bounds(clamped_min_qp, clamped_max_qp);
-        st_guard.init_params.frameRateNum = clamped_fps;
-        let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
-        st_guard.init_params.encodeConfig = cfg_ptr;
+        let mut next_cfg = *st_guard.enc_config;
+        let mut next_init = st_guard.init_params;
+        next_cfg.rcParams.averageBitRate = avg_bps;
+        next_cfg.rcParams.maxBitRate = max_bps;
+        next_cfg.rcParams.vbvBufferSize = vbv_buf;
+        next_cfg.rcParams.vbvInitialDelay = vbv_buf;
+        next_cfg.rcParams.set_qp_bounds(clamped_min_qp, clamped_max_qp);
+        next_init.frameRateNum = clamped_fps;
+        next_init.encodeConfig = (&mut next_cfg) as *mut NV_ENC_CONFIG;
 
         let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
-            reInitEncodeParams: st_guard.init_params,
-            // Force one clean IDR when upgrading clarity tier so static text re-quantizes
-            // immediately at the new lower QP; keep seamless 0-IDR on steady-state adjustments.
-            flags: if upgraded_clarity { 1 << 1 } else { 0 },
+            reInitEncodeParams: next_init,
+            // First try seamless live reconfigure (`flags: 0`). Standalone `1 << 1` without `1 << 0`
+            // is rejected by NVIDIA with NV_ENC_ERR_INVALID_PARAM; clarity-upgrade IDRs are emitted
+            // via `pending_clarity_idr` on the next `encode_registered_d3d11` call!
+            flags: 0,
         };
-        let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
+        let mut used_reset_idr = false;
+        let mut rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
+        if rc != NV_ENC_SUCCESS && clamped_fps != st_guard.current_fps {
+            let mut retry_reconf = NV_ENC_RECONFIGURE_PARAMS {
+                version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                reInitEncodeParams: next_init,
+                flags: (1 << 0) | (1 << 1),
+            };
+            rc = unsafe { reconf_fn(self.encoder, &mut retry_reconf) };
+            if rc == NV_ENC_SUCCESS {
+                used_reset_idr = true;
+            }
+        }
         if rc == NV_ENC_SUCCESS {
+            *st_guard.enc_config = next_cfg;
+            st_guard.init_params = next_init;
+            st_guard.init_params.encodeConfig = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
             st_guard.current_bitrate_kbps = clamped_kbps;
             st_guard.current_min_qp = clamped_min_qp;
             st_guard.current_max_qp = clamped_max_qp;
             st_guard.current_fps = clamped_fps;
             st_guard.current_tight_vbv = tight_vbv;
+            if upgraded_clarity && !used_reset_idr {
+                self.pending_clarity_idr.store(true, Ordering::Release);
+            }
             true
         } else {
             tracing::warn!(
@@ -1039,28 +1063,33 @@ impl VideoEncoder for NvencEncoder {
                 st_guard.current_fps,
                 st_guard.current_tight_vbv,
             );
-            st_guard.enc_config.rcParams.averageBitRate = avg_bps;
-            st_guard.enc_config.rcParams.maxBitRate = max_bps;
-            st_guard.enc_config.rcParams.vbvBufferSize = vbv_buf;
-            st_guard.enc_config.rcParams.vbvInitialDelay = vbv_buf;
+            let mut next_cfg = *st_guard.enc_config;
+            let mut next_init = st_guard.init_params;
+            next_cfg.rcParams.averageBitRate = avg_bps;
+            next_cfg.rcParams.maxBitRate = max_bps;
+            next_cfg.rcParams.vbvBufferSize = vbv_buf;
+            next_cfg.rcParams.vbvInitialDelay = vbv_buf;
             if min_qp > 0 && max_qp >= min_qp {
-                st_guard.enc_config.rcParams.set_qp_bounds(min_qp.min(51), max_qp.min(51));
+                next_cfg.rcParams.set_qp_bounds(min_qp.min(51), max_qp.min(51));
             }
-            st_guard.init_params.encodeWidth = width;
-            st_guard.init_params.encodeHeight = height;
-            st_guard.init_params.darWidth = width;
-            st_guard.init_params.darHeight = height;
-            let cfg_ptr: *mut NV_ENC_CONFIG = (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
-            st_guard.init_params.encodeConfig = cfg_ptr;
+            next_init.encodeWidth = width;
+            next_init.encodeHeight = height;
+            next_init.darWidth = width;
+            next_init.darHeight = height;
+            next_init.encodeConfig = (&mut next_cfg) as *mut NV_ENC_CONFIG;
 
             let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
                 version: NV_ENC_RECONFIGURE_PARAMS_VER,
-                reInitEncodeParams: st_guard.init_params,
+                reInitEncodeParams: next_init,
                 // bit 0 = resetEncoder = 1, bit 1 = forceIDR = 1: clean new-resolution IDR!
                 flags: (1 << 0) | (1 << 1),
             };
             let rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
             if rc == NV_ENC_SUCCESS {
+                *st_guard.enc_config = next_cfg;
+                st_guard.init_params = next_init;
+                st_guard.init_params.encodeConfig =
+                    (&mut *st_guard.enc_config) as *mut NV_ENC_CONFIG;
                 st_guard.current_bitrate_kbps = clamped_kbps;
                 if min_qp > 0 && max_qp >= min_qp {
                     st_guard.current_min_qp = min_qp.min(51);
@@ -1545,5 +1574,164 @@ mod tests {
             }
         }
         println!("[NVENC HOT-RESIZE 20 CYCLES] max_reconf_ms={max_reconf_ms:.2}ms");
+    }
+
+    #[test]
+    fn r22_nvenc_tier_ladder_reconfigure_and_pending_clarity_idr() {
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+        let bgra = [90u8, 150, 200, 255].repeat((w * h) as usize);
+        gpu.upload_desktop_bgra(&bgra, (w * 4) as usize).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: w,
+                height: h,
+                max_width: w,
+                max_height: h,
+                fps: 60,
+                bitrate_kbps: 6_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: true,
+                enable_spatial_aq: true,
+            },
+        )
+        .expect("NVENC init");
+
+        let _ = enc.encode_d3d11_texture(&nv12, true).unwrap();
+
+        for (br, min_qp, max_qp) in [
+            (6_000u32, 10u32, 30u32),
+            (14_000, 4, 18),
+            (24_000, 3, 15),
+            (40_000, 2, 12),
+            (60_000, 1, 10),
+        ] {
+            assert!(
+                enc.set_rate_and_qp(br, min_qp, max_qp, 60, false),
+                "set_rate_and_qp({br}, ({min_qp}, {max_qp})) must succeed"
+            );
+            let pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
+            assert!(!pkts.is_empty());
+            if br >= 14_000 {
+                assert!(
+                    pkts[0].keyframe && is_hevc_idr(&pkts[0].data),
+                    "clarity upgrade to {br} kbps must trigger genuine IDR via pending_clarity_idr"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r22_nvenc_downgrade_no_idr_and_failed_reconfig_preserves_state() {
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+        let bgra = [90u8, 150, 200, 255].repeat((w * h) as usize);
+        gpu.upload_desktop_bgra(&bgra, (w * 4) as usize).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: w,
+                height: h,
+                max_width: w,
+                max_height: h,
+                fps: 60,
+                bitrate_kbps: 6_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: true,
+                enable_spatial_aq: true,
+            },
+        )
+        .expect("NVENC init");
+
+        // Prime frame 0 IDR
+        let _ = enc.encode_d3d11_texture(&nv12, true).unwrap();
+
+        // 1. Upgrade 6M -> 14M MUST trigger IDR on very next frame
+        assert!(enc.set_rate_and_qp(14_000, 4, 18, 60, false));
+        let up_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
+        assert!(
+            up_pkts[0].keyframe && is_hevc_idr(&up_pkts[0].data),
+            "6M -> 14M upgrade must trigger IDR on next frame"
+        );
+
+        // 2. Downgrade 14M -> 6M MUST NOT waste an IDR!
+        assert!(enc.set_rate_and_qp(6_000, 10, 30, 60, false));
+        let down_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
+        assert!(
+            !down_pkts[0].keyframe && !is_hevc_idr(&down_pkts[0].data),
+            "14M -> 6M downgrade must NOT waste an IDR"
+        );
+
+        // 3. Extreme clamped parameters (fps=0, bitrate=0, min_qp=0, max_qp=999) + failed reconfig
+        //    must keep st_guard.enc_config & init_params.encodeConfig pointer intact & encoding alive!
+        let (cfg_ptr_before, br_before) = {
+            let g = enc.reconfig.lock().unwrap();
+            (
+                g.init_params.encodeConfig as usize,
+                (&*g.enc_config as *const NV_ENC_CONFIG) as usize,
+            )
+        };
+        assert_eq!(cfg_ptr_before, br_before);
+
+        // Failed reconfigure_resolution (exceeds max_w/max_h or below min) must leave state untouched
+        assert!(!enc.reconfigure_resolution(4096, 2160, 50_000, 1, 10));
+        assert!(!enc.reconfigure_resolution(64, 64, 5_000, 10, 30));
+
+        // Direct failed nvEncReconfigureEncoder call (exceeds maxEncodeWidth/Height + standalone flag 1<<1)
+        // must fail cleanly and leave st_guard untouched.
+        if let Some(reconf_fn) = enc.fns.nvEncReconfigureEncoder {
+            let g = enc.reconfig.lock().unwrap();
+            let mut bad_cfg = *g.enc_config;
+            let mut bad_init = g.init_params;
+            bad_init.encodeWidth = 8192;
+            bad_init.encodeHeight = 8192;
+            bad_init.encodeConfig = (&mut bad_cfg) as *mut NV_ENC_CONFIG;
+            let mut bad_reconf = NV_ENC_RECONFIGURE_PARAMS {
+                version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                reInitEncodeParams: bad_init,
+                flags: 1 << 1,
+            };
+            let rc = unsafe { reconf_fn(enc.encoder, &mut bad_reconf) };
+            assert_ne!(rc, NV_ENC_SUCCESS, "out-of-bounds + standalone 1<<1 must be rejected by NVENC");
+        }
+
+        // Clamped call with invalid fps=0 / bitrate=0 succeeds safely without crash
+        assert!(enc.set_rate_and_qp(0, 0, 999, 0, false));
+        let (cfg_ptr_after, box_ptr_after, clamped_fps, clamped_br) = {
+            let g = enc.reconfig.lock().unwrap();
+            (
+                g.init_params.encodeConfig as usize,
+                (&*g.enc_config as *const NV_ENC_CONFIG) as usize,
+                g.current_fps,
+                g.current_bitrate_kbps,
+            )
+        };
+        assert_eq!(cfg_ptr_after, box_ptr_after, "encodeConfig pointer must remain valid");
+        assert_eq!(clamped_fps, 5);
+        assert_eq!(clamped_br, 1_000);
+
+        let after_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
+        assert!(!after_pkts.is_empty(), "encode after rejected/clamped reconfig must still succeed");
     }
 }

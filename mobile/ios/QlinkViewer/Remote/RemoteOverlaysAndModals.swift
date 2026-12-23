@@ -5,11 +5,18 @@ import UniformTypeIdentifiers
 /// Top-left stacked monospace telemetry HUD matching Image 6 (tap to toggle compact/full).
 struct IOSRemoteNetworkHudView: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var store: RemoteSessionStore
     @State private var compact = false
 
+    init(bridge: QlinkBridge, store: RemoteSessionStore) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.store = store
+    }
+
     var body: some View {
-        let t = bridge.telemetry
+        let t = telemetryStore.telemetry
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
         let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
         let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
@@ -17,6 +24,7 @@ struct IOSRemoteNetworkHudView: View {
         let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
         let relayWarn = t.isRelayOnly
         let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(max(30, store.targetFps)))
+        let steadyFpsActive = t.activeFps >= 15 && Int(t.activeFps) < store.targetFps
         let isStaticIdle = t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
         let isPad = QlinkOrientationManager.isPad
 
@@ -32,6 +40,22 @@ struct IOSRemoteNetworkHudView: View {
                         Text("纯中转")
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                            .allowsHitTesting(false)
+                    }
+                    if store.precisionPointerMode {
+                        Text("指针")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                            .allowsHitTesting(false)
+                    }
+                    if steadyFpsActive {
+                        Text("稳帧\(t.activeFps)")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
+                            .allowsHitTesting(false)
                     }
                     Text(isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -72,6 +96,26 @@ struct IOSRemoteNetworkHudView: View {
                                 .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
                         }
                         .padding(.bottom, 1)
+                        .allowsHitTesting(false)
+                    }
+                    if store.precisionPointerMode || steadyFpsActive {
+                        HStack(spacing: 5) {
+                            if store.precisionPointerMode {
+                                Text("指针")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                            }
+                            if steadyFpsActive {
+                                Text("稳帧 \(t.activeFps) fps")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
+                            }
+                        }
+                        .padding(.bottom, 1)
+                        .allowsHitTesting(false)
                     }
                     ForEach(lines, id: \.self) { line in
                         Text(line)
@@ -948,7 +992,25 @@ struct IOSLightFileTransferSheet: View {
     let targetId: String
     let forceRelay: Bool
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     let onDismiss: () -> Void
+
+    init(
+        deviceName: String,
+        hubWsUrl: String,
+        targetId: String,
+        forceRelay: Bool,
+        bridge: QlinkBridge,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.deviceName = deviceName
+        self.hubWsUrl = hubWsUrl
+        self.targetId = targetId
+        self.forceRelay = forceRelay
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.onDismiss = onDismiss
+    }
 
     @State private var showBrowser = false
     @State private var remotePath = ""
@@ -1039,7 +1101,7 @@ struct IOSLightFileTransferSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
-            if let prog = bridge.activeFileTransfer, prog.state == "running" {
+            if let prog = telemetryStore.activeFileTransfer, prog.state == "running" {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.75)

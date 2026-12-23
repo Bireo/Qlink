@@ -38,6 +38,7 @@ enum IOSDrawerRoute: Hashable {
 /// Supports seamless 2nd/3rd-level push stack inside the glass surface.
 struct IOSRemoteActionDrawerHost: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var store: RemoteSessionStore
     @ObservedObject var keymapStore: IOSKeymapStore
 
@@ -51,6 +52,37 @@ struct IOSRemoteActionDrawerHost: View {
     var onRequestExpand: (() -> Void)? = nil
     var onRouteCanExpandChanged: ((Bool) -> Void)? = nil
     var embeddedInSheet: Bool = false
+
+    init(
+        bridge: QlinkBridge,
+        store: RemoteSessionStore,
+        keymapStore: IOSKeymapStore,
+        onRotateScreen: @escaping () -> Void,
+        onToggleSound: @escaping () -> Void,
+        onToggleRelayReconnect: @escaping (Bool) -> Void,
+        onEnterPip: @escaping () -> Void,
+        onExitPip: @escaping () -> Void,
+        onExitRemote: @escaping () -> Void,
+        onCloseDrawer: @escaping () -> Void,
+        onRequestExpand: (() -> Void)? = nil,
+        onRouteCanExpandChanged: ((Bool) -> Void)? = nil,
+        embeddedInSheet: Bool = false
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.store = store
+        self.keymapStore = keymapStore
+        self.onRotateScreen = onRotateScreen
+        self.onToggleSound = onToggleSound
+        self.onToggleRelayReconnect = onToggleRelayReconnect
+        self.onEnterPip = onEnterPip
+        self.onExitPip = onExitPip
+        self.onExitRemote = onExitRemote
+        self.onCloseDrawer = onCloseDrawer
+        self.onRequestExpand = onRequestExpand
+        self.onRouteCanExpandChanged = onRouteCanExpandChanged
+        self.embeddedInSheet = embeddedInSheet
+    }
 
     @State private var stack: [IOSDrawerRoute] = [.main]
     @State private var powerConfirmAction: String? = nil
@@ -130,14 +162,8 @@ struct IOSRemoteActionDrawerHost: View {
 
     var body: some View {
         ZStack {
-            ForEach(stack, id: \.self) { route in
-                let isTop = (route == current)
-                pageView(for: route)
-                    .opacity(isTop ? 1 : 0)
-                    .allowsHitTesting(isTop)
-                    .accessibilityHidden(!isTop)
-                    .zIndex(isTop ? 1 : 0)
-            }
+            pageView(for: current)
+                .id(current)
         }
         .background(embeddedInSheet ? Color.clear : RemotePalette.drawerBg.opacity(0.97))
         .clipShape(RoundedRectangle(cornerRadius: embeddedInSheet ? 0 : 16, style: .continuous))
@@ -224,7 +250,7 @@ struct IOSRemoteActionDrawerHost: View {
                                 .foregroundStyle(RemotePalette.textSecondary)
                         }
                         Spacer()
-                        Text(store.formattedSessionDataMb(bridge.telemetry.bytesRxTotal))
+                        Text(store.formattedSessionDataMb(telemetryStore.telemetry.bytesRxTotal))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(RemotePalette.textSecondary)
                     }
@@ -598,8 +624,8 @@ struct IOSRemoteActionDrawerHost: View {
                 VStack(alignment: .leading, spacing: 12) {
                     if let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first {
                         let hzLabel = curDisp.refresh_hz > 0 ? "\(String(curDisp.refresh_hz))Hz" : "60Hz"
-                        let liveW = bridge.telemetry.activeWidth >= 320 ? bridge.telemetry.activeWidth : curDisp.width
-                        let liveH = bridge.telemetry.activeHeight >= 240 ? bridge.telemetry.activeHeight : curDisp.height
+                        let liveW = telemetryStore.telemetry.activeWidth >= 320 ? telemetryStore.telemetry.activeWidth : curDisp.width
+                        let liveH = telemetryStore.telemetry.activeHeight >= 240 ? telemetryStore.telemetry.activeHeight : curDisp.height
                         HStack(spacing: 6) {
                             Image(systemName: "display")
                                 .font(.system(size: 11.5))
@@ -672,7 +698,7 @@ struct IOSRemoteActionDrawerHost: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 12))
                             .foregroundStyle(RemotePalette.textSecondary)
-                        let activeCodec = bridge.telemetry.codecName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let activeCodec = telemetryStore.telemetry.codecName.trimmingCharacters(in: .whitespacesAndNewlines)
                         Text("硬件解码：\(activeCodec.isEmpty ? "H.264 / HEVC" : activeCodec) 4:2:0")
                             .font(.system(size: 11.5))
                             .foregroundStyle(RemotePalette.textSecondary)
@@ -851,8 +877,8 @@ struct IOSRemoteActionDrawerHost: View {
         let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
         let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
         let hostNativeH = Int(activeDisp?.native_height ?? activeDisp?.height ?? 1080)
-        let curW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
-        let curH = bridge.telemetry.activeHeight >= 240 ? Int(bridge.telemetry.activeHeight) : Int(activeDisp?.height ?? 1080)
+        let curW = telemetryStore.telemetry.activeWidth >= 320 ? Int(telemetryStore.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
+        let curH = telemetryStore.telemetry.activeHeight >= 240 ? Int(telemetryStore.telemetry.activeHeight) : Int(activeDisp?.height ?? 1080)
         let curSpec = "\(String(curW))x\(String(curH))"
         let nativeSpec = "\(String(hostNativeW))x\(String(hostNativeH))"
         let hostModes: [(String, String, Int, Int)] = {
@@ -1342,7 +1368,7 @@ struct IOSRemoteActionDrawerHost: View {
             RemoteDrawerHeaderView(title: "更多", onBack: pop)
             ScrollView {
                 VStack(spacing: 0) {
-                    RemoteNavRowView(title: "网络状态", icon: "globe", valueText: "\(Int(bridge.telemetry.rttMs)) ms") { push(.moreNetwork) }
+                    RemoteNavRowView(title: "网络状态", icon: "globe", valueText: "\(Int(telemetryStore.telemetry.rttMs)) ms") { push(.moreNetwork) }
                     RemoteRowDividerView()
                     RemoteNavRowView(title: "自动隐藏工具栏", icon: "hand.tap", valueText: store.autoHideToolbar.label) { push(.moreAutoHide) }
                     RemoteRowDividerView()
@@ -1370,7 +1396,7 @@ struct IOSRemoteActionDrawerHost: View {
     }
 
     private var networkStatusPage: some View {
-        let t = bridge.telemetry
+        let t = telemetryStore.telemetry
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "网络状态", onBack: pop)
             ScrollView {

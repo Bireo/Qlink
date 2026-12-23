@@ -875,6 +875,7 @@ pub struct GpuConverter {
     hdr_tonemap: RefCell<Option<HdrToneMapPass>>,
     /// Pure-VRAM HLSL spatial Super-Resolution + RCAS sharpening pass (active when `dw > sw || dh > sh`).
     super_res: Option<SuperResPass>,
+    waiter: crate::timer::HiResWaiter,
     pub dimensions: (u32, u32, u32, u32),
 }
 
@@ -935,7 +936,7 @@ impl GpuConverter {
             let vd: ID3D11VideoDevice = device.cast()?;
             let video: ID3D11VideoContext = context.cast()?;
             let is_upscaling = dw > sw || dh > sh;
-            let primary_usage = if is_upscaling {
+            let primary_usage = if dw != sw || dh != sh {
                 D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
             } else {
                 D3D11_VIDEO_USAGE_OPTIMAL_SPEED
@@ -1283,6 +1284,7 @@ impl GpuConverter {
                 cursor_scratch: RefCell::new(Vec::new()),
                 hdr_tonemap: RefCell::new(None),
                 super_res,
+                waiter: crate::timer::HiResWaiter::new(),
                 dimensions: (sw, sh, dw, dh),
             })
         }
@@ -1590,9 +1592,9 @@ impl GpuConverter {
             let (bufs, write_idx, primed) = ring_slot.as_mut().unwrap();
             let cur_w = *write_idx;
             self.context.CopyResource(&bufs[cur_w], nv12_tex);
-            // Caller passes `sync_fresh = true` on IDRs AND on <=90fps <=1080p streams (saving a
-            // full 16.6ms frame delay @ 60fps!), while >=120fps keeps 2-slot pipelining so 144Hz
-            // maintains `cap_p50 ~ 0.14ms` with zero VSync misses!
+            self.context.Flush();
+            // Caller passes `sync_fresh = true` on IDRs for exact current frame readback, while
+            // continuous P-frames use 2-slot ping-pong pipelining across all FPS/resolutions!
             let read_idx = if sync_fresh || !*primed {
                 *primed = true;
                 *write_idx = 1 - cur_w;
@@ -1603,12 +1605,12 @@ impl GpuConverter {
                 prev
             };
             let staging = &bufs[read_idx];
-            // Non-blocking DO_NOT_WAIT poll loop: releases the D3D11 multithread lock between
-            // 250us waits so the capture thread and panel-driving iGPU DWM (300Hz) are NEVER
-            // stalled behind a synchronous GPU readback flush!
+            // Non-blocking DO_NOT_WAIT poll loop: yield up to 4x, then up to 6x 250us HiResWaiter
+            // before falling back to blocking Map so GPU DMA starts immediately after Flush() without
+            // stalling 300Hz DWM or hitting Windows 11 15.6ms timer rounding!
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let mut mapped_ok = false;
-            for _ in 0..24 {
+            for attempt in 0..10 {
                 match self.context.Map(
                     staging,
                     0,
@@ -1621,7 +1623,11 @@ impl GpuConverter {
                         break;
                     }
                     Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {
-                        std::thread::sleep(std::time::Duration::from_micros(250));
+                        if attempt < 4 {
+                            std::thread::yield_now();
+                        } else {
+                            self.waiter.sleep_for(std::time::Duration::from_micros(250));
+                        }
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -2254,6 +2260,128 @@ mod tests {
             "1080p conversion: GPU upload+convert+readback={gpu_ms:.3}ms CPU={:.3}ms",
             start.elapsed().as_secs_f64() * 1000.0 / 30.0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn r21_pipelined_readback_under_3ms_and_downscale_optimal_quality() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        // Verify 1440p -> 1080p downscale path initializes cleanly with OPTIMAL_QUALITY.
+        let gpu_down = GpuConverter::new_bt709(2560, 1440, 1920, 1080, None)?;
+        assert!(gpu_down.super_res_label().is_none());
+
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, None)?;
+        let bgra_a = [40u8, 120, 210, 255].repeat(1920 * 1080);
+        let bgra_b = [210u8, 80, 30, 255].repeat(1920 * 1080);
+        gpu.upload_desktop_bgra(&bgra_a, 1920 * 4)?;
+        let surf_a = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut nv12 = Vec::new();
+        // Prime 2-slot ring with sync_fresh=true
+        gpu.readback_nv12_surface_pipelined(&surf_a, &mut nv12, true)?;
+        assert_eq!(nv12.len(), 1920 * 1080 * 3 / 2);
+
+        // Measure 20 pipelined P-frame readbacks (sync_fresh=false)
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            let surf = gpu.render_desktop_to_nv12_surface(None)?;
+            gpu.readback_nv12_surface_pipelined(&surf, &mut nv12, false)?;
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        eprintln!("[R2.1 PIPELINED READBACK 1080p] avg={avg_ms:.3}ms");
+        assert!(
+            avg_ms < 3.0,
+            "pipelined P-frame readback must average < 3.0ms (got {avg_ms:.3}ms)"
+        );
+
+        // Verify sync_fresh=true returns exact updated frame bytes immediately
+        gpu.upload_desktop_bgra(&bgra_b, 1920 * 4)?;
+        let surf_b = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut nv12_fresh = Vec::new();
+        gpu.readback_nv12_surface_pipelined(&surf_b, &mut nv12_fresh, true)?;
+        let y_mid_a = nv12[(540 * 1920 + 960) as usize];
+        let y_mid_b = nv12_fresh[(540 * 1920 + 960) as usize];
+        assert_ne!(y_mid_a, y_mid_b, "sync_fresh=true must read updated frame bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn r21_2k_ping_pong_readback_scaling_and_hires_waiter_concurrency() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+
+        // 1. Concurrent HiResWaiter multi-instance sleep & drop probe across 4 threads
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let gpu = GpuConverter::new_bt709(640, 360, 640, 360, None).unwrap();
+                    for _ in 0..4 {
+                        gpu.waiter.sleep_for(std::time::Duration::from_micros(250));
+                    }
+                    drop(gpu);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("HiResWaiter multi-instance thread must not panic");
+        }
+
+        // 2. Probe 2560x1440 -> 2560x1440, 2560x1440 -> 1920x1080, 1920x1080 -> 2560x1440
+        for (sw, sh, dw, dh) in [
+            (2560u32, 1440u32, 2560u32, 1440u32),
+            (2560, 1440, 1920, 1080),
+            (1920, 1080, 2560, 1440),
+        ] {
+            let gpu = GpuConverter::new_bt709(sw, sh, dw, dh, None)?;
+            let make_solid = |v: u8| [v, v, v, 255].repeat((sw * sh) as usize);
+            let mut nv12 = Vec::new();
+            let mid_off = ((dh / 2) * dw + (dw / 2)) as usize;
+
+            // Prime slot 0 with frame 0 (Y dark)
+            gpu.upload_desktop_bgra(&make_solid(32), (sw * 4) as usize)?;
+            let surf0 = gpu.render_desktop_to_nv12_surface(None)?;
+            gpu.readback_nv12_surface_pipelined(&surf0, &mut nv12, true)?;
+            let mut prev_y = nv12[mid_off];
+
+            // 32 ping-pong frames alternating distinct luma values; each sync_fresh=false must return N-1!
+            let mut pframe_sum_ms = 0.0f64;
+            let mut pframe_count = 0u32;
+            for f in 1..=32u32 {
+                let luma_in = if f % 2 == 0 { 40u8 } else { 210u8 };
+                gpu.upload_desktop_bgra(&make_solid(luma_in), (sw * 4) as usize)?;
+                let surf = gpu.render_desktop_to_nv12_surface(None)?;
+                let force_idr_sync = f == 16;
+                let t0 = std::time::Instant::now();
+                gpu.readback_nv12_surface_pipelined(&surf, &mut nv12, force_idr_sync)?;
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if !force_idr_sync {
+                    pframe_sum_ms += dt_ms;
+                    pframe_count += 1;
+                }
+                let got_y = nv12[mid_off];
+                if force_idr_sync {
+                    // sync_fresh=true must read current frame immediately (f=16 -> luma_in=40 -> Y~50)
+                    assert!(got_y < 100, "{sw}x{sh}->{dw}x{dh} f={f}: sync_fresh=true got stale Y={got_y}");
+                } else if f > 1 {
+                    // Ping-pong slot alternation must return previous frame (N-1), opposite to prev_y if f != 17
+                    if f != 17 {
+                        assert_ne!(
+                            got_y < 128,
+                            prev_y < 128,
+                            "{sw}x{sh}->{dw}x{dh} f={f}: ping-pong slot returned stale/repeated parity (got={got_y}, prev={prev_y})"
+                        );
+                    } else {
+                        // Right after f=16 sync_fresh=true (dark), f=17 sync_fresh=false must still read N-1 (dark)
+                        assert!(got_y < 100, "{sw}x{sh}->{dw}x{dh} f=17 after IDR must return f=16 dark frame, got Y={got_y}");
+                    }
+                }
+                prev_y = got_y;
+            }
+            let avg_ms = pframe_sum_ms / f64::from(pframe_count.max(1));
+            println!("[R2.1 2K P-FRAME READBACK {sw}x{sh}->{dw}x{dh}] avg={avg_ms:.3}ms");
+            assert!(
+                avg_ms < 3.0,
+                "{sw}x{sh}->{dw}x{dh} 2K P-frame readback must average < 3.0ms (got {avg_ms:.3}ms)"
+            );
+        }
         Ok(())
     }
 }

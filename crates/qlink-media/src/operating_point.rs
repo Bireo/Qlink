@@ -199,13 +199,13 @@ impl OperatingPointSelector {
         if bitrate_kbps >= 50_000 {
             (1, 10)
         } else if bitrate_kbps >= 34_000 {
-            (2, 13)
+            (2, 12)
         } else if bitrate_kbps >= 20_000 {
-            (3, 16)
+            (3, 15)
         } else if bitrate_kbps >= 11_000 {
-            (5, 20)
+            (4, 18)
         } else if bitrate_kbps >= 5_000 {
-            (8, 26)
+            (10, 30)
         } else {
             (10, if is_hevc_or_av1 { 30 } else { 32 })
         }

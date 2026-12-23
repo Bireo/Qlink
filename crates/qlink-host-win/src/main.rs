@@ -27,7 +27,7 @@ use qlink_core::{DeviceIdentity, FrameMeta};
 use qlink_media::pipeline::WallClockTimeline;
 use qlink_proto::control::{ControlPayload, VideoCodec};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -224,9 +224,186 @@ fn compute_tier_encode_dimensions(
     max_w: u32,
     max_h: u32,
     scale_pct: u32,
-    _manual_tier_kbps: u32,
+    manual_tier_kbps: u32,
 ) -> (u32, u32) {
-    compute_scaled_dimensions(src_w, src_h, max_w, max_h, scale_pct)
+    let eff_scale = if manual_tier_kbps > 0 && manual_tier_kbps <= 8_000 {
+        scale_pct.min(75)
+    } else {
+        scale_pct
+    };
+    compute_scaled_dimensions(src_w, src_h, max_w, max_h, eff_scale)
+}
+
+#[inline]
+fn effective_fps_cap(base_fps: u32, peer_max_fps: u32, thermal_fps_cap: u32) -> u32 {
+    let mut cap = if base_fps >= qlink_proto::quality::UNLIMITED_FPS {
+        240
+    } else {
+        base_fps.clamp(5, 240)
+    };
+    if peer_max_fps >= 30 {
+        cap = cap.min(peer_max_fps.clamp(30, 240));
+    }
+    if thermal_fps_cap >= 15 {
+        cap = cap.min(thermal_fps_cap);
+    }
+    cap
+}
+
+#[inline]
+fn effective_fps_with_headroom(
+    base_fps: u32,
+    peer_max_fps: u32,
+    thermal_fps_cap: u32,
+    headroom_fps_cap: u32,
+) -> u32 {
+    let cap = effective_fps_cap(base_fps, peer_max_fps, thermal_fps_cap);
+    if headroom_fps_cap >= 15 {
+        cap.min(headroom_fps_cap)
+    } else {
+        cap
+    }
+}
+
+#[inline]
+fn should_reconf_rate_and_qp(
+    instant: bool,
+    new_br: u32,
+    last_br: u32,
+    new_min_qp: u32,
+    last_min_qp: u32,
+    new_max_qp: u32,
+    last_max_qp: u32,
+    cur_enc_fps: u32,
+    last_enc_fps: u32,
+    rc_fps: u32,
+    last_rc_fps: u32,
+    new_tight_vbv: bool,
+    last_tight_vbv: bool,
+) -> bool {
+    if instant {
+        new_br != last_br
+            || new_min_qp != last_min_qp
+            || new_max_qp != last_max_qp
+            || cur_enc_fps != last_enc_fps
+            || rc_fps != last_rc_fps
+            || new_tight_vbv != last_tight_vbv
+    } else {
+        new_br != last_br || new_min_qp != last_min_qp
+    }
+}
+
+fn compute_tier_peer_bounds(
+    eff_tier_br: u32,
+    pmw: u32,
+    pmh: u32,
+    is_mobile: bool,
+) -> (u32, u32) {
+    let mobile_hw_4k = pmw >= 3840 && pmh >= 2160;
+    if eff_tier_br >= 34_000 {
+        if !is_mobile || mobile_hw_4k {
+            (pmw.max(3840), pmh.max(2160))
+        } else {
+            (pmw.max(2560), pmh.max(1440))
+        }
+    } else if eff_tier_br >= 20_000 {
+        // UHD (20-33 Mbps): cap ALL mobile clients at 2K (2560x1440) regardless of mobile_hw_4k,
+        // while desktop clients unlock native 4K (3840x2160).
+        if !is_mobile {
+            (pmw.max(3840), pmh.max(2160))
+        } else {
+            (2560, 1440)
+        }
+    } else if eff_tier_br >= 11_000 {
+        // HD (11-19 Mbps): true 1:1 native up to 2K (2560x1440), removing any 1080p cap.
+        (2560, 1440)
+    } else {
+        (pmw.min(1920), pmh.min(1080))
+    }
+}
+
+fn headroom_step_down(cur_enc_fps: u32, enc_ewma_ms: f64) -> u32 {
+    const STEP_DOWN_LADDER: [u32; 8] = [240, 165, 144, 120, 90, 60, 45, 30];
+    let raw_safe = (1000.0 / (enc_ewma_ms.max(0.1) * 1.10)).floor() as u32;
+    STEP_DOWN_LADDER
+        .iter()
+        .copied()
+        .find(|&f| f < cur_enc_fps && f <= raw_safe)
+        .unwrap_or_else(|| {
+            STEP_DOWN_LADDER
+                .iter()
+                .copied()
+                .find(|&f| f < cur_enc_fps)
+                .unwrap_or(30)
+        })
+}
+
+fn headroom_step_up(
+    cur_enc_fps: u32,
+    saved_fps: u32,
+    peer_max_fps: u32,
+    thermal_fps_cap: u32,
+) -> Option<(u32, u32)> {
+    const RECOVERY_LADDER: [u32; 8] = [30, 45, 60, 90, 120, 144, 165, 240];
+    let max_recoverable = effective_fps_cap(saved_fps, peer_max_fps, thermal_fps_cap);
+    if cur_enc_fps >= max_recoverable {
+        return None;
+    }
+    let next_up = RECOVERY_LADDER
+        .iter()
+        .copied()
+        .find(|&f| f > cur_enc_fps)
+        .unwrap_or(max_recoverable)
+        .min(max_recoverable);
+    if next_up > cur_enc_fps {
+        Some((next_up, max_recoverable))
+    } else {
+        None
+    }
+}
+
+fn wifi_jitter_transport_loss(
+    is_lan: bool,
+    fec_unrec_1s: u32,
+    base_dl_loss: f32,
+    rtt_queue_ms: f64,
+    fec_unrec_pct: f32,
+) -> (bool, f32, bool) {
+    let wireless_random_loss_only = rtt_queue_ms < (if is_lan { 35.0 } else { 45.0 })
+        && fec_unrec_1s <= 1
+        && base_dl_loss <= 8.0;
+    let v2_transport_loss = if wireless_random_loss_only {
+        0.0
+    } else if base_dl_loss <= 6.0
+        && rtt_queue_ms < (if is_lan { 35.0 } else { 45.0 })
+        && fec_unrec_1s <= 2
+    {
+        base_dl_loss.min(2.0)
+    } else {
+        base_dl_loss.max(fec_unrec_pct)
+    };
+    let link_currently_clean = rtt_queue_ms < 45.0
+        && fec_unrec_1s <= 1
+        && (wireless_random_loss_only || base_dl_loss < 5.0);
+    (wireless_random_loss_only, v2_transport_loss, link_currently_clean)
+}
+
+fn manual_tier_floor_kbps(br_cap: u32, is_relay: bool, extreme_collapse: bool) -> u32 {
+    if is_relay || extreme_collapse {
+        2_000
+    } else if br_cap >= 50_000 {
+        24_000
+    } else if br_cap >= 34_000 {
+        18_000
+    } else if br_cap >= 28_000 {
+        16_000
+    } else if br_cap >= 20_000 {
+        14_000
+    } else if br_cap >= 11_000 {
+        8_000
+    } else {
+        2_500.min(br_cap)
+    }
 }
 
 /// Applies route-aware bitrate ceiling to manual quality tiers:
@@ -1673,6 +1850,9 @@ async fn serve_peer(
                     // to a still-live producer so a previous Mobile session's FPS cap never leaks.
                     ctrl.target_fps.store(tier_fps, Ordering::Relaxed);
                     ctrl.thermal_fps_cap.store(0, Ordering::Release);
+                    ctrl.peer_max_fps.store(0, Ordering::Release);
+                    ctrl.headroom_fps_cap.store(0, Ordering::Release);
+                    ctrl.user_fps_epoch.fetch_add(1, Ordering::Release);
                     ctrl.peer_is_mobile.store(false, Ordering::Release);
                     ctrl.force_reconfig.store(true, Ordering::Release);
                 }
@@ -2580,6 +2760,17 @@ async fn serve_peer(
                             if !is_mobile {
                                 producer_ctrl.thermal_fps_cap.store(0, Ordering::Release);
                             }
+                            let next_peer_fps = if h.max_fps >= 30 {
+                                h.max_fps.clamp(30, 240)
+                            } else {
+                                0
+                            };
+                            let prev_peer_fps = producer_ctrl
+                                .peer_max_fps
+                                .swap(next_peer_fps, Ordering::AcqRel);
+                            if prev_peer_fps != next_peer_fps {
+                                force_reconfig_flag.store(true, Ordering::Release);
+                            }
                             peer_protocol_v2.store(v2, Ordering::Release);
                             if h.max_width >= 640 && h.max_height >= 360 {
                                 let pw = peer_max_w.swap(h.max_width, Ordering::AcqRel);
@@ -3453,8 +3644,13 @@ async fn serve_peer(
                                         }
                                     }
                                     if let Some(f) = delta.fps {
-                                        user_fps_ceiling.store(f, Ordering::Relaxed);
-                                        target_fps.store(f, Ordering::Relaxed);
+                                        let prev_user = user_fps_ceiling.swap(f, Ordering::Relaxed);
+                                        let prev_target = target_fps.swap(f, Ordering::Relaxed);
+                                        if f != prev_user || f != prev_target {
+                                            producer_ctrl.user_fps_epoch.fetch_add(1, Ordering::Release);
+                                            producer_ctrl.headroom_fps_cap.store(0, Ordering::Release);
+                                            force_reconfig_flag.store(true, Ordering::Release);
+                                        }
                                     }
                                     // An explicit bitrate must NEVER pin Auto mode: in Auto the Governor
                                     // owns the bitrate, and honouring an echoed value here is what used
@@ -3624,7 +3820,14 @@ async fn serve_peer(
                                 }
                             }
                         }
-                        let st_now = stream_state_rx.borrow().clone();
+                        let mut st_now = stream_state_rx.borrow().clone();
+                        st_now.fps = effective_fps_with_headroom(
+                            target_fps.load(Ordering::Relaxed),
+                            producer_ctrl.peer_max_fps.load(Ordering::Acquire),
+                            producer_ctrl.thermal_fps_cap.load(Ordering::Acquire),
+                            producer_ctrl.headroom_fps_cap.load(Ordering::Acquire),
+                        );
+                        st_now.bitrate_kbps = target_bitrate.load(Ordering::Relaxed);
                         let _ = peer
                             .send_control(qlink_proto::control::ControlMessage {
                                 seq: ctrl_seq,
@@ -3727,8 +3930,13 @@ async fn serve_peer(
                             } else {
                                 qlink_proto::quality::normalize_target_fps(qi.max_fps).min(tier_max_fps)
                             };
-                            user_fps_ceiling.store(f, Ordering::Relaxed);
-                            target_fps.store(f, Ordering::Relaxed);
+                            let prev_user = user_fps_ceiling.swap(f, Ordering::Relaxed);
+                            if f != prev_user {
+                                target_fps.store(f, Ordering::Relaxed);
+                                producer_ctrl.user_fps_epoch.fetch_add(1, Ordering::Release);
+                                producer_ctrl.headroom_fps_cap.store(0, Ordering::Release);
+                                force_reconfig_flag.store(true, Ordering::Release);
+                            }
                         }
                         if qi.manual_scale_pct >= 25 {
                             user_scale_pct.store(qi.manual_scale_pct.clamp(25, 100), Ordering::Relaxed);
@@ -3825,7 +4033,12 @@ async fn serve_peer(
                         // Push updated HostStatus right away so client HUD & quality controls stay in sync!
                         {
                             let mut st_now = stream_state_rx.borrow().clone();
-                            st_now.fps = target_fps.load(Ordering::Relaxed);
+                            st_now.fps = effective_fps_with_headroom(
+                                target_fps.load(Ordering::Relaxed),
+                                producer_ctrl.peer_max_fps.load(Ordering::Acquire),
+                                producer_ctrl.thermal_fps_cap.load(Ordering::Acquire),
+                                producer_ctrl.headroom_fps_cap.load(Ordering::Acquire),
+                            );
                             st_now.bitrate_kbps = target_bitrate.load(Ordering::Relaxed);
                             let _ = peer
                                 .send_control(qlink_proto::control::ControlMessage {
@@ -4133,25 +4346,15 @@ async fn serve_peer(
                         // Separate random wireless loss from real congestion on BOTH Wi-Fi LAN/hotspot
                         // AND WAN/5G P2P: when queuing delay is low and RS-FEC absorbs drops (`fec_unrec <= 1`),
                         // keep congestion loss at 0.0 so a 5ms Wi-Fi hotspot never collapses from 100M to 6M!
-                        let wireless_random_loss_only = rtt_queue_ms < (if live_route.is_lan() { 25.0 } else { 40.0 })
-                            && fec_unrec_1s <= 1
-                            && base_dl_loss <= 6.0;
-                        let v2_transport_loss = if wireless_random_loss_only {
-                            0.0
-                        } else if base_dl_loss <= 6.0
-                            && rtt_queue_ms < (if live_route.is_lan() { 25.0 } else { 45.0 })
-                            && fec_unrec_1s <= 2
-                        {
-                            // Keep mild non-congestive wireless tail loss below Governor's 2.5%
-                            // clean ceiling so FEC absorbs it without locking bitrate at 1.5-2.5M!
-                            base_dl_loss.min(2.0)
-                        } else {
-                            let _ = dl_loss_window_fresh;
-                            base_dl_loss.max(t.fec_unrecoverable_percent)
-                        };
-                        let link_currently_clean = rtt_queue_ms < 45.0
-                            && fec_unrec_1s <= 1
-                            && (wireless_random_loss_only || base_dl_loss < 5.0);
+                        let _ = dl_loss_window_fresh;
+                        let (_wireless_random_loss_only, v2_transport_loss, link_currently_clean) =
+                            wifi_jitter_transport_loss(
+                                live_route.is_lan(),
+                                fec_unrec_1s,
+                                base_dl_loss,
+                                rtt_queue_ms,
+                                t.fec_unrecoverable_percent,
+                            );
                         producer_ctrl.link_clean.store(link_currently_clean, Ordering::Relaxed);
                         // Only treat `local_drop_frames` as a true decode/render bottleneck when the
                         // Viewer actually shows elevated decode or present latency (never punish a
@@ -4354,24 +4557,17 @@ async fn serve_peer(
                         // and guarantee fast post-startup convergence all the way up to `br_cap`!
                         if let Some(wire_kbps) = decision.bitrate_kbps {
                             let raw_manual_severe = fec_unrec_1s >= 8
-                                || base_dl_loss >= 10.0
-                                || rtt_queue_ms >= 130.0;
-                            let extreme_collapse = base_dl_loss >= 15.0 || rtt_queue_ms >= 220.0;
-                            let manual_floor = if live_route.is_relay() || extreme_collapse {
-                                2_000
-                            } else if br_cap >= 50_000 {
-                                24_000
-                            } else if br_cap >= 34_000 {
-                                18_000
-                            } else if br_cap >= 28_000 {
-                                16_000
-                            } else if br_cap >= 20_000 {
-                                14_000
-                            } else if br_cap >= 11_000 {
-                                8_000
-                            } else {
-                                2_500.min(br_cap)
-                            };
+                                || (fec_unrec_1s >= 2
+                                    && (base_dl_loss >= 10.0 || rtt_queue_ms >= 130.0))
+                                || base_dl_loss >= 14.0
+                                || rtt_queue_ms >= 160.0;
+                            let extreme_collapse = (fec_unrec_1s >= 4 || manual_severe_streak >= 3)
+                                && (base_dl_loss >= 18.0 || rtt_queue_ms >= 250.0);
+                            let manual_floor = manual_tier_floor_kbps(
+                                br_cap,
+                                live_route.is_relay(),
+                                extreme_collapse,
+                            );
                             let auto_floor = if extreme_collapse {
                                 qlink_media::governor::FLOOR_KBPS
                             } else {
@@ -4397,7 +4593,7 @@ async fn serve_peer(
                             let link_clean_for_ramp = link_currently_clean;
                             let allow_manual_adapt = !is_auto_q
                                 && ((clamped < cur_br
-                                    && (manual_severe_streak >= 2
+                                    && (manual_severe_streak >= 3
                                         || live_route.is_relay()))
                                     || (clamped > cur_br && cur_br < br_cap && link_clean_for_ramp));
                             if !is_auto_q && clamped < cur_br && !allow_manual_adapt {
@@ -4450,17 +4646,20 @@ async fn serve_peer(
                             // ceiling for 15s (eliminates "stable then unstable" sawtooth!) and pace steps
                             // at +15% every 800ms (LAN: 400ms) instead of slamming +35% every 200ms!
                             let ramp_interval = if live_route.is_lan() {
-                                Duration::from_millis(350)
+                                Duration::from_millis(300)
                             } else {
-                                Duration::from_millis(600)
+                                Duration::from_millis(450)
                             };
                             if let Some((ceil_kbps, since)) = manual_congestion_ceil {
-                                if since.elapsed() >= Duration::from_millis(2500)
+                                let clean_fast = fec_unrec_1s == 0 && rtt_queue_ms < 30.0;
+                                let ceil_step_ms = if clean_fast { 1200 } else { 1800 };
+                                if since.elapsed() >= Duration::from_millis(ceil_step_ms)
                                     && rtt_queue_ms < 45.0
                                     && fec_unrec_1s <= 1
                                 {
-                                    // Lift congestion ceiling every 2.5s by +20% once link is clean
-                                    let probed = ((ceil_kbps as u64 * 120) / 100).min(br_cap as u64) as u32;
+                                    // Clear/lift congestion ceiling rapidly once link is clean
+                                    let pct = if clean_fast { 125 } else { 120 };
+                                    let probed = ((ceil_kbps as u64 * pct) / 100).min(br_cap as u64) as u32;
                                     manual_congestion_ceil = if probed >= br_cap {
                                         None
                                     } else {
@@ -4475,8 +4674,8 @@ async fn serve_peer(
                                     .map_or(br_cap, |(c, _)| c.min(br_cap))
                             };
                             if cur_br < eff_aim && last_manual_ramp.elapsed() >= ramp_interval {
-                                let max_step = if live_route.is_lan() { 14_000 } else { 8_000 };
-                                let step = ((cur_br as u64 * 20) / 100)
+                                let max_step = if live_route.is_lan() { 16_000 } else { 10_000 };
+                                let step = ((cur_br as u64 * 25) / 100)
                                     .clamp(2_000, max_step);
                                 let next_br = (cur_br as u64 + step).min(eff_aim as u64) as u32;
                                 if next_br > cur_br {
@@ -4493,10 +4692,21 @@ async fn serve_peer(
                         // Apply the Governor's FPS decision. Without this, the FPS ladder is dead code:
                         // once the bitrate bottoms out at FLOOR_KBPS the ladder is the only remaining
                         // lever, and dropping it means the link stays at a frame rate it cannot carry.
+                        let eff_fps_cap = effective_fps_cap(
+                            fps_cap,
+                            producer_ctrl.peer_max_fps.load(Ordering::Acquire),
+                            producer_ctrl.thermal_fps_cap.load(Ordering::Acquire),
+                        );
+                        let headroom_cap = producer_ctrl.headroom_fps_cap.load(Ordering::Acquire);
+                        let telemetry_fps_cap = if headroom_cap > 0 {
+                            eff_fps_cap.min(headroom_cap)
+                        } else {
+                            eff_fps_cap
+                        };
                         if let Some(next_fps) = qlink_media::governor::map_fps_decision(
                             decision.fps,
                             cur_fps,
-                            fps_cap,
+                            telemetry_fps_cap,
                         ) {
                             let stepping_up = next_fps > cur_fps;
                             // CRITICAL: In Manual mode, NEVER block stepping UP back toward `fps_cap`
@@ -4546,7 +4756,7 @@ async fn serve_peer(
                                     "Governor applied FPS ladder step"
                                 );
                             }
-                        } else if cur_fps < fps_cap
+                        } else if cur_fps < telemetry_fps_cap
                             && genuine_local_decode_drops == 0
                             && fec_unrec_1s == 0
                             && rtt_queue_ms < 50.0
@@ -4556,10 +4766,10 @@ async fn serve_peer(
                             // Symmetric FPS recovery: once a local decode/thermal step-down clears,
                             // smoothly climb back up the FPS ladder instead of locking at 30 FPS forever!
                             let next_up = match cur_fps {
-                                f if f < 30 => 30.min(fps_cap),
-                                f if f < 45 => 45.min(fps_cap),
-                                f if f < 60 => 60.min(fps_cap),
-                                _ => fps_cap,
+                                f if f < 30 => 30.min(telemetry_fps_cap),
+                                f if f < 45 => 45.min(telemetry_fps_cap),
+                                f if f < 60 => 60.min(telemetry_fps_cap),
+                                _ => telemetry_fps_cap,
                             };
                             if next_up > cur_fps {
                                 last_fps_step = Instant::now();
@@ -4782,6 +4992,10 @@ impl VramEncodeWorker {
         force_idr: Arc<AtomicBool>,
         target_bitrate: Arc<AtomicU32>,
         target_fps_live: Arc<AtomicU32>,
+        peer_max_fps_live: Arc<AtomicU32>,
+        thermal_fps_cap_live: Arc<AtomicU32>,
+        user_fps_epoch_live: Arc<AtomicU64>,
+        headroom_fps_cap_live: Arc<AtomicU32>,
         target_min_qp: Arc<AtomicU32>,
         target_max_qp: Arc<AtomicU32>,
         tight_vbv_live: Arc<AtomicBool>,
@@ -4915,8 +5129,14 @@ impl VramEncodeWorker {
         } else {
             active_codec.label().to_string()
         };
+        headroom_fps_cap_live.store(0, Ordering::Release);
+        let init_fps_eff = effective_fps_cap(
+            cur_fps,
+            peer_max_fps_live.load(Ordering::Acquire),
+            thermal_fps_cap_live.load(Ordering::Acquire),
+        );
         let init_state = ActiveStreamState {
-            fps: applied_fps.min(cur_fps),
+            fps: applied_fps.min(init_fps_eff),
             bitrate_kbps,
             width: enc_w,
             height: enc_h,
@@ -4951,17 +5171,18 @@ impl VramEncodeWorker {
                 let mut consecutive_empty_zero_copy: u32 = 0;
                 let mut cur_enc_w = enc_w;
                 let mut cur_enc_h = enc_h;
-                let mut cur_enc_fps = cur_fps;
+                let mut cur_enc_fps = init_fps_eff;
                 let mut last_bitrate = bitrate_kbps;
                 let mut last_min_qp = target_min_qp.load(Ordering::Relaxed);
                 let mut last_max_qp = target_max_qp.load(Ordering::Relaxed);
                 let mut last_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
-                let mut last_enc_fps = cur_fps;
-                let mut last_rc_fps = cur_fps;
+                let mut last_enc_fps = init_fps_eff;
+                let mut last_rc_fps = init_fps_eff;
                 let mut actual_fps_win_start = Instant::now();
                 let mut actual_fps_win_frames: u32 = 0;
-                let mut measured_rc_fps: u32 = cur_fps;
-                let mut last_bitrate_rebuild = Instant::now();
+                let mut measured_rc_fps: u32 = init_fps_eff;
+                let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
+                let mut last_seen_user_fps_epoch = user_fps_epoch_live.load(Ordering::Acquire);
                 let mut enc_ewma_ms: f64 = 0.0;
                 let mut enc_overload_since: Option<Instant> = None;
                 let mut enc_recovery_since: Option<Instant> = None;
@@ -5036,49 +5257,57 @@ impl VramEncodeWorker {
                     }
 
                     let raw_live_fps = target_fps_live.load(Ordering::Relaxed);
-                    let live_fps = if raw_live_fps >= qlink_proto::quality::UNLIMITED_FPS {
-                        240
-                    } else {
-                        raw_live_fps.clamp(5, 240)
-                    };
+                    let live_fps = effective_fps_with_headroom(
+                        raw_live_fps,
+                        peer_max_fps_live.load(Ordering::Acquire),
+                        thermal_fps_cap_live.load(Ordering::Acquire),
+                        headroom_fps_cap_live.load(Ordering::Acquire),
+                    );
                     if live_fps != cur_enc_fps {
                         cur_enc_fps = live_fps;
                     }
 
                     // Track real delivered frame rate every 1s so NVENC's per-frame bit budget
-                    // (`avg_bps / frameRateNum`) never starves a 60-108fps stream when user set 144Hz!
+                    // (`avg_bps / frameRateNum`) never starves a 30-144fps stream!
+                    let rc_floor = cur_enc_fps.min(24).max(15);
                     actual_fps_win_frames = actual_fps_win_frames.saturating_add(1);
                     let fps_win_ms = actual_fps_win_start.elapsed().as_millis() as u64;
                     if fps_win_ms >= 1000 {
                         let raw_real_fps = ((u64::from(actual_fps_win_frames) * 1000) / fps_win_ms.max(1)) as u32;
                         actual_fps_win_start = Instant::now();
                         actual_fps_win_frames = 0;
-                        if raw_real_fps >= 20 {
-                            // Quantize to nearest 15fps bucket (clamped [30, cur_enc_fps]) to avoid
-                            // unnecessary mid-stream reconfigures while preserving full per-frame budget.
-                            let bucket = (((raw_real_fps + 7) / 15) * 15).clamp(30, cur_enc_fps.max(30));
+                        if raw_real_fps >= 12 {
+                            // Quantize to nearest 15fps bucket across [24.min(cur_enc_fps), cur_enc_fps]
+                            let bucket = (((raw_real_fps + 7) / 15) * 15)
+                                .clamp(rc_floor, cur_enc_fps.max(rc_floor));
                             measured_rc_fps = bucket;
                         }
                     }
-                    // Keep NVENC RC frameRateNum close to target FPS (floored at min(60, cur_enc_fps))
-                    // so static-desktop -> sudden-motion transitions never over-allocate 4x bits/frame!
-                    let rc_floor = cur_enc_fps.min(60).max(30);
-                    let rc_fps = measured_rc_fps.clamp(rc_floor, cur_enc_fps.max(30));
+                    let rc_fps = measured_rc_fps.clamp(rc_floor, cur_enc_fps.max(rc_floor));
 
                     // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
+                    // For non-instant MF MFTs, avoid calling `set_rate_and_qp` solely on 1Hz `rc_fps` bucket jitter.
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                     let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
                     let new_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
-                    if new_br != last_bitrate
-                        || new_min_qp != last_min_qp
-                        || new_max_qp != last_max_qp
-                        || cur_enc_fps != last_enc_fps
-                        || rc_fps != last_rc_fps
-                        || new_tight_vbv != last_tight_vbv
-                    {
+                    let instant = encoder.supports_instant_bitrate_reconfigure();
+                    if should_reconf_rate_and_qp(
+                        instant,
+                        new_br,
+                        last_bitrate,
+                        new_min_qp,
+                        last_min_qp,
+                        new_max_qp,
+                        last_max_qp,
+                        cur_enc_fps,
+                        last_enc_fps,
+                        rc_fps,
+                        last_rc_fps,
+                        new_tight_vbv,
+                        last_tight_vbv,
+                    ) {
                         let br_changed = new_br != last_bitrate;
-                        let instant = encoder.supports_instant_bitrate_reconfigure();
                         let accepted = encoder.set_rate_and_qp(
                             new_br,
                             new_min_qp,
@@ -5088,21 +5317,21 @@ impl VramEncodeWorker {
                         );
                         let delta_ratio = new_br.abs_diff(last_bitrate) as f32
                             / last_bitrate.max(1) as f32;
-                        // Native NVENC applies rate/QP/FPS in <1ms (`instant == true`).
-                        // Media Foundation MFTs (e.g. AMDh265Encoder) return S_OK while ignoring live bitrate
-                        // changes; lower rebuild threshold to >=15% (1500ms cooldown) so switching UHD (22M)
-                        // -> Original (35M) -> 4K (55M) ALWAYS applies cleanly on AMD/Intel MFTs!
-                        let need_mf_rebuild = br_changed
-                            && (!accepted || (!instant && delta_ratio >= 0.15))
-                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500);
-                        if instant || need_mf_rebuild {
+                        // Trigger rebuild immediately when `set_rate_and_qp` is rejected (`!accepted`),
+                        // while keeping 1500ms cooldown on MF MFT soft bitrate deltas.
+                        let need_mf_rebuild = !accepted
+                            || (br_changed
+                                && !instant
+                                && delta_ratio >= 0.15
+                                && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500));
+                        if accepted || need_mf_rebuild {
                             last_bitrate = new_br;
+                            last_min_qp = new_min_qp;
+                            last_max_qp = new_max_qp;
+                            last_enc_fps = cur_enc_fps;
+                            last_rc_fps = rc_fps;
+                            last_tight_vbv = new_tight_vbv;
                         }
-                        last_min_qp = new_min_qp;
-                        last_max_qp = new_max_qp;
-                        last_enc_fps = cur_enc_fps;
-                        last_rc_fps = rc_fps;
-                        last_tight_vbv = new_tight_vbv;
                         if need_mf_rebuild {
                             last_bitrate_rebuild = Instant::now();
                             needs_rebuild_for_enc.store(true, Ordering::Release);
@@ -5247,9 +5476,7 @@ impl VramEncodeWorker {
                                             }
                                         }
                                     } else {
-                                        let low_lat_sync = do_idr
-                                            || (cur_enc_fps <= 90
-                                                && u64::from(cur_enc_w) * u64::from(cur_enc_h) <= 1920 * 1080);
+                                        let low_lat_sync = do_idr;
                                         match encode_gpu.readback_nv12_surface_pipelined(
                                             &nv12_tex,
                                             &mut gpu_nv12,
@@ -5277,26 +5504,46 @@ impl VramEncodeWorker {
                                 .as_micros() as u64;
                             let enc_delta_10us = qlink_proto::media::us_to_10us(enc_us);
                             // Reversible Host-side encode performance guard:
-                            // Temporarily steps FPS down under sustained GPU overload (>90% frame budget
-                            // for 2.5s), and AUTOMATICALLY recovers back up toward user's chosen FPS once
-                            // encode headroom clears (<65% next-tier budget for 3.0s) — never locks low!
-                            let enc_ms = enc_us as f64 / 1000.0;
-                            enc_ewma_ms = if enc_ewma_ms <= 0.0 {
-                                enc_ms
-                            } else {
-                                enc_ewma_ms * 0.80 + enc_ms * 0.20
-                            };
-                            if last_guard_applied_fps.is_some_and(|g| g != cur_enc_fps) {
-                                // User explicitly picked a new FPS; respect it and clear saved guard ceiling.
+                            // - Excludes IDR keyframe spikes from `enc_ewma_ms`.
+                            // - Resets ONLY when `user_fps_epoch` advances (explicit user FPS change).
+                            // - Mutates ONLY `headroom_fps_cap_live` (NEVER `target_fps_live`) so user FPS
+                            //   is never clobbered and MF MFTs never rebuild/black-flash on headroom steps.
+                            let cur_user_fps_epoch = user_fps_epoch_live.load(Ordering::Acquire);
+                            if cur_user_fps_epoch != last_seen_user_fps_epoch {
+                                last_seen_user_fps_epoch = cur_user_fps_epoch;
+                                enc_overload_since = None;
+                                enc_recovery_since = None;
                                 guard_saved_fps = None;
                                 last_guard_applied_fps = None;
-                                enc_recovery_since = None;
+                                enc_ewma_ms = 0.0;
+                                headroom_fps_cap_live.store(0, Ordering::Release);
+                                cur_enc_fps = effective_fps_cap(
+                                    target_fps_live.load(Ordering::Relaxed),
+                                    peer_max_fps_live.load(Ordering::Acquire),
+                                    thermal_fps_cap_live.load(Ordering::Acquire),
+                                );
+                            }
+                            let has_keyframe = do_idr || packets.iter().any(|p| p.keyframe);
+                            if !has_keyframe {
+                                let enc_ms = enc_us as f64 / 1000.0;
+                                enc_ewma_ms = if enc_ewma_ms <= 0.0 {
+                                    enc_ms
+                                } else {
+                                    enc_ewma_ms * 0.80 + enc_ms * 0.20
+                                };
                             }
                             let raw_target_live = target_fps_live.load(Ordering::Relaxed);
+                            let peer_cap_live = peer_max_fps_live.load(Ordering::Acquire);
+                            // Check unlimited mode AFTER peer_max_fps clamp so UNLIMITED_FPS + peer_max_fps>=30
+                            // (e.g. 120Hz iPad Pro) has a finite ceiling and participates in headroom guard.
                             let is_unlimited_live =
-                                raw_target_live >= qlink_proto::quality::UNLIMITED_FPS;
+                                raw_target_live >= qlink_proto::quality::UNLIMITED_FPS
+                                    && peer_cap_live < 30;
                             let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
-                            if !is_unlimited_live && enc_ewma_ms > frame_budget_ms * 1.15 {
+                            if !is_unlimited_live
+                                && enc_ewma_ms > 0.0
+                                && enc_ewma_ms > frame_budget_ms * 1.15
+                            {
                                 enc_recovery_since = None;
                                 enc_overload_since.get_or_insert(completed_at);
                                 if enc_overload_since.is_some_and(|t| {
@@ -5304,23 +5551,30 @@ impl VramEncodeWorker {
                                 }) && completed_at.saturating_duration_since(last_enc_guard_step)
                                     >= Duration::from_secs(4)
                                 {
-                                    let raw_safe = (1000.0 / (enc_ewma_ms * 1.10)).floor() as u32;
-                                    let safe_fps = match raw_safe {
-                                        f if f >= 165 => 165,
-                                        f if f >= 144 => 144,
-                                        f if f >= 120 => 120,
-                                        f if f >= 90 => 90,
-                                        f if f >= 60 => 60,
-                                        f if f >= 45 => 45,
-                                        f if f >= 30 => 30,
-                                        _ => 24,
-                                    };
+                                    let safe_fps = headroom_step_down(cur_enc_fps, enc_ewma_ms);
                                     if safe_fps < cur_enc_fps {
-                                        guard_saved_fps.get_or_insert(cur_enc_fps);
+                                        let from_fps = cur_enc_fps;
+                                        let unthrottled_fps =
+                                            effective_fps_cap(raw_target_live, peer_cap_live, 0);
+                                        guard_saved_fps.get_or_insert(unthrottled_fps);
                                         last_guard_applied_fps = Some(safe_fps);
                                         last_enc_guard_step = completed_at;
                                         enc_overload_since = None;
-                                        target_fps_live.store(safe_fps, Ordering::Relaxed);
+                                        cur_enc_fps = safe_fps;
+                                        headroom_fps_cap_live.store(safe_fps, Ordering::Release);
+                                        let rep_fps = if instant_bitrate_reconfig {
+                                            safe_fps
+                                        } else {
+                                            applied_fps.min(safe_fps)
+                                        };
+                                        stream_state_tx.send_if_modified(|st| {
+                                            if st.fps != rep_fps {
+                                                st.fps = rep_fps;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        });
                                         qlink_media::diagnostics::dev_telemetry().emit(
                                             "WARN",
                                             "CONNECTED",
@@ -5333,7 +5587,7 @@ impl VramEncodeWorker {
                                             &serde_json::json!({
                                                 "enc_ewma_ms": (enc_ewma_ms * 10.0).round() / 10.0,
                                                 "budget_ms": (frame_budget_ms * 10.0).round() / 10.0,
-                                                "from_fps": cur_enc_fps,
+                                                "from_fps": from_fps,
                                                 "to_fps": safe_fps,
                                                 "saved_fps": guard_saved_fps,
                                                 "zero_copy": encoder.is_zero_copy(),
@@ -5343,44 +5597,62 @@ impl VramEncodeWorker {
                                     }
                                 }
                             } else {
-                                if enc_ewma_ms < frame_budget_ms * 0.70 {
+                                if enc_ewma_ms > 0.0 && enc_ewma_ms < frame_budget_ms * 0.70 {
                                     enc_overload_since = None;
                                 }
                                 if let Some(saved_fps) = guard_saved_fps {
-                                    if cur_enc_fps < saved_fps {
-                                        const RECOVERY_LADDER: [u32; 8] = [30, 45, 60, 90, 120, 144, 165, 240];
-                                        let next_up = RECOVERY_LADDER
-                                            .iter()
-                                            .copied()
-                                            .find(|&f| f > cur_enc_fps)
-                                            .unwrap_or(saved_fps)
-                                            .min(saved_fps);
+                                    let peer_cap = peer_max_fps_live.load(Ordering::Acquire);
+                                    let therm_cap = thermal_fps_cap_live.load(Ordering::Acquire);
+                                    if let Some((next_up, max_recoverable)) =
+                                        headroom_step_up(cur_enc_fps, saved_fps, peer_cap, therm_cap)
+                                    {
                                         let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
-                                        if enc_ewma_ms < next_budget_ms * 0.62 {
+                                        if enc_ewma_ms > 0.0 && enc_ewma_ms < next_budget_ms * 0.65 {
                                             enc_recovery_since.get_or_insert(completed_at);
                                             if enc_recovery_since.is_some_and(|t| {
-                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(5)
+                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(4)
                                             }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                                >= Duration::from_secs(5)
+                                                >= Duration::from_secs(4)
                                             {
                                                 last_enc_guard_step = completed_at;
                                                 enc_recovery_since = None;
-                                                if next_up >= saved_fps {
+                                                if next_up >= max_recoverable {
                                                     guard_saved_fps = None;
                                                     last_guard_applied_fps = None;
+                                                    headroom_fps_cap_live.store(0, Ordering::Release);
                                                 } else {
                                                     last_guard_applied_fps = Some(next_up);
+                                                    headroom_fps_cap_live.store(next_up, Ordering::Release);
                                                 }
-                                                target_fps_live.store(next_up, Ordering::Relaxed);
+                                                cur_enc_fps = next_up;
+                                                let rep_fps = if instant_bitrate_reconfig {
+                                                    next_up
+                                                } else {
+                                                    applied_fps.min(next_up)
+                                                };
+                                                stream_state_tx.send_if_modified(|st| {
+                                                    if st.fps != rep_fps {
+                                                        st.fps = rep_fps;
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                });
                                             }
                                         } else {
                                             enc_recovery_since = None;
                                         }
                                     } else {
-                                        guard_saved_fps = None;
-                                        last_guard_applied_fps = None;
-                                        enc_recovery_since = None;
+                                        let max_rec =
+                                            effective_fps_cap(saved_fps, peer_cap, therm_cap);
+                                        if cur_enc_fps >= max_rec {
+                                            guard_saved_fps = None;
+                                            last_guard_applied_fps = None;
+                                            enc_recovery_since = None;
+                                            headroom_fps_cap_live.store(0, Ordering::Release);
+                                        }
                                     }
+                                    let _ = last_guard_applied_fps;
                                 }
                             }
                             let produced = !packets.is_empty();
@@ -5734,6 +6006,9 @@ fn run_win_capture_encode_loop(
     let max_encode_h = ctrl.max_encode_h.clone();
     let peer_max_w = ctrl.peer_max_w.clone();
     let peer_max_h = ctrl.peer_max_h.clone();
+    let peer_max_fps = ctrl.peer_max_fps.clone();
+    let user_fps_epoch = ctrl.user_fps_epoch.clone();
+    let headroom_fps_cap = ctrl.headroom_fps_cap.clone();
     let peer_is_mobile = ctrl.peer_is_mobile.clone();
     let auto_quality = ctrl.auto_quality.clone();
     let manual_tier_kbps = ctrl.manual_tier_kbps.clone();
@@ -5859,11 +6134,11 @@ fn run_win_capture_encode_loop(
         user_scale_pct.load(Ordering::Relaxed),
     );
     let raw_init_fps = target_fps.load(Ordering::Relaxed);
-    let mut enc_fps = if raw_init_fps >= qlink_proto::quality::UNLIMITED_FPS {
-        240
-    } else {
-        raw_init_fps.clamp(5, 240)
-    };
+    let mut enc_fps = effective_fps_cap(
+        raw_init_fps,
+        peer_max_fps.load(Ordering::Acquire),
+        thermal_fps_cap.load(Ordering::Acquire),
+    );
     let init_br = target_bitrate.load(Ordering::Relaxed);
     let mut active_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
         .unwrap_or(VideoCodecKind::H264);
@@ -5895,6 +6170,10 @@ fn run_win_capture_encode_loop(
             force_idr.clone(),
             target_bitrate.clone(),
             target_fps.clone(),
+            peer_max_fps.clone(),
+            thermal_fps_cap.clone(),
+            user_fps_epoch.clone(),
+            headroom_fps_cap.clone(),
             target_min_qp.clone(),
             target_max_qp.clone(),
             tight_vbv.clone(),
@@ -6065,6 +6344,10 @@ fn run_win_capture_encode_loop(
                     force_idr.clone(),
                     target_bitrate.clone(),
                     target_fps.clone(),
+                    peer_max_fps.clone(),
+                    thermal_fps_cap.clone(),
+                    user_fps_epoch.clone(),
+                    headroom_fps_cap.clone(),
                     target_min_qp.clone(),
                     target_max_qp.clone(),
                     tight_vbv.clone(),
@@ -6144,11 +6427,11 @@ fn run_win_capture_encode_loop(
         let want_disp = target_display.load(Ordering::Relaxed);
         let raw_target_fps = target_fps.load(Ordering::Relaxed);
         let unlimited_fps_mode = raw_target_fps >= qlink_proto::quality::UNLIMITED_FPS;
-        let cur_fps = if unlimited_fps_mode {
-            240
-        } else {
-            raw_target_fps.clamp(5, 240)
-        };
+        let cur_fps = effective_fps_cap(
+            raw_target_fps,
+            peer_max_fps.load(Ordering::Acquire),
+            thermal_fps_cap.load(Ordering::Acquire),
+        );
         let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
             .unwrap_or(VideoCodecKind::H264);
         let want_v2_color = peer_protocol_v2.load(Ordering::Acquire);
@@ -6198,6 +6481,7 @@ fn run_win_capture_encode_loop(
                 br_now,
                 cur_rect.2,
                 cur_rect.3,
+                peer_is_mobile.load(Ordering::Acquire),
             );
             let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                 cur_rect.2,
@@ -6337,6 +6621,7 @@ fn run_win_capture_encode_loop(
                 br_now,
                 cur_rect.2,
                 cur_rect.3,
+                peer_is_mobile.load(Ordering::Acquire),
             );
             let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                 cur_rect.2,
@@ -6417,14 +6702,19 @@ fn run_win_capture_encode_loop(
             let vdd_solo_active = qlink_vdd::VirtualDisplayManager::global().is_solo_mode_active();
             if vdd_solo_active && sc >= 100 {
                 // When user explicitly activated a 2K/4K Solo Virtual Display, encode at its TRUE
-                // native resolution instead of letting auto-quality or mobile bitrate tiers downscale
-                // 3840x2160 back to 2560x1440 or 1920x1080!
+                // native resolution while respecting manual quality tier QP bounds!
                 let native_w = cur_rect.2.clamp(640, 3840);
                 let native_h = cur_rect.3.clamp(480, 2160);
                 let (sw, sh) = qlink_win_codec::color::align_even(native_w, native_h);
+                let user_tier_br = manual_tier_kbps.load(Ordering::Acquire);
+                let qp_br = if user_tier_br > 0 {
+                    user_tier_br.max(br_now)
+                } else {
+                    br_now.max(24_000)
+                };
                 let (min_qp, max_qp) = qlink_media::operating_point::OperatingPointSelector::qp_bounds_for(
                     proto_codec,
-                    br_now.max(24_000),
+                    qp_br,
                     intent,
                 );
                 target_min_qp.store(min_qp, Ordering::Relaxed);
@@ -6479,29 +6769,12 @@ fn run_win_capture_encode_loop(
                 //   * Mobile clients unlock native 4K whenever their Hello hardware decoder probe
                 //     advertised >=3840x2160 (Original/4K/UHD), otherwise crisp native 2K (2560x1440)!
                 let is_mobile = peer_is_mobile.load(Ordering::Acquire);
-                let mobile_hw_4k = pmw >= 3840 && pmh >= 2160;
-                let (eff_pmw, eff_pmh) = if eff_tier_br >= 34_000 {
-                    if !is_mobile || mobile_hw_4k {
-                        (pmw.max(3840), pmh.max(2160))
-                    } else {
-                        (pmw.max(2560), pmh.max(1440))
-                    }
-                } else if eff_tier_br >= 20_000 {
-                    // UHD (20-33 Mbps): unlocks full native 2K (2560x1440), or 4K on desktop
-                    if !is_mobile {
-                        (pmw.max(3840), pmh.max(2160))
-                    } else {
-                        (pmw.min(2560).max(1920), pmh.min(1440).max(1080))
-                    }
-                } else if eff_tier_br >= 11_000 && user_tier_br > 0 {
-                    // Explicit Manual HD (1080P, 11-19 Mbps): cleanly cap >1080p monitors to 1920x1080
-                    // so switching Original (1440p/4K) -> HD (1080P) produces an immediate, real change!
-                    (1920, 1080)
-                } else if eff_tier_br >= 11_000 {
-                    (pmw.max(2560), pmh.max(1440))
-                } else {
-                    (pmw.min(1920), pmh.min(1080))
-                };
+                let (eff_pmw, eff_pmh) = compute_tier_peer_bounds(
+                    eff_tier_br,
+                    pmw,
+                    pmh,
+                    is_mobile,
+                );
                 let min_nonzero = |a: u32, b: u32| match (a, b) {
                     (0, x) | (x, 0) => x,
                     (x, y) => x.min(y),
@@ -6540,33 +6813,44 @@ fn run_win_capture_encode_loop(
             }
         };
         let therm_cap = thermal_fps_cap.load(Ordering::Acquire);
-        let cur_fps = {
-            let base = if unlimited_fps_mode {
-                240
-            } else {
-                eff_fps.clamp(5, 240)
-            };
-            if therm_cap >= 15 {
-                base.min(therm_cap)
-            } else {
-                base
-            }
+        let peer_fps_cap = peer_max_fps.load(Ordering::Acquire);
+        let headroom_cap = headroom_fps_cap.load(Ordering::Acquire);
+        let base_fps_input = if unlimited_fps_mode {
+            qlink_proto::quality::UNLIMITED_FPS
+        } else {
+            eff_fps
         };
+        // Compare against non-headroom base FPS in `need_cfg_change` so `headroom_fps_guard`
+        // step-downs NEVER tear down/rebuild an MF MFT encoder (zero black flash)!
+        let base_cur_fps = effective_fps_cap(base_fps_input, peer_fps_cap, therm_cap);
+        let paced_fps = effective_fps_with_headroom(
+            base_fps_input,
+            peer_fps_cap,
+            therm_cap,
+            headroom_cap,
+        );
         let desired_cfg = (
             want_ew,
             want_eh,
-            cur_fps,
+            base_cur_fps,
             want_codec.to_wire_u8(),
             want_v2_color,
             want_444,
         );
-        let _ = enc_fps;
-        // Decouple FPS changes from full GPU encoder teardown: capture `cadence` enforces exact
-        // target FPS with 0ms stutter and zero IDR burst! Only rebuild on resolution/codec/color/4:4:4.
+        let has_instant_br = vram_worker
+            .as_ref()
+            .is_some_and(|w| w.instant_bitrate_reconfig)
+            || (vram_worker.is_none()
+                && fallback_encoder
+                    .as_ref()
+                    .is_some_and(|e| e.supports_instant_bitrate_reconfigure()));
+        // Decouple FPS changes from full GPU encoder teardown on instant-reconfigure encoders (NVENC);
+        // Media Foundation MFTs rebuild cleanly on base FPS change so `MF_MT_FRAME_RATE` & `sample_duration` update.
         let need_cfg_change = (want_ew, want_eh) != (enc_w, enc_h)
             || want_codec != active_codec
             || want_v2_color != active_v2_color
-            || want_444 != active_hevc_444;
+            || want_444 != active_hevc_444
+            || (base_cur_fps != enc_fps && !has_instant_br);
         if (need_cfg_change && failed_reconfig != Some(desired_cfg)) || need_bitrate_reconfig {
             let was_bitrate_only = need_bitrate_reconfig && !need_cfg_change;
             need_bitrate_reconfig = false;
@@ -6579,11 +6863,11 @@ fn run_win_capture_encode_loop(
             if resolution_only_change
                 && vram_worker
                     .as_ref()
-                    .is_some_and(|w| w.request_hot_resize(want_ew, want_eh, cur_fps, br_now))
+                    .is_some_and(|w| w.request_hot_resize(want_ew, want_eh, base_cur_fps, br_now))
             {
                 enc_w = want_ew;
                 enc_h = want_eh;
-                enc_fps = cur_fps;
+                enc_fps = base_cur_fps;
                 last_bitrate = br_now;
                 failed_reconfig = None;
                 // NOTE: `reconfigure_resolution` already sets `NV_ENC_RECONFIGURE_PARAMS.flags = resetEncoder | forceIDR`;
@@ -6606,7 +6890,7 @@ fn run_win_capture_encode_loop(
                 cur_rect.3,
                 want_ew,
                 want_eh,
-                cur_fps,
+                base_cur_fps,
                 br_now,
                 want_codec,
                 want_v2_color,
@@ -6620,7 +6904,7 @@ fn run_win_capture_encode_loop(
             ) {
                 enc_w = want_ew;
                 enc_h = want_eh;
-                enc_fps = cur_fps;
+                enc_fps = base_cur_fps;
                 active_codec = want_codec;
                 active_v2_color = want_v2_color;
                 active_hevc_444 = want_444;
@@ -6649,7 +6933,7 @@ fn run_win_capture_encode_loop(
                     cur_rect.3,
                     want_ew,
                     want_eh,
-                    cur_fps,
+                    base_cur_fps,
                     br_now,
                     want_codec,
                     want_v2_color,
@@ -6668,9 +6952,20 @@ fn run_win_capture_encode_loop(
             }
         }
 
-        if cur_fps != enc_fps {
-            enc_fps = cur_fps;
-            stream_state_tx.send_modify(|st| st.fps = cur_fps);
+        if base_cur_fps != enc_fps {
+            enc_fps = base_cur_fps;
+        }
+        let cur_fps = paced_fps;
+        if vram_worker.is_none() {
+            let rep_fps = fallback_applied_fps.min(cur_fps);
+            stream_state_tx.send_if_modified(|st| {
+                if st.fps != rep_fps {
+                    st.fps = rep_fps;
+                    true
+                } else {
+                    false
+                }
+            });
         }
         let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(cur_fps));
         if vram_worker.is_none() {
@@ -6681,10 +6976,14 @@ fn run_win_capture_encode_loop(
                     let accepted = enc.set_bitrate_kbps(new_br);
                     let delta_ratio = new_br.abs_diff(last_bitrate) as f32
                         / last_bitrate.max(1) as f32;
-                    last_bitrate = new_br;
-                    if (!accepted || (!instant && delta_ratio >= 0.15))
-                        && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500)
-                    {
+                    let need_rebuild_now = !accepted
+                        || (!instant
+                            && delta_ratio >= 0.15
+                            && last_bitrate_rebuild.elapsed() >= Duration::from_millis(1500));
+                    if accepted || need_rebuild_now {
+                        last_bitrate = new_br;
+                    }
+                    if need_rebuild_now {
                         last_bitrate_rebuild = Instant::now();
                         need_bitrate_reconfig = true;
                     } else {
@@ -6740,15 +7039,15 @@ fn run_win_capture_encode_loop(
         };
         let capture_started = Instant::now();
 
+        let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
         // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread)
-        let cursor_changed = cursor_overlay.poll();
+        let cursor_changed = cursor_overlay.poll_with_fallback(draw_cursor);
         if resend_cursor_flag.swap(false, Ordering::AcqRel) {
             cursor_overlay.force_resend_shape();
         }
         if let Some(shape) = cursor_overlay.take_shape_update() {
             let _ = cursor_tx.send(shape);
         }
-        let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
         let cursor_vis_toggled = draw_cursor != prev_draw_cursor;
         prev_draw_cursor = draw_cursor;
         // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
@@ -6888,6 +7187,7 @@ fn run_win_capture_encode_loop(
                                 br_now,
                                 cur_rect.2,
                                 cur_rect.3,
+                                peer_is_mobile.load(Ordering::Acquire),
                             );
                             let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                                 cur_rect.2,
@@ -7034,6 +7334,7 @@ fn run_win_capture_encode_loop(
                             br_now,
                             cur_rect.2,
                             cur_rect.3,
+                            peer_is_mobile.load(Ordering::Acquire),
                         );
                         let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                             cur_rect.2,
@@ -7149,6 +7450,7 @@ fn run_win_capture_encode_loop(
                             br_now,
                             cur_rect.2,
                             cur_rect.3,
+                            peer_is_mobile.load(Ordering::Acquire),
                         );
                         let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
                             cur_rect.2,
@@ -7561,15 +7863,26 @@ fn effective_peer_bounds_for_stream(
     br_now: u32,
     cur_w: u32,
     cur_h: u32,
+    is_mobile: bool,
 ) -> (u32, u32) {
     if qlink_vdd::VirtualDisplayManager::global().is_solo_mode_active() {
         // Never silently downscale an explicitly enabled 2K/4K Solo Virtual Display below its native size!
         return (pmw.max(cur_w.min(3840)), pmh.max(cur_h.min(2160)));
     }
-    if br_now >= 28_000 {
-        (pmw.max(3840), pmh.max(2160))
+    if br_now >= 34_000 {
+        if !is_mobile || (pmw >= 3840 && pmh >= 2160) {
+            (pmw.max(3840), pmh.max(2160))
+        } else {
+            (2560, 1440)
+        }
+    } else if br_now >= 20_000 {
+        if !is_mobile {
+            (pmw.max(3840), pmh.max(2160))
+        } else {
+            (2560, 1440)
+        }
     } else if br_now >= 8_000 {
-        (pmw.max(2560), pmh.max(1440))
+        (2560, 1440)
     } else {
         (pmw, pmh)
     }
@@ -7794,5 +8107,97 @@ mod tests {
         assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv6Direct, 40_000), 40_000);
         assert_eq!(route_manual_bitrate_cap(RouteKind::Ipv4P2p, 24_000), 24_000);
         assert_eq!(route_manual_bitrate_cap(RouteKind::RelayBackup, 60_000), qlink_media::governor::AUTO_CEILING_KBPS);
+    }
+
+    #[test]
+    fn r23_quality_tier_bounds_and_smooth_downscale() {
+        // Smooth (<=8M) auto-downscales 75% even if caller passed scale=100, and respects manual <75
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 6_000), (1440, 810));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 50, 6_000), (960, 540));
+
+        // HD (11-19M): unlocks true 1:1 native up to 2K (2560x1440) without 1080p cap
+        assert_eq!(compute_tier_peer_bounds(14_000, 3840, 2160, true), (2560, 1440));
+        assert_eq!(compute_tier_peer_bounds(14_000, 2556, 1179, true), (2560, 1440));
+
+        // UHD (20-33M): caps ALL mobile clients at 2K (even 4K-capable mobile), unlocks 4K on desktop
+        assert_eq!(compute_tier_peer_bounds(24_000, 3840, 2160, true), (2560, 1440));
+        assert_eq!(compute_tier_peer_bounds(24_000, 3840, 2160, false), (3840, 2160));
+        assert_eq!(effective_peer_bounds_for_stream(3840, 2160, 28_000, 3840, 2160, true), (2560, 1440));
+
+        // Original (34-49M) / 4K (>=50M): unlocks 4K for desktop and 4K-capable mobile
+        assert_eq!(compute_tier_peer_bounds(40_000, 3840, 2160, true), (3840, 2160));
+        assert_eq!(compute_tier_peer_bounds(60_000, 2556, 1179, true), (2560, 1440));
+    }
+
+    #[test]
+    fn r24_effective_fps_cap_and_headroom_ladder() {
+        assert_eq!(effective_fps_cap(144, 120, 0), 120);
+        assert_eq!(effective_fps_cap(144, 120, 60), 60);
+        assert_eq!(effective_fps_cap(144, 0, 0), 144);
+        assert_eq!(effective_fps_cap(qlink_proto::quality::UNLIMITED_FPS, 120, 0), 120);
+
+        assert_eq!(headroom_step_down(144, 9.5), 90);
+        assert_eq!(headroom_step_down(144, 12.0), 60);
+        assert_eq!(headroom_step_down(60, 35.0), 45);
+        assert_eq!(headroom_step_down(30, 50.0), 30);
+
+        assert_eq!(headroom_step_up(45, 120, 120, 0), Some((60, 120)));
+        assert_eq!(headroom_step_up(60, 120, 120, 60), None);
+        assert_eq!(headroom_step_up(90, 144, 120, 0), Some((120, 120)));
+    }
+
+    #[test]
+    fn r25_wifi_fec_jitter_protects_manual_floors() {
+        // Wi-Fi hotspot with 5% random loss fully absorbed by RS-FEC (fec_unrec_1s=0, rtt_queue=15ms)
+        let (random_only, loss, clean) = wifi_jitter_transport_loss(true, 0, 5.0, 15.0, 0.0);
+        assert!(random_only && loss == 0.0 && clean);
+
+        // Manual tier floors never collapse to 2M on transient Wi-Fi jitter
+        assert_eq!(manual_tier_floor_kbps(60_000, false, false), 24_000);
+        assert_eq!(manual_tier_floor_kbps(40_000, false, false), 18_000);
+        assert_eq!(manual_tier_floor_kbps(24_000, false, false), 14_000);
+        assert_eq!(manual_tier_floor_kbps(14_000, false, false), 8_000);
+
+        // WAN P2P with 5% FEC-absorbed loss and bounded queue delay must also stay clean
+        let (wan_random_only, wan_loss, wan_clean) =
+            wifi_jitter_transport_loss(false, 0, 5.0, 18.0, 0.0);
+        assert!(wan_random_only && wan_loss == 0.0 && wan_clean);
+
+        // Genuine congestion (fec_unrec_1s > 1 or high queue delay) must surface transport loss
+        let (cong_random, cong_loss, cong_clean) =
+            wifi_jitter_transport_loss(false, 4, 8.0, 95.0, 4.0);
+        assert!(!cong_random && cong_loss >= 8.0 && !cong_clean);
+    }
+
+    #[test]
+    fn r24_headroom_and_peer_max_fps_edge_cases() {
+        // peer_max_fps=120 caps UNLIMITED_FPS(1000) and 144Hz cleanly
+        assert_eq!(effective_fps_cap(qlink_proto::quality::UNLIMITED_FPS, 120, 0), 120);
+        assert_eq!(effective_fps_cap(144, 120, 0), 120);
+        // thermal_fps_cap=60 takes precedence over 120Hz peer ceiling
+        assert_eq!(effective_fps_cap(144, 120, 60), 60);
+        // Invalid/low peer_max_fps < 30 is ignored (unbounded)
+        assert_eq!(effective_fps_cap(144, 24, 0), 144);
+        // Step-down from 120 when thermal=0 and ewma=10ms -> 90; recovery stops at thermal cap when active
+        assert_eq!(headroom_step_down(120, 10.0), 90);
+        assert_eq!(headroom_step_up(45, 120, 120, 60), Some((60, 60)));
+        assert_eq!(headroom_step_up(45, 120, 120, 0), Some((60, 120)));
+
+        // Headroom cap only narrows effective_fps_with_headroom while leaving base effective_fps_cap intact
+        assert_eq!(effective_fps_cap(120, 120, 0), 120);
+        assert_eq!(effective_fps_with_headroom(120, 120, 0, 45), 45);
+        assert_eq!(effective_fps_with_headroom(120, 120, 60, 90), 60);
+        assert_eq!(effective_fps_with_headroom(120, 120, 0, 0), 120);
+
+        // Non-instant MF MFT ignores rc_fps/enc_fps/tight_vbv/max_qp jitter when bitrate & min_qp unchanged
+        assert!(!should_reconf_rate_and_qp(
+            false, 14_000, 14_000, 4, 4, 20, 18, 60, 120, 45, 60, true, false
+        ));
+        assert!(should_reconf_rate_and_qp(
+            false, 24_000, 14_000, 4, 4, 18, 18, 60, 60, 60, 60, false, false
+        ));
+        assert!(should_reconf_rate_and_qp(
+            true, 14_000, 14_000, 4, 4, 18, 18, 60, 60, 45, 60, false, false
+        ));
     }
 }

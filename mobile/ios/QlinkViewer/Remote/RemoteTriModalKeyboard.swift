@@ -84,7 +84,9 @@ struct IOSTriModalKeyboardPanel: View {
 
     @State private var activeTab = 0 // 0=输入法 1=快捷键 2=电脑键盘
     @State private var imeShouldFocus = true
+    @State private var imeFocusTrigger: Int = 0
     @State private var dockCollapsed = false
+    @State private var showClipboardHistory = false
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
     @State private var shortcuts = loadIOSPersistedShortcuts()
@@ -231,136 +233,194 @@ struct IOSTriModalKeyboardPanel: View {
         }
     }
 
+    private func pasteClipboardOnce() {
+        guard ensureControllable() else { return }
+        if let clip = UIPasteboard.general.string, !clip.isEmpty {
+            let normalized = IOSClipboardHistoryStore.normalize(clip)
+            guard !normalized.isEmpty else { return }
+            store.clipboardHistory.record(normalized)
+            guard store.clipboardHistory.canCommitPaste(normalized) else { return }
+            store.triggerHapticClick()
+            bridge.sendText(normalized)
+            store.showTransientToast("已粘贴剪贴板")
+        } else {
+            store.triggerHapticClick()
+            bridge.sendMultiChord([0x11, 0x56])
+        }
+    }
+
+    private func pasteHistoryItem(_ item: IOSClipboardHistoryItem) {
+        guard ensureControllable() else { return }
+        let normalized = IOSClipboardHistoryStore.normalize(item.text)
+        guard !normalized.isEmpty else { return }
+        store.clipboardHistory.record(normalized)
+        guard store.clipboardHistory.canCommitPaste(normalized) else { return }
+        store.triggerHapticClick()
+        bridge.sendText(normalized)
+        withAnimation(.easeOut(duration: 0.16)) {
+            showClipboardHistory = false
+        }
+        store.showTransientToast("已粘贴")
+    }
+
     var body: some View {
         Group {
             if activeTab == 0 {
                 // Zero-Obstruction IME Dock:
-                // Keep the Sentinel UITextView invisible (1x1) so the ENTIRE viewing viewport above the
-                // system keyboard stays 100% unobstructed; dock only a slim, translucent, collapsible
-                // mini action capsule tucked neatly to the right edge!
+                // Keep the Sentinel UITextView in a valid non-zero frame (44x32) with allowsHitTesting(false)
+                // so iPadOS UIKit never rejects first-responder focus while leaving the viewport unobstructed.
                 let pillH: CGFloat = 28
-                ZStack(alignment: .trailing) {
-                    IOSLiveImeProxyView(
-                        placeholder: "",
-                        shouldFocus: imeShouldFocus,
-                        fontSize: 12,
-                        onCommitText: { text in
-                            guard ensureControllable(), !text.isEmpty else { return }
-                            bridge.sendText(text)
-                        },
-                        onBackspace: {
-                            tapKeySilent(0x08)
-                        },
-                        onEnter: {
-                            tapKeySilent(0x0D)
-                        },
-                        onSystemDismiss: {
-                            // User tapped the system keyboard's own dismiss button (`v`): sync state
-                            // immediately so SwiftUI never forces the keyboard back open!
-                            if activeTab == 0 && imeShouldFocus {
-                                imeShouldFocus = false
-                                releaseSticky()
-                                onClose()
+                VStack(alignment: .trailing, spacing: 6) {
+                    if showClipboardHistory {
+                        IOSClipboardHistoryPanelView(
+                            isLandscape: isLandscape,
+                            onSelectItem: { item in pasteHistoryItem(item) },
+                            onClose: {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showClipboardHistory = false
+                                }
                             }
-                        }
-                    )
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .allowsHitTesting(false)
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
 
-                    HStack(spacing: 4) {
-                        if dockCollapsed {
-                            Button {
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                    dockCollapsed = false
+                    ZStack(alignment: .trailing) {
+                        IOSLiveImeProxyView(
+                            placeholder: "",
+                            shouldFocus: imeShouldFocus,
+                            focusTrigger: imeFocusTrigger,
+                            fontSize: 12,
+                            onCommitText: { text in
+                                guard ensureControllable(), !text.isEmpty else { return }
+                                bridge.sendText(text)
+                            },
+                            onBackspace: {
+                                tapKeySilent(0x08)
+                            },
+                            onEnter: {
+                                tapKeySilent(0x0D)
+                            },
+                            onSystemDismiss: {
+                                // User tapped the system keyboard's own dismiss button (`v`): sync state
+                                // immediately so SwiftUI never forces the keyboard back open!
+                                if activeTab == 0 && imeShouldFocus {
+                                    imeShouldFocus = false
+                                    showClipboardHistory = false
+                                    releaseSticky()
+                                    onClose()
                                 }
-                            } label: {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .frame(width: pillH, height: pillH)
                             }
-                            .buttonStyle(.plain)
-                        } else {
-                            Button {
-                                guard ensureControllable() else { return }
-                                if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                    bridge.sendText(clip)
-                                    store.showTransientToast("已粘贴剪贴板")
-                                } else {
-                                    bridge.sendMultiChord([0x11, 0x56])
+                        )
+                        .frame(width: 44, height: 32)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+
+                        HStack(spacing: 4) {
+                            if dockCollapsed {
+                                Button {
+                                    imeShouldFocus = true
+                                    imeFocusTrigger &+= 1
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                        dockCollapsed = false
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                        .frame(width: pillH, height: pillH)
                                 }
-                            } label: {
+                                .buttonStyle(.plain)
+                            } else {
                                 Image(systemName: "doc.on.clipboard")
                                     .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(showClipboardHistory ? RemotePalette.primaryBlue : .white)
                                     .frame(width: pillH, height: pillH)
-                                    .background(Color.white.opacity(0.10), in: Circle())
-                            }
-                            .buttonStyle(.plain)
+                                    .background(
+                                        showClipboardHistory ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
+                                        in: Circle()
+                                    )
+                                    .contentShape(Circle())
+                                    .onTapGesture {
+                                        pasteClipboardOnce()
+                                    }
+                                    .onLongPressGesture(minimumDuration: 0.35) {
+                                        store.triggerHapticClick()
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            showClipboardHistory.toggle()
+                                        }
+                                    }
 
-                            Button {
-                                tapKey(0x1B)
-                            } label: {
-                                Text("Esc")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 7)
-                                    .frame(height: pillH)
-                                    .background(Color.white.opacity(0.10), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                imeShouldFocus = false
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                    activeTab = 2
+                                Button {
+                                    tapKey(0x1B)
+                                } label: {
+                                    Text("Esc")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: pillH)
+                                        .background(Color.white.opacity(0.10), in: Capsule())
                                 }
-                            } label: {
-                                Image(systemName: "keyboard")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.white)
-                                    .frame(width: pillH, height: pillH)
-                                    .background(Color.white.opacity(0.10), in: Circle())
-                            }
-                            .buttonStyle(.plain)
+                                .buttonStyle(.plain)
 
-                            Button {
-                                imeShouldFocus = false
-                                releaseSticky()
-                                onClose()
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: pillH, height: pillH)
-                                    .background(Color.white.opacity(0.10), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                    dockCollapsed = true
+                                Button {
+                                    imeShouldFocus = false
+                                    showClipboardHistory = false
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                        activeTab = 2
+                                    }
+                                } label: {
+                                    Image(systemName: "keyboard")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .frame(width: pillH, height: pillH)
+                                        .background(Color.white.opacity(0.10), in: Circle())
                                 }
-                            } label: {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.7))
-                                    .frame(width: 20, height: pillH)
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    imeShouldFocus = false
+                                    showClipboardHistory = false
+                                    releaseSticky()
+                                    onClose()
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: pillH, height: pillH)
+                                        .background(Color.white.opacity(0.10), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                        dockCollapsed = true
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.7))
+                                        .frame(width: 20, height: pillH)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, dockCollapsed ? 2 : 5)
+                        .padding(.vertical, 3)
+                        .remoteFlatSurface(
+                            in: Capsule(),
+                            fill: RemotePalette.drawerBg.opacity(dockCollapsed ? 0.65 : 0.82)
+                        )
+                        .contentShape(Capsule())
+                        .onTapGesture {
+                            imeShouldFocus = true
+                            imeFocusTrigger &+= 1
                         }
                     }
-                    .padding(.horizontal, dockCollapsed ? 2 : 5)
-                    .padding(.vertical, 3)
-                    .remoteFlatSurface(
-                        in: Capsule(),
-                        fill: RemotePalette.drawerBg.opacity(dockCollapsed ? 0.65 : 0.82)
-                    )
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .onAppear {
                     imeShouldFocus = true
+                    imeFocusTrigger &+= 1
                 }
             } else {
                 let isPad = QlinkOrientationManager.isPad
@@ -444,12 +504,16 @@ struct IOSTriModalKeyboardPanel: View {
                                 let sel = activeTab == idx
                                 Button {
                                     releaseSticky()
+                                    showClipboardHistory = false
                                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                                         customPickMode = false
                                         activeTab = idx
                                     }
                                     if idx == 0 {
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { imeShouldFocus = true }
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                            imeShouldFocus = true
+                                            imeFocusTrigger &+= 1
+                                        }
                                     } else {
                                         imeShouldFocus = false
                                     }
@@ -473,25 +537,29 @@ struct IOSTriModalKeyboardPanel: View {
                                 .buttonStyle(.plain)
                             }
 
-                            Button {
-                                guard ensureControllable() else { return }
-                                if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                    bridge.sendText(clip)
-                                } else {
-                                    bridge.sendMultiChord([0x11, 0x56])
+                            Text("粘贴")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .frame(height: 24)
+                                .background(
+                                    showClipboardHistory ? RemotePalette.primaryBlue : RemotePalette.cardSurfaceAlt,
+                                    in: Capsule()
+                                )
+                                .contentShape(Capsule())
+                                .onTapGesture {
+                                    pasteClipboardOnce()
                                 }
-                            } label: {
-                                Text("粘贴")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 24)
-                                    .background(RemotePalette.cardSurfaceAlt, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 6)
+                                .onLongPressGesture(minimumDuration: 0.35) {
+                                    store.triggerHapticClick()
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                        showClipboardHistory.toggle()
+                                    }
+                                }
+                                .padding(.trailing, 6)
 
                             Button {
+                                showClipboardHistory = false
                                 releaseSticky()
                                 onClose()
                             } label: {
@@ -528,6 +596,22 @@ struct IOSTriModalKeyboardPanel: View {
                     fill: RemotePalette.drawerBg.opacity(0.97)
                 )
                 .frame(maxWidth: isPad ? (isLandscape ? 860 : 720) : (isLandscape ? 680 : .infinity))
+                .overlay(alignment: .topTrailing) {
+                    if showClipboardHistory {
+                        IOSClipboardHistoryPanelView(
+                            isLandscape: isLandscape,
+                            onSelectItem: { item in pasteHistoryItem(item) },
+                            onClose: {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    showClipboardHistory = false
+                                }
+                            }
+                        )
+                        .padding(.top, fixedHeaderH + 6)
+                        .padding(.trailing, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+                    }
+                }
                 .alert("重命名快捷键", isPresented: Binding(
                     get: { renamingTile != nil },
                     set: { if !$0 { renamingTile = nil } }
@@ -1026,6 +1110,88 @@ struct IOSTriModalKeyboardPanel: View {
     }
 }
 
+private struct IOSClipboardHistoryPanelView: View {
+    @ObservedObject private var history = IOSClipboardHistoryStore.shared
+    let isLandscape: Bool
+    let onSelectItem: (IOSClipboardHistoryItem) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        let isPad = QlinkOrientationManager.isPad
+        let panelW: CGFloat = isPad ? (isLandscape ? 360 : 340) : (isLandscape ? 320 : 286)
+        let listMaxH: CGFloat = isPad ? (isLandscape ? 190 : 210) : (isLandscape ? 128 : 172)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("剪贴板历史")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                if !history.items.isEmpty {
+                    Button("清空") {
+                        history.clearAll()
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(RemotePalette.warningOrange)
+                    .buttonStyle(.plain)
+                }
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if history.items.isEmpty {
+                Text("暂无剪贴板记录")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(0.5))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 16)
+            } else {
+                ScrollView(showsIndicators: true) {
+                    VStack(spacing: 4) {
+                        ForEach(history.items) { item in
+                            HStack(spacing: 6) {
+                                Text(item.text.replacingOccurrences(of: "\n", with: " "))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        onSelectItem(item)
+                                    }
+
+                                Button {
+                                    history.remove(id: item.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                        .frame(width: 20, height: 20)
+                                        .background(Color.white.opacity(0.08), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+                .frame(maxHeight: listMaxH)
+            }
+        }
+        .padding(10)
+        .frame(width: panelW)
+        .darkLiquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false)
+    }
+}
+
 /// Sentinel-anchored real-time UIKit IME proxy:
 /// - Keeps a zero-width sentinel (`\u{200B}`) so native iOS Backspace (`⌫`) works even on an empty field
 ///   (including continuous long-press delete) without interfering with Chinese Pinyin marked-text editing.
@@ -1034,6 +1200,8 @@ struct IOSTriModalKeyboardPanel: View {
 private final class SentinelImeTextView: UITextView {
     static let sentinel = "\u{200B}"
     var onEmptyBackspace: (() -> Void)?
+    var onMovedToWindow: ((SentinelImeTextView) -> Void)?
+    var onInterceptPaste: ((String) -> Void)?
     let placeholderLabel = UILabel()
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
@@ -1047,6 +1215,14 @@ private final class SentinelImeTextView: UITextView {
         smartQuotesType = .no
         smartDashesType = .no
         smartInsertDeleteType = .no
+        if #available(iOS 17.0, *) {
+            inlinePredictionType = .no
+        }
+        #if compiler(>=6.0)
+        if #available(iOS 18.0, *) {
+            writingToolsBehavior = .none
+        }
+        #endif
         returnKeyType = .default
         isScrollEnabled = false
         textContainerInset = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
@@ -1063,9 +1239,24 @@ private final class SentinelImeTextView: UITextView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onMovedToWindow?(self)
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         placeholderLabel.frame = bounds.inset(by: UIEdgeInsets(top: 0, left: 2, bottom: 0, right: 2))
+    }
+
+    override func paste(_ sender: Any?) {
+        if let raw = UIPasteboard.general.string, !raw.isEmpty {
+            onInterceptPaste?(raw)
+        } else {
+            resetToSentinel()
+        }
     }
 
     func updatePlaceholderVisibility() {
@@ -1094,6 +1285,7 @@ private final class SentinelImeTextView: UITextView {
     func resetToSentinel() {
         text = Self.sentinel
         selectedRange = NSRange(location: Self.sentinel.utf16.count, length: 0)
+        undoManager?.removeAllActions()
         updatePlaceholderVisibility()
     }
 }
@@ -1101,6 +1293,7 @@ private final class SentinelImeTextView: UITextView {
 private struct IOSLiveImeProxyView: UIViewRepresentable {
     let placeholder: String
     let shouldFocus: Bool
+    let focusTrigger: Int
     let fontSize: CGFloat
     let onCommitText: (String) -> Void
     let onBackspace: () -> Void
@@ -1125,6 +1318,13 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         tv.onEmptyBackspace = { [weak coord = context.coordinator] in
             coord?.fireBackspaceDedup()
         }
+        tv.onMovedToWindow = { [weak coord = context.coordinator] view in
+            coord?.retryFocusIfNeeded(view)
+        }
+        tv.onInterceptPaste = { [weak coord = context.coordinator, weak tv] raw in
+            guard let tv else { return }
+            coord?.handleInterceptPaste(raw, tv: tv)
+        }
         tv.resetToSentinel()
         return tv
     }
@@ -1138,11 +1338,13 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         tv.font = .systemFont(ofSize: fontSize)
         tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
         tv.placeholderLabel.text = placeholder
-        // Only auto-focus on rising edge (or first appear), NEVER fight UIKit after user
+        // Only auto-focus on rising edge, focusTrigger bump, or window attachment—never fight UIKit after user
         // taps the system keyboard's own dismiss button!
         let risingEdge = shouldFocus && !coord.lastShouldFocus
+        let triggerBumped = shouldFocus && (coord.lastFocusTrigger != focusTrigger)
         coord.lastShouldFocus = shouldFocus
-        if risingEdge && !tv.isFirstResponder {
+        coord.lastFocusTrigger = focusTrigger
+        if (risingEdge || triggerBumped) && !tv.isFirstResponder {
             coord.suppressEndEditingCallback = false
             DispatchQueue.main.async {
                 if tv.window != nil && coord.lastShouldFocus && !tv.isFirstResponder {
@@ -1157,15 +1359,19 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var onCommitText: (String) -> Void
         var onBackspace: () -> Void
         var onEnter: () -> Void
         var onSystemDismiss: () -> Void
         var lastShouldFocus = false
+        var lastFocusTrigger = 0
         var suppressEndEditingCallback = false
         private var resetting = false
         private var lastBackspaceAt: CFAbsoluteTime = 0
+        private var lastPasteText: String = ""
+        private var lastPasteAt: CFAbsoluteTime = 0
 
         init(
             onCommitText: @escaping (String) -> Void,
@@ -1177,6 +1383,46 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
             self.onBackspace = onBackspace
             self.onEnter = onEnter
             self.onSystemDismiss = onSystemDismiss
+        }
+
+        func retryFocusIfNeeded(_ tv: SentinelImeTextView) {
+            guard lastShouldFocus && !tv.isFirstResponder else { return }
+            suppressEndEditingCallback = false
+            DispatchQueue.main.async { [weak self, weak tv] in
+                guard let self, let tv, tv.window != nil, self.lastShouldFocus, !tv.isFirstResponder else { return }
+                tv.becomeFirstResponder()
+            }
+        }
+
+        func scheduleSafeReset(_ tv: SentinelImeTextView) {
+            resetting = true
+            tv.resetToSentinel()
+            resetting = false
+            DispatchQueue.main.async { [weak self, weak tv] in
+                guard let self, let tv, tv.markedTextRange == nil else { return }
+                if (tv.text ?? "") != SentinelImeTextView.sentinel {
+                    self.resetting = true
+                    tv.resetToSentinel()
+                    self.resetting = false
+                }
+            }
+        }
+
+        func handleInterceptPaste(_ raw: String, tv: SentinelImeTextView) {
+            let normalized = IOSClipboardHistoryStore.normalize(raw)
+            guard !normalized.isEmpty else {
+                scheduleSafeReset(tv)
+                return
+            }
+            IOSClipboardHistoryStore.shared.record(normalized)
+            guard IOSClipboardHistoryStore.shared.canCommitPaste(normalized) else {
+                scheduleSafeReset(tv)
+                return
+            }
+            lastPasteText = normalized
+            lastPasteAt = CFAbsoluteTimeGetCurrent()
+            onCommitText(normalized)
+            scheduleSafeReset(tv)
         }
 
         func fireBackspaceDedup() {
@@ -1208,10 +1454,8 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 // Flush any stray text first, then send native VK_RETURN while keeping keyboard open!
                 let pending = (tv.text ?? "").replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
                 if !pending.isEmpty {
-                    onCommitText(pending)
-                    resetting = true
-                    tv.resetToSentinel()
-                    resetting = false
+                    onCommitText(IOSClipboardHistoryStore.normalize(pending))
+                    scheduleSafeReset(tv)
                 }
                 onEnter()
                 return false
@@ -1221,9 +1465,7 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 let current = tv.text ?? ""
                 if current == SentinelImeTextView.sentinel || range.location == 0 {
                     fireBackspaceDedup()
-                    resetting = true
-                    tv.resetToSentinel()
-                    resetting = false
+                    scheduleSafeReset(tv)
                     return false
                 }
             }
@@ -1240,19 +1482,21 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
             let raw = tv.text ?? ""
             let committed = raw.replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
             if !committed.isEmpty {
-                let parts = committed.split(separator: "\n", omittingEmptySubsequences: false)
-                for (idx, part) in parts.enumerated() {
-                    if !part.isEmpty {
-                        onCommitText(String(part))
-                    }
-                    if idx + 1 < parts.count {
-                        onEnter()
+                let normalized = IOSClipboardHistoryStore.normalize(committed)
+                let now = CFAbsoluteTimeGetCurrent()
+                if !(normalized == lastPasteText && (now - lastPasteAt) < 0.40) {
+                    let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+                    for (idx, part) in parts.enumerated() {
+                        if !part.isEmpty {
+                            onCommitText(String(part))
+                        }
+                        if idx + 1 < parts.count {
+                            onEnter()
+                        }
                     }
                 }
             }
-            resetting = true
-            tv.resetToSentinel()
-            resetting = false
+            scheduleSafeReset(tv)
         }
     }
 }

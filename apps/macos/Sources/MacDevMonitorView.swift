@@ -50,10 +50,26 @@ struct MacDevTelemetryEvent: Identifiable, Equatable {
 /// Real-time blackbox event stream, anomaly aggregation, ZIP export/upload, and `#if QLINK_DEV_CHANNEL` 10-Stage AutoTest.
 struct MacDevMonitorView: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var hostManager: MacHostManager
     @ObservedObject var account: MacAccountStore
     let palette: QPalette
     var onClose: (() -> Void)? = nil
+
+    init(
+        bridge: QlinkBridge,
+        hostManager: MacHostManager,
+        account: MacAccountStore,
+        palette: QPalette,
+        onClose: (() -> Void)? = nil
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.hostManager = hostManager
+        self.account = account
+        self.palette = palette
+        self.onClose = onClose
+    }
 
     enum Tab: String, CaseIterable {
         case dashboard = "实时连接"
@@ -335,7 +351,7 @@ struct MacDevMonitorView: View {
                     title: "本机作为控制端快照（macOS Viewer）",
                     snap: viewerSnap,
                     fallbackStatus: bridge.isConnected
-                        ? String(format: "%@ · %.0f FPS · %.1f ms · %.1f Mbps", bridge.telemetry.routeName, bridge.telemetry.fps, bridge.telemetry.rttMs, bridge.telemetry.kbps / 1000.0)
+                        ? String(format: "%@ · %.0f FPS · %.1f ms · %.1f Mbps", telemetryStore.telemetry.routeName, telemetryStore.telemetry.fps, telemetryStore.telemetry.rttMs, telemetryStore.telemetry.kbps / 1000.0)
                         : "未连接 / 无实时视频流"
                 )
 
@@ -463,7 +479,7 @@ struct MacDevMonitorView: View {
                 statCell("五段 p50 (采/编)", "\(num("cap_p50_ms")) / \(num("enc_p50_ms")) ms")
                 statCell("网+FEC / 解 / 显", "\(num("net_fec_p50_ms")) / \(num("dec_p50_ms")) / \(num("present_p50_ms")) ms")
                 statCell("本地掉帧 / FEC败", "\(d["local_drop_frames"] ?? "-") / \(d["fec_unrec_frames"] ?? "-")")
-                statCell("编码格式", "\(d["codec"] ?? bridge.telemetry.codecName)")
+                statCell("编码格式", "\(d["codec"] ?? telemetryStore.telemetry.codecName)")
             }
         }
         .padding(14)

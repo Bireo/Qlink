@@ -168,25 +168,39 @@ struct MacRemoteConnectingOverlay: View {
 
 struct MacRemoteNetHudOverlay: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var session: MacRemoteSessionState
     let isAuditMode: Bool
     var onTap: () -> Void
 
+    init(
+        bridge: QlinkBridge,
+        session: MacRemoteSessionState,
+        isAuditMode: Bool,
+        onTap: @escaping () -> Void
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.session = session
+        self.isAuditMode = isAuditMode
+        self.onTap = onTap
+    }
+
     private var effectiveRtt: Float {
-        isAuditMode && bridge.telemetry.rttMs == 0 ? 14 : bridge.telemetry.rttMs
+        isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : telemetryStore.telemetry.rttMs
     }
 
     private var effectiveFps: Float {
-        isAuditMode && bridge.telemetry.fps == 0 ? 60 : bridge.telemetry.fps
+        isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : telemetryStore.telemetry.fps
     }
 
     private var effectiveKbps: Float {
-        isAuditMode && bridge.telemetry.kbps == 0 ? 12_400 : bridge.telemetry.kbps
+        isAuditMode && telemetryStore.telemetry.kbps == 0 ? 12_400 : telemetryStore.telemetry.kbps
     }
 
     private var routeTag: String {
-        let r = bridge.telemetry.routeName
-        if bridge.telemetry.isRelayOnly { return "Relay" }
+        let r = telemetryStore.telemetry.routeName
+        if telemetryStore.telemetry.isRelayOnly { return "Relay" }
         if r.contains("LAN") { return "LAN P2P" }
         if r.contains("IPv6") { return "IPv6 P2P" }
         if r.contains("P2P") { return "P2P" }
@@ -202,7 +216,7 @@ struct MacRemoteNetHudOverlay: View {
     }
 
     private var dotColor: Color {
-        if bridge.telemetry.isRelayOnly { return .orange }
+        if telemetryStore.telemetry.isRelayOnly { return .orange }
         if effectiveRtt < 25 { return Color(hex: 0x30D158) }
         if effectiveRtt < 70 { return Color(hex: 0x64D2FF) }
         return .orange
@@ -220,9 +234,9 @@ struct MacRemoteNetHudOverlay: View {
                     .fill(dotColor)
                     .frame(width: 6.8, height: 6.8)
 
-                Text("\(routeTag) · \(Int(effectiveRtt))ms · \(Int(effectiveFps))fps · \(String(format: "%.1f%%", bridge.telemetry.lossPct)) · \(rateLabel) · \(bridge.telemetry.codecName.uppercased())")
+                Text("\(routeTag) · \(Int(effectiveRtt))ms · \(Int(effectiveFps))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(bridge.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
+                    .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
                     .lineLimit(1)
             }
             .padding(.horizontal, 11)
@@ -249,10 +263,26 @@ struct MacRemoteNetHudOverlay: View {
 
 struct MacFloatingControlBar: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var session: MacRemoteSessionState
     let containerSize: CGSize
     let isAuditMode: Bool
     let actions: MacRemoteActionHandler
+
+    init(
+        bridge: QlinkBridge,
+        session: MacRemoteSessionState,
+        containerSize: CGSize,
+        isAuditMode: Bool,
+        actions: MacRemoteActionHandler
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.session = session
+        self.containerSize = containerSize
+        self.isAuditMode = isAuditMode
+        self.actions = actions
+    }
 
     @State private var isHoveringBar: Bool = false
     @State private var isHoveringRevealPill: Bool = false
@@ -493,9 +523,9 @@ struct MacFloatingControlBar: View {
             .buttonStyle(.plain)
             .help("虚拟屏独占并熄灭远端物理屏幕")
         case .netStats:
-            let rtt = isAuditMode && bridge.telemetry.rttMs == 0 ? 14 : Int(bridge.telemetry.rttMs)
-            let fps = isAuditMode && bridge.telemetry.fps == 0 ? 60 : Int(bridge.telemetry.fps)
-            let mbps = isAuditMode && bridge.telemetry.kbps == 0 ? 12.4 : Double(bridge.telemetry.kbps / 1000.0)
+            let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs)
+            let fps = isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : Int(telemetryStore.telemetry.fps)
+            let mbps = isAuditMode && telemetryStore.telemetry.kbps == 0 ? 12.4 : Double(telemetryStore.telemetry.kbps / 1000.0)
             let netOpen: Bool = {
                 if case .controlHub(.network) = session.activePopup { return true }
                 return false
@@ -505,11 +535,11 @@ struct MacFloatingControlBar: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(bridge.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
                         .frame(width: 6, height: 6)
                     Text(String(format: "%dms · %dfps · %.1fM", rtt, fps, mbps))
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(bridge.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.92))
+                        .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.92))
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 26)
@@ -689,7 +719,7 @@ struct MacFloatingControlBar: View {
                         .foregroundStyle(popupActive ? Color(hex: 0x6EBEFF) : Color.white.opacity(0.95))
 
                     Circle()
-                        .fill(bridge.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
                         .frame(width: 6.5, height: 6.5)
                         .offset(x: isLeft ? 11 : -11, y: -11)
                 }
@@ -735,13 +765,13 @@ struct MacFloatingControlBar: View {
 
     private var quickCapsuleView: some View {
         let shown = Array(session.visibleToolbarItems.prefix(16))
-        let rtt = isAuditMode && bridge.telemetry.rttMs == 0 ? 14 : Int(bridge.telemetry.rttMs)
-        let fps = isAuditMode && bridge.telemetry.fps == 0 ? 60 : Int(bridge.telemetry.fps)
+        let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs)
+        let fps = isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : Int(telemetryStore.telemetry.fps)
 
         return VStack(spacing: 10) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(bridge.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                    .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
                     .frame(width: 6.5, height: 6.5)
                 Text("\(rtt)ms · \(fps)fps")
                     .font(.system(size: 11.5, design: .monospaced))
@@ -1127,9 +1157,23 @@ struct MacAssistCodeModal: View {
 
 struct MacSessionInfoModal: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     let targetDeviceId: String
     let targetDisplayName: String
     var onClose: () -> Void
+
+    init(
+        bridge: QlinkBridge,
+        targetDeviceId: String,
+        targetDisplayName: String,
+        onClose: @escaping () -> Void
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.targetDeviceId = targetDeviceId
+        self.targetDisplayName = targetDisplayName
+        self.onClose = onClose
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1153,10 +1197,10 @@ struct MacSessionInfoModal: View {
                     VStack(spacing: 6) {
                         infoRow("目标设备", targetDisplayName.isEmpty ? targetDeviceId : targetDisplayName)
                         infoRow("设备编号", targetDeviceId)
-                        infoRow("连接路径", bridge.telemetry.routeName)
-                        infoRow("视频编解码", bridge.telemetry.codecName.uppercased())
-                        infoRow("远端采集模式", bridge.telemetry.captureMode)
-                        infoRow("实时分辨率", "\(bridge.telemetry.activeWidth)×\(bridge.telemetry.activeHeight) @ \(Int(bridge.telemetry.fps))Hz")
+                        infoRow("连接路径", telemetryStore.telemetry.routeName)
+                        infoRow("视频编解码", telemetryStore.telemetry.codecName.uppercased())
+                        infoRow("远端采集模式", telemetryStore.telemetry.captureMode)
+                        infoRow("实时分辨率", "\(telemetryStore.telemetry.activeWidth)×\(telemetryStore.telemetry.activeHeight) @ \(Int(telemetryStore.telemetry.fps))Hz")
                     }
                     .padding(12)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

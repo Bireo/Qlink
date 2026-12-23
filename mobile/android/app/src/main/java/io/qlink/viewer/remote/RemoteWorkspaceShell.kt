@@ -802,27 +802,8 @@ fun RemoteWorkspaceShell(
     )
     val showActionBar = !isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed &&
         !controller.showKeyboard && !imeVisible && occludedKeyboardPx <= 24 &&
-        !controller.showKeymapEditor && isConnected && hasFirstVideoFrame && !controller.isMobileTarget
+        !controller.showKeymapEditor && isConnected && hasFirstVideoFrame
 
-    // Auto-follow hosted phone's portrait/landscape orientation when controlling a mobile device
-    LaunchedEffect(controller.isMobileTarget, controller.mobileRotationDeg, controller.mobileOrientationLock) {
-        if (!controller.isMobileTarget) return@LaunchedEffect
-        val targetLand = when (controller.mobileOrientationLock) {
-            MobileOrientationLock.AUTO_FOLLOW -> controller.mobileRotationDeg == 90 || controller.mobileRotationDeg == 270
-            MobileOrientationLock.LOCK_PORTRAIT -> false
-            MobileOrientationLock.LOCK_LANDSCAPE -> true
-        }
-        if (controller.isLandscape != targetLand) {
-            controller.isLandscape = targetLand
-            runCatching {
-                activity.requestedOrientation = if (targetLand) {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                }
-            }
-        }
-    }
     val stageEndPad = if (controller.isLandscape && showActionBar) {
         with(shellDensity) { landscapeRailWidthPx.toDp() }
     } else {
@@ -875,29 +856,6 @@ fun RemoteWorkspaceShell(
                 onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
                 onExit = onExit,
             )
-
-            // Target-Adaptive Mobile-to-Mobile Direct Multi-Touch Overlay (active only when target is a phone)
-            if (!isInAndroidPip &&
-                controller.targetProfile == RemoteTargetProfile.MOBILE_CONTROL &&
-                !controller.mobileLocalZoomMode &&
-                !controller.annotateMode &&
-                !controller.showDrawer &&
-                isConnected &&
-                hasFirstVideoFrame
-            ) {
-                MobileDirectTouchOverlay(
-                    controller = controller,
-                    videoAspect = effectiveAspect,
-                    onUserActivity = { uiActivityTick++ },
-                )
-            }
-
-            if (controller.isMobileTarget && isConnected) {
-                MobilePrivacyStatusOverlay(
-                    privacyPaused = controller.mobilePrivacyPaused,
-                    secureBlocked = controller.mobileSecureBlocked,
-                )
-            }
 
             // Screen Annotation Drawing Overlay (Watch-Only & Controller modes)
             var annStrokeSeq by remember { mutableStateOf(1L) }
@@ -1079,7 +1037,7 @@ fun RemoteWorkspaceShell(
                 }
             }
 
-            if (!isInAndroidPip && !controller.isMobileTarget && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+            if (!isInAndroidPip && (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 FloatingControlOrb(
                     isLandscape = controller.isLandscape,
                     avoidKeyboardBottom = controller.showKeyboard || imeVisible,
@@ -1224,60 +1182,33 @@ fun RemoteWorkspaceShell(
                                 )
                             }
 
-                            if (controller.isMobileTarget) {
-                                MobileRemoteActionSheet(
-                                    controller = controller,
-                                    micActive = controller.micActive,
-                                    onToggleSound = {
-                                        controller.soundEnabled = !controller.soundEnabled
-                                        onToggleAudioOutput(controller.soundEnabled)
-                                    },
-                                    onToggleMic = {
-                                        controller.micActive = !controller.micActive
-                                    },
-                                    onOpenFiles = { controller.showFileTransferModal = true },
-                                    onResetLocalZoom = {
-                                        zoomScale = 1f
-                                        panOffset = Offset.Zero
-                                    },
-                                    onExitRemote = onExit,
-                                    onClose = {
-                                        controller.showDrawer = false
-                                        bumpUiActivity()
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                )
-                            } else {
-                                RemoteActionDrawerHost(
-                                    controller = controller,
-                                    keymapStore = keymapStore,
-                                    onRotateScreen = ::toggleOrientation,
-                                    onToggleSound = {
-                                        controller.soundEnabled = !controller.soundEnabled
-                                        onToggleAudioOutput(controller.soundEnabled)
-                                    },
-                                    onToggleRelayReconnect = onToggleRelayReconnect,
-                                    onEnterPip = ::triggerPip,
-                                    onExitRemote = onExit,
-                                    onCloseDrawer = {
-                                        controller.showDrawer = false
-                                        bumpUiActivity()
-                                    },
-                                    onRequestExpand = {
-                                        if (drawerCanExpand) drawerExpanded = true
-                                    },
-                                    onRouteCanExpandChanged = { canExpand ->
-                                        drawerCanExpand = canExpand
-                                        if (!canExpand) drawerExpanded = false
-                                    },
-                                    onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                )
-                            }
+                            RemoteActionDrawerHost(
+                                controller = controller,
+                                keymapStore = keymapStore,
+                                onRotateScreen = ::toggleOrientation,
+                                onToggleSound = {
+                                    controller.soundEnabled = !controller.soundEnabled
+                                    onToggleAudioOutput(controller.soundEnabled)
+                                },
+                                onToggleRelayReconnect = onToggleRelayReconnect,
+                                onEnterPip = ::triggerPip,
+                                onExitRemote = onExit,
+                                onCloseDrawer = {
+                                    controller.showDrawer = false
+                                    bumpUiActivity()
+                                },
+                                onRequestExpand = {
+                                    if (drawerCanExpand) drawerExpanded = true
+                                },
+                                onRouteCanExpandChanged = { canExpand ->
+                                    drawerCanExpand = canExpand
+                                    if (!canExpand) drawerExpanded = false
+                                },
+                                onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                            )
                         }
                     }
                 }
@@ -1294,51 +1225,26 @@ fun RemoteWorkspaceShell(
                     ) + fadeOut(tween(180)),
                     modifier = Modifier.align(Alignment.CenterEnd),
                 ) {
-                    if (controller.isMobileTarget) {
-                        MobileRemoteActionSheet(
-                            controller = controller,
-                            micActive = controller.micActive,
-                            onToggleSound = {
-                                controller.soundEnabled = !controller.soundEnabled
-                                onToggleAudioOutput(controller.soundEnabled)
-                            },
-                            onToggleMic = { controller.micActive = !controller.micActive },
-                            onOpenFiles = { controller.showFileTransferModal = true },
-                            onResetLocalZoom = {
-                                zoomScale = 1f
-                                panOffset = Offset.Zero
-                            },
-                            onExitRemote = onExit,
-                            onClose = {
-                                controller.showDrawer = false
-                                bumpUiActivity()
-                            },
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .width(310.dp),
-                        )
-                    } else {
-                        RemoteActionDrawerHost(
-                            controller = controller,
-                            keymapStore = keymapStore,
-                            onRotateScreen = ::toggleOrientation,
-                            onToggleSound = {
-                                controller.soundEnabled = !controller.soundEnabled
-                                onToggleAudioOutput(controller.soundEnabled)
-                            },
-                            onToggleRelayReconnect = onToggleRelayReconnect,
-                            onEnterPip = ::triggerPip,
-                            onExitRemote = onExit,
-                            onCloseDrawer = {
-                                controller.showDrawer = false
-                                bumpUiActivity()
-                            },
-                            onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .width(292.dp),
-                        )
-                    }
+                    RemoteActionDrawerHost(
+                        controller = controller,
+                        keymapStore = keymapStore,
+                        onRotateScreen = ::toggleOrientation,
+                        onToggleSound = {
+                            controller.soundEnabled = !controller.soundEnabled
+                            onToggleAudioOutput(controller.soundEnabled)
+                        },
+                        onToggleRelayReconnect = onToggleRelayReconnect,
+                        onEnterPip = ::triggerPip,
+                        onExitRemote = onExit,
+                        onCloseDrawer = {
+                            controller.showDrawer = false
+                            bumpUiActivity()
+                        },
+                        onAuthenticateSystemUnlock = ::runWithSystemUnlockAuth,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(292.dp),
+                    )
                 }
             }
 
@@ -1371,7 +1277,6 @@ fun RemoteWorkspaceShell(
         // Zero-Drift Full Unpadded Stage Coordinate Frame for Floating Mouse Orbs & Keymap Runtime Overlay
         // (Exact same full-screen coordinate frame as KeymapEditorScreen — NEVER drifts when toolbars hide/show!)
         if (!isInAndroidPip &&
-            !controller.isMobileTarget &&
             !controller.viewOnly &&
             isConnected &&
             hasFirstVideoFrame &&
@@ -1400,7 +1305,6 @@ fun RemoteWorkspaceShell(
         }
 
         if (!controller.viewOnly &&
-            !controller.isMobileTarget &&
             !controller.isPipMode &&
             !isInAndroidPip &&
             controller.keymapEnabled &&
@@ -1420,56 +1324,6 @@ fun RemoteWorkspaceShell(
                     controller.showKeyboard = true
                 },
             )
-        }
-
-        // Mobile-to-Mobile Floating Top HUD, Virtual Navigation Capsule & Lightweight Inline Text Bar
-        if (!isInAndroidPip && controller.isMobileTarget && isConnected && hasFirstVideoFrame && !controller.showDrawer) {
-            MobileRemoteTopHud(
-                targetName = targetName,
-                controller = controller,
-                onExitLocalZoom = {
-                    controller.mobileLocalZoomMode = false
-                    zoomScale = 1f
-                    panOffset = Offset.Zero
-                },
-                onOpenDrawer = {
-                    controller.mobileTextBarOpen = false
-                    controller.showDrawer = true
-                },
-                onExit = onExit,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .then(safeMod),
-            )
-
-            if (controller.mobileTextBarOpen) {
-                MobileInlineTextBar(
-                    controller = controller,
-                    onDismiss = {
-                        dismissSoftKeyboard()
-                        controller.mobileTextBarOpen = false
-                    },
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-            } else {
-                MobileNavCapsuleBar(
-                    controller = controller,
-                    isLandscape = controller.isLandscape,
-                    micActive = controller.micActive,
-                    onToggleMic = { controller.micActive = !controller.micActive },
-                    onOpenDrawer = { controller.showDrawer = true },
-                    onOpenFiles = { controller.showFileTransferModal = true },
-                    onClearAnnotations = { controller.nativeClient.clearAnnotations() },
-                    onUserActivity = { uiActivityTick++ },
-                    modifier = Modifier
-                        .align(if (controller.isLandscape) Alignment.CenterEnd else Alignment.BottomCenter)
-                        .then(safeMod)
-                        .padding(
-                            bottom = if (controller.isLandscape) 0.dp else 14.dp,
-                            end = if (controller.isLandscape) 12.dp else 0.dp,
-                        ),
-                )
-            }
         }
 
         androidx.compose.animation.AnimatedVisibility(

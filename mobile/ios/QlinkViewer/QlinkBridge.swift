@@ -178,6 +178,14 @@ private final class MediaCallbackBox: @unchecked Sendable {
     }
 }
 
+/// Isolated high-frequency telemetry & file-transfer progress store so 500ms updates
+/// redraw only leaf HUD / drawer / progress views instead of the entire SwiftUI root tree.
+@MainActor
+final class QlinkTelemetryStore: ObservableObject {
+    @Published var telemetry = RemoteTelemetry()
+    @Published var activeFileTransfer: FileTransferProgress? = nil
+}
+
 /// Swift bridge wrapping the Rust `qlink-mobile-ffi` C ABI.
 @MainActor
 final class QlinkBridge: ObservableObject {
@@ -189,21 +197,19 @@ final class QlinkBridge: ObservableObject {
         get { mediaCallbacks.lastVideoFrameAt }
         set { mediaCallbacks.lastVideoFrameAt = newValue }
     }
-    @Published var telemetry = RemoteTelemetry()
+    let telemetryStore = QlinkTelemetryStore()
+    var telemetry: RemoteTelemetry {
+        get { telemetryStore.telemetry }
+        set { telemetryStore.telemetry = newValue }
+    }
     @Published var localDeviceId = ""
     @Published var displays: [RemoteDisplayInfo] = []
     @Published var activeDisplayIndex: UInt32 = 0
     @Published var hostPrivacyMode: UInt32 = 0
     @Published var hostMuted = false
     @Published var hostSessionLocked = false
-    @Published var mobileHostPlatform: String = ""
-    @Published var mobileHostCapabilities: UInt32 = 0
-    @Published var mobileRotationDeg: UInt32 = 0
-    @Published var mobilePrivacyPaused: Bool = false
-    @Published var mobileSecureBlocked: Bool = false
     @Published var gamepadDriverReady = false
 
-    var isMobileHost: Bool { !mobileHostPlatform.isEmpty }
     @Published var ptyOutput = ""
     @Published var ptyConnected = false
     @Published var ptyError: String? = nil
@@ -214,7 +220,10 @@ final class QlinkBridge: ObservableObject {
     @Published var hostStatusMessageSeq: UInt64 = 0
     @Published var cursorShapeId: Int = 0
     @Published var remoteCursorVisible: Bool = true
-    @Published var activeFileTransfer: FileTransferProgress? = nil
+    var activeFileTransfer: FileTransferProgress? {
+        get { telemetryStore.activeFileTransfer }
+        set { telemetryStore.activeFileTransfer = newValue }
+    }
 
     /// Persistent single-instance video & audio pipelines bound to the bridge's lifetime
     /// (immune to SwiftUI struct View re-instantiation!).
@@ -397,33 +406,6 @@ final class QlinkBridge: ObservableObject {
             if let d = obj["active_display"] as? NSNumber, activeDisplayIndex != d.uint32Value { activeDisplayIndex = d.uint32Value }
             var nextTel = telemetry
             if let cap = obj["capture_mode"] as? String, !cap.isEmpty { nextTel.captureMode = cap }
-            if let capStr = obj["capture_mode"] as? String, capStr.lowercased().hasPrefix("mobile:") {
-                let plat = String(capStr.dropFirst("mobile:".count)).lowercased()
-                if !plat.isEmpty && mobileHostPlatform != plat { mobileHostPlatform = plat }
-            } else if let capStr = obj["capture_mode"] as? String, !capStr.isEmpty {
-                if !mobileHostPlatform.isEmpty { mobileHostPlatform = "" }
-                if mobileHostCapabilities != 0 { mobileHostCapabilities = 0 }
-                if mobilePrivacyPaused { mobilePrivacyPaused = false }
-                if mobileSecureBlocked { mobileSecureBlocked = false }
-            }
-            if let dispRaw = obj["displays"] as? [[String: Any]],
-               let firstMob = dispRaw.first?["mobile"] as? [String: Any] {
-                if let p = firstMob["platform"] as? String, !p.isEmpty, mobileHostPlatform != p.lowercased() {
-                    mobileHostPlatform = p.lowercased()
-                }
-                if let c = firstMob["capabilities"] as? NSNumber, mobileHostCapabilities != c.uint32Value {
-                    mobileHostCapabilities = c.uint32Value
-                }
-                if let r = firstMob["rotation"] as? NSNumber, mobileRotationDeg != r.uint32Value {
-                    mobileRotationDeg = r.uint32Value
-                }
-                if let pp = firstMob["privacy_paused"] as? Bool, mobilePrivacyPaused != pp {
-                    mobilePrivacyPaused = pp
-                }
-                if let sb = firstMob["secure_blocked"] as? Bool, mobileSecureBlocked != sb {
-                    mobileSecureBlocked = sb
-                }
-            }
             if let cod = obj["codec_name"] as? String, !cod.isEmpty { nextTel.codecName = cod }
             if let enc = obj["encoder_name"] as? String { nextTel.encoderName = enc }
             if let aw = obj["active_width"] as? NSNumber, aw.uint32Value >= 320 { nextTel.activeWidth = aw.uint32Value }
@@ -599,11 +581,6 @@ final class QlinkBridge: ObservableObject {
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
-        mobileHostPlatform = ""
-        mobileHostCapabilities = 0
-        mobileRotationDeg = 0
-        mobilePrivacyPaused = false
-        mobileSecureBlocked = false
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
@@ -880,8 +857,8 @@ final class QlinkBridge: ObservableObject {
         qlink_client_stop_auto_test(h)
     }
 
-    func autoTestStatusJson() -> String {
-        guard let h = handle else { return "{}" }
+    nonisolated func autoTestStatusJson() -> String {
+        guard let h = mediaCallbacks.rawHandle else { return "{}" }
         var buf = [CChar](repeating: 0, count: 64 * 1024)
         let n = qlink_client_auto_test_status(h, &buf, buf.count)
         guard n > 0 else { return "{}" }
@@ -1286,11 +1263,6 @@ final class QlinkBridge: ObservableObject {
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
-        mobileHostPlatform = ""
-        mobileHostCapabilities = 0
-        mobileRotationDeg = 0
-        mobilePrivacyPaused = false
-        mobileSecureBlocked = false
         ptyConnected = false
         authChallengeRequired = false
         authRejectedMessage = nil

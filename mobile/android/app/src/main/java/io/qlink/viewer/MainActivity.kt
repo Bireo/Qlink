@@ -1243,7 +1243,7 @@ private fun QlinkAndroidRoot(
             nativeClient.setSenderName(localDisplayName)
             nativeClient.setForceTakeover(forceTakeover)
             remoteController.reloadPrefsFromStorage()
-            remoteController.resetMobileTargetState(assistMode = !assistCode.isNullOrBlank())
+            remoteController.isAssistSession = !assistCode.isNullOrBlank()
             remoteController.loadDeviceQuality(targetId)
             remoteController.allowPureRelay = allowPureRelay
             remoteController.viewOnly = viewOnly
@@ -1854,16 +1854,11 @@ private fun QlinkAndroidRoot(
                                     )
                                     1 -> RemoteAssistTab(
                                         favorites = devices.filter { it.isFavorite },
-                                        hubWsUrl = HubAccountClient.httpToWs(hubHttp),
-                                        localDeviceId = localDeviceId,
-                                        localShortId = devices.firstOrNull { it.deviceId == localDeviceId }?.shortId.orEmpty(),
-                                        localDeviceName = localDisplayName,
                                         onConnectPartner = { id, code ->
-                                            remoteController.resetMobileTargetState(assistMode = code.isNotBlank())
+                                            remoteController.isAssistSession = code.isNotBlank()
                                             startRemoteSession(id, id, false, assistCode = code)
                                         },
                                         onOpenDevice = { selectedDevice = it },
-                                        onToast = ::showToast,
                                     )
                                     2 -> AndroidFileTransferScreen(
                                         nativeClient = nativeClient,
@@ -2838,15 +2833,7 @@ private fun DeviceWallpaperCard(
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(OnlineGreen))
                         Spacer(Modifier.width(5.dp))
-                        val osLower = device.osName.lowercase()
-                        val statusBadge = when {
-                            isPc -> "在线"
-                            isSelf && io.qlink.viewer.host.MobileHostStateStore.hostEnabled -> "可操控"
-                            osLower.contains("android") && device.hostOnline -> "可操控"
-                            osLower.contains("ios") && device.hostOnline -> "投屏协作"
-                            else -> "在线"
-                        }
-                        Text(statusBadge, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Text("在线", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -4319,82 +4306,15 @@ private fun QrAuthConfirmScreen(
 @Composable
 private fun RemoteAssistTab(
     favorites: List<AccountDevice>,
-    hubWsUrl: String,
-    localDeviceId: String,
-    localShortId: String,
-    localDeviceName: String,
     onConnectPartner: (String, String) -> Unit,
     onOpenDevice: (AccountDevice) -> Unit,
-    onToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var partnerId by remember { mutableStateOf("") }
     var assistCode by remember { mutableStateOf("") }
     var showRecentDialog by remember { mutableStateOf(false) }
     var showFavoritesDialog by remember { mutableStateOf(false) }
-    var showHostPermGuide by remember { mutableStateOf(false) }
     var recentList by remember { mutableStateOf(loadRecentConnections(context)) }
-
-    val projectionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        contract = androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
-    ) { res ->
-        val data = res.data
-        if (res.resultCode == android.app.Activity.RESULT_OK && data != null) {
-            io.qlink.viewer.host.QlinkHostService.startHosting(
-                context = context,
-                hubWsUrl = hubWsUrl,
-                deviceName = localDeviceName,
-                resultCode = res.resultCode,
-                resultData = data,
-            )
-            onToast("本机被控服务已开启")
-        } else {
-            onToast("已取消屏幕共享授权")
-        }
-    }
-
-    fun requestMediaProjectionStart() {
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? android.media.projection.MediaProjectionManager
-        if (mpm == null) {
-            onToast("当前设备不支持系统录屏接口")
-            return
-        }
-        projectionLauncher.launch(mpm.createScreenCaptureIntent())
-    }
-
-    if (showHostPermGuide) {
-        io.qlink.viewer.host.HostPermissionGuideDialog(
-            onRequestProjection = ::requestMediaProjectionStart,
-            onDismiss = { showHostPermGuide = false },
-        )
-    }
-
-    io.qlink.viewer.host.MobileHostStateStore.pendingApproval?.let { req ->
-        io.qlink.viewer.host.IncomingHostApprovalDialog(
-            request = req,
-            onApproveControl = {
-                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
-                    req.sessionId,
-                    true,
-                    io.qlink.viewer.host.MobileHostCaps.ROLE_CONTROLLER,
-                )
-            },
-            onApproveWatchOnly = {
-                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
-                    req.sessionId,
-                    true,
-                    io.qlink.viewer.host.MobileHostCaps.ROLE_VIEWER,
-                )
-            },
-            onReject = {
-                io.qlink.viewer.host.QlinkHostService.respondIncomingRequest(
-                    req.sessionId,
-                    false,
-                    io.qlink.viewer.host.MobileHostCaps.ROLE_VIEWER,
-                )
-            },
-        )
-    }
 
     Column(
         modifier = Modifier
@@ -4404,24 +4324,6 @@ private fun RemoteAssistTab(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("远程协助", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-
-        io.qlink.viewer.host.LocalMobileHostCard(
-            localShortId = localShortId,
-            localDeviceId = localDeviceId,
-            onRequestStartHosting = {
-                if (!io.qlink.viewer.host.MobileHostStateStore.refreshAccessibilityStatus(context)) {
-                    showHostPermGuide = true
-                } else {
-                    requestMediaProjectionStart()
-                }
-            },
-            onStopHosting = {
-                io.qlink.viewer.host.QlinkHostService.stopHosting(context)
-                onToast("已关闭本机被控服务")
-            },
-            onOpenPermissionGuide = { showHostPermGuide = true },
-            onToast = onToast,
-        )
 
         Card(
             shape = RoundedCornerShape(20.dp),

@@ -63,6 +63,7 @@ struct MacRemoteActionHandler {
 
 struct MacViewerControlHub: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var session: MacRemoteSessionState
     let targetDeviceId: String
     let targetOsName: String
@@ -70,6 +71,23 @@ struct MacViewerControlHub: View {
     let actions: MacRemoteActionHandler
 
     @Namespace private var tabNamespace
+
+    init(
+        bridge: QlinkBridge,
+        session: MacRemoteSessionState,
+        targetDeviceId: String,
+        targetOsName: String,
+        isAuditMode: Bool,
+        actions: MacRemoteActionHandler
+    ) {
+        self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self.session = session
+        self.targetDeviceId = targetDeviceId
+        self.targetOsName = targetOsName
+        self.isAuditMode = isAuditMode
+        self.actions = actions
+    }
 
     private var targetIsMacOS: Bool {
         let low = targetOsName.lowercased()
@@ -84,16 +102,16 @@ struct MacViewerControlHub: View {
     }
 
     private var effectiveRtt: Float {
-        isAuditMode && bridge.telemetry.rttMs == 0 ? 14 : bridge.telemetry.rttMs
+        isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : telemetryStore.telemetry.rttMs
     }
 
     private var effectiveFps: Float {
-        isAuditMode && bridge.telemetry.fps == 0 ? 60 : bridge.telemetry.fps
+        isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : telemetryStore.telemetry.fps
     }
 
     private var effectiveRouteLabel: String {
-        if bridge.isConnected && !bridge.telemetry.routeName.isEmpty {
-            return bridge.telemetry.routeName
+        if bridge.isConnected && !telemetryStore.telemetry.routeName.isEmpty {
+            return telemetryStore.telemetry.routeName
         }
         return isAuditMode ? "LAN 直连" : bridge.statusText
     }
@@ -143,7 +161,7 @@ struct MacViewerControlHub: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(bridge.telemetry.isRelayOnly ? Color.orange : (effectiveRtt < 80 ? Color(hex: 0x30D158) : Color.orange))
+                .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : (effectiveRtt < 80 ? Color(hex: 0x30D158) : Color.orange))
                 .frame(width: 7, height: 7)
 
             Text(effectiveRouteLabel)
@@ -450,7 +468,7 @@ struct MacViewerControlHub: View {
                 switchRow(
                     icon: "antenna.radiowaves.left.and.right",
                     title: "中转辅助",
-                    iconColor: bridge.telemetry.isRelayOnly ? .orange : (session.relayAssist ? Color(hex: 0x0A84FF) : Color.white.opacity(0.65)),
+                    iconColor: telemetryStore.telemetry.isRelayOnly ? .orange : (session.relayAssist ? Color(hex: 0x0A84FF) : Color.white.opacity(0.65)),
                     isOn: Binding(
                         get: { session.relayAssist },
                         set: { _ in actions.onToggleRelayAssist() }
@@ -540,12 +558,12 @@ struct MacViewerControlHub: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    let encName = bridge.telemetry.encoderName
+                    let encName = telemetryStore.telemetry.encoderName
                     let isSrActive = encName.localizedCaseInsensitiveContains("SuperRes")
                         || encName.contains("NIS")
                         || encName.contains("FSR")
                         || encName.contains("XeSS")
-                    let activeTier: String? = isSrActive ? (bridge.telemetry.activeWidth >= 3200 ? "4K" : "2K") : nil
+                    let activeTier: String? = isSrActive ? (telemetryStore.telemetry.activeWidth >= 3200 ? "4K" : "2K") : nil
                     HStack(spacing: 6) {
                         sectionTitle("GPU 无损超分")
                         Spacer()
@@ -931,7 +949,7 @@ struct MacViewerControlHub: View {
     // MARK: - 6. 网络 Tab
 
     private var networkTabView: some View {
-        let t = bridge.telemetry
+        let t = telemetryStore.telemetry
         let routeStr = bridge.isConnected ? (t.routeName.isEmpty ? "直连" : t.routeName) : (isAuditMode ? "LAN 直连" : "等待连接")
         let rttVal = isAuditMode && t.rttMs == 0 ? Float(14.2) : t.rttMs
         let fpsVal = isAuditMode && t.fps == 0 ? Float(60) : t.fps

@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 /// - Bottom transfer activity log strip with progress bar, speed, pause/resume/cancel
 struct MacFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
+    @ObservedObject private var telemetryStore: QlinkTelemetryStore
     var account: MacAccountStore?
     let palette: QPalette
     let hubWsUrlOverride: String?
@@ -53,6 +54,7 @@ struct MacFileTransferView: View {
         isCompactDrawer: Bool = false
     ) {
         self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
         self.account = account
         self.palette = palette
         self.hubWsUrlOverride = nil
@@ -69,6 +71,7 @@ struct MacFileTransferView: View {
         forceRelay: Bool = false
     ) {
         self.bridge = bridge
+        self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
         self.account = nil
         self.palette = QPalette(isDark: false)
         self.hubWsUrlOverride = hubWsUrl
@@ -140,7 +143,7 @@ struct MacFileTransferView: View {
                 dualPaneWorkspace
             }
 
-            if !transfers.isEmpty || bridge.activeFileTransfer != nil {
+            if !transfers.isEmpty || telemetryStore.activeFileTransfer != nil {
                 transferActivityBar
                     .padding(.top, 10)
             }
@@ -769,7 +772,7 @@ struct MacFileTransferView: View {
                 }
             }
 
-            if let prog = bridge.activeFileTransfer {
+            if let prog = telemetryStore.activeFileTransfer {
                 HStack(spacing: 10) {
                     Image(systemName: prog.direction == "upload" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                         .foregroundStyle(palette.accent)

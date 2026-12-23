@@ -73,7 +73,6 @@ struct LiquidGlassModifier<S: InsettableShape>: ViewModifier {
                     lineWidth: 1.0
                 )
             }
-            .shadow(color: Color(red: 0.08, green: 0.14, blue: 0.28).opacity(0.11), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -192,30 +191,15 @@ struct AppleSpringButtonStyle: ButtonStyle {
     }
 }
 
-/// Animated sonar pulse online status dot.
+/// Static online status dot (zero idle `.repeatForever` redraws so ProMotion LTPO can rest).
 struct OnlinePulseDot: View {
     let online: Bool
     var size: CGFloat = 7
-    @State private var pulsing = false
 
     var body: some View {
-        ZStack {
-            if online {
-                Circle()
-                    .fill(Color(red: 0.19, green: 0.82, blue: 0.35).opacity(pulsing ? 0 : 0.48))
-                    .frame(width: size, height: size)
-                    .scaleEffect(pulsing ? 2.3 : 1.0)
-            }
-            Circle()
-                .fill(online ? Color(red: 0.19, green: 0.82, blue: 0.35) : Color(red: 0.56, green: 0.60, blue: 0.66))
-                .frame(width: size, height: size)
-        }
-        .onAppear {
-            guard online else { return }
-            withAnimation(.easeOut(duration: 1.9).repeatForever(autoreverses: false)) {
-                pulsing = true
-            }
-        }
+        Circle()
+            .fill(online ? Color(red: 0.19, green: 0.82, blue: 0.35) : Color(red: 0.56, green: 0.60, blue: 0.66))
+            .frame(width: size, height: size)
     }
 }
 
@@ -223,7 +207,7 @@ struct OnlinePulseDot: View {
 struct QlinkLogoView: View {
     let size: CGFloat
     var darkStyle: Bool? = nil
-    var animated: Bool = true
+    var animated: Bool = false
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var floatUp = false
@@ -259,7 +243,11 @@ struct QlinkLogoView: View {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(useDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08), lineWidth: 0.8)
             )
-            .shadow(color: Color.black.opacity(useDark ? 0.34 : 0.14), radius: 10, x: 0, y: 5)
+            .background(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(useDark ? Color.black : Color.white)
+                    .shadow(color: Color.black.opacity(useDark ? 0.30 : 0.12), radius: 9, x: 0, y: 4)
+            )
             .offset(y: animated && floatUp ? -1.8 : 0)
             .animation(.easeInOut(duration: 0.24), value: useDark)
             .onAppear {
@@ -868,6 +856,7 @@ struct RemoteCursorArrowView: View {
     }
 
     var body: some View {
+        let dragBlue = Color(red: 0.08, green: 0.52, blue: 1.0)
         ZStack {
             switch shapeId {
             case 1: // Slim native Windows 11 I-Beam
@@ -878,7 +867,7 @@ struct RemoteCursorArrowView: View {
                         p.move(to: CGPoint(x: 2.5, y: 14.5)); p.addLine(to: CGPoint(x: 8.5, y: 14.5))
                     }
                     .stroke(
-                        isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.white.opacity(0.92),
+                        isDragging ? dragBlue : Color.white.opacity(0.92),
                         style: StrokeStyle(lineWidth: isDragging ? 2.9 : 2.6, lineCap: .round)
                     )
                     Path { p in
@@ -893,10 +882,10 @@ struct RemoteCursorArrowView: View {
             case 2: // Compact refined Windows 11 pointing hand
                 Image(systemName: "hand.point.up.left.fill")
                     .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isDragging ? Color(red: 0.86, green: 0.94, blue: 1.0) : .white)
                     .frame(width: 14, height: 15)
-                    .shadow(color: .black.opacity(0.95), radius: 0.65, x: 0, y: 0)
-                    .shadow(color: .black.opacity(0.4), radius: 1.2, x: 0.3, y: 0.7)
+                    .shadow(color: isDragging ? dragBlue : .black.opacity(0.95), radius: isDragging ? 1.05 : 0.65, x: 0, y: 0)
+                    .shadow(color: isDragging ? dragBlue.opacity(0.6) : .black.opacity(0.4), radius: isDragging ? 1.8 : 1.2, x: 0.3, y: 0.7)
 
             case 3: // Smoothly animated Windows 11 Busy / Wait spinner
                 ZStack {
@@ -905,7 +894,7 @@ struct RemoteCursorArrowView: View {
                         .trim(from: 0.0, to: 0.72)
                         .stroke(
                             AngularGradient(
-                                colors: [Color(red: 0.08, green: 0.52, blue: 1.0), Color(red: 0.35, green: 0.78, blue: 1.0)],
+                                colors: [dragBlue, Color(red: 0.35, green: 0.78, blue: 1.0)],
                                 center: .center
                             ),
                             style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
@@ -926,7 +915,7 @@ struct RemoteCursorArrowView: View {
                         p.move(to: CGPoint(x: 7, y: 0.5)); p.addLine(to: CGPoint(x: 7, y: 13.5))
                         p.move(to: CGPoint(x: 0.5, y: 7)); p.addLine(to: CGPoint(x: 13.5, y: 7))
                     }
-                    .stroke(Color.white.opacity(0.9), lineWidth: 2.2)
+                    .stroke(isDragging ? dragBlue : Color.white.opacity(0.9), lineWidth: isDragging ? 2.8 : 2.2)
                     Path { p in
                         p.move(to: CGPoint(x: 7, y: 0.5)); p.addLine(to: CGPoint(x: 7, y: 13.5))
                         p.move(to: CGPoint(x: 0.5, y: 7)); p.addLine(to: CGPoint(x: 13.5, y: 7))
@@ -939,15 +928,15 @@ struct RemoteCursorArrowView: View {
                 let deg: Double = (shapeId == 5) ? 0 : (shapeId == 6 ? 90 : (shapeId == 7 ? -45 : 45))
                 Image(systemName: "arrow.up.and.down")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isDragging ? Color(red: 0.86, green: 0.94, blue: 1.0) : .white)
                     .rotationEffect(.degrees(deg))
-                    .shadow(color: .black.opacity(0.95), radius: 0.7, x: 0, y: 0)
+                    .shadow(color: isDragging ? dragBlue : .black.opacity(0.95), radius: isDragging ? 1.05 : 0.7, x: 0, y: 0)
 
             case 9: // Slim 4-way Move / SizeAll
                 Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.95), radius: 0.7, x: 0, y: 0)
+                    .foregroundStyle(isDragging ? Color(red: 0.86, green: 0.94, blue: 1.0) : .white)
+                    .shadow(color: isDragging ? dragBlue : .black.opacity(0.95), radius: isDragging ? 1.05 : 0.7, x: 0, y: 0)
 
             case 10: // Compact Forbidden / No
                 Image(systemName: "nosign")
@@ -961,7 +950,7 @@ struct RemoteCursorArrowView: View {
                         .fill(Color.white)
                         .overlay(
                             arrowPath.stroke(
-                                isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.black.opacity(0.9),
+                                isDragging ? dragBlue : Color.black.opacity(0.9),
                                 lineWidth: isDragging ? 1.35 : 0.9
                             )
                         )
@@ -1003,7 +992,7 @@ struct RemoteCursorArrowView: View {
                     .fill(Color.white)
                     .overlay(
                         arrowPath.stroke(
-                            isDragging ? Color(red: 0.08, green: 0.52, blue: 1.0) : Color.black.opacity(0.9),
+                            isDragging ? dragBlue : Color.black.opacity(0.9),
                             lineWidth: isDragging ? 1.4 : 0.9
                         )
                     )
@@ -1258,12 +1247,6 @@ struct EdgeSwipeBackModifier: ViewModifier {
             .transaction { tx in
                 if isDragging { tx.animation = nil }
             }
-            .shadow(
-                color: dragOffset > 1 ? Color.black.opacity(0.18) : Color.clear,
-                radius: 16,
-                x: -6,
-                y: 0
-            )
             .background {
                 ScreenEdgePanStrip(
                     enabled: enabled && !isPopping,

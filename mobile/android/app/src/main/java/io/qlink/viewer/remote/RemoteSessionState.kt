@@ -150,36 +150,7 @@ class RemoteSessionController(
     var soundEnabled by mutableStateOf(true)
     var viewOnly by mutableStateOf(false)
     var annotateMode by mutableStateOf(false)
-
-    // Target-Adaptive Mobile-to-Mobile session state (unused / DESKTOP_WIN for Windows hosts)
-    var targetProfile by mutableStateOf(RemoteTargetProfile.DESKTOP_WIN)
-    var mobileHostPlatform by mutableStateOf("")
-    var mobileHostCapabilities by mutableIntStateOf(0)
-    var mobileRotationDeg by mutableIntStateOf(0)
-    var mobilePrivacyPaused by mutableStateOf(false)
-    var mobileSecureBlocked by mutableStateOf(false)
-    var mobileOrientationLock by mutableStateOf(MobileOrientationLock.AUTO_FOLLOW)
-    var mobileLocalZoomMode by mutableStateOf(false)
-    var mobileNavCollapsed by mutableStateOf(false)
-    var mobileTwoFingerNav by mutableStateOf(prefs.getBoolean("mobile_two_finger_nav", true))
-    var mobileTextBarOpen by mutableStateOf(false)
     var isAssistSession by mutableStateOf(false)
-
-    val isMobileTarget: Boolean
-        get() = targetProfile != RemoteTargetProfile.DESKTOP_WIN
-
-    fun resetMobileTargetState(assistMode: Boolean = false) {
-        targetProfile = RemoteTargetProfile.DESKTOP_WIN
-        mobileHostPlatform = ""
-        mobileHostCapabilities = 0
-        mobileRotationDeg = 0
-        mobilePrivacyPaused = false
-        mobileSecureBlocked = false
-        mobileLocalZoomMode = false
-        mobileNavCollapsed = false
-        mobileTextBarOpen = false
-        isAssistSession = assistMode
-    }
 
     // Input & Keymap toggles
     var keymapEnabled by mutableStateOf(prefs.getBoolean("keymap_enabled", false))
@@ -473,9 +444,13 @@ class RemoteSessionController(
         val br = effectiveBitrateKbps.coerceIn(2000, 60_000)
         persist()
         saveDeviceQuality()
-        // Always respect user's explicit selectedScalePct so switching quality presets
-        // (including SMOOTH) never silently resizes the host desktop or shifts pointer/button alignment.
-        val hostScale = selectedScalePct.coerceIn(50, 100)
+        // Smooth preset downscales capture to 75% (respecting any stricter manual <75% override),
+        // while HD+ / custom bitrate presets use the user's selectedScalePct (100% by default).
+        val hostScale = if (!customBitrateMode && qualityPreset == QualityPreset.SMOOTH) {
+            minOf(selectedScalePct, 75).coerceIn(50, 100)
+        } else {
+            selectedScalePct.coerceIn(50, 100)
+        }
         // Mobile MediaCodec hardware decoders are 4:2:0 (qlink-mobile-ffi reports hevc_444_decode=false).
         val want444 = false
         // Send ONLY ONE atomic `QualityIntent` (mode=0 Auto; carries bitrate/FPS/scale cleanly).
@@ -835,30 +810,8 @@ class RemoteSessionController(
                     activeHeight = if (ah >= 240) ah else telemetry.activeHeight,
                     resolutionLabel = resLbl,
                 )
-                val capModeStr = obj.optString("capture_mode", "")
                 val arr: JSONArray? = obj.optJSONArray("displays")
                 if (arr != null && arr.length() > 0) {
-                    val firstMobile = arr.optJSONObject(0)?.optJSONObject("mobile")
-                    if (firstMobile != null || capModeStr.startsWith("mobile:", ignoreCase = true)) {
-                        val plat = firstMobile?.optString("platform", "")
-                            ?.ifBlank { capModeStr.substringAfter("mobile:", "") }
-                            ?.lowercase()
-                            ?: capModeStr.substringAfter("mobile:", "android").lowercase()
-                        val caps = firstMobile?.optInt("capabilities", 0) ?: 0
-                        mobileHostPlatform = plat
-                        mobileHostCapabilities = caps
-                        mobileRotationDeg = firstMobile?.optInt("rotation", mobileRotationDeg) ?: mobileRotationDeg
-                        mobilePrivacyPaused = firstMobile?.optBoolean("privacy_paused", false) ?: false
-                        mobileSecureBlocked = firstMobile?.optBoolean("secure_blocked", false) ?: false
-                        val canControl = (caps and 1) != 0 && !viewOnly && plat != "ios"
-                        targetProfile = if (canControl) {
-                            RemoteTargetProfile.MOBILE_CONTROL
-                        } else {
-                            RemoteTargetProfile.MOBILE_ASSIST_VIEW
-                        }
-                    } else if (capModeStr.isNotBlank() && !capModeStr.startsWith("mobile:", ignoreCase = true)) {
-                        targetProfile = RemoteTargetProfile.DESKTOP_WIN
-                    }
                     val parsed = mutableListOf<RemoteDisplayItem>()
                     for (i in 0 until arr.length()) {
                         val d = arr.optJSONObject(i) ?: continue

@@ -26,8 +26,8 @@ on:
 
 env:
   RELEASE_VER: "2.2.4"
-  DEV_RELEASE_VER: "2.2.4"
-  DEV_FILE_TAG: "2.2.4-dev"
+  DEV_RELEASE_VER: "2.2.5"
+  DEV_FILE_TAG: "2.2.5-dev1"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -185,11 +185,14 @@ jobs:
           file "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}"
           ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
           PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
-          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIDeviceFamily|UIRequiresFullScreen|UISupportedInterfaceOrientations|UIUserInterfaceStyle|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
+          echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIDeviceFamily|UIRequiresFullScreen|UISupportedInterfaceOrientations|UIUserInterfaceStyle|CADisableMinimumFrameDurationOnPhone|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
           echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${EXPECTED_VER}\""
           echo "$PLIST_DUMP" | grep -qE '"DTSDKName" => "iphoneos2[6-9]'
           echo "$PLIST_DUMP" | grep -q '"UISupportedInterfaceOrientations~ipad"'
           echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
+          echo "$PLIST_DUMP" | grep -qE '"CADisableMinimumFrameDurationOnPhone" => (1|true)'
+          ! echo "$PLIST_DUMP" | grep -q "CADisableMinimumFrameRateOnPhone"
+          ! grep -rn --exclude-dir=build --exclude-dir=Payload "CADisableMinimumFrameRateOnPhone" .
           echo "$PLIST_DUMP" | grep -q '"NSCameraUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSLocalNetworkUsageDescription"'
           echo "$PLIST_DUMP" | grep -q '"NSMicrophoneUsageDescription"'

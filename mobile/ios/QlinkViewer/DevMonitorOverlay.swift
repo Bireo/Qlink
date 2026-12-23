@@ -94,7 +94,7 @@ struct DevMonitorOverlay: View {
             .zIndex(99)
             .task(id: open) {
                 while !Task.isCancelled {
-                    pollOnce()
+                    await pollOnceOffMainActor()
                     try? await Task.sleep(nanoseconds: open ? 1_000_000_000 : 2_500_000_000)
                 }
             }
@@ -106,59 +106,105 @@ struct DevMonitorOverlay: View {
         }
     }
 
-    private func pollOnce() {
-        let atRaw = bridge.autoTestStatusJson()
-        if let atData = atRaw.data(using: .utf8),
-           let atObj = try? JSONSerialization.jsonObject(with: atData) as? [String: Any] {
-            let runningNow = (atObj["running"] as? Bool) ?? false
-            let pctNow = (atObj["progress_pct"] as? NSNumber)?.intValue ?? 0
-            let idxNow = (atObj["stage_idx"] as? NSNumber)?.intValue ?? 0
-            let totalNow = (atObj["stage_total"] as? NSNumber)?.intValue ?? 14
-            let nameNow = (atObj["stage_name"] as? String) ?? ""
-            let runIdNow = (atObj["run_id"] as? String) ?? ""
-            let wasRunning = autoTestRunning
-            autoTestRunning = runningNow
-            autoTestPct = pctNow
-            autoTestStageText = nameNow.isEmpty ? "" : "S\(idxNow)/\(totalNow) \(nameNow) (\(pctNow)%)"
-            if wasRunning && !runningNow && !runIdNow.isEmpty && runIdNow != autoTestLastRunId {
-                autoTestLastRunId = runIdNow
+    private func pollOnceOffMainActor() async {
+        let seqSnapshot = lastSeq
+        let autoTestSnapshot = (
+            wasRunning: autoTestRunning,
+            lastRunId: autoTestLastRunId
+        )
+        let bridgeRef = bridge
+
+        let parsed = await Task.detached(priority: .utility) { () -> (
+            autoTest: (running: Bool, pct: Int, stageText: String, runId: String)?,
+            err: Int?,
+            warn: Int?,
+            mark: Int?,
+            snapDict: [String: Any]?,
+            snapSessionId: String?,
+            latestSeq: UInt64?,
+            incoming: [IOSDevEventRow]
+        ) in
+            var atParsed: (running: Bool, pct: Int, stageText: String, runId: String)? = nil
+            let atRaw = bridgeRef.autoTestStatusJson()
+            if let atData = atRaw.data(using: .utf8),
+               let atObj = try? JSONSerialization.jsonObject(with: atData) as? [String: Any] {
+                let runningNow = (atObj["running"] as? Bool) ?? false
+                let pctNow = (atObj["progress_pct"] as? NSNumber)?.intValue ?? 0
+                let idxNow = (atObj["stage_idx"] as? NSNumber)?.intValue ?? 0
+                let totalNow = (atObj["stage_total"] as? NSNumber)?.intValue ?? 14
+                let nameNow = (atObj["stage_name"] as? String) ?? ""
+                let runIdNow = (atObj["run_id"] as? String) ?? ""
+                let stageTextNow = nameNow.isEmpty ? "" : "S\(idxNow)/\(totalNow) \(nameNow) (\(pctNow)%)"
+                atParsed = (runningNow, pctNow, stageTextNow, runIdNow)
+            }
+
+            let raw = DevTelemetry.poll(sinceSeq: seqSnapshot)
+            guard let data = raw.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return (atParsed, nil, nil, nil, nil, nil, nil, [])
+            }
+            let errNow = (obj["error_count"] as? NSNumber)?.intValue
+            let warnNow = (obj["warn_count"] as? NSNumber)?.intValue
+            let markNow = (obj["mark_count"] as? NSNumber)?.intValue
+            let snap = obj["latest_snapshot"] as? [String: Any]
+            let snapDictNow = snap?["data"] as? [String: Any]
+            let snapSidNow = snap?["session_id"] as? String
+            let latestSeqNow = (obj["latest_seq"] as? NSNumber)?.uint64Value
+            var incoming: [IOSDevEventRow] = []
+            if let arr = obj["events"] as? [[String: Any]], !arr.isEmpty {
+                incoming.reserveCapacity(arr.count)
+                for e in arr {
+                    let seq = (e["seq"] as? NSNumber)?.uint64Value ?? 0
+                    let lvl = (e["level"] as? String) ?? "INFO"
+                    let dom = (e["domain"] as? String) ?? ""
+                    let act = (e["action"] as? String) ?? ""
+                    let out = (e["outcome"] as? String) ?? "ok"
+                    let dur = (e["duration_ms"] as? NSNumber)?.uint64Value ?? 0
+                    let tag = (e["tag"] as? String) ?? ""
+                    var dataStr = ""
+                    if let d = e["data"],
+                       let jb = try? JSONSerialization.data(withJSONObject: d),
+                       let s = String(data: jb, encoding: .utf8) {
+                        dataStr = String(s.prefix(220))
+                    }
+                    incoming.append(IOSDevEventRow(id: seq, level: lvl, domain: dom, action: act, outcome: out, durationMs: dur, tag: tag, dataSummary: dataStr))
+                }
+            }
+            return (atParsed, errNow, warnNow, markNow, snapDictNow, snapSidNow, latestSeqNow, incoming)
+        }.value
+
+        guard !Task.isCancelled else { return }
+
+        if let at = parsed.autoTest {
+            if autoTestRunning != at.running { autoTestRunning = at.running }
+            if autoTestPct != at.pct { autoTestPct = at.pct }
+            if autoTestStageText != at.stageText { autoTestStageText = at.stageText }
+            if autoTestSnapshot.wasRunning && !at.running && !at.runId.isEmpty && at.runId != autoTestSnapshot.lastRunId {
+                autoTestLastRunId = at.runId
                 onToast("全功能自测完成，正在自动上传全量日志...")
                 runUpload(sliceOnly: false, key: "auto_full")
             }
         }
-        let raw = DevTelemetry.poll(sinceSeq: lastSeq)
-        guard let data = raw.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-        if let v = obj["error_count"] as? NSNumber { errorCount = v.intValue }
-        if let v = obj["warn_count"] as? NSNumber { warnCount = v.intValue }
-        if let v = obj["mark_count"] as? NSNumber { markCount = v.intValue }
-        if let snap = obj["latest_snapshot"] as? [String: Any] {
-            if let d = snap["data"] as? [String: Any] { snapDict = d }
-            if let sid = snap["session_id"] as? String { snapSessionId = sid }
+        if let v = parsed.err, errorCount != v { errorCount = v }
+        if let v = parsed.warn, warnCount != v { warnCount = v }
+        if let v = parsed.mark, markCount != v { markCount = v }
+        if let nextSnap = parsed.snapDict {
+            if let existing = snapDict {
+                if !NSDictionary(dictionary: existing).isEqual(to: nextSnap) {
+                    snapDict = nextSnap
+                }
+            } else {
+                snapDict = nextSnap
+            }
         }
-        if let latest = (obj["latest_seq"] as? NSNumber)?.uint64Value, latest > lastSeq {
+        if let sid = parsed.snapSessionId, snapSessionId != sid {
+            snapSessionId = sid
+        }
+        if let latest = parsed.latestSeq, latest > lastSeq {
             lastSeq = latest
         }
-        if let arr = obj["events"] as? [[String: Any]], !arr.isEmpty {
-            var incoming: [IOSDevEventRow] = []
-            incoming.reserveCapacity(arr.count)
-            for e in arr {
-                let seq = (e["seq"] as? NSNumber)?.uint64Value ?? 0
-                let lvl = (e["level"] as? String) ?? "INFO"
-                let dom = (e["domain"] as? String) ?? ""
-                let act = (e["action"] as? String) ?? ""
-                let out = (e["outcome"] as? String) ?? "ok"
-                let dur = (e["duration_ms"] as? NSNumber)?.uint64Value ?? 0
-                let tag = (e["tag"] as? String) ?? ""
-                var dataStr = ""
-                if let d = e["data"],
-                   let jb = try? JSONSerialization.data(withJSONObject: d),
-                   let s = String(data: jb, encoding: .utf8) {
-                    dataStr = String(s.prefix(220))
-                }
-                incoming.append(IOSDevEventRow(id: seq, level: lvl, domain: dom, action: act, outcome: out, durationMs: dur, tag: tag, dataSummary: dataStr))
-            }
-            let merged = events + incoming
+        if !parsed.incoming.isEmpty {
+            let merged = events + parsed.incoming
             events = merged.count > 300 ? Array(merged.suffix(300)) : merged
         }
     }

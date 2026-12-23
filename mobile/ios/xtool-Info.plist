@@ -29,7 +29,7 @@
     </array>
     <key>UIUserInterfaceStyle</key>
     <string>Light</string>
-    <key>CADisableMinimumFrameRateOnPhone</key>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Qlink 使用本地网络优先建立超低延迟局域网直连远程控制。</string>

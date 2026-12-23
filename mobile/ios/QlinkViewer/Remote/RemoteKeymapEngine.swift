@@ -279,7 +279,7 @@ final class IOSKeymapStore: ObservableObject {
                 sensitivityX: 1.0,
                 sensitivityY: 1.0,
                 autoHideVirtualKeys: false,
-                disableGameCanvasClick: true
+                disableGameCanvasClick: false
             )
         )
     }
@@ -531,6 +531,7 @@ struct IOSKeymapRuntimeOverlay: View {
     let profile: IOSKeymapProfile
     let onOpenKeyboard: () -> Void
     var onCanvasTap: ((Float, Float) -> Void)? = nil
+    var releaseToken: Int = 0
 
     @StateObject private var visual = IOSKeymapVisualState()
 
@@ -570,7 +571,8 @@ struct IOSKeymapRuntimeOverlay: View {
                     store: store,
                     visual: visual,
                     onOpenKeyboard: onOpenKeyboard,
-                    onCanvasTap: onCanvasTap
+                    onCanvasTap: onCanvasTap,
+                    releaseToken: releaseToken
                 )
 
                 // Req 7: Quick hide/show toggle — ONLY eye icon, NO text!
@@ -756,6 +758,7 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
     let visual: IOSKeymapVisualState
     let onOpenKeyboard: () -> Void
     let onCanvasTap: ((Float, Float) -> Void)?
+    let releaseToken: Int
 
     func makeUIView(context: Context) -> IOSKeymapMultiTouchUIView {
         let v = IOSKeymapMultiTouchUIView()
@@ -764,10 +767,14 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: IOSKeymapMultiTouchUIView, context: Context) {
-        let profileChanged = uiView.profile.id != profile.id || uiView.profile.widgets != profile.widgets
-        if profileChanged || (viewOnly && !uiView.viewOnly) || (keysHidden && !uiView.keysHidden) {
+        let profileChanged = uiView.profile.id != profile.id
+            || uiView.profile.widgets != profile.widgets
+            || uiView.profile.camera3D != profile.camera3D
+        let releaseTriggered = uiView.lastReleaseToken != releaseToken
+        if profileChanged || releaseTriggered || (viewOnly && !uiView.viewOnly) || (keysHidden && !uiView.keysHidden) {
             uiView.releaseAllInputs()
         }
+        uiView.lastReleaseToken = releaseToken
         uiView.profile = profile
         uiView.widgetScale = scale
         uiView.cameraSensitivity = cameraSensitivity
@@ -795,6 +802,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
     weak var visual: IOSKeymapVisualState?
     var onOpenKeyboard: (() -> Void)?
     var onCanvasTap: ((Float, Float) -> Void)?
+    var lastReleaseToken: Int = 0
 
     private enum TouchRole {
         case widget(IOSKeymapWidget, lastScrollY: CGFloat, joyVks: Set<UInt32>)
@@ -861,16 +869,34 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         return true
     }
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard bounds.contains(point) else { return nil }
+    private func isIndirectPointerEvent(_ event: UIEvent?) -> Bool {
+        if let touches = event?.allTouches, !touches.isEmpty {
+            return touches.allSatisfy { $0.type == .indirectPointer }
+        }
+        if #available(iOS 13.4, *), event?.type == .hover {
+            return true
+        }
+        return false
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard bounds.contains(point) else { return false }
         if hitWidget(at: point) != nil {
-            return self
+            return true
+        }
+        // Pass indirect trackpad/mouse events through when not hitting a keymap widget
+        if isIndirectPointerEvent(event) {
+            return false
         }
         if inCameraZone(point) {
-            return self
+            return true
         }
-        // Pass empty canvas touches straight through to H264DisplayLayerView!
-        return nil
+        return false
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        return self.point(inside: point, with: event) ? self : nil
     }
 
     private func pressVk(_ vk: UInt32) {
@@ -927,6 +953,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         visual?.joystickVectors.removeAll()
         visual?.joystickSprinting.removeAll()
         visual?.radialHighlights.removeAll()
+        visual?.scrollThumbOffsets.removeAll()
     }
 
     private func radialSectorIndex(for w: IOSKeymapWidget, touchPt: CGPoint) -> Int {
@@ -1043,7 +1070,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                 case .keyboardTrigger:
                     break
                 }
-            } else if inCameraZone(pt) {
+            } else if t.type != .indirectPointer && inCameraZone(pt) {
                 let holdBtn: UInt32
                 switch profile.camera3D.triggerMode {
                 case .holdLeft: holdBtn = 1

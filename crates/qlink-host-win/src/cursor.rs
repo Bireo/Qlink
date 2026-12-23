@@ -247,6 +247,8 @@ pub struct FrameCursorOverlay {
     cur_x: i32,
     cur_y: i32,
     cur_visible: bool,
+    has_seen_visible_cursor: bool,
+    deliberately_hidden: bool,
     pending_shape: Option<qlink_proto::control::CursorShape>,
 }
 
@@ -340,11 +342,21 @@ impl FrameCursorOverlay {
         }
     }
 
-    /// Polls the live Windows cursor position & shape; returns `true` if position, visibility, or shape changed.
+    /// Polls the live Windows cursor position & shape without headless fallback; returns `true` if changed.
+    #[allow(dead_code)]
     pub fn poll(&mut self) -> bool {
+        self.poll_with_fallback(false)
+    }
+
+    /// Polls the live Windows cursor position & shape; when `fallback_allowed` is true and Windows
+    /// has never reported a visible cursor (`CURSOR_SHOWING == 0` with invalid `hCursor`, e.g.
+    /// headless / Solo VDD session), renders a standard arrow cursor at `ptScreenPos` while still
+    /// honoring deliberate game cursor hiding once a genuine cursor transitions to hidden.
+    pub fn poll_with_fallback(&mut self, fallback_allowed: bool) -> bool {
         use windows::Win32::Graphics::Gdi::DeleteObject;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
+            GetCursorInfo, GetIconInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, ICONINFO,
+            IDC_ARROW,
         };
 
         unsafe {
@@ -355,48 +367,98 @@ impl FrameCursorOverlay {
             if GetCursorInfo(&mut ci).is_err() {
                 return false;
             }
-            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+            let cursor_showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+            let hcursor_valid = !ci.hCursor.is_invalid();
             let raw_handle = ci.hCursor.0 as isize;
-            self.cur_visible = visible;
-            self.cur_x = ci.ptScreenPos.x;
-            self.cur_y = ci.ptScreenPos.y;
+            let hcursor = ci.hCursor;
+            self.apply_poll_sample(
+                cursor_showing,
+                hcursor_valid,
+                raw_handle,
+                ci.ptScreenPos.x,
+                ci.ptScreenPos.y,
+                fallback_allowed,
+                || {
+                    let kind = identify_standard_cursor_kind(hcursor);
+                    let mut ii = ICONINFO::default();
+                    if GetIconInfo(hcursor, &mut ii).is_ok() {
+                        let extracted = extract_cursor_bgra(&ii);
+                        if !ii.hbmColor.is_invalid() {
+                            let _ = DeleteObject(ii.hbmColor);
+                        }
+                        if !ii.hbmMask.is_invalid() {
+                            let _ = DeleteObject(ii.hbmMask);
+                        }
+                        if let Some((w, h, bgra)) = extracted {
+                            return Some((kind, w, h, ii.xHotspot as i32, ii.yHotspot as i32, bgra));
+                        }
+                    }
+                    None
+                },
+                || {
+                    if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                        let mut ii = ICONINFO::default();
+                        if GetIconInfo(arrow, &mut ii).is_ok() {
+                            let extracted = extract_cursor_bgra(&ii);
+                            if !ii.hbmColor.is_invalid() {
+                                let _ = DeleteObject(ii.hbmColor);
+                            }
+                            if !ii.hbmMask.is_invalid() {
+                                let _ = DeleteObject(ii.hbmMask);
+                            }
+                            if let Some((w, h, bgra)) = extracted {
+                                return (w, h, ii.xHotspot as i32, ii.yHotspot as i32, bgra);
+                            }
+                        }
+                    }
+                    Self::synthesize_fallback_arrow_bgra()
+                },
+            )
+        }
+    }
 
-            let mut changed = self.cur_visible != self.last_visible
-                || self.cur_x != self.last_x
-                || self.cur_y != self.last_y;
+    fn apply_poll_sample(
+        &mut self,
+        cursor_showing: bool,
+        hcursor_valid: bool,
+        raw_handle: isize,
+        x: i32,
+        y: i32,
+        fallback_allowed: bool,
+        load_genuine: impl FnOnce() -> Option<(u64, u32, u32, i32, i32, Vec<u8>)>,
+        load_fallback: impl FnOnce() -> (u32, u32, i32, i32, Vec<u8>),
+    ) -> bool {
+        let genuine_visible = cursor_showing && hcursor_valid;
+        self.cur_x = x;
+        self.cur_y = y;
+
+        let mut changed = self.cur_x != self.last_x || self.cur_y != self.last_y;
+        if genuine_visible {
+            self.has_seen_visible_cursor = true;
+            self.deliberately_hidden = false;
+            self.cur_visible = true;
             let vis_changed = self.cur_visible != self.last_visible;
-
-            if visible && raw_handle != self.cached_handle {
-                let kind = identify_standard_cursor_kind(ci.hCursor);
-                let mut ii = ICONINFO::default();
-                if GetIconInfo(ci.hCursor, &mut ii).is_ok() {
-                    let extracted = extract_cursor_bgra(&ii);
-                    if !ii.hbmColor.is_invalid() {
-                        let _ = DeleteObject(ii.hbmColor);
-                    }
-                    if !ii.hbmMask.is_invalid() {
-                        let _ = DeleteObject(ii.hbmMask);
-                    }
-                    if let Some((w, h, bgra)) = extracted {
-                        self.cached_handle = raw_handle;
-                        self.cached_kind = kind;
-                        self.cached_w = w;
-                        self.cached_h = h;
-                        self.cached_hot_x = ii.xHotspot as i32;
-                        self.cached_hot_y = ii.yHotspot as i32;
-                        self.cached_bgra_arc = Some(std::sync::Arc::from(bgra.as_slice()));
-                        self.cached_bgra = bgra;
-                        self.pending_shape = Some(qlink_proto::control::CursorShape {
-                            shape_id: kind,
-                            width: w,
-                            height: h,
-                            hot_x: self.cached_hot_x,
-                            hot_y: self.cached_hot_y,
-                            visible: true,
-                            rgba_or_png: self.cached_bgra.clone(),
-                        });
-                        changed = true;
-                    }
+            if raw_handle != self.cached_handle || self.cached_w == 0 || self.cached_bgra.is_empty()
+            {
+                if let Some((kind, w, h, hx, hy, bgra)) = load_genuine() {
+                    self.cached_handle = raw_handle;
+                    self.cached_kind = kind;
+                    self.cached_w = w;
+                    self.cached_h = h;
+                    self.cached_hot_x = hx;
+                    self.cached_hot_y = hy;
+                    self.cached_bgra_arc = Some(std::sync::Arc::from(bgra.as_slice()));
+                    self.cached_bgra = bgra;
+                    self.pending_shape = Some(qlink_proto::control::CursorShape {
+                        shape_id: kind,
+                        width: w,
+                        height: h,
+                        hot_x: hx,
+                        hot_y: hy,
+                        visible: true,
+                        rgba_or_png: self.cached_bgra.clone(),
+                    });
+                    changed = true;
                 }
             } else if vis_changed {
                 self.pending_shape = Some(qlink_proto::control::CursorShape {
@@ -405,16 +467,115 @@ impl FrameCursorOverlay {
                     height: self.cached_h,
                     hot_x: self.cached_hot_x,
                     hot_y: self.cached_hot_y,
-                    visible: self.cur_visible,
+                    visible: true,
                     rgba_or_png: Vec::new(),
                 });
             }
-
-            self.last_visible = self.cur_visible;
-            self.last_x = self.cur_x;
-            self.last_y = self.cur_y;
-            changed
+        } else {
+            if self.has_seen_visible_cursor && !cursor_showing {
+                self.deliberately_hidden = true;
+            }
+            let use_fallback =
+                fallback_allowed && !self.deliberately_hidden && !cursor_showing && !hcursor_valid;
+            if use_fallback {
+                self.cur_visible = true;
+                if self.cached_handle != -1 || self.cached_w == 0 || self.cached_bgra.is_empty() {
+                    let (w, h, hx, hy, bgra) = load_fallback();
+                    self.cached_handle = -1;
+                    self.cached_kind = qlink_proto::control::standard_cursor::ARROW;
+                    self.cached_w = w;
+                    self.cached_h = h;
+                    self.cached_hot_x = hx;
+                    self.cached_hot_y = hy;
+                    self.cached_bgra_arc = Some(std::sync::Arc::from(bgra.as_slice()));
+                    self.cached_bgra = bgra;
+                    self.pending_shape = Some(qlink_proto::control::CursorShape {
+                        shape_id: qlink_proto::control::standard_cursor::ARROW,
+                        width: w,
+                        height: h,
+                        hot_x: hx,
+                        hot_y: hy,
+                        visible: true,
+                        rgba_or_png: self.cached_bgra.clone(),
+                    });
+                    changed = true;
+                } else if !self.last_visible {
+                    self.pending_shape = Some(qlink_proto::control::CursorShape {
+                        shape_id: self.cached_kind,
+                        width: self.cached_w,
+                        height: self.cached_h,
+                        hot_x: self.cached_hot_x,
+                        hot_y: self.cached_hot_y,
+                        visible: true,
+                        rgba_or_png: self.cached_bgra.clone(),
+                    });
+                    changed = true;
+                }
+            } else {
+                self.cur_visible = false;
+                if self.cur_visible != self.last_visible {
+                    self.pending_shape = Some(qlink_proto::control::CursorShape {
+                        shape_id: self.cached_kind,
+                        width: self.cached_w,
+                        height: self.cached_h,
+                        hot_x: self.cached_hot_x,
+                        hot_y: self.cached_hot_y,
+                        visible: false,
+                        rgba_or_png: Vec::new(),
+                    });
+                }
+            }
         }
+
+        if self.cur_visible != self.last_visible {
+            changed = true;
+        }
+        self.last_visible = self.cur_visible;
+        self.last_x = self.cur_x;
+        self.last_y = self.cur_y;
+        changed
+    }
+
+    fn synthesize_fallback_arrow_bgra() -> (u32, u32, i32, i32, Vec<u8>) {
+        // Deterministic 16x22 crisp white arrow with 1px black border (hotspot at tip 0,0).
+        const ROWS: [&str; 22] = [
+            "X...............",
+            "XX..............",
+            "XWX.............",
+            "XWWX............",
+            "XWWWX...........",
+            "XWWWWX..........",
+            "XWWWWWX.........",
+            "XWWWWWWX........",
+            "XWWWWWWWX.......",
+            "XWWWWWWWWX......",
+            "XWWWWWWWWWX.....",
+            "XWWWWWWWWWWX....",
+            "XWWWWWWXXXXX....",
+            "XWWWXWWX........",
+            "XWWX.XWWX.......",
+            "XWX..XWWX.......",
+            "XX....XWWX......",
+            "X.....XWWX......",
+            ".......XWWX.....",
+            ".......XWWX.....",
+            "........XX......",
+            "................",
+        ];
+        let w = 16u32;
+        let h = ROWS.len() as u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for (y, row) in ROWS.iter().enumerate() {
+            for (x, b) in row.bytes().enumerate() {
+                let idx = (y * w as usize + x) * 4;
+                match b {
+                    b'X' => bgra[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]),
+                    b'W' => bgra[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]),
+                    _ => {}
+                }
+            }
+        }
+        (w, h, 0, 0, bgra)
     }
 
     pub fn take_shape_update(&mut self) -> Option<qlink_proto::control::CursorShape> {
@@ -505,5 +666,39 @@ impl FrameCursorOverlay {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::FrameCursorOverlay;
+
+    #[test]
+    fn headless_fallback_arrow_activates_only_before_deliberate_hide() {
+        let mut ov = FrameCursorOverlay::default();
+        let genuine = || Some((qlink_proto::control::standard_cursor::IBEAM, 4, 4, 1, 1, vec![255; 64]));
+        let fallback = FrameCursorOverlay::synthesize_fallback_arrow_bgra;
+
+        // 1. Headless / Solo VDD: Windows never reported CURSOR_SHOWING, hCursor invalid -> fallback arrow renders
+        assert!(ov.apply_poll_sample(false, false, 0, 120, 240, true, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_some());
+        let shape = ov.take_shape_update().expect("fallback arrow shape emitted");
+        assert!(shape.visible && shape.width == 16 && shape.height == 22);
+
+        // 2. When fallback_allowed is false (e.g. Controller local cursor), fallback hides cleanly
+        assert!(ov.apply_poll_sample(false, false, 0, 120, 240, false, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_none());
+
+        // 3. Genuine OS cursor becomes visible -> latches has_seen_visible_cursor
+        assert!(ov.apply_poll_sample(true, true, 0x1234, 200, 300, true, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_some());
+
+        // 4. Game deliberately hides cursor (CURSOR_SHOWING == 0) -> MUST NOT synthesize fallback arrow!
+        assert!(ov.apply_poll_sample(false, false, 0, 200, 300, true, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_none());
+
+        // 5. Genuine cursor returns -> clears deliberately_hidden
+        assert!(ov.apply_poll_sample(true, true, 0x1234, 210, 310, true, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_some());
     }
 }

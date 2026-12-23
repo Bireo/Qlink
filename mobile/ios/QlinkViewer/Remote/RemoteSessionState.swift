@@ -169,6 +169,88 @@ struct IOSQuickLaunchApp: Codable, Identifiable, Equatable {
     var command: String
 }
 
+struct IOSClipboardHistoryItem: Codable, Identifiable, Equatable {
+    let id: String
+    var text: String
+    var updatedAt: TimeInterval
+}
+
+@MainActor
+final class IOSClipboardHistoryStore: ObservableObject {
+    static let shared = IOSClipboardHistoryStore()
+    @Published private(set) var items: [IOSClipboardHistoryItem] = []
+
+    private let defaults = UserDefaults.standard
+    private let storageKey = "qlink.clipboard.history.v1"
+    private let maxItems = 10
+    private var lastCommittedPasteText: String = ""
+    private var lastCommittedPasteAt: CFAbsoluteTime = 0
+
+    init() {
+        load()
+    }
+
+    nonisolated static func normalize(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: "\n")
+           .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    private func load() {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode([IOSClipboardHistoryItem].self, from: data) else {
+            items = []
+            return
+        }
+        items = Array(decoded.prefix(maxItems))
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) {
+            defaults.set(data, forKey: storageKey)
+        }
+    }
+
+    func record(_ raw: String) {
+        let normalized = Self.normalize(raw)
+        guard !normalized.isEmpty else { return }
+        let capped = normalized.count > 16_384 ? String(normalized.prefix(16_384)) : normalized
+        items.removeAll { $0.text == capped }
+        let entry = IOSClipboardHistoryItem(
+            id: UUID().uuidString,
+            text: capped,
+            updatedAt: Date().timeIntervalSince1970
+        )
+        items.insert(entry, at: 0)
+        if items.count > maxItems {
+            items = Array(items.prefix(maxItems))
+        }
+        save()
+    }
+
+    /// 400ms duplicate-commit dedup lock protecting paste actions across IME & clipboard buttons.
+    func canCommitPaste(_ raw: String) -> Bool {
+        let normalized = Self.normalize(raw)
+        guard !normalized.isEmpty else { return false }
+        let now = CFAbsoluteTimeGetCurrent()
+        if normalized == lastCommittedPasteText && (now - lastCommittedPasteAt) < 0.40 {
+            return false
+        }
+        lastCommittedPasteText = normalized
+        lastCommittedPasteAt = now
+        return true
+    }
+
+    func remove(id: String) {
+        items.removeAll { $0.id == id }
+        save()
+    }
+
+    func clearAll() {
+        items.removeAll()
+        save()
+    }
+}
+
 /// Single source of truth for iOS Remote Desktop session state, preferences, and Host dispatch.
 @MainActor
 final class RemoteSessionStore: ObservableObject {
@@ -204,6 +286,9 @@ final class RemoteSessionStore: ObservableObject {
     @Published var canvasExtraTouchActive: Bool = false
     @Published var tabletTouchMode: Bool
     @Published var virtualMouseInTouch: Bool
+    @Published var precisionPointerMode: Bool = false
+
+    let clipboardHistory = IOSClipboardHistoryStore.shared
 
     // Quality
     @Published var targetFps: Int
@@ -213,11 +298,6 @@ final class RemoteSessionStore: ObservableObject {
     @Published var forceRelayBoost = false
     @Published var allowPureRelay = true
     @Published var annotateMode = false
-    @Published var mobileOrientationLock: IOSMobileOrientationLock = .autoFollow
-    @Published var mobileLocalZoomMode = false
-    @Published var mobileNavCollapsed = false
-    @Published var mobileTwoFingerNav = true
-    @Published var mobileTextBarOpen = false
     @Published var isAssistSession = false
     private(set) var activeTargetDeviceId: String = ""
 
@@ -506,8 +586,10 @@ final class RemoteSessionStore: ObservableObject {
         let br = max(2000, min(60_000, effectiveBitrateKbps))
         persist()
         saveQualityMemoryForActiveDevice()
-        // Respect user's explicit selectedScalePct without silently clamping `.smooth` to 75%.
-        let hostScale = min(100, max(50, selectedScalePct))
+        let clampedScale = min(100, max(50, selectedScalePct))
+        let hostScale = (!customBitrateMode && qualityPreset == .smooth)
+            ? min(clampedScale, 75)
+            : clampedScale
         // iOS VideoToolbox HW decoder is 4:2:0 only; never advertise a misleading 4:4:4 request.
         let want444 = false
         // Immediately align iOS ProMotion display-link target tier with the newly chosen FPS.

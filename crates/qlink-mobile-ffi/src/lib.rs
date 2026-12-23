@@ -304,6 +304,7 @@ pub struct QlinkClient {
     sender_name: Arc<Mutex<String>>,
     video_caps: Arc<Mutex<MobileVideoCaps>>,
     thermal_level: Arc<std::sync::atomic::AtomicU32>,
+    live_thermal: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU32>>>>,
     /// 0 = SubbandAec3 software DSP, 1 = Native platform hardware DSP passthrough (iOS VoiceProcessingIO / Android AcousticEchoCanceler).
     audio_dsp_mode: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
@@ -478,6 +479,7 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         )),
         video_caps: Arc::new(Mutex::new(MobileVideoCaps::default())),
         thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        live_thermal: Arc::new(Mutex::new(None)),
         audio_dsp_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(tokio::sync::Mutex::new(None)),
         file_transfer_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -788,6 +790,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_assist_code = client.assist_code.clone();
     let task_video_caps = client.video_caps.clone();
     let task_thermal = client.thermal_level.clone();
+    let task_live_thermal = client.live_thermal.clone();
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
@@ -903,6 +906,14 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_latency.lock() {
                 *g = Some(session.latency_tracker());
             }
+            let session_thermal = session.thermal_level_handle();
+            if let Ok(mut g) = task_live_thermal.lock() {
+                session_thermal.store(
+                    task_thermal.load(std::sync::atomic::Ordering::Acquire),
+                    std::sync::atomic::Ordering::Release,
+                );
+                *g = Some(session_thermal);
+            }
             let mut active_route = session.path.route;
             if let Ok(mut coord) = task_link_coord.lock() {
                 let b_route = if active_route.is_lan() {
@@ -1003,7 +1014,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             },
                             codecs: caps_snap.advertised_codecs(),
                             supports_444: false,
-                            max_fps: caps_snap.max_fps.clamp(30, 144),
+                            max_fps: caps_snap.max_fps.clamp(30, 165),
                             max_width: caps_snap.max_width.clamp(640, 4096),
                             max_height: caps_snap.max_height.clamp(480, 4096),
                             protocol_version: 2,
@@ -1656,6 +1667,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             if let Ok(mut g) = task_latency.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = task_live_thermal.lock() {
+                *g = None;
+            }
             let close_reason_str = session
                 .conn
                 .close_reason()
@@ -1847,7 +1861,7 @@ pub unsafe extern "C" fn qlink_client_set_video_caps(
             g.max_height = max_height.clamp(240, 4096);
         }
         if max_fps >= 15 {
-            g.max_fps = max_fps.clamp(15, 144);
+            g.max_fps = max_fps.clamp(15, 165);
         }
     }
 }
@@ -1890,6 +1904,11 @@ pub unsafe extern "C" fn qlink_client_report_thermal_state(
     client
         .thermal_level
         .store(clamped, std::sync::atomic::Ordering::Release);
+    if let Ok(g) = client.live_thermal.lock() {
+        if let Some(ref th) = *g {
+            th.store(clamped, std::sync::atomic::Ordering::Release);
+        }
+    }
     // Under Serious (2) or Critical (3) thermal pressure, switch audio DSP to native hardware AEC
     // to reduce mobile CPU load, and let Host apply a reversible soft FPS cap via Telemetry
     // `thermal_level` WITHOUT clobbering the user's explicit UHD/Original/4K quality tier!
@@ -5894,5 +5913,57 @@ mod tests {
             )
         };
         assert!(bad_rc < 0);
+    }
+
+    #[test]
+    fn r24_thermal_state_propagates_before_connect_and_across_reconnects() {
+        let dir = std::env::temp_dir().join(format!(
+            "qlink_thermal_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        unsafe {
+            let client = qlink_client_create(path.as_ptr());
+            assert!(!client.is_null());
+
+            // 1. Report thermal=2 BEFORE connect -> stored on client.thermal_level, DSP mode -> 1
+            qlink_client_report_thermal_state(client, 2);
+            assert_eq!((&*client).thermal_level.load(std::sync::atomic::Ordering::Acquire), 2);
+            assert_eq!((&*client).audio_dsp_mode.load(std::sync::atomic::Ordering::Acquire), 1);
+
+            // 2. Simulate session 1 connect binding thermal_level_handle
+            let session1_thermal = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            session1_thermal.store(
+                (&*client).thermal_level.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
+            *(&*client).live_thermal.lock().unwrap() = Some(session1_thermal.clone());
+            assert_eq!(session1_thermal.load(std::sync::atomic::Ordering::Acquire), 2);
+
+            // 3. Live thermal transition -> 99 (must clamp to 3) propagates to active session
+            qlink_client_report_thermal_state(client, 99);
+            assert_eq!(session1_thermal.load(std::sync::atomic::Ordering::Acquire), 3);
+
+            // 4. Simulate disconnect -> reconnect: session 2 inherits thermal=3 and receives live updates -> 0
+            *(&*client).live_thermal.lock().unwrap() = None;
+            let session2_thermal = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            session2_thermal.store(
+                (&*client).thermal_level.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
+            *(&*client).live_thermal.lock().unwrap() = Some(session2_thermal.clone());
+            assert_eq!(session2_thermal.load(std::sync::atomic::Ordering::Acquire), 3);
+
+            qlink_client_report_thermal_state(client, 0);
+            assert_eq!(session2_thermal.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert_eq!((&*client).audio_dsp_mode.load(std::sync::atomic::Ordering::Acquire), 0);
+
+            qlink_client_destroy(client);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

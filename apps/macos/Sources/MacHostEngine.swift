@@ -128,15 +128,21 @@ final class MacVideoToolboxEncoder {
         lock.unlock()
     }
 
-    /// Coalesces IDR requests: returns false when an IDR is already pending or one was just emitted
-    /// (<450ms ago), preventing self-sustaining IDR storms that overflow the QUIC send backlog.
-    @discardableResult
-    func requestKeyframe() -> Bool {
+    var isKeyframePending: Bool {
         lock.lock()
         defer { lock.unlock() }
-        if forceNextKeyframe { return false }
+        return forceNextKeyframe
+    }
+
+    /// Coalesces IDR requests: returns false when an IDR is already pending (unless `retriggerIfPending`
+    /// is true to re-encode a static frame) or one was just emitted (<450ms ago), preventing IDR storms.
+    @discardableResult
+    func requestKeyframe(retriggerIfPending: Bool = false) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         let now = CFAbsoluteTimeGetCurrent()
         if lastIdrEmittedAt > 0 && now - lastIdrEmittedAt < 0.45 { return false }
+        if forceNextKeyframe { return retriggerIfPending }
         forceNextKeyframe = true
         return true
     }
@@ -727,9 +733,18 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         super.init()
     }
 
+    private static func backingPixelSize(for display: SCDisplay) -> (width: Int, height: Int) {
+        if let mode = CGDisplayCopyDisplayMode(display.displayID),
+           mode.pixelWidth > 0,
+           mode.pixelHeight > 0 {
+            return (max(display.width, mode.pixelWidth), max(display.height, mode.pixelHeight))
+        }
+        return (display.width, display.height)
+    }
+
     private func computeEffectiveCaptureSize() -> (Int, Int) {
-        var targetW = customCaptureSize?.width ?? baseDisplayWidth
-        var targetH = customCaptureSize?.height ?? baseDisplayHeight
+        var targetW = max(2, customCaptureSize?.width ?? baseDisplayWidth)
+        var targetH = max(2, customCaptureSize?.height ?? baseDisplayHeight)
         if customCaptureSize == nil && viewerMaxWidth >= 640 && viewerMaxHeight >= 480 {
             let capW = max(viewerMaxWidth, viewerMaxHeight)
             let capH = min(viewerMaxWidth, viewerMaxHeight)
@@ -739,14 +754,26 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
                 targetH = Int((Double(targetH) * scale).rounded())
             }
         }
+        // Cap proportionally to 4K encoder bounds before scalePct so 16:10 Retina / 5K / ultrawide
+        // displays keep exact aspect ratio without letterboxing or cursor drift.
+        if targetW > 3840 || targetH > 2160 {
+            let scale = min(3840.0 / Double(targetW), 2160.0 / Double(targetH))
+            targetW = Int((Double(targetW) * scale).rounded())
+            targetH = Int((Double(targetH) * scale).rounded())
+        }
         if scalePct < 100 {
             let factor = Double(max(25, min(100, scalePct))) / 100.0
             targetW = Int((Double(targetW) * factor).rounded())
             targetH = Int((Double(targetH) * factor).rounded())
         }
-        let rawW = max(640, min(3840, targetW))
-        let rawH = max(480, min(2160, targetH))
-        return ((rawW / 2) * 2, (rawH / 2) * 2)
+        if targetW < 640 || targetH < 480 {
+            let upScale = max(640.0 / Double(max(1, targetW)), 480.0 / Double(max(1, targetH)))
+            targetW = min(3840, Int((Double(targetW) * upScale).rounded()))
+            targetH = min(2160, Int((Double(targetH) * upScale).rounded()))
+        }
+        let evenW = max(640, min(3840, (targetW / 2) * 2))
+        let evenH = max(480, min(2160, (targetH / 2) * 2))
+        return (evenW, evenH)
     }
 
     func configureEncoder(useHevc: Bool, bitrateKbps: UInt32, fps: UInt32, preferSoftware: Bool = false) {
@@ -754,10 +781,21 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: targetFps, preferSoftware: preferSoftware)
     }
 
-    func requestKeyframe() {
-        guard encoder.requestKeyframe() else { return }
+    func requestKeyframe(retriggerIfPending: Bool = false) {
+        guard encoder.requestKeyframe(retriggerIfPending: retriggerIfPending) else { return }
         videoQueue.async { [weak self] in
             guard let self, let pb = self.lastPixelBuffer else { return }
+            guard self.encoder.isKeyframePending else { return }
+            self.stateLock.lock()
+            let expectedW = Int(self.currentWidth)
+            let expectedH = Int(self.currentHeight)
+            self.stateLock.unlock()
+            guard CVPixelBufferGetWidth(pb) == expectedW,
+                  CVPixelBufferGetHeight(pb) == expectedH else {
+                // SCStream has not yet delivered a buffer at the resized dimensions;
+                // keep `forceNextKeyframe` armed for the upcoming resized frame.
+                return
+            }
             let now = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
             self.encoder.encode(pixelBuffer: pb, pts: now, capDelta10us: 0)
         }
@@ -801,8 +839,9 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         let chosenIdx = min(self.activeDisplayIndex, content.displays.count - 1)
         let targetDisplay = content.displays[chosenIdx]
         self.currentDisplayID = targetDisplay.displayID
-        self.baseDisplayWidth = targetDisplay.width
-        self.baseDisplayHeight = targetDisplay.height
+        let (pixelW, pixelH) = Self.backingPixelSize(for: targetDisplay)
+        self.baseDisplayWidth = pixelW
+        self.baseDisplayHeight = pixelH
 
         let (evenW, evenH) = computeEffectiveCaptureSize()
         self.currentWidth = UInt32(evenW)
@@ -956,15 +995,23 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
               let disp = content.displays.first(where: { $0.displayID == currentDisplayID }) ?? content.displays.first else {
             return
         }
-        baseDisplayWidth = disp.width
-        baseDisplayHeight = disp.height
+        let (pixelW, pixelH) = Self.backingPixelSize(for: disp)
+        baseDisplayWidth = pixelW
+        baseDisplayHeight = pixelH
         let (evenW, evenH) = computeEffectiveCaptureSize()
+        stateLock.lock()
         currentWidth = UInt32(evenW)
         currentHeight = UInt32(evenH)
+        stateLock.unlock()
         let cfg = makeStreamConfiguration(width: evenW, height: evenH)
         try? await activeStream.updateConfiguration(cfg)
-        onCaptureDimensionsChanged?(currentWidth, currentHeight, disp.displayID)
-        encoder.requestKeyframe()
+        stateLock.lock()
+        appliedStreamFps = targetFps
+        appliedStreamWidth = UInt32(evenW)
+        appliedStreamHeight = UInt32(evenH)
+        stateLock.unlock()
+        onCaptureDimensionsChanged?(UInt32(evenW), UInt32(evenH), disp.displayID)
+        requestKeyframe(retriggerIfPending: true)
     }
 
     func stop() async {
@@ -992,6 +1039,12 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         timer.schedule(deadline: .now() + 0.5, repeating: 0.75)
         timer.setEventHandler { [weak self] in
             guard let self, let pb = self.lastPixelBuffer else { return }
+            self.stateLock.lock()
+            let expectedW = Int(self.currentWidth)
+            let expectedH = Int(self.currentHeight)
+            self.stateLock.unlock()
+            guard CVPixelBufferGetWidth(pb) == expectedW,
+                  CVPixelBufferGetHeight(pb) == expectedH else { return }
             let now = CFAbsoluteTimeGetCurrent()
             if now - self.lastFrameAt >= 0.7 {
                 self.lastFrameAt = now
@@ -1600,7 +1653,7 @@ final class MacHostManager: ObservableObject {
                     await mgr.capturePipeline?.updateLiveStreamConfig(fps: fps, scalePct: nil, showsCursor: nil)
                 }
                 if reqIdr {
-                    mgr.capturePipeline?.requestKeyframe()
+                    mgr.capturePipeline?.requestKeyframe(retriggerIfPending: true)
                 }
             }
         }
@@ -1750,8 +1803,9 @@ final class MacHostManager: ObservableObject {
             )
             let fpsSnap = targetFps
             let scaleSnap = activeScalePct
-            Task {
-                await capturePipeline?.updateLiveStreamConfig(fps: fpsSnap, scalePct: scaleSnap, showsCursor: nil)
+            Task { [weak self] in
+                await self?.capturePipeline?.updateLiveStreamConfig(fps: fpsSnap, scalePct: scaleSnap, showsCursor: nil)
+                self?.capturePipeline?.requestKeyframe(retriggerIfPending: true)
             }
             pushHostStatusSnapshot(width: activeWidth, height: activeHeight, privacyPaused: false)
         } else if type == "codec_switch" {
@@ -1774,7 +1828,7 @@ final class MacHostManager: ObservableObject {
                 fps: targetFps,
                 preferSoftware: useSoftwareEncoder
             )
-            capturePipeline?.requestKeyframe()
+            capturePipeline?.requestKeyframe(retriggerIfPending: true)
             pushHostStatusSnapshot(width: activeWidth, height: activeHeight, privacyPaused: false)
         } else if type == "session_ended" {
             if let sid, let cur = activeSessionId, sid != cur {
