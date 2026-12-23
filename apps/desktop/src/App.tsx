@@ -406,7 +406,10 @@ export default function App() {
       } catch {}
     };
     void syncRelayPolicy();
-    const iv = setInterval(() => void syncRelayPolicy(), 20000);
+    const iv = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void syncRelayPolicy();
+    }, 120000);
     return () => {
       cancelled = true;
       clearInterval(iv);
@@ -889,6 +892,9 @@ export default function App() {
       if (withSpin) setRefreshing(true);
       try {
         const res = await hubListMyDevices(prefs.hubHttp, token);
+        if (typeof res.allow_pure_relay === "boolean") {
+          setAllowPureRelay(res.allow_pure_relay);
+        }
         const sorted = [...res.devices].sort((a, b) => {
           if (a.online !== b.online) return a.online ? -1 : 1;
           return (a.alias || a.hostname).localeCompare(b.alias || b.hostname);
@@ -916,7 +922,7 @@ export default function App() {
       if (typeof document !== "undefined" && document.hidden) return;
       void refreshDevices(false);
       void refreshLocalInfo();
-    }, 3500);
+    }, 10000);
     const onVis = () => {
       if (typeof document !== "undefined" && !document.hidden) {
         void refreshDevices(false);
@@ -1281,7 +1287,7 @@ export default function App() {
     };
 
     void syncActiveViewers();
-    const iv = setInterval(() => void syncActiveViewers(), 2000);
+    const iv = setInterval(() => void syncActiveViewers(), 5000);
     return () => {
       cancelled = true;
       clearInterval(iv);

@@ -648,10 +648,11 @@ struct RemoteDesktopView: View {
             await refreshDevices(silent: false)
             var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                if scenePhase != .active || activeTargetId != nil { continue }
                 tick += 1
                 await refreshDevices(silent: true)
-                if tick % 4 == 0, let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
+                if tick % 6 == 0, let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
                     let allow = h.allow_pure_relay ?? true
                     allowPureRelay = allow
                     remoteStore.allowPureRelay = allow
@@ -696,7 +697,7 @@ struct RemoteDesktopView: View {
                         boundOk = false
                     }
                 }
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                try? await Task.sleep(nanoseconds: 40_000_000_000)
             }
         }
         .task(id: "\(hubHttp)|\(authToken)|\(bridge.localDeviceId)|\(scenePhase == .active ? "1" : "0")|mobile-files") {
@@ -1046,7 +1047,7 @@ struct RemoteDesktopView: View {
                     }
                 }
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
                     guard !Task.isCancelled, !tok.isEmpty, !ctrlId.isEmpty else { break }
                     let stillInSession = await MainActor.run { activeTargetId == targetId }
                     if !stillInSession { break }

@@ -91,6 +91,7 @@ struct AccountDevice: Codable, Identifiable, Equatable {
     let controlled_by_name: String?
     let control_since_ms: Int64?
     let wallpaper_b64: String?
+    var assets_hash: String? = nil
     let hardware: DeviceHardware?
     let installed_apps: [InstalledDesktopApp]?
     var mac_address: String? = nil
@@ -163,7 +164,15 @@ private struct UserPayload: Codable {
 
 private struct MyDevicesPayload: Codable {
     let user: AccountUser
+    let allow_pure_relay: Bool?
     let devices: [AccountDevice]
+}
+
+private struct DeviceAssetsPayload: Codable {
+    let device_id: String
+    let assets_hash: String
+    let wallpaper_b64: String?
+    let installed_apps: [InstalledDesktopApp]?
 }
 
 private struct ErrorPayload: Codable {
@@ -869,14 +878,116 @@ enum HubAccountClient {
         }
     }
 
+    private static let devicesCacheLock = NSLock()
+    private static var devicesEtagCache: [String: (etag: String, devices: [AccountDevice])] = [:]
+    private static var deviceAssetsCache: [String: (hash: String, wallpaper: String?, apps: [InstalledDesktopApp]?)] = [:]
+
+    private static func fetchDeviceAssets(hubHttp: String, token: String, deviceId: String) async -> (hash: String, wallpaper: String?, apps: [InstalledDesktopApp]?)? {
+        let encoded = encodePathSegment(deviceId)
+        guard let res: DeviceAssetsPayload = try? await request(
+            hubHttp: hubHttp,
+            method: "GET",
+            path: "/api/devices/\(encoded)/assets",
+            token: token
+        ) else {
+            return nil
+        }
+        let entry = (hash: res.assets_hash, wallpaper: res.wallpaper_b64, apps: res.installed_apps)
+        if !res.assets_hash.isEmpty {
+            devicesCacheLock.lock()
+            deviceAssetsCache[deviceId] = entry
+            devicesCacheLock.unlock()
+        }
+        return entry
+    }
+
     static func listMyDevices(hubHttp: String, token: String) async throws -> [AccountDevice] {
-        let res: MyDevicesPayload = try await request(
-            hubHttp: hubHttp, method: "GET", path: "/api/devices/mine", token: token
-        )
-        return res.devices.sorted {
+        let base = normalizeHttp(hubHttp)
+        let path = "/api/devices/mine?lite=1"
+        guard let url = URL(string: base + path) else {
+            throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的服务器地址"])
+        }
+        let cacheKey = "\(base)|\(token)"
+        devicesCacheLock.lock()
+        let cached = devicesEtagCache[cacheKey]
+        devicesCacheLock.unlock()
+
+        var req = URLRequest(url: url, timeoutInterval: 18)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let etag = cached?.etag, !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let (data, response) = try await httpSession.data(for: req)
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 500
+        if status == 304, let cached {
+            return cached.devices
+        }
+        guard (200...299).contains(status) else {
+            let err = try? JSONDecoder().decode(ErrorPayload.self, from: data)
+            throw NSError(domain: "Qlink", code: status, userInfo: [NSLocalizedDescriptionKey: err?.error ?? "请求失败 (\(status))"])
+        }
+        let res = try JSONDecoder().decode(MyDevicesPayload.self, from: data)
+        var hydrated: [AccountDevice] = []
+        hydrated.reserveCapacity(res.devices.count)
+        for dev in res.devices {
+            let hash = (dev.assets_hash ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if hash.isEmpty {
+                hydrated.append(dev)
+                continue
+            }
+            devicesCacheLock.lock()
+            let hit = deviceAssetsCache[dev.device_id]
+            devicesCacheLock.unlock()
+            let assets: (hash: String, wallpaper: String?, apps: [InstalledDesktopApp]?)?
+            if let hit, hit.hash == hash {
+                assets = hit
+            } else {
+                assets = await fetchDeviceAssets(hubHttp: hubHttp, token: token, deviceId: dev.device_id)
+            }
+            if let assets {
+                hydrated.append(AccountDevice(
+                    device_id: dev.device_id,
+                    short_id: dev.short_id,
+                    hostname: dev.hostname,
+                    os_name: dev.os_name,
+                    alias: dev.alias,
+                    allow_control: dev.allow_control,
+                    is_favorite: dev.is_favorite,
+                    online: dev.online,
+                    host_online: dev.host_online,
+                    in_control: dev.in_control,
+                    controlled_by_id: dev.controlled_by_id,
+                    controlled_by_name: dev.controlled_by_name,
+                    control_since_ms: dev.control_since_ms,
+                    wallpaper_b64: (assets.wallpaper?.isEmpty == false) ? assets.wallpaper : dev.wallpaper_b64,
+                    assets_hash: dev.assets_hash,
+                    hardware: dev.hardware,
+                    installed_apps: (assets.apps?.isEmpty == false) ? assets.apps : dev.installed_apps,
+                    mac_address: dev.mac_address,
+                    bound_at_ms: dev.bound_at_ms,
+                    last_seen_ms: dev.last_seen_ms
+                ))
+            } else {
+                hydrated.append(dev)
+            }
+        }
+        let sorted = hydrated.sorted {
             if $0.online != $1.online { return $0.online }
             return ($0.is_favorite ?? false) && !($1.is_favorite ?? false)
         }
+        if let nextEtag = httpResp?.value(forHTTPHeaderField: "ETag"), !nextEtag.isEmpty {
+            devicesCacheLock.lock()
+            devicesEtagCache[cacheKey] = (etag: nextEtag, devices: sorted)
+            devicesCacheLock.unlock()
+        }
+        return sorted
     }
 
     struct ControlNudgeItem: Codable, Identifiable, Equatable {

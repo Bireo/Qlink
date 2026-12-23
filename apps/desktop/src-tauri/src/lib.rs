@@ -545,7 +545,7 @@ if (-not $wpPath -or -not (Test-Path $wpPath)) {
 if ($wpPath -and (Test-Path $wpPath)) {
   Add-Type -AssemblyName System.Drawing
   $src = [System.Drawing.Image]::FromFile($wpPath)
-  $tw = 768; $th = 432
+  $tw = 480; $th = 270
   $bmp = New-Object System.Drawing.Bitmap($tw, $th)
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
@@ -556,7 +556,7 @@ if ($wpPath -and (Test-Path $wpPath)) {
   $ms = New-Object System.IO.MemoryStream
   $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
   $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
-  $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]82)
+  $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]68)
   $bmp.Save($ms, $codec, $ep)
   $wpB64 = 'data:image/jpeg;base64,' + [Convert]::ToBase64String($ms.ToArray())
   $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $ms.Dispose()

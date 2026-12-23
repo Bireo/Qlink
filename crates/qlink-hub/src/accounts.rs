@@ -36,6 +36,36 @@ struct DeviceStaticAssets {
     wallpaper_b64: String,
     #[serde(default)]
     app_icons: HashMap<String, String>,
+    #[serde(skip)]
+    hash: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DeviceAssetsPayload {
+    pub device_id: String,
+    pub assets_hash: String,
+    pub wallpaper_b64: String,
+    pub installed_apps: Vec<InstalledAppInfo>,
+}
+
+fn compute_static_assets_hash(wallpaper_b64: &str, app_icons: &HashMap<String, String>) -> String {
+    if wallpaper_b64.is_empty() && app_icons.is_empty() {
+        return String::new();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(wallpaper_b64.as_bytes());
+    hasher.update(b"\x1f");
+    let mut keys: Vec<&String> = app_icons.keys().collect();
+    keys.sort();
+    for k in keys {
+        hasher.update(k.as_bytes());
+        hasher.update(b"\x1e");
+        if let Some(v) = app_icons.get(k) {
+            hasher.update(v.as_bytes());
+        }
+        hasher.update(b"\x1f");
+    }
+    hasher.finalize().to_hex()[..16].to_string()
 }
 
 fn app_icon_key(app: &InstalledAppInfo) -> String {
@@ -53,10 +83,12 @@ fn strip_device_assets(dev: &mut BoundDevice) -> Option<DeviceStaticAssets> {
     if wallpaper.is_empty() && app_icons.is_empty() {
         None
     } else {
+        let hash = compute_static_assets_hash(&wallpaper, &app_icons);
         Some(DeviceStaticAssets {
             device_id: dev.device_id.clone(),
             wallpaper_b64: wallpaper,
             app_icons,
+            hash,
         })
     }
 }
@@ -377,9 +409,13 @@ impl AccountStore {
                     for ent in entries.flatten() {
                         if ent.path().extension().and_then(|e| e.to_str()) == Some("json") {
                             if let Ok(raw) = std::fs::read(ent.path()) {
-                                if let Ok(asset) = serde_json::from_slice::<DeviceStaticAssets>(&raw)
+                                if let Ok(mut asset) = serde_json::from_slice::<DeviceStaticAssets>(&raw)
                                 {
                                     if !asset.device_id.is_empty() {
+                                        asset.hash = compute_static_assets_hash(
+                                            &asset.wallpaper_b64,
+                                            &asset.app_icons,
+                                        );
                                         assets_map.insert(asset.device_id.clone(), asset);
                                     }
                                 }
@@ -1526,7 +1562,11 @@ impl AccountStore {
             if d.owner_account_id != account_id {
                 return Err(anyhow!("无权更新该设备状态"));
             }
-            d.last_seen_ms = now;
+            // Keep d.last_seen_ms coarse (1h buckets) so 25s/40s mobile presence heartbeats
+            // do not churn persisted state or bust /api/devices/mine ETags.
+            if now.saturating_sub(d.last_seen_ms) >= 3_600_000 {
+                d.last_seen_ms = now;
+            }
             if let Some(hw) = hardware {
                 if d.hardware.as_ref() != Some(&hw) {
                     d.hardware = Some(hw);
@@ -1640,6 +1680,127 @@ impl AccountStore {
         }
         out.sort_by(|a, b| a.bound_at_ms.cmp(&b.bound_at_ms));
         out
+    }
+
+    /// Lightweight device list without cloning wallpapers or app icons, paired with each device's
+    /// precomputed `assets_hash` (used by `/api/devices/mine` for zero-copy 304 and `?lite=1`).
+    pub fn devices_for_account_lite(&self, account_id: &str) -> Vec<(BoundDevice, String)> {
+        let mut raw: Vec<BoundDevice> = {
+            let guard = self.state.read().unwrap();
+            guard
+                .devices
+                .values()
+                .filter(|d| d.owner_account_id == account_id)
+                .cloned()
+                .collect()
+        };
+        raw.sort_by(|a, b| a.bound_at_ms.cmp(&b.bound_at_ms));
+        if self.async_mode {
+            let assets = self.assets.read().unwrap_or_else(|e| e.into_inner());
+            raw.into_iter()
+                .map(|dev| {
+                    let hash = assets
+                        .get(&dev.device_id)
+                        .map(|a| a.hash.clone())
+                        .unwrap_or_default();
+                    (dev, hash)
+                })
+                .collect()
+        } else {
+            raw.into_iter()
+                .map(|mut dev| {
+                    let hash = strip_device_assets(&mut dev)
+                        .map(|a| a.hash)
+                        .unwrap_or_default();
+                    (dev, hash)
+                })
+                .collect()
+        }
+    }
+
+    /// Hydrates `wallpaper_b64` and `installed_apps[].icon` for a single device on cache miss.
+    pub fn hydrate_device_assets(
+        &self,
+        device_id: &str,
+        wallpaper_b64: &mut String,
+        installed_apps: &mut [InstalledAppInfo],
+    ) {
+        if self.async_mode {
+            let assets = self.assets.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = assets.get(device_id) {
+                if !a.wallpaper_b64.is_empty() {
+                    *wallpaper_b64 = a.wallpaper_b64.clone();
+                }
+                if !a.app_icons.is_empty() {
+                    for app in installed_apps {
+                        if app.icon.is_empty() {
+                            if let Some(ic) = a.app_icons.get(&app_icon_key(app)) {
+                                app.icon = ic.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let guard = self.state.read().unwrap();
+            if let Some(d) = guard.devices.get(device_id) {
+                if !d.wallpaper_b64.is_empty() {
+                    *wallpaper_b64 = d.wallpaper_b64.clone();
+                }
+                let icon_map: HashMap<String, &str> = d
+                    .installed_apps
+                    .iter()
+                    .filter(|a| !a.icon.is_empty())
+                    .map(|a| (app_icon_key(a), a.icon.as_str()))
+                    .collect();
+                for app in installed_apps {
+                    if app.icon.is_empty() {
+                        if let Some(ic) = icon_map.get(&app_icon_key(app)) {
+                            app.icon = (*ic).to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetches wallpaper & app icons for a single owned device (for `/api/devices/{id}/assets`).
+    pub fn device_assets_for_account(
+        &self,
+        account_id: &str,
+        raw_device_id: &str,
+    ) -> Result<DeviceAssetsPayload> {
+        let device_id = self.resolve_device_id(raw_device_id);
+        let mut dev = {
+            let guard = self.state.read().unwrap();
+            let d = guard
+                .devices
+                .get(&device_id)
+                .ok_or_else(|| anyhow!("设备不存在"))?;
+            if d.owner_account_id != account_id {
+                return Err(anyhow!("无权访问其他账号下的设备资源"));
+            }
+            d.clone()
+        };
+        let assets_hash = if self.async_mode {
+            let assets = self.assets.read().unwrap_or_else(|e| e.into_inner());
+            hydrate_device(&mut dev, &assets);
+            assets
+                .get(&dev.device_id)
+                .map(|a| a.hash.clone())
+                .unwrap_or_default()
+        } else {
+            let mut copy = dev.clone();
+            strip_device_assets(&mut copy)
+                .map(|a| a.hash)
+                .unwrap_or_default()
+        };
+        Ok(DeviceAssetsPayload {
+            device_id: dev.device_id,
+            assets_hash,
+            wallpaper_b64: dev.wallpaper_b64,
+            installed_apps: dev.installed_apps,
+        })
     }
 
     /// Returns `true` if both `device_a` and `device_b` are bound to the exact same account.

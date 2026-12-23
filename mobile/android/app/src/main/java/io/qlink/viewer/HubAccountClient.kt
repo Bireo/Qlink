@@ -608,12 +608,91 @@ object HubAccountClient {
         }
     }
 
+    private data class CachedDeviceList(val etag: String, val devices: List<AccountDevice>)
+    private data class CachedDeviceAssets(
+        val assetsHash: String,
+        val wallpaperB64: String,
+        val installedApps: List<InstalledDesktopApp>,
+    )
+
+    private val deviceListEtagCache = java.util.concurrent.ConcurrentHashMap<String, CachedDeviceList>()
+    private val deviceAssetsCache = java.util.concurrent.ConcurrentHashMap<String, CachedDeviceAssets>()
+
+    private fun parseInstalledApps(appsArr: org.json.JSONArray?): List<InstalledDesktopApp> {
+        val appsList = mutableListOf<InstalledDesktopApp>()
+        if (appsArr != null) {
+            for (j in 0 until appsArr.length()) {
+                val ao = appsArr.optJSONObject(j) ?: continue
+                val an = ao.optString("name", "").trim()
+                val at = ao.optString("target", "").trim()
+                if (an.isNotEmpty() && at.isNotEmpty()) {
+                    appsList.add(InstalledDesktopApp(name = an, target = at, icon = ao.optString("icon", "")))
+                }
+            }
+        }
+        return appsList
+    }
+
+    private suspend fun fetchDeviceAssets(hubHttp: String, token: String, deviceId: String): CachedDeviceAssets? {
+        return runCatching {
+            val encoded = encodePathSegment(deviceId)
+            val res = request(hubHttp, "GET", "/api/devices/$encoded/assets", null, token)
+            val entry = CachedDeviceAssets(
+                assetsHash = res.optString("assets_hash", "").trim(),
+                wallpaperB64 = res.optString("wallpaper_b64", ""),
+                installedApps = parseInstalledApps(res.optJSONArray("installed_apps")),
+            )
+            if (entry.assetsHash.isNotEmpty()) {
+                deviceAssetsCache[deviceId] = entry
+            }
+            entry
+        }.getOrNull()
+    }
+
     suspend fun listMyDevices(hubHttp: String, token: String): List<AccountDevice> {
-        val res = request(hubHttp, "GET", "/api/devices/mine", null, token)
+        val base = normalizeHttp(hubHttp)
+        val path = "/api/devices/mine?lite=1"
+        val cacheKey = "$base|$token"
+        val cached = deviceListEtagCache[cacheKey]
+        val (status, nextEtag, res) = withContext(Dispatchers.IO) {
+            val conn = (URL("$base$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 18_000
+                setRequestProperty("Accept", "application/json")
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                if (cached != null && cached.etag.isNotBlank()) {
+                    setRequestProperty("If-None-Match", cached.etag)
+                }
+            }
+            try {
+                val code = conn.responseCode
+                val etag = conn.getHeaderField("ETag") ?: ""
+                if (code == 304) {
+                    Triple(304, etag, JSONObject())
+                } else {
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val text = stream?.let { s -> BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } } ?: "{}"
+                    val json = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+                    if (code !in 200..299) {
+                        throw HubHttpException(code, json.optString("error", "请求失败 ($code)"))
+                    }
+                    Triple(code, etag, json)
+                }
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
+        if (status == 304 && cached != null) {
+            return cached.devices
+        }
         val arr = res.optJSONArray("devices") ?: return emptyList()
         val out = mutableListOf<AccountDevice>()
         for (i in 0 until arr.length()) {
             val d = arr.getJSONObject(i)
+            val devId = d.getString("device_id")
             val hwObj = d.optJSONObject("hardware")
             val hw = if (hwObj != null) {
                 DeviceHardware(
@@ -627,21 +706,20 @@ object HubAccountClient {
             } else {
                 null
             }
-            val appsArr = d.optJSONArray("installed_apps")
-            val appsList = mutableListOf<InstalledDesktopApp>()
-            if (appsArr != null) {
-                for (j in 0 until appsArr.length()) {
-                    val ao = appsArr.optJSONObject(j) ?: continue
-                    val an = ao.optString("name", "").trim()
-                    val at = ao.optString("target", "").trim()
-                    if (an.isNotEmpty() && at.isNotEmpty()) {
-                        appsList.add(InstalledDesktopApp(name = an, target = at, icon = ao.optString("icon", "")))
-                    }
+            val assetsHash = d.optString("assets_hash", "").trim()
+            var wp = d.optString("wallpaper_b64", "")
+            var appsList = parseInstalledApps(d.optJSONArray("installed_apps"))
+            if (assetsHash.isNotEmpty()) {
+                val hit = deviceAssetsCache[devId]?.takeIf { it.assetsHash == assetsHash }
+                    ?: fetchDeviceAssets(hubHttp, token, devId)
+                if (hit != null) {
+                    if (hit.wallpaperB64.isNotEmpty()) wp = hit.wallpaperB64
+                    if (hit.installedApps.isNotEmpty()) appsList = hit.installedApps
                 }
             }
             out.add(
                 AccountDevice(
-                    deviceId = d.getString("device_id"),
+                    deviceId = devId,
                     shortId = d.optString("short_id", ""),
                     hostname = d.optString("hostname", "我的设备"),
                     osName = d.optString("os_name", "windows"),
@@ -654,13 +732,17 @@ object HubAccountClient {
                     controlledById = d.optString("controlled_by_id", ""),
                     controlledByName = d.optString("controlled_by_name", ""),
                     controlSinceMs = d.optLong("control_since_ms", 0L),
-                    wallpaperB64 = d.optString("wallpaper_b64", ""),
+                    wallpaperB64 = wp,
                     hardware = hw,
                     installedApps = appsList,
                 )
             )
         }
-        return out.sortedWith(compareByDescending<AccountDevice> { it.online }.thenByDescending { it.isFavorite })
+        val sorted = out.sortedWith(compareByDescending<AccountDevice> { it.online }.thenByDescending { it.isFavorite })
+        if (nextEtag.isNotBlank()) {
+            deviceListEtagCache[cacheKey] = CachedDeviceList(nextEtag, sorted)
+        }
+        return sorted
     }
 
     suspend fun controlSession(

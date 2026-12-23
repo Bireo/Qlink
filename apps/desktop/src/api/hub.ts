@@ -69,6 +69,7 @@ export interface AccountDevice {
   allow_control: boolean;
   is_favorite: boolean;
   wallpaper_b64?: string;
+  assets_hash?: string;
   hardware?: DeviceHardware | null;
   installed_apps?: InstalledDesktopApp[];
   online: boolean;
@@ -911,11 +912,130 @@ export async function hubBindDevice(
   return apiFetch(hubHttp, "/api/devices/bind", { method: "POST", body: JSON.stringify(payload) }, token);
 }
 
+interface DeviceAssetsCacheEntry {
+  assets_hash: string;
+  wallpaper_b64: string;
+  installed_apps: InstalledDesktopApp[];
+}
+
+const deviceListEtagCache = new Map<
+  string,
+  {
+    etag: string;
+    result: { user: AccountUser; stun: string; allow_pure_relay?: boolean; devices: AccountDevice[] };
+  }
+>();
+const deviceAssetsMemCache = new Map<string, DeviceAssetsCacheEntry>();
+
+function readCachedDeviceAssets(deviceId: string, assetsHash: string): DeviceAssetsCacheEntry | null {
+  const mem = deviceAssetsMemCache.get(deviceId);
+  if (mem && mem.assets_hash === assetsHash) return mem;
+  try {
+    const raw = localStorage.getItem(`qlink_dev_assets_${deviceId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DeviceAssetsCacheEntry;
+    if (parsed && parsed.assets_hash === assetsHash) {
+      deviceAssetsMemCache.set(deviceId, parsed);
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedDeviceAssets(deviceId: string, entry: DeviceAssetsCacheEntry): void {
+  deviceAssetsMemCache.set(deviceId, entry);
+  try {
+    localStorage.setItem(`qlink_dev_assets_${deviceId}`, JSON.stringify(entry));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+async function fetchDeviceAssets(
+  hubHttp: string,
+  token: string,
+  deviceId: string
+): Promise<DeviceAssetsCacheEntry | null> {
+  try {
+    const res = await apiFetch<{
+      device_id: string;
+      assets_hash: string;
+      wallpaper_b64?: string;
+      installed_apps?: InstalledDesktopApp[];
+    }>(hubHttp, `/api/devices/${encodeURIComponent(deviceId)}/assets`, { method: "GET" }, token);
+    const entry: DeviceAssetsCacheEntry = {
+      assets_hash: res.assets_hash || "",
+      wallpaper_b64: res.wallpaper_b64 || "",
+      installed_apps: Array.isArray(res.installed_apps) ? res.installed_apps : [],
+    };
+    if (entry.assets_hash) {
+      writeCachedDeviceAssets(deviceId, entry);
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export async function hubListMyDevices(
   hubHttp: string,
   token: string
-): Promise<{ user: AccountUser; stun: string; devices: AccountDevice[] }> {
-  return apiFetch(hubHttp, "/api/devices/mine", { method: "GET" }, token);
+): Promise<{ user: AccountUser; stun: string; allow_pure_relay?: boolean; devices: AccountDevice[] }> {
+  const base = normalizeHttpBase(hubHttp);
+  const path = "/api/devices/mine?lite=1";
+  const cacheKey = `${base}|${token}`;
+  const cached = deviceListEtagCache.get(cacheKey);
+  const secHeaders = await buildRequestSecurityHeaders("GET", "/api/devices/mine", "");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...secHeaders,
+    Authorization: `Bearer ${token}`,
+  };
+  if (cached?.etag) {
+    headers["If-None-Match"] = cached.etag;
+  }
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = ac ? setTimeout(() => ac.abort(), 12_000) : null;
+  let resp: Response;
+  try {
+    resp = await fetch(`${base}${path}`, { method: "GET", headers, signal: ac?.signal });
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+  if (resp.status === 304 && cached) {
+    return cached.result;
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new HubHttpError(resp.status, data?.error || `请求失败 (${resp.status})`, data?.code);
+  }
+  const rawDevices: AccountDevice[] = Array.isArray(data?.devices) ? data.devices : [];
+  const hydrated = await Promise.all(
+    rawDevices.map(async (dev) => {
+      const hash = (dev.assets_hash || "").trim();
+      if (!hash) return dev;
+      const hit = readCachedDeviceAssets(dev.device_id, hash) ?? (await fetchDeviceAssets(hubHttp, token, dev.device_id));
+      if (!hit) return dev;
+      return {
+        ...dev,
+        wallpaper_b64: hit.wallpaper_b64 || dev.wallpaper_b64 || "",
+        installed_apps: hit.installed_apps.length > 0 ? hit.installed_apps : dev.installed_apps,
+      };
+    })
+  );
+  const result = {
+    user: data.user as AccountUser,
+    stun: (data.stun as string) || "",
+    allow_pure_relay: typeof data.allow_pure_relay === "boolean" ? data.allow_pure_relay : undefined,
+    devices: hydrated,
+  };
+  const nextEtag = resp.headers.get("ETag");
+  if (nextEtag) {
+    deviceListEtagCache.set(cacheKey, { etag: nextEtag, result });
+  }
+  return result;
 }
 
 export async function hubUpdateDevice(

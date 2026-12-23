@@ -370,7 +370,7 @@ struct ControlNudgeItem {
     created_at_ms: u64,
 }
 
-const CONTROL_LEASE_TTL_MS: u64 = 12_000;
+const CONTROL_LEASE_TTL_MS: u64 = 18_000;
 const CONTROL_NUDGE_TTL_MS: u64 = 30_000;
 const CONTROL_NUDGE_COOLDOWN_MS: u64 = 4_000;
 
@@ -590,6 +590,8 @@ pub struct MyDeviceView {
     pub allow_control: bool,
     pub is_favorite: bool,
     pub wallpaper_b64: String,
+    #[serde(default)]
+    pub assets_hash: String,
     pub hardware: Option<serde_json::Value>,
     pub installed_apps: Vec<accounts::InstalledAppInfo>,
     pub online: bool,
@@ -886,6 +888,7 @@ pub async fn start_hub_with_security(
             .route("/api/account", delete(delete_account_handler))
             .route("/api/account/export", get(export_account_handler))
             .route("/api/devices/mine", get(my_devices_handler))
+            .route("/api/devices/{device_id}/assets", get(device_assets_handler))
             .route("/api/devices/bind", post(bind_device_handler))
             .route("/api/devices/heartbeat", post(device_heartbeat_handler))
             .route("/api/devices/{device_id}/control-session", post(control_session_handler))
@@ -2305,7 +2308,7 @@ async fn bind_device_handler(
     }
 }
 
-const MOBILE_PRESENCE_TTL_MS: u64 = 65_000;
+const MOBILE_PRESENCE_TTL_MS: u64 = 100_000;
 
 fn is_mobile_os_name(os_name: &str) -> bool {
     let low = os_name.trim().to_ascii_lowercase();
@@ -2506,6 +2509,17 @@ async fn unbind_device_handler(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct MyDevicesQuery {
+    #[serde(default)]
+    lite: Option<String>,
+}
+
+fn is_truthy_query(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"))
+}
+
 fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     let target = etag.trim();
     let target_core = target.strip_prefix("W/").unwrap_or(target);
@@ -2518,12 +2532,14 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
 async fn my_devices_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
+    Query(query): Query<MyDevicesQuery>,
 ) -> Response {
     let user = match require_account(&state, &headers) {
         Ok(u) => u,
         Err(err) => return err.into_response(),
     };
-    let bound = state.accounts.devices_for_account(&user.id);
+    let lite = is_truthy_query(query.lite.as_deref());
+    let bound = state.accounts.devices_for_account_lite(&user.id);
     let online_hosts = state.hosts.read().await;
     let now_ms = now_unix_ms();
     {
@@ -2536,9 +2552,10 @@ async fn my_devices_handler(
     }
     let leases = state.control_leases.read().await;
     let mobile_presence = state.mobile_presence.read().await;
-    let devices: Vec<MyDeviceView> = bound
+    let allow_pure_relay = state.accounts.allow_pure_relay();
+    let mut devices: Vec<MyDeviceView> = bound
         .into_iter()
-        .map(|d| {
+        .map(|(d, assets_hash)| {
             let live = online_hosts.get(&d.device_id);
             let ctrl = live.and_then(|_| leases.get(&d.device_id));
             let resolved_os = live.map(|l| l.os_name.clone()).unwrap_or(d.os_name);
@@ -2554,7 +2571,8 @@ async fn my_devices_handler(
                 mac_address: d.mac_address,
                 allow_control: d.allow_control,
                 is_favorite: d.is_favorite,
-                wallpaper_b64: d.wallpaper_b64,
+                wallpaper_b64: String::new(),
+                assets_hash,
                 hardware: d.hardware,
                 installed_apps: d.installed_apps,
                 online: live.is_some() || mobile_online,
@@ -2564,18 +2582,30 @@ async fn my_devices_handler(
                 controlled_by_name: ctrl.map(|c| c.controller_name.clone()).unwrap_or_default(),
                 control_since_ms: ctrl.map(|c| c.started_at_ms).unwrap_or(0),
                 bound_at_ms: d.bound_at_ms,
-                last_seen_ms: mobile_hb_ts.unwrap_or(d.last_seen_ms).max(d.last_seen_ms),
+                // Keep last_seen_ms stable (do not inject volatile 25s mobile_hb_ts) so heartbeats
+                // never bust conditional ETag caching across idle clients.
+                last_seen_ms: d.last_seen_ms,
             }
         })
         .collect();
-    let payload = serde_json::json!({
-        "user": user,
-        "stun": state.public_stun_addr,
-        "stun_secondary": state.public_stun_secondary_addr,
-        "devices": devices,
-    });
-    let body = serde_json::to_vec(&payload).unwrap_or_default();
-    let hash_hex = blake3::hash(&body).to_hex();
+    drop(mobile_presence);
+    drop(leases);
+    drop(online_hosts);
+
+    // Compute semantic ETag BEFORE hydrating heavy wallpapers/icons:
+    // - Zero 1MB image cloning/serialization on 304 cache hits
+    // - Includes `assets_hash` so wallpaper/icon updates still bust cache immediately
+    // - Excludes volatile heartbeat timestamps so mobile heartbeats never bust cache
+    let etag_seed = serde_json::to_vec(&serde_json::json!({
+        "lite": lite,
+        "user": &user,
+        "stun": &state.public_stun_addr,
+        "stun_secondary": &state.public_stun_secondary_addr,
+        "allow_pure_relay": allow_pure_relay,
+        "devices": &devices,
+    }))
+    .unwrap_or_default();
+    let hash_hex = blake3::hash(&etag_seed).to_hex();
     let etag = format!("\"{}\"", &hash_hex[..32]);
     let etag_val = HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
     let cache_val = HeaderValue::from_static("private, no-cache, must-revalidate");
@@ -2592,11 +2622,83 @@ async fn my_devices_handler(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response())
     } else {
+        if !lite {
+            for dev in &mut devices {
+                state.accounts.hydrate_device_assets(
+                    &dev.device_id,
+                    &mut dev.wallpaper_b64,
+                    &mut dev.installed_apps,
+                );
+            }
+        }
+        let payload = serde_json::json!({
+            "user": user,
+            "stun": state.public_stun_addr,
+            "stun_secondary": state.public_stun_secondary_addr,
+            "allow_pure_relay": allow_pure_relay,
+            "devices": devices,
+        });
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(Body::from(body))
             .unwrap_or_else(|_| (StatusCode::OK, Json(payload)).into_response())
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ETAG, etag_val);
+    h.insert(header::CACHE_CONTROL, cache_val);
+    h.insert(header::VARY, vary_val);
+    resp
+}
+
+async fn device_assets_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> Response {
+    let user = match require_account(&state, &headers) {
+        Ok(u) => u,
+        Err(err) => return err.into_response(),
+    };
+    let assets = match state.accounts.device_assets_for_account(&user.id, &device_id) {
+        Ok(a) => a,
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
+    let etag = if assets.assets_hash.is_empty() {
+        "\"empty\"".to_string()
+    } else {
+        format!("\"{}\"", assets.assets_hash)
+    };
+    let etag_val = HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+    let cache_val = HeaderValue::from_static("private, max-age=86400, must-revalidate");
+    let vary_val = HeaderValue::from_static("Origin, Authorization, Accept-Encoding");
+
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| etag_matches(inm, &etag));
+
+    let mut resp = if not_modified {
+        Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response())
+    } else {
+        let body = serde_json::to_vec(&assets).unwrap_or_default();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Body::from(body))
+            .unwrap_or_else(|_| (StatusCode::OK, Json(assets)).into_response())
     };
     let h = resp.headers_mut();
     h.insert(header::ETAG, etag_val);
@@ -4247,5 +4349,50 @@ mod update_tests {
         assert!(etag_matches("\"other\", W/\"0123456789abcdef0123456789abcdef\"", etag));
         assert!(etag_matches("*", etag));
         assert!(!etag_matches("\"different\"", etag));
+    }
+
+    #[test]
+    fn lite_devices_and_assets_hash_stay_stable_across_heartbeats() {
+        let store = AccountStore::open(None).unwrap();
+        let (_tok, user) = store.register("etagtest", "StrongPass123!", Some("Tester")).unwrap();
+        let wp = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        store
+            .bind_device_full(
+                &user.id,
+                "QL-TEST-0001-0002-0003",
+                "TestPC",
+                "windows",
+                None,
+                Some(true),
+                None,
+                Some(wp),
+                None,
+                Some(vec![accounts::InstalledAppInfo {
+                    name: "Code".into(),
+                    target: "code.exe".into(),
+                    icon: "data:image/png;base64,iVBORw0KGgo=".into(),
+                }]),
+            )
+            .unwrap();
+
+        let lite1 = store.devices_for_account_lite(&user.id);
+        assert_eq!(lite1.len(), 1);
+        assert!(lite1[0].0.wallpaper_b64.is_empty());
+        assert!(lite1[0].0.installed_apps[0].icon.is_empty());
+        let hash1 = lite1[0].1.clone();
+        assert_eq!(hash1.len(), 16);
+        let seen1 = lite1[0].0.last_seen_ms;
+
+        // Heartbeat must not churn last_seen_ms or assets_hash
+        store.heartbeat_device(&user.id, "QL-TEST-0001-0002-0003", None).unwrap();
+        let lite2 = store.devices_for_account_lite(&user.id);
+        assert_eq!(lite2[0].1, hash1);
+        assert_eq!(lite2[0].0.last_seen_ms, seen1);
+
+        // Dedicated assets endpoint payload returns full wallpaper & icons
+        let assets = store.device_assets_for_account(&user.id, "QL-TEST-0001-0002-0003").unwrap();
+        assert_eq!(assets.assets_hash, hash1);
+        assert_eq!(assets.wallpaper_b64, wp);
+        assert_eq!(assets.installed_apps[0].icon, "data:image/png;base64,iVBORw0KGgo=");
     }
 }

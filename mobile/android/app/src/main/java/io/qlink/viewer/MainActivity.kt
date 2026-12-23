@@ -911,7 +911,7 @@ private fun QlinkAndroidRoot(
                         null -> Unit
                     }
                 }
-                delay(25_000L)
+                delay(40_000L)
             }
         } finally {
             MobileFileAgent.stop()
@@ -932,10 +932,10 @@ private fun QlinkAndroidRoot(
             refreshDevices(silent = false)
             var tick = 0
             while (true) {
-                delay(4_000)
+                delay(10_000)
                 tick++
                 refreshDevices(silent = true)
-                if (tick % 4 == 0) {
+                if (tick % 6 == 0) {
                     runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
                         allowPureRelay = h.allowPureRelay
                         nativeClient.setAllowPureRelay(h.allowPureRelay)
@@ -1073,7 +1073,7 @@ private fun QlinkAndroidRoot(
         val tid = activeRemoteTargetId ?: return@LaunchedEffect
         if (authToken.isBlank() || localDeviceId.isBlank() || !isConnected) return@LaunchedEffect
         while (activeRemoteTargetId == tid && isConnected) {
-            delay(2_000)
+            delay(5_000)
             val res = HubAccountClient.controlSession(
                 hubHttp = hubHttp,
                 token = authToken,
