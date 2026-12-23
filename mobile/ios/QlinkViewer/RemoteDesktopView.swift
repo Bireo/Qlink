@@ -1181,6 +1181,7 @@ struct RemoteDesktopView: View {
                     qBgCanvas.ignoresSafeArea()
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
+                        localDeviceId: bridge.localDeviceId,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1291,6 +1292,7 @@ struct RemoteDesktopView: View {
                 } else if activeTab == 1 {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
+                        localDeviceId: bridge.localDeviceId,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -3605,6 +3607,7 @@ private struct IOSQrAuthConfirmView: View {
 // MARK: - 5. Remote Assist & Clean Folded "我的" Tab
 private struct IOSRemoteAssistTab: View {
     let favorites: [AccountDevice]
+    var localDeviceId: String = ""
     let onConnectPartner: (String, String) -> Void
     let onOpenDevice: (AccountDevice) -> Void
     @State private var partnerId = ""
