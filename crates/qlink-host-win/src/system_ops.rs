@@ -378,6 +378,19 @@ fn apply_exact_mode(dev_wide: &[u16], target_w: u32, target_h: u32, target_hz: O
     Ok((target_w, target_h))
 }
 
+/// Snapshots all currently active physical displays' native `(width, height, refresh_hz)` into
+/// `original_modes_map()` before entering Solo Virtual Display mode so `sr:off` ALWAYS restores
+/// both exact resolution AND native high refresh rate (e.g. 2560x1440@144Hz).
+pub fn snapshot_physical_display_modes() {
+    let displays = enumerate_displays();
+    if let Ok(mut orig) = original_modes_map().lock() {
+        for d in displays.into_iter().filter(|d| !d.is_virtual && d.width >= 640 && d.height >= 480) {
+            orig.entry(d.device_name)
+                .or_insert((d.width, d.height, d.refresh_hz.max(60)));
+        }
+    }
+}
+
 /// Returns the Host's active physical primary display refresh rate (e.g. 144/165/240 Hz),
 /// falling back to the highest active physical monitor refresh rate or 60 Hz.
 pub fn primary_physical_refresh_hz() -> u32 {
@@ -540,7 +553,14 @@ pub fn restore_display_resolution(display_index: u32) -> Result<(u32, u32)> {
     let saved = original_modes_map()
         .lock()
         .ok()
-        .and_then(|mut m| m.remove(&target.device_name));
+        .and_then(|mut m| m.remove(&target.device_name))
+        .or_else(|| {
+            qlink_vdd::VirtualDisplayManager::global()
+                .saved_physical_modes()
+                .into_iter()
+                .find(|(uid, _, _, _)| uid == &target.monitor_uid)
+                .map(|(_, w, h, hz)| (w, h, hz.max(60)))
+        });
     if let Some((ow, oh, ohz)) = saved {
         if let Ok(res) = apply_exact_mode(&dev_wide, ow, oh, Some(ohz))
             .or_else(|_| apply_exact_mode(&dev_wide, ow, oh, None))
@@ -565,6 +585,17 @@ pub fn restore_display_resolution(display_index: u32) -> Result<(u32, u32)> {
         .iter()
         .find(|d| d.device_name == target.device_name)
         .unwrap_or(target);
+    // Guard against Windows CCD leaving a high-refresh physical panel (120/144/240Hz) degraded
+    // to 60Hz after Solo VDD exit when no prior `apply_display_resolution` entry existed.
+    if !cur.is_virtual && cur.refresh_hz <= 60 {
+        let modes = enumerate_supported_modes_raw(&dev_wide);
+        if let Some(&(_, _, max_hz)) = modes
+            .iter()
+            .find(|&&(w, h, hz)| w == cur.width && h == cur.height && hz > cur.refresh_hz)
+        {
+            let _ = apply_exact_mode(&dev_wide, cur.width, cur.height, Some(max_hz));
+        }
+    }
     Ok((cur.width, cur.height))
 }
 

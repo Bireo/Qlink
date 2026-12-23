@@ -1589,22 +1589,20 @@ private fun QlinkAndroidRoot(
 
                 "qr_scan" -> {
                     QrScannerScreen(
-                        onDetected = { raw ->
-                            showQrScanner = false
-                            scope.launch {
-                                runCatching { HubAccountClient.qrScan(hubHttp, authToken, raw) }
-                                    .onSuccess { info -> pendingQrAuth = info }
-                                    .onFailure { err ->
-                                        val isUnauthorized = (err as? HubHttpException)?.statusCode == 401 ||
-                                            (err.message?.contains("令牌无效") == true)
-                                        if (isUnauthorized) {
-                                            logout()
-                                            showToast("当前登录令牌已失效，请重新登录后再扫码")
-                                        } else {
-                                            showToast(err.message ?: "二维码已失效，请点击电脑端二维码刷新后重试")
-                                        }
+                        onVerify = { raw ->
+                            runCatching { HubAccountClient.qrScan(hubHttp, authToken, raw) }
+                                .map { info ->
+                                    pendingQrAuth = info
+                                    Unit
+                                }
+                                .onFailure { err ->
+                                    val isUnauthorized = (err as? HubHttpException)?.statusCode == 401 ||
+                                        (err.message?.contains("令牌无效") == true)
+                                    if (isUnauthorized) {
+                                        logout()
+                                        showToast("当前登录令牌已失效，请重新登录后再扫码")
                                     }
-                            }
+                                }
                         },
                         onClose = { showQrScanner = false }
                     )
@@ -2604,7 +2602,7 @@ private fun ControllableDevicesTab(
     onScanQr: () -> Unit,
 ) {
     var onlineExpanded by remember { mutableStateOf(true) }
-    var offlineExpanded by remember { mutableStateOf(true) }
+    var offlineExpanded by remember { mutableStateOf(false) }
     var showAllIncludingSelf by remember { mutableStateOf(false) }
 
     val filtered = remember(devices, showAllIncludingSelf, localDeviceId) {
@@ -2746,23 +2744,56 @@ private fun ControllableDevicesTab(
 
 @Composable
 private fun SectionToggleHeader(title: String, expanded: Boolean, onToggle: () -> Unit) {
+    val isOffline = title.startsWith("离线")
     val rot by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
+        targetValue = if (expanded) 90f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "chevron"
     )
     Row(
-        modifier = Modifier.clickable { onToggle() }.padding(vertical = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 46.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onToggle() }
+            .padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, fontSize = 13.sp, color = TextSecondary, fontWeight = FontWeight.Medium)
-        Spacer(Modifier.width(4.dp))
-        Icon(
-            Icons.Rounded.KeyboardArrowDown,
-            contentDescription = null,
-            tint = TextSecondary,
-            modifier = Modifier.size(18.dp).rotate(rot)
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (isOffline) Color(0xFFA2ABB8) else Color(0xFF2EC66B))
         )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            title,
+            fontSize = 14.sp,
+            color = if (isOffline) TextSecondary else TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f)
+        )
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color(0x0D000000))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                if (expanded) "收起" else "展开",
+                fontSize = 11.5.sp,
+                color = TextSecondary,
+                fontWeight = FontWeight.Medium
+            )
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = TextSecondary,
+                modifier = Modifier.size(16.dp).rotate(rot)
+            )
+        }
     }
 }
 

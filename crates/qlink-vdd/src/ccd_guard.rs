@@ -49,6 +49,8 @@ pub struct SavedPathSpec {
     pub pos_y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub refresh_hz: u32,
 }
 
 pub fn format_monitor_uid(luid_high: i32, luid_low: u32, target_id: u32) -> String {
@@ -123,6 +125,24 @@ impl CcdTopologyGuard {
 
     pub fn is_solo_active(&self) -> bool {
         self.solo_active.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    /// Returns the saved pre-Solo physical monitor modes `(monitor_uid, width, height, refresh_hz)`
+    /// so Super-Res teardown can guarantee exact native resolution + high refresh-rate recovery.
+    pub fn saved_physical_modes(&self) -> Vec<(String, u32, u32, u32)> {
+        let bk = self
+            .in_memory_backup
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.read_backup_from_disk());
+        bk.map(|b| {
+            b.saved_paths
+                .into_iter()
+                .map(|s| (s.monitor_uid, s.width, s.height, s.refresh_hz))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     pub fn write_backup_to_disk(&self, backup: &SavedTopologyBackup) -> Result<()> {
@@ -271,7 +291,8 @@ mod win_ccd {
         QueryDisplayConfig, SetDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
-        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
         QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
         SDC_USE_SUPPLIED_DISPLAY_CONFIG,
@@ -425,6 +446,24 @@ mod win_ccd {
                         (s.position.x, s.position.y, s.width, s.height)
                     })
                     .unwrap_or((0, 0, 1920, 1080));
+                let refresh_hz = active_modes
+                    .iter()
+                    .find(|m| {
+                        m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                            && m.adapterId.LowPart == p.targetInfo.adapterId.LowPart
+                            && m.adapterId.HighPart == p.targetInfo.adapterId.HighPart
+                            && m.id == p.targetInfo.id
+                    })
+                    .map(|m| unsafe {
+                        let f = m.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq;
+                        if f.Denominator > 0 {
+                            ((f64::from(f.Numerator) / f64::from(f.Denominator)).round() as u32)
+                                .clamp(30, 600)
+                        } else {
+                            60
+                        }
+                    })
+                    .unwrap_or(60);
                 physical_uids.push(uid.clone());
                 physical_specs.push(SavedPathSpec {
                     monitor_uid: uid,
@@ -436,6 +475,7 @@ mod win_ccd {
                     pos_y,
                     width,
                     height,
+                    refresh_hz,
                 });
             }
         }

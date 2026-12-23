@@ -159,6 +159,18 @@ object HubAccountClient {
         return trimmed
     }
 
+    fun isValidQlinkLoginQr(raw: String): Boolean {
+        val trimmed = raw.trim()
+        val lower = trimmed.lowercase()
+        val matchesScheme = lower.startsWith("qlink://qr-login?") ||
+            lower.startsWith("qlink://qr-login/") ||
+            (lower.contains("qlink") && lower.contains("qr-login") && lower.contains("id="))
+        if (!matchesScheme) return false
+        val id = extractQrId(trimmed)
+        if (id.length !in 8..128) return false
+        return id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+    }
+
     fun normalizeHttp(raw: String): String {
         val t = raw.trim().trimEnd('/')
         return when {

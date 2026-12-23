@@ -164,6 +164,10 @@ impl VirtualDisplayManager {
         self.ccd_guard.is_solo_active()
     }
 
+    pub fn saved_physical_modes(&self) -> Vec<(String, u32, u32, u32)> {
+        self.ccd_guard.saved_physical_modes()
+    }
+
     pub fn managed_monitor_uids(&self) -> HashSet<String> {
         self.state
             .lock()

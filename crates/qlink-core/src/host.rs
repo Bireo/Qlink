@@ -364,10 +364,12 @@ impl HostVideoSender {
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let wire_hint_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wan_cellular_link = route != RouteKind::LanDirect && rtt_ms >= 25.0;
+        let wifi_lan_link = route == RouteKind::LanDirect && rtt_ms >= 4.0;
         let ratio = if meta.keyframe {
             if route == RouteKind::LanDirect && base_ratio < 0.01 {
-                // Clean LAN: lightweight 8% IDR FEC cuts keyframe encode & transmit time by ~3-5ms
-                0.08
+                // Wi-Fi LAN (RTT >= 4ms) gets 15% 0-RTT IDR RS-FEC so AP tail drops never
+                // trigger IDR storms; wired Gigabit LAN (< 4ms) stays at lightweight 10%.
+                if wifi_lan_link { 0.15 } else { 0.10 }
             } else if wire_hint_kbps <= 3_000 {
                 // Low-bitrate weak-net guard: cap keyframe FEC at 12% so recovery IDRs don't bloat queues
                 base_ratio.clamp(0.08, 0.12)
@@ -381,6 +383,10 @@ impl HostVideoSender {
             // Keep >=14% P-frame FEC floor on high-RTT 5G/WAN links so 2-3% wireless drops recover
             // in-place via RS-FEC instead of breaking the decode chain and causing 400-650ms FPS stalls!
             base_ratio.max(0.14)
+        } else if wifi_lan_link && frame.len() >= 4_000 {
+            // Lightweight 8% (1-2 parity shard) 0-RTT shield on Wi-Fi LAN multi-shard P-frames:
+            // heals single-packet air-interface loss in 0.0ms with ZERO NACK stall or IDR storm!
+            base_ratio.max(0.08)
         } else {
             base_ratio
         };
@@ -886,6 +892,12 @@ impl HostPeer {
             }
         }
         decision
+    }
+
+    pub fn on_manual_fps_reset(&self) {
+        if let Ok(mut g) = self.governor.lock() {
+            g.on_manual_fps_reset();
+        }
     }
 
     pub fn close(&self) {

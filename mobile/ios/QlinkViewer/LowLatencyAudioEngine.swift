@@ -6,10 +6,11 @@ import os
 /// PC-vs-iPhone crystal mismatch and 5G jitter NEVER trigger periodic silence-chop underruns!
 private final class AudioRingBuffer {
     private let capacityFrames: Int
-    private let primeFrames: Int        // 20ms initial jitter cushion (Rust OrderedAudioReceiver handles jitter)
-    private let targetFrames: Int       // 30ms steady-state fill target for low-latency A/V sync
-    private let maxBufferedFrames: Int  // 100ms backlog cap before smooth catch-up trim
-    private let trimTargetFrames: Int   // 40ms target after catch-up trim
+    private let primeFrames: Int        // 45ms initial cushion (>42ms 2+1 Opus XOR-FEC recovery span!)
+    private let targetFrames: Int       // 55ms steady-state fill target: absorbs Wi-Fi/5G jitter with 0 chop
+    private let maxBufferedFrames: Int  // 180ms backlog cap before smooth catch-up trim
+    private let trimTargetFrames: Int   // 75ms target after catch-up trim
+    private let resumeMinFrames: Int    // 20ms (1 full frame) after real dry gap so playback never chatters
     private let fadeFrames: Int = 192   // 4ms @ 48kHz smooth de-click ramp
 
     private let bufL: UnsafeMutablePointer<Float>
@@ -31,10 +32,11 @@ private final class AudioRingBuffer {
 
     init(sampleRate: Int = 48_000) {
         self.capacityFrames = 16_384 // ~341ms @ 48kHz (power of 2)
-        self.primeFrames = (sampleRate * 20) / 1000
-        self.targetFrames = (sampleRate * 30) / 1000
-        self.maxBufferedFrames = (sampleRate * 100) / 1000
-        self.trimTargetFrames = (sampleRate * 40) / 1000
+        self.primeFrames = (sampleRate * 45) / 1000
+        self.targetFrames = (sampleRate * 55) / 1000
+        self.maxBufferedFrames = (sampleRate * 180) / 1000
+        self.trimTargetFrames = (sampleRate * 75) / 1000
+        self.resumeMinFrames = (sampleRate * 20) / 1000
         self.bufL = .allocate(capacity: capacityFrames)
         self.bufR = .allocate(capacity: capacityFrames)
         self.bufL.initialize(repeating: 0, count: capacityFrames)
@@ -111,9 +113,9 @@ private final class AudioRingBuffer {
                 fadeInRemaining = fadeFrames
                 fadeOutRemaining = 0
             }
-        } else if wasDry && availableFrames > 0 {
-            // Resume IMMEDIATELY on the very next packet after any real network gap
-            // with a 4ms smooth fade-in — NEVER mute for 48ms waiting to re-prime!
+        } else if wasDry && availableFrames >= resumeMinFrames {
+            // Wait for 1 full 20ms frame after a genuine outage before resuming with a 4ms fade-in
+            // so rapid burst arrivals never chatter on/off across consecutive CoreAudio pulls!
             wasDry = false
             fadeInTotal = fadeFrames
             fadeInRemaining = fadeFrames
@@ -127,7 +129,7 @@ private final class AudioRingBuffer {
         let mask = capacityFrames - 1
         os_unfair_lock_lock(lockPtr)
 
-        if !initialPrimed || availableFrames == 0 {
+        if !initialPrimed || wasDry || availableFrames == 0 {
             if initialPrimed {
                 wasDry = true
             }
@@ -158,9 +160,9 @@ private final class AudioRingBuffer {
         }
 
         // Gentle proportional clock-drift compensation (+/-0.8% max, completely inaudible pitch
-        // shift of ~13 cents) keeps fill centered near 30ms despite PC/iPhone crystal drift!
+        // shift of ~13 cents) keeps fill centered near 55ms despite PC/iPhone crystal drift!
         let err = Double(availableFrames - targetFrames)
-        let deadband = 480.0 // +/-10ms deadband -> exact 1.0x pass-through when healthy
+        let deadband = 720.0 // +/-15ms deadband -> exact 1.0x pass-through under normal Wi-Fi jitter
         let desiredRatio: Double
         if abs(err) <= deadband {
             desiredRatio = 1.0

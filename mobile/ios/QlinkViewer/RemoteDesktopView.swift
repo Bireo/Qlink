@@ -545,9 +545,8 @@ struct RemoteDesktopView: View {
 
                     if showQrScanner {
                         QRScannerView(
-                            onDetected: { raw in
-                                showQrScanner = false
-                                handleQrDetected(raw)
+                            onVerify: { raw in
+                                await verifyQrDetected(raw)
                             },
                             onClose: {
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -1015,7 +1014,7 @@ struct RemoteDesktopView: View {
             remoteStore.isPipMode = false
             remoteStore.controlNudgeBanner = nil
             remoteStore.inlineToast = nil
-            remoteStore.isLandscape = QlinkOrientationManager.isPad ? QlinkOrientationManager.isCurrentWindowLandscape() : false
+            remoteStore.isLandscape = QlinkOrientationManager.isCurrentWindowLandscape()
             remoteStore.toolbarCollapsed = (remoteStore.autoHideToolbar == .always)
             wireMediaPipelines()
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
@@ -1126,19 +1125,19 @@ struct RemoteDesktopView: View {
         }
     }
 
-    private func handleQrDetected(_ raw: String) {
-        Task { @MainActor in
-            do {
-                let info = try await HubAccountClient.qrScan(hubHttp: hubHttp, token: authToken, qrRaw: raw)
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                    pendingQrAuth = info
-                }
-            } catch let nsErr as NSError where nsErr.code == 401 {
-                logout()
-                showToast("当前登录令牌已失效，请重新登录后再扫码")
-            } catch {
-                showToast(error.localizedDescription)
+    private func verifyQrDetected(_ raw: String) async -> QRVerifyResult {
+        do {
+            let info = try await HubAccountClient.qrScan(hubHttp: hubHttp, token: authToken, qrRaw: raw)
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                pendingQrAuth = info
             }
+            return .success
+        } catch let nsErr as NSError where nsErr.code == 401 {
+            logout()
+            showToast("当前登录令牌已失效，请重新登录后再扫码")
+            return .failure("登录令牌已失效，请重新登录后再扫码")
+        } catch {
+            return .failure(error.localizedDescription)
         }
     }
 
@@ -2026,7 +2025,7 @@ private struct IOSControllableDevicesTab: View {
     let onScanQr: () -> Void
 
     @State private var onlineExpanded = true
-    @State private var offlineExpanded = true
+    @State private var offlineExpanded = false
     @State private var showAll = false
 
     private var visibleDevices: [AccountDevice] {
@@ -2296,19 +2295,37 @@ private struct IOSControllableDevicesTab: View {
     }
 
     private func sectionHeader(_ title: String, expanded: Binding<Bool>) -> some View {
-        Button {
+        let isOffline = title.hasPrefix("离线")
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                 expanded.wrappedValue.toggle()
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isOffline ? Color(red: 0.64, green: 0.67, blue: 0.72) : Color(red: 0.18, green: 0.78, blue: 0.42))
+                    .frame(width: 7, height: 7)
                 Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(qTextSecondary)
-                Image(systemName: expanded.wrappedValue ? "chevron.up" : "chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(qTextSecondary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isOffline ? qTextSecondary : qTextPrimary)
+                Spacer(minLength: 8)
+                HStack(spacing: 4) {
+                    Text(expanded.wrappedValue ? "收起" : "展开")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(qTextSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(qTextSecondary)
+                        .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.045), in: Capsule())
             }
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

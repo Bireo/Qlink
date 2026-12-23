@@ -2987,24 +2987,119 @@ select {
   line-height: 1.55;
 }
 
-/* Collapsible Device Group Header (Screenshot 1) */
+/* Collapsible Online / Offline Device Group Header */
 .dev-section-toggle {
+  width: 100%;
   border: none;
   background: transparent;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 2px;
-  margin: 4px 0 10px;
+  gap: 8px;
+  padding: 8px 6px;
+  margin: 2px 0 8px;
+  border-radius: 10px;
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   cursor: pointer;
-  transition: color 0.15s;
+  transition: background 0.15s, color 0.15s;
+}
+
+.dev-section-toggle.offline {
+  color: var(--text-secondary);
 }
 
 .dev-section-toggle:hover {
+  background: rgba(15, 23, 42, 0.045);
   color: var(--text-primary);
+}
+
+.dev-sec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.dev-sec-dot.online {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.16);
+}
+
+.dev-sec-dot.offline {
+  background: #9ca3af;
+}
+
+.dev-sec-action {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.dev-sub-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  padding: 2px 6px 6px;
+  letter-spacing: 0.02em;
+}
+
+.all-dev-row.is-offline {
+  opacity: 0.82;
+}
+
+.uu-sub-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-top: 2px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.uu-sub-toggle:hover {
+  background: rgba(15, 23, 42, 0.04);
+  color: var(--text-secondary);
+}
+
+.uu-sub-toggle svg {
+  margin-left: auto;
+}
+
+.uu-sub-dot.offline {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #9ca3af;
+  flex-shrink: 0;
+}
+
+.uu-nav-item.offline-item {
+  opacity: 0.72;
+}
+
+[data-theme="dark"] .dev-section-toggle:hover,
+[data-theme="dark"] .uu-sub-toggle:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="dark"] .dev-sec-action {
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .all-dev-main {

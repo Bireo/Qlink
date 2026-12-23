@@ -592,6 +592,7 @@ class RemoteSessionController(
             superResLoadingLabel = when {
                 body.startsWith("creating") -> "正在启动虚拟超级屏..."
                 body.startsWith("switching") -> "正在切换超分分辨率..."
+                body.startsWith("restoring") -> "正在还原原生分辨率..."
                 body.startsWith("encoding") -> "正在同步高清画面..."
                 else -> superResLoadingLabel
             }
@@ -666,14 +667,19 @@ class RemoteSessionController(
         val pending = superResPendingAction ?: return
         val confirmed = isSuperResConfirmedActive()
         val streamW = telemetry.activeWidth
+        val hasVirtual = displays.any { it.isVirtual }
+        val physDisp = displays.firstOrNull { !it.isVirtual && it.index == activeDisplayIndex }
+            ?: displays.firstOrNull { !it.isVirtual }
+        val physW = physDisp?.nativeWidth?.takeIf { it > 0 } ?: physDisp?.width ?: 0
         val matched = when (pending) {
             "4k" -> confirmed && (streamW >= 3200 || telemetry.resolutionLabel.startsWith("2160"))
             "2k" -> confirmed && streamW in 2400..3199
-            else -> !confirmed
+            else -> !confirmed && !hasVirtual && (physW <= 0 || (streamW > 0 && streamW <= physW + 16))
         }
         if (matched) {
             superResPendingAction = null
             superResLoadingLabel = null
+            pushQualityToHost()
             inlineToast = when (pending) {
                 "4k" -> "已开启 4K 超分"
                 "2k" -> "已开启 2K 超分"

@@ -178,6 +178,33 @@ impl WinCapturer {
         }
     }
 
+    /// Detects dead/closed WGC monitors, resized displays, or virtual<->physical topology transitions
+    /// so a silent `Timeout` loop can NEVER freeze the stream at 15Hz keepalive forever!
+    pub fn check_topology_stale(&self, display_index: u32) -> Option<&'static str> {
+        match self {
+            Self::Wgc(w) => {
+                if !w.is_monitor_alive() {
+                    return Some("wgc_monitor_closed_or_resized");
+                }
+                if let Some((rx, ry, rw, rh)) = GdiCapturer::query_display_rect(display_index) {
+                    if (rx, ry, rw as u32, rh as u32) != (w.origin_x, w.origin_y, w.width, w.height) {
+                        return Some("wgc_display_rect_changed");
+                    }
+                }
+                None
+            }
+            Self::Dxgi(d) => {
+                if let Some((rx, ry, rw, rh)) = GdiCapturer::query_display_rect(display_index) {
+                    if (rx, ry, rw as u32, rh as u32) != (d.origin_x, d.origin_y, d.width, d.height) {
+                        return Some("dxgi_display_rect_changed");
+                    }
+                }
+                None
+            }
+            Self::Gdi(_) => None,
+        }
+    }
+
     pub fn last_damage_ratio(&self) -> f32 {
         match self {
             Self::Dxgi(d) => d.last_damage_ratio,
@@ -610,6 +637,8 @@ pub struct WgcCapturer {
     frame_pool: windows::Graphics::Capture::Direct3D11CaptureFramePool,
     session: windows::Graphics::Capture::GraphicsCaptureSession,
     _item: windows::Graphics::Capture::GraphicsCaptureItem,
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    item_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     latest_frame: std::sync::Arc<(
         std::sync::Mutex<(
             u64,
@@ -619,6 +648,7 @@ pub struct WgcCapturer {
     )>,
     seen_seq: u64,
     frame_token: windows::Foundation::EventRegistrationToken,
+    closed_token: windows::Foundation::EventRegistrationToken,
     staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     pub adapter_name: String,
     pub origin_x: i32,
@@ -840,6 +870,20 @@ impl WgcCapturer {
                 }))
                 .map_err(|e| anyhow!("WGC FrameArrived subscribe failed: {e}"))?;
 
+            let item_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closed_flag = item_closed.clone();
+            let closed_wake = latest_frame.clone();
+            let closed_token = item
+                .Closed(&TypedEventHandler::<
+                    GraphicsCaptureItem,
+                    windows::core::IInspectable,
+                >::new(move |_, _| {
+                    closed_flag.store(true, std::sync::atomic::Ordering::Release);
+                    closed_wake.1.notify_all();
+                    Ok(())
+                }))
+                .map_err(|e| anyhow!("WGC item.Closed subscribe failed: {e}"))?;
+
             session
                 .StartCapture()
                 .map_err(|e| anyhow!("WGC StartCapture failed: {e}"))?;
@@ -850,9 +894,12 @@ impl WgcCapturer {
                 frame_pool,
                 session,
                 _item: item,
+                hmon,
+                item_closed,
                 latest_frame,
                 seen_seq: 0,
                 frame_token,
+                closed_token,
                 staging: None,
                 adapter_name,
                 origin_x,
@@ -864,10 +911,33 @@ impl WgcCapturer {
         }
     }
 
+    pub fn is_monitor_alive(&self) -> bool {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        if self.item_closed.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(self.hmon, &mut info).as_bool() } {
+            return false;
+        }
+        let r = info.rcMonitor;
+        let w = (r.right - r.left).max(1) as u32;
+        let h = (r.bottom - r.top).max(1) as u32;
+        r.left == self.origin_x && r.top == self.origin_y && w == self.width && h == self.height
+    }
+
     fn drain_latest_frame(
         &mut self,
         timeout_ms: u32,
     ) -> Result<Option<windows::Graphics::Capture::Direct3D11CaptureFrame>> {
+        if self.item_closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(anyhow!(
+                "WGC GraphicsCaptureItem closed (display/VDD topology changed)"
+            ));
+        }
         let (lock, cv) = &*self.latest_frame;
         if let Ok(mut guard) = lock.lock() {
             if let Some(frame) = guard.1.take() {
@@ -877,7 +947,9 @@ impl WgcCapturer {
             if timeout_ms > 0 {
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
-                while guard.1.is_none() {
+                while guard.1.is_none()
+                    && !self.item_closed.load(std::sync::atomic::Ordering::Acquire)
+                {
                     let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                         break;
                     };
@@ -888,6 +960,11 @@ impl WgcCapturer {
                     if res.timed_out() {
                         break;
                     }
+                }
+                if self.item_closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(anyhow!(
+                        "WGC GraphicsCaptureItem closed (display/VDD topology changed)"
+                    ));
                 }
                 if let Some(frame) = guard.1.take() {
                     self.seen_seq = guard.0;
@@ -1038,6 +1115,7 @@ impl WgcCapturer {
 #[cfg(windows)]
 impl Drop for WgcCapturer {
     fn drop(&mut self) {
+        let _ = self._item.RemoveClosed(self.closed_token);
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
         if let Ok(mut guard) = self.latest_frame.0.lock() {
             if let Some(frame) = guard.1.take() {

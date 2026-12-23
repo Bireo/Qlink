@@ -114,6 +114,19 @@ impl Governor {
         self.clean_streak = 0;
     }
 
+    /// Clears Governor FPS ladder suppression on explicit user FPS switch or Super-Res exit
+    /// so stale transient drops can never trap FPS below the requested ceiling.
+    pub fn on_manual_fps_reset(&mut self) {
+        self.fps = None;
+        self.loss_at = None;
+        self.broken_at = None;
+        self.decreased_at = None;
+        self.applied = None;
+        self.rtt_over = 0;
+        self.severe_rtt_over = 0;
+        self.clean_streak = 0;
+    }
+
     /// Preserves manual-tier ceiling when the host policy intentionally rejects a transient backoff,
     /// preventing `broken_at * 0.90` (e.g. 14M * 0.9 = 12.6M) from poisoning future recovery.
     pub fn on_manual_hold(&mut self, current_kbps: u32) {

@@ -165,6 +165,7 @@ mod tests {
                 pos_y: 0,
                 width: 2560,
                 height: 1440,
+                refresh_hz: 144,
             }],
         };
         guard.write_backup_to_disk(&backup).unwrap();
@@ -172,6 +173,11 @@ mod tests {
         let loaded = guard.read_backup_from_disk().unwrap();
         assert_eq!(loaded.saved_paths.len(), 1);
         assert_eq!(loaded.saved_paths[0].width, 2560);
+        assert_eq!(loaded.saved_paths[0].refresh_hz, 144);
+        // Legacy backups without `refresh_hz` must deserialize cleanly with default 0.
+        let legacy_json = r#"{"saved_at_unix_ms":1,"active_physical_uids":["u"],"saved_paths":[{"monitor_uid":"u","adapter_luid_low":1,"adapter_luid_high":0,"source_id":0,"target_id":1,"pos_x":0,"pos_y":0,"width":2560,"height":1440}]}"#;
+        let legacy: SavedTopologyBackup = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.saved_paths[0].refresh_hz, 0);
         guard.clear_backup_file();
         assert!(!tmp.exists());
     }

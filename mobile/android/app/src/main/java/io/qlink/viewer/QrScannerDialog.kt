@@ -66,6 +66,7 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import io.qlink.viewer.remote.AppleCapsuleButton
 import io.qlink.viewer.remote.AppleTextField
 import kotlinx.coroutines.delay
@@ -97,7 +98,7 @@ private fun playQrSuccessFeedback(context: Context) {
  */
 @Composable
 fun QrScannerScreen(
-    onDetected: (String) -> Unit,
+    onVerify: suspend (String) -> Result<Unit>,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -114,7 +115,36 @@ fun QrScannerScreen(
     var hasTorch by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var lockedSuccess by remember { mutableStateOf(false) }
+    var verifyingText by remember { mutableStateOf<String?>(null) }
+    var verifyError by remember { mutableStateOf<String?>(null) }
+    var ignoredOtherQr by remember { mutableStateOf(false) }
     val detectedOnce = remember { AtomicBoolean(false) }
+
+    fun triggerVerify(raw: String) {
+        torchOn = false
+        runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+        lockedSuccess = true
+        verifyError = null
+        verifyingText = "已识别 Qlink 二维码"
+        playQrSuccessFeedback(context)
+        scope.launch {
+            val started = System.currentTimeMillis()
+            delay(240L)
+            verifyingText = "正在校验登录会话..."
+            val res = onVerify(raw)
+            val elapsed = System.currentTimeMillis() - started
+            if (elapsed < 680L) delay(680L - elapsed)
+            res.onSuccess {
+                verifyingText = "识别成功"
+                delay(220L)
+                onClose()
+            }.onFailure { err ->
+                lockedSuccess = false
+                verifyingText = null
+                verifyError = err.message ?: "二维码已失效，请刷新后重试"
+            }
+        }
+    }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = granted
@@ -158,14 +188,12 @@ fun QrScannerScreen(
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
-                            val reader = MultiFormatReader().apply {
-                                setHints(
-                                    mapOf(
-                                        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                                        DecodeHintType.TRY_HARDER to true,
-                                    )
-                                )
-                            }
+                            val hints = mapOf(
+                                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                DecodeHintType.TRY_HARDER to true,
+                            )
+                            val multiReader = QRCodeMultiReader()
+                            val singleReader = MultiFormatReader().apply { setHints(hints) }
                             val analysis = ImageAnalysis.Builder()
                                 .setTargetResolution(Size(1280, 720))
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -173,16 +201,14 @@ fun QrScannerScreen(
                             analysis.setAnalyzer(executor) { image: ImageProxy ->
                                 try {
                                     if (!detectedOnce.get()) {
-                                        val qrText = decodeQrFromYuv(reader, image)
-                                        if (qrText != null && detectedOnce.compareAndSet(false, true)) {
+                                        val (validQr, sawIgnored) = decodeBestQlinkQrFromYuv(multiReader, singleReader, hints, image)
+                                        if (validQr != null && detectedOnce.compareAndSet(false, true)) {
                                             previewView.post {
-                                                lockedSuccess = true
-                                                playQrSuccessFeedback(ctx)
-                                                scope.launch {
-                                                    delay(220L)
-                                                    onDetected(qrText)
-                                                }
+                                                ignoredOtherQr = false
+                                                triggerVerify(validQr)
                                             }
+                                        } else {
+                                            previewView.post { ignoredOtherQr = sawIgnored }
                                         }
                                     }
                                 } finally {
@@ -292,7 +318,7 @@ fun QrScannerScreen(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = if (lockedSuccess) Color(0xD934C759) else Color(0x99121620),
+                    color = if (lockedSuccess) Color(0xD91A6BFF) else Color(0x99121620),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
@@ -308,7 +334,12 @@ fun QrScannerScreen(
                             )
                         }
                         Text(
-                            text = if (lockedSuccess) "已识别二维码，正在验证..." else "将电脑端 Qlink 登录二维码置于框内",
+                            text = when {
+                                lockedSuccess -> verifyingText ?: "已识别二维码，正在验证..."
+                                verifyError != null -> "二维码校验未通过"
+                                ignoredOtherQr -> "已过滤无关二维码，请对准 Qlink 登录码"
+                                else -> "将电脑端 Qlink 登录二维码置于框内"
+                            },
                             color = Color.White,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -394,13 +425,57 @@ fun QrScannerScreen(
                         )
                     }
                     AppleCapsuleButton(
-                        text = "继续授权",
-                        onClick = { if (manualInput.isNotBlank()) onDetected(manualInput.trim()) },
-                        enabled = manualInput.isNotBlank(),
+                        text = if (verifyingText != null) "校验中..." else "继续授权",
+                        onClick = {
+                            val trimmed = manualInput.trim()
+                            if (trimmed.isNotBlank() && verifyingText == null) {
+                                if (hasPermission) showManual = false
+                                detectedOnce.set(true)
+                                triggerVerify(trimmed)
+                            }
+                        },
+                        enabled = manualInput.isNotBlank() && verifyingText == null,
                         containerColor = Color(0xFF2F78FF),
                         height = 44.dp,
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+        }
+
+        // Post-scan frosted verification / error card (rendered above BOTH camera and manual views!)
+        if (verifyingText != null || verifyError != null) {
+            Surface(
+                modifier = Modifier.align(Alignment.Center).offset(y = (-42).dp).padding(horizontal = 36.dp),
+                shape = RoundedCornerShape(22.dp),
+                color = Color(0xE6121620),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (verifyingText != null) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF4CA8FF),
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(34.dp),
+                        )
+                        Text(verifyingText ?: "", color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("安全加密校验中", color = Color(0xB3FFFFFF), fontSize = 11.5.sp)
+                    } else if (verifyError != null) {
+                        Text(verifyError ?: "", color = Color.White, fontSize = 13.sp)
+                        AppleCapsuleButton(
+                            text = if (hasPermission && !showManual) "重新扫码" else "关闭提示",
+                            onClick = {
+                                verifyError = null
+                                lockedSuccess = false
+                                detectedOnce.set(false)
+                            },
+                            containerColor = Color(0xFF0A84FF),
+                            height = 38.dp,
+                        )
+                    }
                 }
             }
         }
@@ -421,15 +496,31 @@ fun QrScannerScreen(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
             }
             Text("扫码授权电脑登录", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            TextButton(onClick = { showManual = !showManual }) {
+            TextButton(
+                enabled = verifyingText == null,
+                onClick = {
+                    val nextManual = !showManual
+                    showManual = nextManual
+                    if (!nextManual) {
+                        verifyError = null
+                        lockedSuccess = false
+                        detectedOnce.set(false)
+                    }
+                }
+            ) {
                 Text(if (showManual) "扫码" else "手动", color = Color(0xFF8BB8FF))
             }
         }
     }
 }
 
-private fun decodeQrFromYuv(reader: MultiFormatReader, image: ImageProxy): String? {
-    val plane = image.planes.firstOrNull() ?: return null
+private fun decodeBestQlinkQrFromYuv(
+    multiReader: QRCodeMultiReader,
+    singleReader: MultiFormatReader,
+    hints: Map<DecodeHintType, Any>,
+    image: ImageProxy,
+): Pair<String?, Boolean> {
+    val plane = image.planes.firstOrNull() ?: return null to false
     val buf = plane.buffer
     val bytes = ByteArray(buf.remaining())
     buf.get(bytes)
@@ -443,9 +534,26 @@ private fun decodeQrFromYuv(reader: MultiFormatReader, image: ImageProxy): Strin
         image.height,
         false
     )
-    return runCatching {
-        reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text
-    }.getOrNull().also {
-        reader.reset()
+    val bitmap = BinaryBitmap(HybridBinarizer(src))
+    val results = runCatching { multiReader.decodeMultiple(bitmap, hints).toList() }
+        .getOrElse {
+            runCatching { listOf(singleReader.decodeWithState(bitmap)) }
+                .getOrDefault(emptyList())
+                .also { singleReader.reset() }
+        }
+    if (results.isEmpty()) return null to false
+    val cx = image.width * 0.5f
+    val cy = image.height * 0.5f
+    val valid = results.filter { !it.text.isNullOrBlank() && HubAccountClient.isValidQlinkLoginQr(it.text) }
+    if (valid.isEmpty()) return null to true
+    val best = valid.minByOrNull { r ->
+        val pts = r.resultPoints
+        if (pts.isNullOrEmpty()) Float.MAX_VALUE
+        else {
+            val mx = pts.map { it.x }.average().toFloat()
+            val my = pts.map { it.y }.average().toFloat()
+            (mx - cx) * (mx - cx) + (my - cy) * (my - cy)
+        }
     }
+    return best?.text to false
 }

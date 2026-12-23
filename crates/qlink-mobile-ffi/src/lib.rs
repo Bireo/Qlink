@@ -1207,7 +1207,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut stats_tick = tokio::time::interval(Duration::from_millis(500));
             let mut hud_ema_fps: f32 = 0.0;
             let mut hud_ema_kbps: f32 = 0.0;
-            let mut audio_drain_tick = tokio::time::interval(Duration::from_millis(20));
+            let mut audio_drain_tick = tokio::time::interval(Duration::from_millis(10));
             audio_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let connected_at = Instant::now();
             let mut last_stats = Instant::now();

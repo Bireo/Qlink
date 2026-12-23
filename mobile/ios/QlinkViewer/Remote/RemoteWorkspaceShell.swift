@@ -572,8 +572,9 @@ struct IOSRemoteWorkspaceShell: View {
         drawerDismissing = false
         drawerDragging = false
         drawerDragOffset = 0
-        store.isLandscape.toggle()
-        QlinkOrientationManager.setLandscape(store.isLandscape)
+        let nextLand = !QlinkOrientationManager.isCurrentWindowLandscape()
+        store.isLandscape = nextLand
+        QlinkOrientationManager.setLandscape(nextLand)
         bumpUiActivity()
     }
 
@@ -1272,7 +1273,7 @@ struct IOSRemoteWorkspaceShell: View {
         GeometryReader { shellGeo in
             let shellSize = shellGeo.size
             let isPad = QlinkOrientationManager.isPad
-            let effectiveLandscape = isPad ? (shellSize.width > shellSize.height) : store.isLandscape
+            let effectiveLandscape = shellSize.width > shellSize.height
             let imeActive = imeKeyboardHeight > 24
             let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
             let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? (isPad ? 52 : 44) : 0
@@ -1904,7 +1905,7 @@ struct IOSRemoteWorkspaceShell: View {
                         .padding(.bottom, 24)
                         .padding(
                             .trailing,
-                            (store.isLandscape && store.showDrawer)
+                            (effectiveLandscape && store.showDrawer)
                                 ? (landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
                                 : 0
                         )
@@ -2026,11 +2027,9 @@ struct IOSRemoteWorkspaceShell: View {
             Text("确认断开与「\(targetName)」的远程桌面连接？")
         }
         .onAppear {
-            if isPad {
-                let actualLand = shellSize.width > shellSize.height
-                if store.isLandscape != actualLand {
-                    store.isLandscape = actualLand
-                }
+            let actualLand = shellSize.width > shellSize.height
+            if store.isLandscape != actualLand {
+                store.isLandscape = actualLand
             }
             liveAspect = videoController.videoAspect
             videoController.onVideoAspectChanged = { aspect in
@@ -2416,14 +2415,15 @@ struct IOSRemoteWorkspaceShell: View {
             store.canvasExtraTouchActive = false
             pipManager.teardown()
             bridge.setMicCaptureEnabled(false)
-            if !QlinkOrientationManager.isPad && store.isLandscape { toggleOrientation() }
+            if !QlinkOrientationManager.isPad {
+                store.isLandscape = false
+                QlinkOrientationManager.resetToHomeDefault()
+            }
         }
         .onChange(of: shellSize) { newSize in
-            if isPad {
-                let actualLand = newSize.width > newSize.height
-                if store.isLandscape != actualLand {
-                    store.isLandscape = actualLand
-                }
+            let actualLand = newSize.width > newSize.height
+            if store.isLandscape != actualLand {
+                store.isLandscape = actualLand
             }
         }
         .onChange(of: store.isLandscape) { _ in

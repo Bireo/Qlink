@@ -37,6 +37,8 @@ final class H264DisplayLayerController {
     private var notReadyBackpressureStreak: Int = 0
     private var lastIdrRecovery = Date.distantPast
     private var _videoAspect: CGFloat = 16.0 / 9.0
+    private var _videoWidth: Int = 0
+    private var _videoHeight: Int = 0
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     #if os(iOS)
@@ -44,6 +46,8 @@ final class H264DisplayLayerController {
     #endif
     private var proMotionWanted: Bool = false
     private var proMotionActiveFps: Float = 0
+    private var proMotionDesiredFps: Float = 0
+    private var proMotionLinkRunning: Bool = false
     private var userPreferredFps: Float = 60
     private var lastFrameWallTime: CFAbsoluteTime = 0
     private var idlePauseWorkItem: DispatchWorkItem?
@@ -138,9 +142,26 @@ final class H264DisplayLayerController {
         #if os(iOS)
         let hwMax = Float(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
         let shouldRunLink = active && preferredFps > 68 && hwMax > 68
+        let nextDesired: Float = shouldRunLink ? hwMax : 0
+        // Record desired state synchronously BEFORE dispatching to `.main` so a rapid
+        // `setProMotionActive(false)` (e.g. backgrounding/reset) can NEVER be overridden by an
+        // earlier queued `setProMotionActive(true)` block!
+        stateLock.lock()
+        let prevDesired = proMotionDesiredFps
+        proMotionDesiredFps = nextDesired
+        let alreadyMatches = (prevDesired == nextDesired)
+            && ((shouldRunLink && proMotionLinkRunning && proMotionActiveFps == hwMax)
+                || (!shouldRunLink && !proMotionLinkRunning && proMotionActiveFps == 0))
+        stateLock.unlock()
+        if alreadyMatches {
+            return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if shouldRunLink {
+            self.stateLock.lock()
+            let desiredNow = self.proMotionDesiredFps
+            self.stateLock.unlock()
+            if desiredNow > 68 {
                 if self.proMotionLink == nil {
                     let link = CADisplayLink(target: ProMotionTicker.shared, selector: #selector(ProMotionTicker.noop))
                     link.add(to: .main, forMode: .common)
@@ -149,17 +170,18 @@ final class H264DisplayLayerController {
                 self.stateLock.lock()
                 let activeTier = self.proMotionActiveFps
                 self.stateLock.unlock()
-                if #available(iOS 15.0, *), activeTier != hwMax {
+                if #available(iOS 15.0, *), activeTier != desiredNow {
                     self.proMotionLink?.preferredFrameRateRange = CAFrameRateRange(
                         minimum: 80,
-                        maximum: hwMax,
-                        preferred: hwMax
+                        maximum: desiredNow,
+                        preferred: desiredNow
                     )
-                    self.stateLock.lock()
-                    self.proMotionActiveFps = hwMax
-                    self.stateLock.unlock()
                 }
                 self.proMotionLink?.isPaused = false
+                self.stateLock.lock()
+                self.proMotionActiveFps = desiredNow
+                self.proMotionLinkRunning = true
+                self.stateLock.unlock()
                 self.scheduleIdleProMotionPause()
             } else {
                 self.idlePauseWorkItem?.cancel()
@@ -169,6 +191,7 @@ final class H264DisplayLayerController {
                 self.proMotionLink = nil
                 self.stateLock.lock()
                 self.proMotionActiveFps = 0
+                self.proMotionLinkRunning = false
                 self.stateLock.unlock()
             }
         }
@@ -186,10 +209,16 @@ final class H264DisplayLayerController {
             self.stateLock.unlock()
             if now - lastWall >= 1.5 {
                 self.proMotionLink?.isPaused = true
+                self.stateLock.lock()
+                self.proMotionLinkRunning = false
+                self.stateLock.unlock()
+            } else if self.proMotionLink != nil {
+                // Stream is still active: check again after another 2s without churning `.main` per frame.
+                self.scheduleIdleProMotionPause()
             }
         }
         idlePauseWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.65, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
         #endif
     }
 
@@ -204,6 +233,10 @@ final class H264DisplayLayerController {
         recoveryRequested = false
         proMotionWanted = false
         proMotionActiveFps = 0
+        proMotionDesiredFps = 0
+        proMotionLinkRunning = false
+        _videoWidth = 0
+        _videoHeight = 0
         lastFrameWallTime = 0
         let schedule = !pumpScheduled
         pumpScheduled = true
@@ -509,15 +542,24 @@ final class H264DisplayLayerController {
                     useCleanAperture: true
                 )
                 if pres.width > 0 && pres.height > 0 {
+                    let newW = Int(pres.width.rounded())
+                    let newH = Int(pres.height.rounded())
                     let aspect = CGFloat(pres.width) / CGFloat(pres.height)
                     stateLock.lock()
-                    let changed = abs(_videoAspect - aspect) > 0.005
+                    let aspectChanged = abs(_videoAspect - aspect) > 0.005
+                    let dimsChanged = (_videoWidth > 0 && _videoHeight > 0)
+                        && (newW != _videoWidth || newH != _videoHeight)
                     _videoAspect = aspect
+                    _videoWidth = newW
+                    _videoHeight = newH
                     stateLock.unlock()
-                    if changed {
-                        // Flush old-resolution frames before presenting the new aspect ratio so
-                        // AVSampleBufferDisplayLayer transitions cleanly with zero UI misalignment!
+                    if aspectChanged || dimsChanged {
+                        // ALWAYS flush on ANY coded-dimension change — including same-16:9 transitions
+                        // like 3840x2160 <-> 2560x1440 <-> 1280x720 (Super-Res restore / quality tier switch)
+                        // so AVSampleBufferDisplayLayer never stalls on old-resolution buffers!
                         displayLayer.flush()
+                    }
+                    if aspectChanged {
                         DispatchQueue.main.async { [weak self] in
                             self?.onVideoAspectChanged?(aspect)
                         }
@@ -570,6 +612,7 @@ final class H264DisplayLayerController {
                 // nuking the entire GOP into an IDR storm; recover only on sustained backpressure.
                 if notReadyBackpressureStreak >= 3 {
                     notReadyBackpressureStreak = 0
+                    displayLayer.flush()
                     waitingForKeyframe = true
                     requestIdrThrottled(force: false)
                     return

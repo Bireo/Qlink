@@ -303,11 +303,28 @@ impl MicroPacer {
     }
 
     pub fn compute_lan_light_spread_window_for_fps(shard_count: usize, fps: u32) -> Duration {
-        let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
-        let max_ms = (frame_ms * 0.42).clamp(1.0, 3.5);
-        let min_ms = (frame_ms * 0.14).clamp(0.6, 1.2);
+        Self::compute_lan_light_spread_window_for_fps_kind(shard_count, fps, false)
+    }
+
+    /// Keyframe-aware LAN dispersion window:
+    /// - P-frames stay ultra-tight (`0.8..4.5ms`, capped to `<=45%` of one frame interval) so
+    ///   120/144Hz frames never pile up across frames while smoothing Wi-Fi AP bursts.
+    /// - IDR keyframes disperse across `3.5..18.0ms` (scaled by shard count) so 150-250 KiB
+    ///   1440P/4K IDRs pace at ~100 Mbps instead of blasting 450+ Mbps into Wi-Fi / iOS NIC RX rings!
+    pub fn compute_lan_light_spread_window_for_fps_kind(
+        shard_count: usize,
+        fps: u32,
+        is_keyframe: bool,
+    ) -> Duration {
         let extra = shard_count.saturating_sub(LAN_DIRECT_BURST_SHARDS) as f64;
-        let ms = (min_ms + extra * 0.032).clamp(min_ms, max_ms);
+        if is_keyframe {
+            let ms = (3.5 + extra * 0.11).clamp(3.5, 18.0);
+            return Duration::from_secs_f64(ms / 1000.0);
+        }
+        let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
+        let max_ms = (frame_ms * 0.42).clamp(1.2, 4.0);
+        let min_ms = (frame_ms * 0.14).clamp(0.8, 1.4);
+        let ms = (min_ms + extra * 0.06).clamp(min_ms, max_ms);
         Duration::from_secs_f64(ms / 1000.0)
     }
 
@@ -442,7 +459,7 @@ impl MicroPacer {
                 } else if is_hotspot && is_lan {
                     Self::compute_hotspot_spread_window(shards.len(), fps, is_keyframe)
                 } else if is_lan {
-                    Self::compute_lan_light_spread_window_for_fps(shards.len(), fps)
+                    Self::compute_lan_light_spread_window_for_fps_kind(shards.len(), fps, is_keyframe)
                 } else {
                     let route_spread = Self::compute_spread_window_for_route(
                         total_bytes,
@@ -1081,5 +1098,19 @@ mod tests {
         let log = sent_tags.lock().unwrap();
         let f1_count = log.iter().filter(|&&t| t == 1).count();
         assert_eq!(f1_count, 40, "in-flight P-frame 1 must never be truncated mid-frame (sent {f1_count}/40)");
+    }
+
+    #[test]
+    fn lan_keyframe_spread_prevents_wifi_burst_overflow_while_pframe_stays_tight() {
+        let idr_spread = MicroPacer::compute_lan_light_spread_window_for_fps_kind(140, 120, true);
+        assert!(
+            idr_spread >= Duration::from_millis(12) && idr_spread <= Duration::from_millis(18),
+            "140-shard 1440P/4K LAN IDR must disperse smoothly across 12..18ms, got {idr_spread:?}"
+        );
+        let p_spread = MicroPacer::compute_lan_light_spread_window_for_fps_kind(28, 120, false);
+        assert!(
+            p_spread >= Duration::from_millis(1) && p_spread <= Duration::from_millis(5),
+            "LAN P-frame dispersion must stay ultra-tight (<=5ms), got {p_spread:?}"
+        );
     }
 }

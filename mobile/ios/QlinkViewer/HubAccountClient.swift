@@ -641,19 +641,39 @@ enum HubAccountClient {
 
     static func extractQrId(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let range = trimmed.range(of: "id=") {
+        if let range = trimmed.range(of: "id=", options: .caseInsensitive) {
             let after = trimmed[range.upperBound...]
-            let val = after.split(separator: "&", maxSplits: 1).first.map(String.init) ?? String(after)
+            let val = after.split(whereSeparator: { $0 == "&" || $0 == "#" || $0.isWhitespace }).first.map(String.init) ?? String(after)
             let cleaned = val.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { return cleaned }
         }
-        if trimmed.hasPrefix("qlink://qr-login/") {
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("qlink://qr-login/") {
             let rest = String(trimmed.dropFirst("qlink://qr-login/".count))
-            let val = rest.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" }).first.map(String.init) ?? rest
+            let val = rest.split(whereSeparator: { $0 == "?" || $0 == "#" || $0 == "/" || $0.isWhitespace }).first.map(String.init) ?? rest
             let cleaned = val.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleaned.isEmpty { return cleaned }
         }
         return trimmed
+    }
+
+    /// Strictly validates whether a scanned QR payload is a genuine Qlink desktop login QR code,
+    /// allowing multi-QR camera frames to ignore unrelated codes (WeChat, Alipay, URLs, Wi-Fi, etc.).
+    static func isValidQlinkLoginQr(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let matchesScheme = lower.hasPrefix("qlink://qr-login?")
+            || lower.hasPrefix("qlink://qr-login/")
+            || (lower.contains("qlink") && lower.contains("qr-login") && lower.contains("id="))
+        guard matchesScheme else { return false }
+        let id = extractQrId(trimmed)
+        guard id.count >= 8 && id.count <= 128 else { return false }
+        return id.unicodeScalars.allSatisfy { s in
+            (s.value >= 48 && s.value <= 57)   // 0-9
+                || (s.value >= 65 && s.value <= 90)  // A-Z
+                || (s.value >= 97 && s.value <= 122) // a-z
+                || s == "-" || s == "_"
+        }
     }
 
     static func qrCreate(hubHttp: String, deviceName: String, osName: String = "iPadOS") async throws -> QrCreateResult {

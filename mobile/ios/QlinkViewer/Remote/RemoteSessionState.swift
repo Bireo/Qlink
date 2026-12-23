@@ -292,6 +292,9 @@ final class RemoteSessionStore: ObservableObject {
 
     // Quality
     @Published var targetFps: Int
+    /// Non-published timestamp of the latest user FPS or Super-Res transition; prevents the top-left
+    /// HUD from flashing transient "稳帧" indicators while Host applies the newly requested FPS.
+    var lastFpsSwitchAt: Date = .distantPast
     @Published var customBitrateMode: Bool
     @Published var qualityPreset: IOSQualityPreset
     @Published var customBitrateKbps: Double
@@ -582,6 +585,7 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func pushQuality(to bridge: QlinkBridge) {
+        lastFpsSwitchAt = Date()
         let isAuto = !customBitrateMode && qualityPreset.isAuto
         let br = max(2000, min(60_000, effectiveBitrateKbps))
         persist()
@@ -700,6 +704,7 @@ final class RemoteSessionStore: ObservableObject {
         }
         superResPendingAction = mode
         superResLoadingLabel = loadingText
+        lastFpsSwitchAt = Date()
         bridge.sendHostCommand(
             action: QLINK_HOST_ACTION_SET_RESOLUTION,
             enabled: true,
@@ -752,6 +757,8 @@ final class RemoteSessionStore: ObservableObject {
                 superResLoadingLabel = "正在启动虚拟超级屏..."
             } else if body.hasPrefix("switching") {
                 superResLoadingLabel = "正在切换超分分辨率..."
+            } else if body.hasPrefix("restoring") {
+                superResLoadingLabel = "正在还原原生分辨率..."
             } else if body.hasPrefix("encoding") {
                 superResLoadingLabel = "正在同步高清画面..."
             }
@@ -825,6 +832,11 @@ final class RemoteSessionStore: ObservableObject {
         guard let pending = superResPendingAction else { return }
         let confirmed = isSuperResConfirmedActive(bridge: bridge)
         let streamW = Int(bridge.telemetry.activeWidth)
+        let hasVirtualDisplay = bridge.displays.contains(where: { $0.is_virtual == true })
+        let physDisp = bridge.displays.first(where: { $0.is_virtual != true && $0.index == bridge.activeDisplayIndex })
+            ?? bridge.displays.first(where: { $0.is_virtual != true })
+        let rawNativeW = physDisp?.native_width ?? 0
+        let physW = Int(rawNativeW > 0 ? rawNativeW : (physDisp?.width ?? 0))
         let matched: Bool
         switch pending {
         case "4k":
@@ -832,13 +844,18 @@ final class RemoteSessionStore: ObservableObject {
         case "2k":
             matched = confirmed && streamW >= 2400 && streamW < 3200
         default:
-            matched = !confirmed
+            // Require BOTH virtual display teardown AND encoder width returning to physical bounds
+            // so we never prematurely claim restored while still receiving stale 4K frames!
+            let dimsRestored = (physW <= 0) || (streamW > 0 && streamW <= physW + 16)
+            matched = !confirmed && !hasVirtualDisplay && dimsRestored
         }
         if matched {
             superResTimeoutTask?.cancel()
             superResTimeoutTask = nil
             superResPendingAction = nil
             superResLoadingLabel = nil
+            // Immediately re-sync user's chosen FPS / bitrate / ProMotion tier once topology settles!
+            pushQuality(to: bridge)
             if pending == "4k" {
                 showTransientToast("已开启 4K 超分")
             } else if pending == "2k" {

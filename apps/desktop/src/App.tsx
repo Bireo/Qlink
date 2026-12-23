@@ -225,9 +225,10 @@ export default function App() {
 
   // Sidebar & collapsible groups
   const [myDevOpen, setMyDevOpen] = useState(true);
+  const [sidebarOfflineOpen, setSidebarOfflineOpen] = useState(false);
   const [assistOpen, setAssistOpen] = useState(true);
-  const [pcGroupOpen, setPcGroupOpen] = useState(true);
-  const [mobileGroupOpen, setMobileGroupOpen] = useState(true);
+  const [onlineGroupOpen, setOnlineGroupOpen] = useState(true);
+  const [offlineGroupOpen, setOfflineGroupOpen] = useState(false);
   const [route, setRoute] = useState<RouteView>({ kind: "all" });
 
   // Devices, search & custom collections
@@ -1326,12 +1327,19 @@ export default function App() {
     () => devices.filter((d) => !isMobileOs(d.os_name) && d.device_id !== localInfo?.device_id),
     [devices, localInfo?.device_id]
   );
+  const onlineRemoteControllable = useMemo(
+    () => remoteControllable.filter((d) => d.online),
+    [remoteControllable]
+  );
+  const offlineRemoteControllable = useMemo(
+    () => remoteControllable.filter((d) => !d.online),
+    [remoteControllable]
+  );
 
   const normalizedQuery = deviceQuery.trim().toLowerCase();
-  const pcDevices = useMemo(
+  const filteredDevices = useMemo(
     () =>
       devices.filter((d) => {
-        if (isMobileOs(d.os_name)) return false;
         if (!normalizedQuery) return true;
         return (
           (d.alias || "").toLowerCase().includes(normalizedQuery) ||
@@ -1341,19 +1349,35 @@ export default function App() {
       }),
     [devices, normalizedQuery]
   );
-  const mobileDevices = useMemo(
-    () =>
-      devices.filter((d) => {
-        if (!isMobileOs(d.os_name)) return false;
-        if (!normalizedQuery) return true;
-        return (
-          (d.alias || "").toLowerCase().includes(normalizedQuery) ||
-          d.hostname.toLowerCase().includes(normalizedQuery) ||
-          d.short_id.includes(normalizedQuery)
-        );
-      }),
-    [devices, normalizedQuery]
+  const isEffectivelyOnline = useCallback(
+    (d: AccountDevice) => d.online || d.device_id === localInfo?.device_id,
+    [localInfo?.device_id]
   );
+  const onlineDevices = useMemo(
+    () => filteredDevices.filter((d) => isEffectivelyOnline(d)),
+    [filteredDevices, isEffectivelyOnline]
+  );
+  const offlineDevices = useMemo(
+    () => filteredDevices.filter((d) => !isEffectivelyOnline(d)),
+    [filteredDevices, isEffectivelyOnline]
+  );
+  const onlinePcDevices = useMemo(
+    () => onlineDevices.filter((d) => !isMobileOs(d.os_name)),
+    [onlineDevices]
+  );
+  const onlineMobileDevices = useMemo(
+    () => onlineDevices.filter((d) => isMobileOs(d.os_name)),
+    [onlineDevices]
+  );
+  const offlinePcDevices = useMemo(
+    () => offlineDevices.filter((d) => !isMobileOs(d.os_name)),
+    [offlineDevices]
+  );
+  const offlineMobileDevices = useMemo(
+    () => offlineDevices.filter((d) => isMobileOs(d.os_name)),
+    [offlineDevices]
+  );
+  const effectiveOfflineOpen = offlineGroupOpen || normalizedQuery.length > 0;
   const favoriteAccountDevices = useMemo(
     () => devices.filter((d) => d.is_favorite && !isMobileOs(d.os_name)),
     [devices]
@@ -2085,7 +2109,7 @@ export default function App() {
                 </button>
                 <div className={`accordion-wrap ${myDevOpen ? "open" : ""}`}>
                   <div className="accordion-inner">
-                    {remoteControllable.map((d) => {
+                    {onlineRemoteControllable.map((d) => {
                       const isActive = route.kind === "device" && route.deviceId === d.device_id;
                       const busyOther = isControlledByOther(d);
                       return (
@@ -2099,11 +2123,37 @@ export default function App() {
                           {busyOther ? (
                             <span className="nav-busy-pill">被控中</span>
                           ) : (
-                            d.online && <AnimatedPulseDot online size={6} />
+                            <AnimatedPulseDot online size={6} />
                           )}
                         </button>
                       );
                     })}
+                    {offlineRemoteControllable.length > 0 && (
+                      <>
+                        <button
+                          className="uu-sub-toggle"
+                          onClick={() => setSidebarOfflineOpen((v) => !v)}
+                        >
+                          <span className="uu-sub-dot offline" />
+                          <span>离线设备 {offlineRemoteControllable.length}</span>
+                          <AnimatedChevronSvg open={sidebarOfflineOpen} size={10.5} />
+                        </button>
+                        {sidebarOfflineOpen &&
+                          offlineRemoteControllable.map((d) => {
+                            const isActive = route.kind === "device" && route.deviceId === d.device_id;
+                            return (
+                              <button
+                                key={d.device_id}
+                                className={`uu-nav-item offline-item ${isActive ? "active" : ""}`}
+                                onClick={() => setRoute({ kind: "device", deviceId: d.device_id })}
+                              >
+                                <OsTileIcon osName={d.os_name} online={false} size={22} />
+                                <span className="uu-nav-label">{d.alias || d.hostname}</span>
+                              </button>
+                            );
+                          })}
+                      </>
+                    )}
                     <button
                       className={`uu-nav-item ${route.kind === "all" ? "active" : ""}`}
                       onClick={() => setRoute({ kind: "all" })}
@@ -2676,40 +2726,19 @@ export default function App() {
                       )}
                     </div>
 
-                    {/* Collapsible 电脑 group */}
-                  <button
-                    className="dev-section-toggle"
-                    onClick={() => setPcGroupOpen((v) => !v)}
-                  >
-                    <ChevronDown
-                      size={14}
-                      style={{
-                        transform: pcGroupOpen ? "rotate(0deg)" : "rotate(-90deg)",
-                        transition: "transform 0.2s",
-                      }}
-                    />
-                    <span>电脑 {pcDevices.length}</span>
-                  </button>
-
-                  {pcGroupOpen && (
-                    !devicesLoaded ? (
-                      <DeviceSkeletonRows count={2} />
-                    ) : pcDevices.length === 0 ? (
-                      <div className="set-card empty-state" style={{ padding: "28px 16px" }}>
-                        <span>未找到匹配的电脑设备</span>
-                      </div>
-                    ) : (
-                      pcDevices.map((d) => {
+                    {(() => {
+                      const renderPcRow = (d: AccountDevice) => {
                         const isSelf = d.device_id === localInfo?.device_id;
                         const busyOther = !isSelf && isControlledByOther(d);
                         const isNudging = nudgingId === d.device_id;
+                        const effOnline = d.online || isSelf;
                         return (
                           <div
                             key={d.device_id}
-                            className="all-dev-row"
+                            className={`all-dev-row ${effOnline ? "" : "is-offline"}`}
                             onClick={() => setRoute({ kind: "device", deviceId: d.device_id })}
                           >
-                            <OsTileIcon osName={d.os_name} online={d.online} size={36} />
+                            <OsTileIcon osName={d.os_name} online={effOnline} size={36} />
                             <div className="all-dev-main">
                               <div className="inline-row" style={{ gap: 8 }}>
                                 <span className="all-dev-name">{d.alias || d.hostname}</span>
@@ -2721,9 +2750,9 @@ export default function App() {
                                       被控中
                                     </span>
                                   ) : (
-                                    <span className={`status-badge ${d.online ? "online" : ""}`}>
-                                      <AnimatedPulseDot online={d.online} size={5} />
-                                      {d.online ? "在线" : "离线"}
+                                    <span className={`status-badge ${effOnline ? "online" : ""}`}>
+                                      <AnimatedPulseDot online={effOnline} size={5} />
+                                      {effOnline ? "在线" : "离线"}
                                     </span>
                                   ))}
                               </div>
@@ -2758,114 +2787,188 @@ export default function App() {
                             </div>
                           </div>
                         );
-                      })
-                    )
-                  )}
+                      };
 
-                  {/* Collapsible 手机/平板 group */}
-                  {mobileDevices.length > 0 && (
-                    <>
-                      <button
-                        className="dev-section-toggle"
-                        style={{ marginTop: 18 }}
-                        onClick={() => setMobileGroupOpen((v) => !v)}
-                      >
-                        <ChevronDown
-                          size={14}
-                          style={{
-                            transform: mobileGroupOpen ? "rotate(0deg)" : "rotate(-90deg)",
-                            transition: "transform 0.2s",
-                          }}
-                        />
-                        <span>手机/平板 {mobileDevices.length}</span>
-                      </button>
-
-                      {mobileGroupOpen &&
-                        mobileDevices.map((d) => {
-                          const summary = [d.hardware?.os_version || d.os_name, d.hardware?.gpu]
-                            .filter(Boolean)
-                            .join(" · ");
-                          const confirmingDel = confirmDeleteDeviceId === d.device_id;
-                          return (
-                            <div
-                              key={d.device_id}
-                              className="all-dev-row"
-                              style={{ cursor: "default" }}
-                            >
-                              <OsTileIcon osName={d.os_name} online={d.online} size={36} />
-                              <div className="all-dev-main">
-                                <div className="inline-row" style={{ gap: 8 }}>
-                                  <span className="all-dev-name">{d.alias || d.hostname}</span>
-                                  <span className={`status-badge ${d.online ? "online" : ""}`}>
-                                    <AnimatedPulseDot online={d.online} size={5} />
-                                    {d.online ? "在线" : "离线"}
-                                  </span>
+                      const renderMobileRow = (d: AccountDevice) => {
+                        const summary = [d.hardware?.os_version || d.os_name, d.hardware?.gpu]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const confirmingDel = confirmDeleteDeviceId === d.device_id;
+                        return (
+                          <div
+                            key={d.device_id}
+                            className={`all-dev-row ${d.online ? "" : "is-offline"}`}
+                            style={{ cursor: "default" }}
+                          >
+                            <OsTileIcon osName={d.os_name} online={d.online} size={36} />
+                            <div className="all-dev-main">
+                              <div className="inline-row" style={{ gap: 8 }}>
+                                <span className="all-dev-name">{d.alias || d.hostname}</span>
+                                <span className={`status-badge ${d.online ? "online" : ""}`}>
+                                  <AnimatedPulseDot online={d.online} size={5} />
+                                  {d.online ? "在线" : "离线"}
+                                </span>
+                              </div>
+                              {summary && (
+                                <div className="set-sub" style={{ marginTop: 2 }}>
+                                  {summary}
                                 </div>
-                                {summary && (
-                                  <div className="set-sub" style={{ marginTop: 2 }}>
-                                    {summary}
-                                  </div>
-                                )}
-                              </div>
-                              <div className="all-dev-actions">
-                                {confirmingDel ? (
-                                  <>
-                                    <button
-                                      className="btn btn-danger btn-sm"
-                                      onClick={() => void handleRemoveDevice(d)}
-                                    >
-                                      确认移除
-                                    </button>
-                                    <button
-                                      className="btn btn-sm"
-                                      onClick={() => setConfirmDeleteDeviceId(null)}
-                                    >
-                                      取消
-                                    </button>
-                                  </>
-                                ) : (
-                                  <>
-                                    <button
-                                      className="btn btn-sm"
-                                      disabled={!d.online}
-                                      title={d.online ? "与该手机双向传输文件" : "设备当前离线"}
-                                      onClick={() => {
-                                        setFileTransferDeviceId(d.device_id);
-                                        setRoute({ kind: "files", deviceId: d.device_id });
-                                      }}
-                                    >
-                                      <FolderOpen size={12.5} />
-                                      <span>文件传输</span>
-                                    </button>
-                                    <button
-                                      className="tb-icon-btn"
-                                      title="查看设备信息"
-                                      onClick={() => setInspectDevice(d)}
-                                    >
-                                      <Info size={16} />
-                                    </button>
-                                    <button
-                                      className="tb-icon-btn"
-                                      title="编辑设备备注"
-                                      onClick={() => setEditDevice(d)}
-                                    >
-                                      <Pencil size={15} />
-                                    </button>
-                                    <button
-                                      className="tb-icon-btn"
-                                      title="移除设备"
-                                      onClick={() => setConfirmDeleteDeviceId(d.device_id)}
-                                    >
-                                      <Trash2 size={15} />
-                                    </button>
-                                  </>
-                                )}
-                              </div>
+                              )}
                             </div>
-                          );
-                        })}
-                    </>
-                  )}
+                            <div className="all-dev-actions">
+                              {confirmingDel ? (
+                                <>
+                                  <button
+                                    className="btn btn-danger btn-sm"
+                                    onClick={() => void handleRemoveDevice(d)}
+                                  >
+                                    确认移除
+                                  </button>
+                                  <button
+                                    className="btn btn-sm"
+                                    onClick={() => setConfirmDeleteDeviceId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    className="btn btn-sm"
+                                    disabled={!d.online}
+                                    title={d.online ? "与该手机双向传输文件" : "设备当前离线"}
+                                    onClick={() => {
+                                      setFileTransferDeviceId(d.device_id);
+                                      setRoute({ kind: "files", deviceId: d.device_id });
+                                    }}
+                                  >
+                                    <FolderOpen size={12.5} />
+                                    <span>文件传输</span>
+                                  </button>
+                                  <button
+                                    className="tb-icon-btn"
+                                    title="查看设备信息"
+                                    onClick={() => setInspectDevice(d)}
+                                  >
+                                    <Info size={16} />
+                                  </button>
+                                  <button
+                                    className="tb-icon-btn"
+                                    title="编辑设备备注"
+                                    onClick={() => setEditDevice(d)}
+                                  >
+                                    <Pencil size={15} />
+                                  </button>
+                                  <button
+                                    className="tb-icon-btn"
+                                    title="移除设备"
+                                    onClick={() => setConfirmDeleteDeviceId(d.device_id)}
+                                  >
+                                    <Trash2 size={15} />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      };
+
+                      return (
+                        <>
+                          {/* Online Devices (expanded by default) */}
+                          <button
+                            className="dev-section-toggle"
+                            onClick={() => setOnlineGroupOpen((v) => !v)}
+                          >
+                            <span className="dev-sec-dot online" />
+                            <span>在线设备 {onlineDevices.length}</span>
+                            <span className="dev-sec-action">
+                              <span>{onlineGroupOpen ? "收起" : "展开"}</span>
+                              <ChevronDown
+                                size={14}
+                                style={{
+                                  transform: onlineGroupOpen ? "rotate(0deg)" : "rotate(-90deg)",
+                                  transition: "transform 0.2s",
+                                }}
+                              />
+                            </span>
+                          </button>
+
+                          {onlineGroupOpen &&
+                            (!devicesLoaded ? (
+                              <DeviceSkeletonRows count={2} />
+                            ) : onlineDevices.length === 0 ? (
+                              <div className="set-card empty-state" style={{ padding: "24px 16px" }}>
+                                <span>{normalizedQuery ? "未找到匹配的在线设备" : "暂无在线设备"}</span>
+                              </div>
+                            ) : (
+                              <>
+                                {onlinePcDevices.length > 0 && onlineMobileDevices.length > 0 && (
+                                  <div className="dev-sub-label">电脑 · {onlinePcDevices.length}</div>
+                                )}
+                                {onlinePcDevices.map(renderPcRow)}
+                                {onlineMobileDevices.length > 0 && (
+                                  <>
+                                    {onlinePcDevices.length > 0 && (
+                                      <div className="dev-sub-label" style={{ marginTop: 12 }}>
+                                        手机/平板 · {onlineMobileDevices.length}
+                                      </div>
+                                    )}
+                                    {onlineMobileDevices.map(renderMobileRow)}
+                                  </>
+                                )}
+                              </>
+                            ))}
+
+                          {/* Offline Devices (auto-collapsed by default, auto-expands on search) */}
+                          {offlineDevices.length > 0 && (
+                            <>
+                              <button
+                                className="dev-section-toggle offline"
+                                style={{ marginTop: 18 }}
+                                onClick={() => {
+                                  if (normalizedQuery.length === 0) {
+                                    setOfflineGroupOpen((v) => !v);
+                                  }
+                                }}
+                              >
+                                <span className="dev-sec-dot offline" />
+                                <span>离线设备 {offlineDevices.length}</span>
+                                <span className="dev-sec-action">
+                                  <span>{normalizedQuery.length > 0 ? "搜索展开" : effectiveOfflineOpen ? "收起" : "展开"}</span>
+                                  <ChevronDown
+                                    size={14}
+                                    style={{
+                                      transform: effectiveOfflineOpen ? "rotate(0deg)" : "rotate(-90deg)",
+                                      transition: "transform 0.2s",
+                                    }}
+                                  />
+                                </span>
+                              </button>
+
+                              {effectiveOfflineOpen && (
+                                <>
+                                  {offlinePcDevices.length > 0 && offlineMobileDevices.length > 0 && (
+                                    <div className="dev-sub-label">电脑 · {offlinePcDevices.length}</div>
+                                  )}
+                                  {offlinePcDevices.map(renderPcRow)}
+                                  {offlineMobileDevices.length > 0 && (
+                                    <>
+                                      {offlinePcDevices.length > 0 && (
+                                        <div className="dev-sub-label" style={{ marginTop: 12 }}>
+                                          手机/平板 · {offlineMobileDevices.length}
+                                        </div>
+                                      )}
+                                      {offlineMobileDevices.map(renderMobileRow)}
+                                    </>
+                                  )}
+                                </>
+                              )}
+                            </>
+                          )}
+                        </>
+                      );
+                    })()}
                 </div>
               ) : route.kind === "assist" ? (
                 /* ==================== VIEW: REMOTE ASSIST (Screenshot 3) ==================== */

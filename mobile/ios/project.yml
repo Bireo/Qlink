@@ -20,8 +20,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink 远程"
         CFBundleShortVersionString: "2.2.5"
-        CFBundleVersion: "22501"
-        QlinkFullVersion: "2.2.5-rc1"
+        CFBundleVersion: "22502"
+        QlinkFullVersion: "2.2.5-rc2"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

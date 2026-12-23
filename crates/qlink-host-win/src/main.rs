@@ -2574,6 +2574,10 @@ async fn serve_peer(
     lock_poll_interval.tick().await;
     let unlock_in_progress = Arc::new(AtomicBool::new(false));
     let (host_status_msg_tx, mut host_status_msg_rx) = mpsc::unbounded_channel::<String>();
+    let mut last_pushed_stream_dims: (u32, u32) = {
+        let st = stream_state_rx.borrow();
+        (st.width, st.height)
+    };
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -2647,6 +2651,18 @@ async fn serve_peer(
                 ctrl = peer.recv_control() => ctrl,
                 Ok(()) = stream_state_rx.changed() => {
                     let st_now = stream_state_rx.borrow_and_update().clone();
+                    // Refresh displays list off-reactor whenever stream resolution changes (e.g. VDD enter/exit)
+                    // so HostStatus pushed to clients never carries stale virtual-display entries!
+                    if (st_now.width, st_now.height) != last_pushed_stream_dims {
+                        last_pushed_stream_dims = (st_now.width, st_now.height);
+                        if let Ok(fresh_ds) = tokio::task::spawn_blocking(system_ops::enumerate_displays).await {
+                            if let Ok(fresh_json) = serde_json::to_string(&fresh_ds) {
+                                if let Ok(mut g) = cached_displays_json.lock() {
+                                    *g = fresh_json;
+                                }
+                            }
+                        }
+                    }
                     let _ = peer
                         .send_control(qlink_proto::control::ControlMessage {
                             seq: ctrl_seq,
@@ -3189,15 +3205,36 @@ async fn serve_peer(
                                 };
                                 let applied_res = if let Some(idx) = restore_req {
                                     // Instantly disable GPU Super-Resolution AND cleanly exit any Solo VDD
-                                    // back to the native physical display ("先亮物理屏再拔虚拟屏", zero DPI mutation).
+                                    // back to the native physical display ("先亮物理屏再拔虚拟屏", zero DPI mutation),
+                                    // polling until Windows PnP/DWM finishes removing the virtual monitor!
                                     let had_sr = producer_ctrl.super_res_target.swap(0, Ordering::AcqRel) != 0;
                                     let mgr = qlink_vdd::VirtualDisplayManager::global();
-                                    let had_vdd = mgr.is_solo_mode_active()
+                                    let had_vdd_hint = mgr.is_solo_mode_active()
                                         || !mgr.status_snapshot().active_monitor_uids.is_empty();
+                                    let saved_phys_modes = mgr.saved_physical_modes();
+                                    let restore_status_tx = host_status_msg_tx.clone();
+                                    if had_vdd_hint {
+                                        let _ = restore_status_tx.send("sr_progress:restoring".into());
+                                    }
                                     tokio::task::spawn_blocking(move || {
+                                        let had_vdd = had_vdd_hint
+                                            || system_ops::enumerate_displays().iter().any(|d| d.is_virtual);
+                                        if had_vdd && !had_vdd_hint {
+                                            let _ = restore_status_tx.send("sr_progress:restoring".into());
+                                        }
                                         if had_vdd {
                                             let _ = qlink_vdd::VirtualDisplayManager::global().destroy_virtual_display("all");
-                                            std::thread::sleep(Duration::from_millis(250));
+                                            // Poll up to 4.0s (20 x 200ms) until ALL virtual displays are gone
+                                            // AND a real physical display is active in Windows CCD/GDI!
+                                            for _attempt in 0..20u32 {
+                                                std::thread::sleep(Duration::from_millis(200));
+                                                let ds = system_ops::enumerate_displays();
+                                                let any_virt = ds.iter().any(|d| d.is_virtual);
+                                                let any_phys = ds.iter().any(|d| !d.is_virtual && d.width >= 640);
+                                                if !any_virt && any_phys {
+                                                    break;
+                                                }
+                                            }
                                         }
                                         let displays_now = system_ops::enumerate_displays();
                                         let restore_idx = displays_now
@@ -3216,7 +3253,7 @@ async fn serve_peer(
                                                 .unwrap_or((1920, 1080));
                                             return Ok((restore_idx, cur.0, cur.1, displays_now, true));
                                         }
-                                        let res = system_ops::restore_display_resolution(restore_idx)
+                                        let mut res = system_ops::restore_display_resolution(restore_idx)
                                             .or_else(|_| {
                                                 let cur = displays_now
                                                     .iter()
@@ -3225,7 +3262,27 @@ async fn serve_peer(
                                                     .unwrap_or((1920, 1080));
                                                 Ok(cur)
                                             });
-                                        // If we exited a VDD, always reload capture so DXGI rebinds to physical monitor!
+                                        // Explicitly verify physical display resolution AND high refresh rate
+                                        // against pre-VDD snapshot so a 2560x1440@144Hz panel never stays at 60Hz!
+                                        if had_vdd {
+                                            let after_ds = system_ops::enumerate_displays();
+                                            if let Some(phys) = after_ds.iter().find(|d| d.index == restore_idx && !d.is_virtual) {
+                                                if let Some((_, sw, sh, shz)) = saved_phys_modes
+                                                    .iter()
+                                                    .find(|(uid, _, _, _)| uid == &phys.monitor_uid)
+                                                    .or_else(|| saved_phys_modes.first())
+                                                    .cloned()
+                                                {
+                                                    let want_hz = shz.max(60);
+                                                    if phys.width != sw || phys.height != sh || (want_hz > 60 && phys.refresh_hz < want_hz.saturating_sub(5)) {
+                                                        if let Ok((aw, ah)) = system_ops::apply_display_resolution_with_hz(restore_idx, sw, sh, Some(want_hz)) {
+                                                            res = Ok((aw, ah));
+                                                            std::thread::sleep(Duration::from_millis(180));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         res.map(|(w, h)| (restore_idx, w, h, system_ops::enumerate_displays(), had_sr && !had_vdd))
                                     })
                                     .await
@@ -3300,10 +3357,23 @@ async fn serve_peer(
                                 if let Some(Ok((idx, aw, ah, fresh_displays, sr_toggled))) = applied_res {
                                     tracing::info!(display = idx, width = aw, height = ah, sr_toggled, "Applied display resolution cleanly");
                                     target_display.store(idx, Ordering::Relaxed);
+                                    // Unconditionally clear transient FPS throttles (4K headroom cap, Governor
+                                    // FPS step-down, SQC cap) whenever entering or exiting Super-Res / changing
+                                    // resolution so FPS NEVER stays stuck at 15/30/45/60Hz!
+                                    let restored_fps = user_fps_ceiling.load(Ordering::Relaxed);
+                                    target_fps.store(restored_fps, Ordering::Relaxed);
+                                    producer_ctrl.headroom_fps_cap.store(0, Ordering::Release);
+                                    producer_ctrl.user_fps_epoch.fetch_add(1, Ordering::Release);
+                                    peer.on_manual_fps_reset();
+                                    video_sender_ctrl.set_rate_hints(
+                                        target_bitrate.load(Ordering::Relaxed),
+                                        restored_fps,
+                                    );
                                     if sr_toggled {
                                         producer_ctrl.force_reconfig.store(true, Ordering::Release);
                                     } else {
                                         reload_capture_flag.store(true, Ordering::Release);
+                                        producer_ctrl.force_reconfig.store(true, Ordering::Release);
                                     }
                                     force_idr_flag.store(true, Ordering::Release);
                                     let fresh_json = serde_json::to_string(&fresh_displays)
@@ -3314,10 +3384,21 @@ async fn serve_peer(
                                     let mut st_now = stream_state_rx.borrow().clone();
                                     let mut hs = build_host_status(&st_now, &producer_ctrl);
                                     if restore_req.is_some() {
-                                        // Turning Super-Res OFF: NEVER emit `sr_progress:encoding` (which can race
-                                        // with client-side confirmation and leave a stuck loading pill once
-                                        // `isSuperResConfirmedActive` drops to false!). Always send clean `"ok"`.
-                                        hs.auth_message = "ok".into();
+                                        if sr_toggled || (st_now.width == aw && st_now.height == ah) {
+                                            st_now.width = aw;
+                                            st_now.height = ah;
+                                            st_now.fps = effective_fps_cap(
+                                                restored_fps,
+                                                producer_ctrl.peer_max_fps.load(Ordering::Acquire),
+                                                producer_ctrl.thermal_fps_cap.load(Ordering::Acquire),
+                                            );
+                                            hs = build_host_status(&st_now, &producer_ctrl);
+                                            hs.auth_message = "ok".into();
+                                        } else {
+                                            // Real VDD capture reload in progress: report restoring honestly
+                                            // until `stream_state_rx.changed()` pushes verified native dims!
+                                            hs.auth_message = "sr_progress:restoring".into();
+                                        }
                                     } else if sr_toggled || (st_now.width == aw && st_now.height == ah) {
                                         st_now.width = aw;
                                         st_now.height = ah;
@@ -3931,10 +4012,16 @@ async fn serve_peer(
                                 qlink_proto::quality::normalize_target_fps(qi.max_fps).min(tier_max_fps)
                             };
                             let prev_user = user_fps_ceiling.swap(f, Ordering::Relaxed);
-                            if f != prev_user {
+                            let live_target_fps = target_fps.load(Ordering::Relaxed);
+                            let live_headroom = producer_ctrl.headroom_fps_cap.load(Ordering::Acquire);
+                            // ALWAYS recover FPS whenever user changed FPS OR any transient guard
+                            // (4K headroom cap, Governor, SQC) had lowered live FPS below `f`!
+                            if f != prev_user || live_target_fps != f || live_headroom != 0 {
                                 target_fps.store(f, Ordering::Relaxed);
                                 producer_ctrl.user_fps_epoch.fetch_add(1, Ordering::Release);
                                 producer_ctrl.headroom_fps_cap.store(0, Ordering::Release);
+                                peer.on_manual_fps_reset();
+                                video_sender_ctrl.set_rate_hints(target_bitrate.load(Ordering::Relaxed), f);
                                 force_reconfig_flag.store(true, Ordering::Release);
                             }
                         }
@@ -4709,6 +4796,12 @@ async fn serve_peer(
                             telemetry_fps_cap,
                         ) {
                             let stepping_up = next_fps > cur_fps;
+                            // On LAN/Direct, never drop FPS below 30 unless link completely collapses (>=18% loss).
+                            let clamped_next_fps = if !stepping_up && live_route.is_lan() && t.loss_percent < 18.0 {
+                                next_fps.max(30)
+                            } else {
+                                next_fps
+                            };
                             // CRITICAL: In Manual mode, NEVER block stepping UP back toward `fps_cap`
                             // once the link is clean — otherwise any transient drop locks FPS low forever!
                             let allow = if is_auto_q {
@@ -4716,29 +4809,29 @@ async fn serve_peer(
                             } else if stepping_up {
                                 link_currently_clean && genuine_local_decode_drops == 0
                             } else {
-                                t.loss_percent >= 6.0 || rtt_queue_ms >= 120.0
+                                t.loss_percent >= 8.0 || rtt_queue_ms >= 140.0
                             };
                             let up_cd = if live_route.is_lan() {
-                                Duration::from_secs(2)
+                                Duration::from_millis(1500)
                             } else {
                                 Duration::from_secs(3)
                             };
                             if allow
-                                && next_fps != cur_fps
+                                && clamped_next_fps != cur_fps
                                 && (!stepping_up || last_fps_step.elapsed() >= up_cd)
                             {
-                                target_fps.store(next_fps, Ordering::Relaxed);
+                                target_fps.store(clamped_next_fps, Ordering::Relaxed);
                                 // Re-read the bitrate: the Governor may have moved it earlier in this
                                 // same telemetry tick, so `cur_br` can already be stale here.
                                 video_sender_ctrl.set_rate_hints(
                                     target_bitrate.load(Ordering::Relaxed),
-                                    next_fps,
+                                    clamped_next_fps,
                                 );
                                 qlink_media::metrics::emit_decision_trace(
                                     qlink_media::metrics::ControllerSource::Governor,
                                     qlink_media::metrics::DecisionParam::TargetFps,
                                     f64::from(cur_fps),
-                                    f64::from(next_fps),
+                                    f64::from(clamped_next_fps),
                                     "telemetry_governor_fps_step",
                                     qlink_media::metrics::DecisionContext {
                                         rtt_ms: effective_rtt_ms,
@@ -4752,7 +4845,7 @@ async fn serve_peer(
                                 tracing::info!(
                                     viewer = %peer.viewer_device_id,
                                     old = cur_fps,
-                                    new = next_fps,
+                                    new = clamped_next_fps,
                                     "Governor applied FPS ladder step"
                                 );
                             }
@@ -5228,6 +5321,14 @@ impl VramEncodeWorker {
                                 last_min_qp = new_min_qp;
                                 last_max_qp = new_max_qp;
                                 last_enc_fps = new_fps;
+                                // Clear any stale encode-time EWMA / headroom FPS cap from the prior
+                                // resolution (e.g. 4K Super-Res) so native 1440P/1080P starts unthrottled!
+                                enc_ewma_ms = 0.0;
+                                enc_overload_since = None;
+                                enc_recovery_since = None;
+                                guard_saved_fps = None;
+                                last_guard_applied_fps = None;
+                                headroom_fps_cap_live.store(0, Ordering::Release);
                                 let rep_fps = if instant_bitrate_reconfig {
                                     cur_enc_fps
                                 } else {
@@ -5607,12 +5708,12 @@ impl VramEncodeWorker {
                                         headroom_step_up(cur_enc_fps, saved_fps, peer_cap, therm_cap)
                                     {
                                         let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
-                                        if enc_ewma_ms > 0.0 && enc_ewma_ms < next_budget_ms * 0.65 {
+                                        if enc_ewma_ms > 0.0 && enc_ewma_ms < next_budget_ms * 0.78 {
                                             enc_recovery_since.get_or_insert(completed_at);
                                             if enc_recovery_since.is_some_and(|t| {
-                                                completed_at.saturating_duration_since(t) >= Duration::from_secs(4)
+                                                completed_at.saturating_duration_since(t) >= Duration::from_millis(2500)
                                             }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                                >= Duration::from_secs(4)
+                                                >= Duration::from_millis(2500)
                                             {
                                                 last_enc_guard_step = completed_at;
                                                 enc_recovery_since = None;
@@ -6297,6 +6398,8 @@ fn run_win_capture_encode_loop(
     let mut wait_idr_after_drop = false;
     let mut dxgi_retry_interval = Duration::from_secs(3);
     let mut last_gdi_res_check = Instant::now();
+    let mut last_topo_check = Instant::now();
+    let mut wgc_zero_frame_retries: u32 = 0;
 
     let rebuild_pipeline = |cap: &capture::WinCapturer,
                             sw: u32,
@@ -6602,6 +6705,9 @@ fn run_win_capture_encode_loop(
         if capturer_replaced {
             capturer_opened_at = Instant::now();
             capturer_delivered_real_frame = false;
+            wgc_zero_frame_retries = 0;
+            headroom_fps_cap.store(0, Ordering::Release);
+            user_fps_epoch.fetch_add(1, Ordering::Release);
             update_capture_label(&capturer);
             cur_rect = capturer.rect();
             if let Ok(mut g) = active_monitor_rect.lock() {
@@ -6615,29 +6721,37 @@ fn run_win_capture_encode_loop(
             let br_now = target_bitrate.load(Ordering::Relaxed);
             let pmw = peer_max_w.load(Ordering::Acquire);
             let pmh = peer_max_h.load(Ordering::Acquire);
-            let (eff_pmw, eff_pmh) = effective_peer_bounds_for_stream(
-                pmw,
-                pmh,
-                br_now,
-                cur_rect.2,
-                cur_rect.3,
-                peer_is_mobile.load(Ordering::Acquire),
-            );
-            let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
-                cur_rect.2,
-                cur_rect.3,
-                max_encode_w.load(Ordering::Acquire),
-                max_encode_h.load(Ordering::Acquire),
-                eff_pmw,
-                eff_pmh,
-            );
-            let (new_ew, new_eh) = compute_scaled_dimensions(
-                cur_rect.2,
-                cur_rect.3,
-                eff_mw,
-                eff_mh,
-                user_scale_pct.load(Ordering::Acquire),
-            );
+            let user_tier_br = manual_tier_kbps.load(Ordering::Acquire);
+            let eff_tier_br = if user_tier_br > 0 { user_tier_br.max(br_now) } else { br_now };
+            let (new_ew, new_eh) = if qlink_vdd::VirtualDisplayManager::global().is_solo_mode_active()
+                && user_scale_pct.load(Ordering::Acquire) >= 100
+            {
+                qlink_win_codec::color::align_even(
+                    cur_rect.2.clamp(640, 3840),
+                    cur_rect.3.clamp(480, 2160),
+                )
+            } else {
+                let (eff_pmw, eff_pmh) = compute_tier_peer_bounds(
+                    eff_tier_br,
+                    pmw,
+                    pmh,
+                    peer_is_mobile.load(Ordering::Acquire),
+                );
+                let min_nonzero = |a: u32, b: u32| match (a, b) {
+                    (0, x) | (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
+                let tier_ceil_w = min_nonzero(max_encode_w.load(Ordering::Acquire), eff_pmw);
+                let tier_ceil_h = min_nonzero(max_encode_h.load(Ordering::Acquire), eff_pmh);
+                compute_tier_encode_dimensions(
+                    cur_rect.2,
+                    cur_rect.3,
+                    tier_ceil_w,
+                    tier_ceil_h,
+                    user_scale_pct.load(Ordering::Acquire),
+                    eff_tier_br,
+                )
+            };
             if rebuild_pipeline(
                 &capturer,
                 cur_rect.2,
@@ -7102,6 +7216,7 @@ fn run_win_capture_encode_loop(
             match vram_res {
                 Ok(capture::DxgiAcquireOutcome::Updated) => {
                     capturer_delivered_real_frame = true;
+                    wgc_zero_frame_retries = 0;
                     let now = Instant::now();
                     last_damage_at = now;
                     content_probe.observe(
@@ -7137,25 +7252,43 @@ fn run_win_capture_encode_loop(
                     continue;
                 }
                 Ok(capture::DxgiAcquireOutcome::Timeout) => {
-                    // Zero-Frame Dead-DXGI Watchdog: if DXGI Desktop Duplication opened (S_OK)
-                    // on a virtual IDD / hybrid-GPU adapter but delivered 0 real desktop frames
-                    // in 1.2s, immediately switch to zero-copy WGC (or GDI) so stream NEVER
-                    // freezes at 0.0 fps!
-                    if matches!(capturer, capture::WinCapturer::Dxgi(_))
-                        && !capturer_delivered_real_frame
+                    // Universal Topology-Stale Watchdog (runs for BOTH DXGI & WGC even after frames were
+                    // delivered): detects dead/closed WGC virtual monitors or monitor resize on `sr:off`
+                    // so the stream NEVER gets trapped re-encoding a frozen frame at 15Hz keepalive!
+                    if last_topo_check.elapsed() >= Duration::from_millis(500) {
+                        last_topo_check = Instant::now();
+                        if let Some(reason) = capturer.check_topology_stale(active_disp) {
+                            tracing::warn!(
+                                display = active_disp,
+                                reason,
+                                capture = capturer.mode_label(),
+                                "Capture topology became stale during timeout; triggering immediate reopen"
+                            );
+                            reload_capture.store(true, Ordering::Release);
+                            continue;
+                        }
+                    }
+                    // Zero-Frame Dead-Capture Watchdog (both DXGI and WGC):
+                    // - If DXGI opened (S_OK) but delivered 0 real frames in 1.2s, switch to WGC/GDI.
+                    // - If WGC opened on a dying/transitional monitor (e.g. right after `sr:off`) and
+                    //   delivered 0 real frames in 1.2s, reopen via `WinCapturer::open` so a single GDI
+                    //   seed frame never loops frozen at 15Hz forever!
+                    if !capturer_delivered_real_frame
                         && capturer_opened_at.elapsed() >= Duration::from_millis(1200)
                     {
+                        let was_wgc = matches!(capturer, capture::WinCapturer::Wgc(_));
                         tracing::warn!(
                             display = active_disp,
                             width = cur_rect.2,
                             height = cur_rect.3,
-                            "DXGI delivered 0 frames for 1200ms; auto-switching to WGC zero-copy capture"
+                            capture = capturer.mode_label(),
+                            "Capture delivered 0 real frames for 1200ms; auto-recovering capture backend"
                         );
                         qlink_media::diagnostics::dev_telemetry().emit(
                             "WARN",
                             "CONNECTED",
                             "media.capture",
-                            "dxgi_zero_frame_fallback_wgc",
+                            if was_wgc { "wgc_zero_frame_reopen" } else { "dxgi_zero_frame_fallback_wgc" },
                             "ok",
                             1200,
                             "",
@@ -7166,10 +7299,27 @@ fn run_win_capture_encode_loop(
                                 "height": cur_rect.3,
                             }).to_string(),
                         );
-                        if let Ok(new_cap) = capture::WinCapturer::open_wgc_or_gdi(active_disp) {
+                        let recovered = if was_wgc {
+                            wgc_zero_frame_retries = wgc_zero_frame_retries.saturating_add(1);
+                            if wgc_zero_frame_retries == 1 {
+                                // First WGC stall (e.g. transitional monitor right after sr:off): retry open once.
+                                capture::WinCapturer::open(active_disp)
+                                    .or_else(|_| capture::GdiCapturer::open_display(active_disp).map(capture::WinCapturer::Gdi))
+                            } else {
+                                // Repeated WGC 0-frame stall: fall back cleanly to DXGI/GDI instead of looping WGC!
+                                capture::DxgiCapturer::open(active_disp)
+                                    .map(capture::WinCapturer::Dxgi)
+                                    .or_else(|_| capture::GdiCapturer::open_display(active_disp).map(capture::WinCapturer::Gdi))
+                            }
+                        } else {
+                            capture::WinCapturer::open_wgc_or_gdi(active_disp)
+                        };
+                        if let Ok(new_cap) = recovered {
                             capturer = new_cap;
                             capturer_opened_at = Instant::now();
                             capturer_delivered_real_frame = false;
+                            headroom_fps_cap.store(0, Ordering::Release);
+                            user_fps_epoch.fetch_add(1, Ordering::Release);
                             update_capture_label(&capturer);
                             cur_rect = capturer.rect();
                             if let Ok(mut g) = active_monitor_rect.lock() {
@@ -7181,29 +7331,37 @@ fn run_win_capture_encode_loop(
                             let br_now = target_bitrate.load(Ordering::Relaxed);
                             let pmw = peer_max_w.load(Ordering::Acquire);
                             let pmh = peer_max_h.load(Ordering::Acquire);
-                            let (eff_pmw, eff_pmh) = effective_peer_bounds_for_stream(
-                                pmw,
-                                pmh,
-                                br_now,
-                                cur_rect.2,
-                                cur_rect.3,
-                                peer_is_mobile.load(Ordering::Acquire),
-                            );
-                            let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
-                                cur_rect.2,
-                                cur_rect.3,
-                                max_encode_w.load(Ordering::Acquire),
-                                max_encode_h.load(Ordering::Acquire),
-                                eff_pmw,
-                                eff_pmh,
-                            );
-                            let (new_ew, new_eh) = compute_scaled_dimensions(
-                                cur_rect.2,
-                                cur_rect.3,
-                                eff_mw,
-                                eff_mh,
-                                user_scale_pct.load(Ordering::Acquire),
-                            );
+                            let user_tier_br = manual_tier_kbps.load(Ordering::Acquire);
+                            let eff_tier_br = if user_tier_br > 0 { user_tier_br.max(br_now) } else { br_now };
+                            let (new_ew, new_eh) = if qlink_vdd::VirtualDisplayManager::global().is_solo_mode_active()
+                                && user_scale_pct.load(Ordering::Acquire) >= 100
+                            {
+                                qlink_win_codec::color::align_even(
+                                    cur_rect.2.clamp(640, 3840),
+                                    cur_rect.3.clamp(480, 2160),
+                                )
+                            } else {
+                                let (eff_pmw, eff_pmh) = compute_tier_peer_bounds(
+                                    eff_tier_br,
+                                    pmw,
+                                    pmh,
+                                    peer_is_mobile.load(Ordering::Acquire),
+                                );
+                                let min_nonzero = |a: u32, b: u32| match (a, b) {
+                                    (0, x) | (x, 0) => x,
+                                    (x, y) => x.min(y),
+                                };
+                                let tier_ceil_w = min_nonzero(max_encode_w.load(Ordering::Acquire), eff_pmw);
+                                let tier_ceil_h = min_nonzero(max_encode_h.load(Ordering::Acquire), eff_pmh);
+                                compute_tier_encode_dimensions(
+                                    cur_rect.2,
+                                    cur_rect.3,
+                                    tier_ceil_w,
+                                    tier_ceil_h,
+                                    user_scale_pct.load(Ordering::Acquire),
+                                    eff_tier_br,
+                                )
+                            };
                             if rebuild_pipeline(
                                 &capturer,
                                 cur_rect.2,
@@ -7705,7 +7863,9 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     let mut adpcm = StereoAdpcmEncoder::new();
     let mut adpcm_fec = AudioXorFecEncoder::with_group_size(2);
     let mut opus = OpusStereoEncoder::new().ok();
-    let mut opus_fec = AudioXorFecEncoder::new();
+    // 2+1 low-latency Opus XOR-FEC: recovers ANY single lost packet within 1 frame (20ms) instead of
+    // waiting 3 frames (60-75ms), eliminating silence-chop underruns on Wi-Fi/5G jitter!
+    let mut opus_fec = AudioXorFecEncoder::with_group_size(2);
     let mut seq = 1u32;
     let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
@@ -7894,6 +8054,9 @@ fn activate_solo_vdd_super_res(
     sr_slot: &std::sync::atomic::AtomicU64,
     status_tx: &mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<(u32, u32, u32, Vec<system_ops::DisplayDescriptor>, bool)> {
+    // Snapshot native physical display resolutions + high refresh rates BEFORE entering Solo VDD
+    // so `sr:off` ALWAYS restores exact native resolution AND original refresh rate (e.g. 144Hz)!
+    system_ops::snapshot_physical_display_modes();
     let mgr = qlink_vdd::VirtualDisplayManager::global();
     mgr.refresh_backend();
     let snap = mgr.status_snapshot();
@@ -7973,7 +8136,13 @@ fn activate_solo_vdd_super_res(
         }
 
         let v_idx = v_disp.index;
-        let apply_res = system_ops::apply_display_resolution_with_hz(v_idx, w, h, Some(vdd_hz))
+        let high_hz_try = if w >= 3840 {
+            Some(host_phys_hz.clamp(60, 120))
+        } else {
+            Some(vdd_hz)
+        };
+        let apply_res = system_ops::apply_display_resolution_with_hz(v_idx, w, h, high_hz_try)
+            .or_else(|_| system_ops::apply_display_resolution_with_hz(v_idx, w, h, Some(vdd_hz)))
             .or_else(|_| system_ops::apply_display_resolution_with_hz(v_idx, w, h, Some(60)))
             .or_else(|_| system_ops::apply_display_resolution_with_hz(v_idx, w, h, None));
         match apply_res {

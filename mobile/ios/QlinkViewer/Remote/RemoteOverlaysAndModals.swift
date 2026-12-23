@@ -23,8 +23,16 @@ struct IOSRemoteNetworkHudView: View {
         let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
         let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
         let relayWarn = t.isRelayOnly
-        let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(max(30, store.targetFps)))
-        let steadyFpsActive = t.activeFps >= 15 && Int(t.activeFps) < store.targetFps
+        let hwMaxFps = max(60, min(144, Int(UIScreen.main.maximumFramesPerSecond)))
+        let expectedMaxFps = min(max(30, store.targetFps), hwMaxFps)
+        let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(expectedMaxFps))
+        // Suppress steady-FPS badge during 2.5s FPS/Super-Res transition window and never falsely
+        // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
+        let inFpsTransition = store.superResPendingAction != nil
+            || Date().timeIntervalSince(store.lastFpsSwitchAt) < 2.5
+        let steadyFpsActive = !inFpsTransition
+            && t.activeFps >= 15
+            && Int(t.activeFps) + 2 < expectedMaxFps
         let isStaticIdle = t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
         let isPad = QlinkOrientationManager.isPad
 
@@ -59,6 +67,7 @@ struct IOSRemoteNetworkHudView: View {
                     }
                     Text(isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(relayWarn ? Color(red: 1.0, green: 0.90, blue: 0.55) : Color.white.opacity(0.9))
                 }
                 .padding(.horizontal, 8)
@@ -72,9 +81,15 @@ struct IOSRemoteNetworkHudView: View {
                 let kbpsStr = t.kbps >= 1000
                     ? String(format: "%.1f Mbps", t.kbps / 1000.0)
                     : String(format: "%.1f Kbps", t.kbps)
-                let fpsLine = isStaticIdle
-                    ? "\(Int(t.fps)) fps (静止·上限\(String(targetFpsVal)))"
-                    : "\(Int(t.fps)) fps"
+                let fpsLine: String = {
+                    if steadyFpsActive {
+                        return "\(Int(t.fps)) fps (稳帧\(t.activeFps))"
+                    } else if isStaticIdle {
+                        return "\(Int(t.fps)) fps (静止·\(String(targetFpsVal)))"
+                    } else {
+                        return "\(Int(t.fps)) fps"
+                    }
+                }()
                 let lines = [
                     store.formattedDuration(t.connectedSecs),
                     t.routeName,
@@ -98,31 +113,27 @@ struct IOSRemoteNetworkHudView: View {
                         .padding(.bottom, 1)
                         .allowsHitTesting(false)
                     }
-                    if store.precisionPointerMode || steadyFpsActive {
-                        HStack(spacing: 5) {
-                            if store.precisionPointerMode {
-                                Text("指针")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
-                            }
-                            if steadyFpsActive {
-                                Text("稳帧 \(t.activeFps) fps")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
-                            }
-                        }
-                        .padding(.bottom, 1)
-                        .allowsHitTesting(false)
+                    if store.precisionPointerMode {
+                        Text("指针")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                            .padding(.bottom, 1)
+                            .allowsHitTesting(false)
                     }
-                    ForEach(lines, id: \.self) { line in
+                    // Stable positional identity (`id: \.offset`) prevents SwiftUI from running
+                    // insert/remove slide animations on text changes during external `withAnimation` calls!
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
                             .foregroundStyle(Color.white.opacity(0.82))
                     }
                 }
+                .fixedSize(horizontal: true, vertical: true)
                 .padding(.horizontal, isPad ? 10 : 7)
                 .padding(.vertical, isPad ? 7 : 5)
                 .background(
@@ -139,6 +150,11 @@ struct IOSRemoteNetworkHudView: View {
             }
         }
         .buttonStyle(.plain)
+        // Isolate telemetry HUD from external drawer `withAnimation` transactions (e.g. tapping
+        // FPS segmented bar) so the top-left HUD NEVER jitters, shifts, or bounces!
+        .transaction { tx in
+            tx.animation = nil
+        }
     }
 }
 

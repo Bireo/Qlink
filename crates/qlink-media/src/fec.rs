@@ -389,8 +389,10 @@ impl FecDecoder {
         let tail_arrived = assembly.highest_shard_seen + 1 >= k + m;
         let reorder_credit = if rtt_ms >= 30.0 { 2 } else { 1 };
         let holes_exceed_parity = observed_holes > m.saturating_add(reorder_credit);
+        let stall_threshold_ms = if rtt_ms < 25.0 { 4 } else { 6 };
         let tail_stalled = force_tail_check
-            && now.saturating_duration_since(assembly.last_shard_at) >= Duration::from_millis(6);
+            && now.saturating_duration_since(assembly.last_shard_at)
+                >= Duration::from_millis(stall_threshold_ms);
 
         if !(tail_arrived || holes_exceed_parity || tail_stalled) {
             return None;
