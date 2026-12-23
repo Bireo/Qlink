@@ -1017,7 +1017,9 @@ async fn cors_middleware(
     if let Some(origin) = allowed_origin {
         if let Ok(val) = HeaderValue::from_str(&origin) {
             h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
-            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            if !h.contains_key(header::VARY) {
+                h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            }
         }
     }
     h.insert(
@@ -1027,8 +1029,16 @@ async fn cors_middleware(
     h.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "Authorization, Content-Type, X-Qlink-Timestamp, X-Qlink-Nonce, X-Qlink-Device-Id, X-Qlink-Pubkey, X-Qlink-Signature, X-Qlink-Body-Sha256, X-Qlink-Captcha-Token, X-Qlink-Pow-Id, X-Qlink-Pow-Prefix, X-Qlink-Pow-Difficulty, X-Qlink-Pow-Expires, X-Qlink-Pow-Sig, X-Qlink-Pow-Nonce",
+            "Authorization, Content-Type, If-None-Match, X-Qlink-Timestamp, X-Qlink-Nonce, X-Qlink-Device-Id, X-Qlink-Pubkey, X-Qlink-Signature, X-Qlink-Body-Sha256, X-Qlink-Captcha-Token, X-Qlink-Pow-Id, X-Qlink-Pow-Prefix, X-Qlink-Pow-Difficulty, X-Qlink-Pow-Expires, X-Qlink-Pow-Sig, X-Qlink-Pow-Nonce",
         ),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
     );
     attach_security_headers(&mut resp);
     resp
@@ -2496,13 +2506,22 @@ async fn unbind_device_handler(
     }
 }
 
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim();
+    let target_core = target.strip_prefix("W/").unwrap_or(target);
+    if_none_match.split(',').any(|raw| {
+        let candidate = raw.trim();
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == target_core
+    })
+}
+
 async fn my_devices_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Response {
     let user = match require_account(&state, &headers) {
         Ok(u) => u,
-        Err(err) => return err,
+        Err(err) => return err.into_response(),
     };
     let bound = state.accounts.devices_for_account(&user.id);
     let online_hosts = state.hosts.read().await;
@@ -2549,15 +2568,41 @@ async fn my_devices_handler(
             }
         })
         .collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "user": user,
-            "stun": state.public_stun_addr,
-            "stun_secondary": state.public_stun_secondary_addr,
-            "devices": devices,
-        })),
-    )
+    let payload = serde_json::json!({
+        "user": user,
+        "stun": state.public_stun_addr,
+        "stun_secondary": state.public_stun_secondary_addr,
+        "devices": devices,
+    });
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
+    let hash_hex = blake3::hash(&body).to_hex();
+    let etag = format!("\"{}\"", &hash_hex[..32]);
+    let etag_val = HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+    let cache_val = HeaderValue::from_static("private, no-cache, must-revalidate");
+    let vary_val = HeaderValue::from_static("Origin, Authorization, Accept-Encoding");
+
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| etag_matches(inm, &etag));
+
+    let mut resp = if not_modified {
+        Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response())
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Body::from(body))
+            .unwrap_or_else(|_| (StatusCode::OK, Json(payload)).into_response())
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ETAG, etag_val);
+    h.insert(header::CACHE_CONTROL, cache_val);
+    h.insert(header::VARY, vary_val);
+    resp
 }
 
 #[derive(Deserialize)]
@@ -4192,5 +4237,15 @@ mod update_tests {
         assert_eq!(s["connect_ms_p50"], 680);
         assert_eq!(s["by_final_route"]["ipv4_p2p"], 2);
         assert_eq!(s["by_final_route"]["aliyun_udp"], 1);
+    }
+
+    #[test]
+    fn etag_matches_handles_strong_weak_gzip_and_lists() {
+        let etag = "\"0123456789abcdef0123456789abcdef\"";
+        assert!(etag_matches(etag, etag));
+        assert!(etag_matches("W/\"0123456789abcdef0123456789abcdef\"", etag));
+        assert!(etag_matches("\"other\", W/\"0123456789abcdef0123456789abcdef\"", etag));
+        assert!(etag_matches("*", etag));
+        assert!(!etag_matches("\"different\"", etag));
     }
 }
