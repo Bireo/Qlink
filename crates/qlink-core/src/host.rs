@@ -22,12 +22,16 @@ use qlink_net::connector::{
     gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, RouteKind,
     TrickleUpdate, WonPath,
 };
-use qlink_net::identity::{DeviceIdentity, QUIC_DGRAM_SEND_BUF_BYTES};
+use qlink_net::identity::{
+    infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
+    QUIC_DGRAM_SEND_BUF_BYTES,
+};
 use qlink_net::lan_discovery::LanBeaconAdvertiser;
 use qlink_net::mux::{
     bind_mux_socket, normalize_target, unwrap_v4_mapped, MuxHandle, PhysicalTarget, WsRelayRoute,
     RELAY_VIRTUAL_PEER_V4,
 };
+use qlink_net::qlog::{spawn_qlog_sampler, QlogSamplerHandle};
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
     AuthChallenge, ControlMessage, ControlPayload, InputEvent, InputKind, MouseMoveRel, MouseWheel,
@@ -134,6 +138,8 @@ pub struct HostPeer {
     bgp_assist: Option<BgpAssistChannel>,
     /// M2 automatic PCP / NAT-PMP / UPnP lease renewal guard (refreshes every 300s).
     _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
+    /// `[Phase A]` zero-overhead IETF `.sqlog` sampler (held until `HostPeer` drops).
+    _qlog: Option<QlogSamplerHandle>,
 }
 
 impl Drop for HostPeer {
@@ -1262,7 +1268,14 @@ async fn accept_peer_session(
             .insert(req.session_id.clone(), mux_handle.ws_inbound_sender());
     }
 
-    let server_cfg = identity.quic_server_config(Some(viewer_pubkey))?;
+    let local_wireless = qlink_net::nic::is_primary_interface_wireless_or_cellular();
+    let initial_ack_profile = if local_wireless {
+        AckPathProfile::HalfDuplexWirelessOrCellular
+    } else {
+        AckPathProfile::DirectLowLatency
+    };
+    let server_cfg =
+        identity.quic_server_config_for_profile(Some(viewer_pubkey), initial_ack_profile)?;
     let runtime = Arc::new(quinn::TokioRuntime);
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
@@ -1391,7 +1404,7 @@ async fn accept_peer_session(
     // PONG was lost on the wire, Host accepts immediately in 0ms instead of hanging 4.5s and path-splitting!
     let local_hotspot = qlink_net::nic::local_on_phone_hotspot();
     let probe_responder_handle: Option<tokio::task::AbortHandle>;
-    let (won, conn) = {
+    let (won, conn, qlog_handle) = {
         enum RaceOrAccept {
             EarlyConn(quinn::Connection),
             RaceDone(WonPath),
@@ -1492,6 +1505,10 @@ async fn accept_peer_session(
                     peer = %actual_remote,
                     "Host early-accepted Viewer QUIC handshake during race (zero path-split!)"
                 );
+                // quinn 0.11 does not support mutating AckFrequencyConfig retroactively on an
+                // already-established EarlyConn, so it retains `initial_ack_profile`.
+                let qlog_handle =
+                    spawn_qlog_sampler(&c, "host", &req.session_id, initial_ack_profile);
                 (
                     WonPath {
                         route,
@@ -1500,9 +1517,28 @@ async fn accept_peer_session(
                         hotspot_link: local_hotspot,
                     },
                     c,
+                    qlog_handle,
                 )
             }
             RaceOrAccept::RaceDone(mut won_path) => {
+                // Refresh ServerConfig AckFrequencyConfig for the winning path before `accept()`.
+                let won_hotspot = won_path.hotspot_link
+                    && !(won_path.route == RouteKind::LanDirect
+                        && won_path.rtt_ms > 0.0
+                        && won_path.rtt_ms < 4.0);
+                let won_ack_profile = infer_ack_path_profile(
+                    won_path.route == RouteKind::LanDirect,
+                    won_path.route == RouteKind::RelayBackup,
+                    won_hotspot,
+                    local_wireless,
+                );
+                if won_ack_profile != initial_ack_profile {
+                    if let Ok(updated_cfg) =
+                        identity.quic_server_config_for_profile(Some(viewer_pubkey), won_ack_profile)
+                    {
+                        endpoint.set_server_config(Some(updated_cfg));
+                    }
+                }
                 // Pre-arm UDP Relay registration (when a UDP RelayGrant exists) even if P2P won,
                 // so if Viewer's direct QUIC stalls and hot-falls back to UDP Relay at 3.2s, Host
                 // is already registered and accepts the fallback handshake in 1 RTT!
@@ -1530,7 +1566,7 @@ async fn accept_peer_session(
                     .ok_or_else(|| anyhow!("QUIC endpoint closed"))?;
                 let c = incoming.await.map_err(|e| anyhow!(e))?;
                 let actual_remote = unwrap_v4_mapped(c.remote_address());
-                if actual_remote == RELAY_VIRTUAL_PEER_V4 {
+                let effective_ack_profile = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
                     won_path.route = RouteKind::RelayBackup;
                     won_path.peer_addr = RELAY_VIRTUAL_PEER_V4;
                     if mux_handle.relay_route().is_some() {
@@ -1538,12 +1574,16 @@ async fn accept_peer_session(
                         mux_handle.set_ws_relay(None);
                         ws_relay_guard.take();
                     }
+                    AckPathProfile::HalfDuplexWirelessOrCellular
                 } else {
                     mux_handle.set_ws_relay(None);
                     mux_handle.set_relay_route(None);
                     ws_relay_guard.take();
-                }
-                (won_path, c)
+                    won_ack_profile
+                };
+                let qlog_handle =
+                    spawn_qlog_sampler(&c, "host", &req.session_id, effective_ack_profile);
+                (won_path, c, qlog_handle)
             }
         }
     };
@@ -2164,6 +2204,7 @@ async fn accept_peer_session(
         _assist_pump: assist_pump_handle,
         bgp_assist,
         _portmap_lease: host_portmap_lease,
+        _qlog: qlog_handle,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2198,7 +2239,9 @@ impl HostDirectLanListener {
     ) -> Result<Self> {
         let (mux_sock, mux_handle, _ch) = bind_mux_socket(quic_bind_port)?;
         let local_quic_addr = mux_handle.local_addr();
-        let server_cfg = identity.quic_server_config_with_mtu(None, 1472)?;
+        let lan_ack_profile = local_default_ack_profile(true);
+        let server_cfg =
+            identity.quic_server_config_with_mtu_and_profile(None, 1472, lan_ack_profile)?;
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;
         let mut ep_cfg = quinn::EndpointConfig::default();
         ep_cfg.max_udp_payload_size(1472)?;
@@ -2236,6 +2279,7 @@ impl HostDirectLanListener {
                         mux_clone,
                         assist,
                         host_pubkey,
+                        lan_ack_profile,
                         peer_tx,
                     )
                     .await
@@ -2275,6 +2319,7 @@ async fn accept_direct_lan_connection(
     mux_handle: MuxHandle,
     assist_code: String,
     host_pubkey: [u8; 32],
+    lan_ack_profile: AckPathProfile,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
@@ -2284,6 +2329,8 @@ async fn accept_direct_lan_connection(
         conn.close(1u32.into(), b"self-control rejected");
         return Err(anyhow!("direct LAN self-control connection rejected"));
     }
+    let session_id = format!("lan-direct-{}", now_ms());
+    let qlog_handle = spawn_qlog_sampler(&conn, "host-lan", &session_id, lan_ack_profile);
     let peer_addr = unwrap_v4_mapped(conn.remote_address());
 
     let (mut ctrl_send, mut ctrl_recv) =
@@ -2515,7 +2562,7 @@ async fn accept_direct_lan_connection(
     let mut governor = Governor::default();
     governor.set_fast_ramp(true);
     let peer = HostPeer {
-        session_id: format!("lan-direct-{}", now_ms()),
+        session_id,
         viewer_device_id: format!("LAN-{peer_addr}"),
         same_account: true,
         path: WonPath {
@@ -2552,6 +2599,7 @@ async fn accept_direct_lan_connection(
         _assist_pump: None,
         bgp_assist: None,
         _portmap_lease: Arc::new(Mutex::new(None)),
+        _qlog: qlog_handle,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2638,5 +2686,82 @@ mod relay_negotiation_tests {
         assert!(kf_p2p >= 160 * 1024, "P2P keyframe limit too low: {kf_p2p}");
         let kf_relay = compute_keyframe_backlog_limit(RouteKind::RelayBackup, false, steady);
         assert!(kf_relay >= 96 * 1024, "Relay keyframe limit too low: {kf_relay}");
+    }
+
+    #[tokio::test]
+    async fn qlog_direct_lan_sampler_flushes_both_sides_on_drop() {
+        struct QlogDirGuard(Option<std::ffi::OsString>);
+        impl Drop for QlogDirGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("QLINK_QLOG_DIR", v) },
+                    None => unsafe { std::env::remove_var("QLINK_QLOG_DIR") },
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("qlink_core_qlog_lan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("QLINK_QLOG_DIR");
+        unsafe { std::env::set_var("QLINK_QLOG_DIR", dir.as_os_str()) };
+        let _guard = QlogDirGuard(prev);
+
+        let host_id = DeviceIdentity::generate();
+        let viewer_id = DeviceIdentity::generate();
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let assist_code = "TEST-QLOG-77".to_string();
+        let listener = HostDirectLanListener::bind(
+            host_id,
+            0,
+            None,
+            None,
+            Ipv4Addr::LOCALHOST,
+            assist_code.clone(),
+            peer_tx,
+        )
+        .await
+        .expect("HostDirectLanListener::bind");
+        let port = listener.local_quic_addr().port();
+        let target = qlink_net::lan_discovery::parse_direct_lan_target(
+            &format!("127.0.0.1:{port}"),
+            &assist_code,
+        )
+        .unwrap();
+
+        let viewer = crate::viewer::ViewerSession::connect_direct_lan(&viewer_id, target)
+            .await
+            .expect("connect_direct_lan");
+        let host_peer = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .unwrap()
+            .expect("HostPeer accepted");
+
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        drop(viewer);
+        drop(host_peer);
+        drop(listener);
+
+        let sqlogs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sqlog"))
+            .collect();
+        assert!(
+            sqlogs.len() >= 2,
+            "expected host-lan and viewer-lan .sqlog files, got {}",
+            sqlogs.len()
+        );
+        for p in &sqlogs {
+            let raw = std::fs::read_to_string(p).unwrap();
+            let recs: Vec<&str> = raw.split('\x1e').map(str::trim).filter(|s| !s.is_empty()).collect();
+            assert!(recs.len() >= 2, "expected header + recovery events in {}", p.display());
+            for r in recs {
+                serde_json::from_str::<serde_json::Value>(r)
+                    .unwrap_or_else(|e| panic!("invalid JSON-SEQ record in {}: {e}", p.display()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

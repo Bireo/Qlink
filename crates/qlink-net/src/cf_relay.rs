@@ -9,6 +9,7 @@ use crate::signaling::{
     WS_RELAY_HEADER_LEN,
 };
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -70,17 +71,18 @@ pub async fn connect_cf_ws_relay(
     };
 
     let (mut write, mut read) = ws_stream.split();
-    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(CF_RELAY_OUT_CAP);
+    let (tx_out, mut rx_out) = mpsc::channel::<Bytes>(CF_RELAY_OUT_CAP);
 
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx_out.recv().await {
             // Strip `[MAGIC_WS_RELAY | sid16]` added by `SignalSender::try_send_ws_relay` so CF only carries raw QUIC bytes.
+            // Zero-copy `Bytes::slice` directly feeds `tungstenite::Message::Binary(Bytes)`.
             let payload = if frame.len() > WS_RELAY_HEADER_LEN && frame[0] == MAGIC_WS_RELAY {
-                frame[WS_RELAY_HEADER_LEN..].to_vec()
+                frame.slice(WS_RELAY_HEADER_LEN..)
             } else {
                 frame
             };
-            if write.send(Message::Binary(payload.into())).await.is_err() {
+            if write.send(Message::Binary(payload)).await.is_err() {
                 break;
             }
         }
@@ -99,7 +101,7 @@ pub async fn connect_cf_ws_relay(
     });
 
     Ok(CfRelayHandle {
-        sender: SignalSender::from_channel(tx_out),
+        sender: SignalSender::from_bytes_channel(tx_out),
         writer_abort: writer.abort_handle(),
         reader_abort: reader.abort_handle(),
     })
@@ -136,6 +138,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, b"peer-reply");
+        let _ = echo_srv.await;
+    }
+
+    #[tokio::test]
+    async fn cf_ws_relay_bytes_zero_copy_strips_header_without_realloc() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let echo_srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            if let Some(Ok(Message::Binary(b))) = ws.next().await {
+                assert_eq!(&b[..], b"zero-copy-quic-gso-frame");
+                let _ = ws.send(Message::Binary(Bytes::from_static(b"ok"))).await;
+            }
+        });
+
+        let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(8);
+        let url = format!("ws://{addr}/ws-relay?sid=0123456789abcdef&exp=9999999999&sig=00");
+        let handle = connect_cf_ws_relay(&url, 'h', Duration::from_secs(2), in_tx)
+            .await
+            .unwrap();
+        assert!(handle
+            .sender
+            .try_send_ws_relay_bytes(&[0x77; 16], Bytes::from_static(b"zero-copy-quic-gso-frame")));
+        let got = tokio::time::timeout(Duration::from_secs(2), in_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"ok");
         let _ = echo_srv.await;
     }
 }

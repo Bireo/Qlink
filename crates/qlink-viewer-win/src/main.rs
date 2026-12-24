@@ -777,6 +777,7 @@ async fn main() -> Result<()> {
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
+                let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
                 use qlink_win_codec::audio::{
                     StereoAdpcmEncoder, WasapiMicCapture, AUDIO_FRAME_SAMPLES,
                 };
@@ -1612,6 +1613,7 @@ async fn main() -> Result<()> {
                             return;
                         }
                     };
+                    let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
                     // Decode Opus/ADPCM strictly in sequence order after XOR-FEC recovery & jitter
                     // buffering so stateful Opus MDCT state never corrupts on reordered datagrams.
                     let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();

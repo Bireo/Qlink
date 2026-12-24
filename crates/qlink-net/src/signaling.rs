@@ -4,6 +4,7 @@
 //! which is mathematically disjoint from Protobuf `SignalEnvelope` wire tags (`0x0A..=0x3A`).
 
 use anyhow::{anyhow, Result};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use qlink_proto::signaling::{Ping, Pong, SignalBody, SignalEnvelope};
@@ -26,16 +27,36 @@ const WS_RELAY_MAX_QUEUED_FRAMES: usize = 32;
 
 #[derive(Clone)]
 pub struct SignalSender {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Bytes>,
     out_cap: usize,
     last_rx_ms: Arc<AtomicU64>,
 }
 
 impl SignalSender {
-    pub(crate) fn from_channel(tx: mpsc::Sender<Vec<u8>>) -> Self {
+    pub(crate) fn from_bytes_channel(tx: mpsc::Sender<Bytes>) -> Self {
         let out_cap = tx.max_capacity();
         Self {
             tx,
+            out_cap,
+            last_rx_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_channel(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        let out_cap = tx.max_capacity().max(1);
+        let (btx, mut brx) = mpsc::channel::<Bytes>(out_cap);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                while let Some(frame) = brx.recv().await {
+                    if tx.send(frame.to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Self {
+            tx: btx,
             out_cap,
             last_rx_ms: Arc::new(AtomicU64::new(0)),
         }
@@ -48,7 +69,7 @@ impl SignalSender {
 
     pub async fn send(&self, env: SignalEnvelope) -> Result<()> {
         self.tx
-            .send(env.encode_to_vec())
+            .send(Bytes::from(env.encode_to_vec()))
             .await
             .map_err(|_| anyhow!("signaling channel closed"))
     }
@@ -59,11 +80,16 @@ impl SignalSender {
         if queued >= WS_RELAY_MAX_QUEUED_FRAMES {
             return false;
         }
-        let mut frame = Vec::with_capacity(WS_RELAY_HEADER_LEN + payload.len());
-        frame.push(MAGIC_WS_RELAY);
+        let mut frame = BytesMut::with_capacity(WS_RELAY_HEADER_LEN + payload.len());
+        frame.put_u8(MAGIC_WS_RELAY);
         frame.extend_from_slice(session_id_16);
         frame.extend_from_slice(payload);
-        self.tx.try_send(frame).is_ok()
+        self.tx.try_send(frame.freeze()).is_ok()
+    }
+
+    /// Zero-copy-friendly `Bytes` variant of `try_send_ws_relay`.
+    pub fn try_send_ws_relay_bytes(&self, session_id_16: &[u8; 16], payload: Bytes) -> bool {
+        self.try_send_ws_relay(session_id_16, &payload)
     }
 }
 
@@ -303,7 +329,7 @@ pub async fn connect_signaling(
     };
 
     let (mut write, mut read) = ws_stream.split();
-    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(WS_OUT_CHANNEL_CAP);
+    let (tx_out, mut rx_out) = mpsc::channel::<Bytes>(WS_OUT_CHANNEL_CAP);
     let (tx_evt, rx_evt) = mpsc::channel::<SignalClientEvent>(512);
 
     let started = Instant::now();
@@ -324,14 +350,14 @@ pub async fn connect_signaling(
                 _ = ping_tick.tick() => {
                     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                     let env = SignalEnvelope::wrap(SignalBody::Ping(Ping { ts_ms }));
-                    let bytes = env.encode_to_vec();
-                    if write.send(Message::Binary(bytes.into())).await.is_err() {
+                    let bytes = Bytes::from(env.encode_to_vec());
+                    if write.send(Message::Binary(bytes)).await.is_err() {
                         break;
                     }
                 }
                 msg = rx_out.recv() => {
                     let Some(bytes) = msg else { break };
-                    if write.send(Message::Binary(bytes.into())).await.is_err() {
+                    if write.send(Message::Binary(bytes)).await.is_err() {
                         break;
                     }
                 }
@@ -373,10 +399,10 @@ pub async fn connect_signaling(
                     if let Ok(env) = SignalEnvelope::decode(slice) {
                         match &env.body {
                             Some(SignalBody::Ping(p)) => {
-                                let _ = tx_pong.try_send(
+                                let _ = tx_pong.try_send(Bytes::from(
                                     SignalEnvelope::wrap(SignalBody::Pong(Pong { ts_ms: p.ts_ms }))
                                         .encode_to_vec(),
-                                );
+                                ));
                             }
                             Some(SignalBody::Pong(_)) => {}
                             _ => {
@@ -461,6 +487,33 @@ mod tests {
         assert_eq!(
             parse_ws_host_port("wss://[2408::1]:8443/ws"),
             Some(("2408::1".into(), 8443))
+        );
+    }
+
+    #[test]
+    fn signal_sender_bytes_channel_frames_and_caps_ws_relay_queue() {
+        use super::{SignalSender, MAGIC_WS_RELAY, WS_RELAY_HEADER_LEN, WS_RELAY_MAX_QUEUED_FRAMES};
+        use bytes::Bytes;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::channel::<Bytes>(64);
+        let sender = SignalSender::from_bytes_channel(tx);
+        let sid = [0x5Au8; 16];
+        let payload = Bytes::from_static(b"quic-datagram-bytes");
+        assert!(sender.try_send_ws_relay_bytes(&sid, payload));
+
+        let frame = rx.try_recv().expect("frame must be queued");
+        assert_eq!(frame.len(), WS_RELAY_HEADER_LEN + b"quic-datagram-bytes".len());
+        assert_eq!(frame[0], MAGIC_WS_RELAY);
+        assert_eq!(&frame[1..WS_RELAY_HEADER_LEN], &sid);
+        assert_eq!(&frame[WS_RELAY_HEADER_LEN..], b"quic-datagram-bytes");
+
+        for i in 0..WS_RELAY_MAX_QUEUED_FRAMES {
+            assert!(sender.try_send_ws_relay(&sid, &[i as u8]));
+        }
+        assert!(
+            !sender.try_send_ws_relay(&sid, b"overflow"),
+            "WS relay queue must cap buffered frames to prevent TCP-over-TCP bufferbloat"
         );
     }
 }

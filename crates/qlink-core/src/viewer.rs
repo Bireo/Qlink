@@ -24,7 +24,9 @@ use qlink_net::connector::{
     gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, NatType,
     RouteKind, TrickleUpdate, WonPath,
 };
-use qlink_net::identity::DeviceIdentity;
+use qlink_net::identity::{
+    infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
+};
 use qlink_net::lan_discovery::DirectLanTarget;
 use qlink_net::migration::{
     run_p2p_promotion_probe_burst, run_p2p_promotion_probe_burst_ex, stability_guard,
@@ -34,6 +36,7 @@ use qlink_net::mux::{
     bind_mux_socket, normalize_target, unwrap_v4_mapped, DemuxPacket, MuxHandle, PhysicalTarget,
     RelayRoute, WsRelayRoute, RELAY_VIRTUAL_PEER_V4,
 };
+use qlink_net::qlog::{spawn_qlog_sampler, QlogSamplerHandle};
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
 use qlink_proto::control::{
     AuthResponse, CandidateUpdate, ControlMessage, ControlPayload, InputEvent, InputKind,
@@ -103,6 +106,7 @@ pub struct ViewerSession {
     _disco_netmon: Option<tokio::task::AbortHandle>,
     _assist_pump: Option<tokio::task::AbortHandle>,
     _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
+    _qlog: Option<QlogSamplerHandle>,
     bgp_assist: Option<BgpAssistChannel>,
     path_epoch: Arc<AtomicU64>,
     probe_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<DemuxPacket>>>>,
@@ -714,17 +718,24 @@ impl ViewerSession {
         };
 
         emit_stage("建立加密通道...");
+        let is_wireless_hotspot = won.hotspot_link
+            && !(won.route == RouteKind::LanDirect && won.rtt_ms > 0.0 && won.rtt_ms < 4.0);
+        let ack_profile = infer_ack_path_profile(
+            won.route == RouteKind::LanDirect,
+            won.route == RouteKind::RelayBackup,
+            is_wireless_hotspot,
+            qlink_net::nic::is_primary_interface_wireless_or_cellular(),
+        );
         let client_cfg = if tools_only {
             // M3: Isolated Cubic bulk congestion domain (`qlink-bulk/2`, fallback `qlink-file/1`)
             identity.quic_bulk_client_config_with_mtu(Some(host_pubkey), 1200)?
         } else {
-            let is_wireless_hotspot = won.hotspot_link
-                && !(won.route == RouteKind::LanDirect && won.rtt_ms > 0.0 && won.rtt_ms < 4.0);
-            identity.quic_client_config_for_route(
+            identity.quic_client_config_for_path(
                 Some(host_pubkey),
                 won.route == RouteKind::LanDirect,
                 won.peer_addr.is_ipv6(),
                 is_wireless_hotspot,
+                ack_profile,
             )?
         };
         let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
@@ -956,6 +967,17 @@ impl ViewerSession {
         if let Some(ref h) = local_trickle_abort {
             h.abort();
         }
+        let effective_qlog_profile = if won.route == RouteKind::RelayBackup {
+            AckPathProfile::HalfDuplexWirelessOrCellular
+        } else {
+            ack_profile
+        };
+        let qlog_handle = spawn_qlog_sampler(
+            &conn,
+            if tools_only { "viewer-bulk" } else { "viewer" },
+            &session_id,
+            effective_qlog_profile,
+        );
         let ws_pump_handle = if won.route == RouteKind::RelayBackup && mux_handle.has_ws_relay() {
             drop(sig_tx);
             Some(ws_pump.abort_handle())
@@ -2191,6 +2213,7 @@ impl ViewerSession {
             _disco_netmon: disco_netmon_handle,
             _assist_pump: assist_pump_handle,
             _portmap_lease: viewer_portmap_lease,
+            _qlog: qlog_handle,
             bgp_assist,
             path_epoch,
             probe_rx: probe_rx_slot,
@@ -2364,7 +2387,12 @@ impl ViewerSession {
         };
 
         let (mux_sock, mux_handle, _ch) = bind_mux_socket(0)?;
-        let client_cfg = identity.quic_client_config_with_mtu(None, initial_mtu)?;
+        let lan_ack_profile = local_default_ack_profile(true);
+        let client_cfg = identity.quic_client_config_with_mtu_and_profile(
+            None,
+            initial_mtu,
+            lan_ack_profile,
+        )?;
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;
         let mut ep_cfg = quinn::EndpointConfig::default();
         ep_cfg.max_udp_payload_size(initial_mtu)?;
@@ -2384,6 +2412,8 @@ impl ViewerSession {
             conn.close(1u32.into(), b"self-control rejected");
             return Err(anyhow!("不能远程控制本机设备"));
         }
+        let session_id = format!("lan-direct-{}", now_ms());
+        let qlog_handle = spawn_qlog_sampler(&conn, "viewer-lan", &session_id, lan_ack_profile);
 
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
         let _ = ctrl_send.set_priority(0);
@@ -2526,7 +2556,7 @@ impl ViewerSession {
 
         let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
         Ok(Self {
-            session_id: format!("lan-direct-{}", now_ms()),
+            session_id,
             path: WonPath {
                 route: RouteKind::LanDirect,
                 peer_addr: target.addr,
@@ -2542,6 +2572,7 @@ impl ViewerSession {
             _disco_netmon: None,
             _assist_pump: None,
             _portmap_lease: Arc::new(Mutex::new(None)),
+            _qlog: qlog_handle,
             bgp_assist: None,
             path_epoch: Arc::new(AtomicU64::new(0)),
             probe_rx: Arc::new(tokio::sync::Mutex::new(None)),

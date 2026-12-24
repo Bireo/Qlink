@@ -1181,6 +1181,80 @@ mod win_impl {
             let Some(ref shared) = self.shared_d3d11 else {
                 return false;
             };
+
+            // Phase 1.3 + A4 Primary Path: Dedicated MMCSS D3D11 Single-Pass Presentation Thread
+            // (Waitable FLIP_DISCARD + NV12 SRV + Lanczos + CAS + Decoupled Offscreen UI Device/Fences)!
+            match crate::presenter::DedicatedPresenter::spawn(
+                shared,
+                hwnd,
+                w,
+                h,
+                self.latency.clone(),
+            ) {
+                Ok(pres) => {
+                    let (d2d_dev, dc) = if pres.has_decoupled_ui_device() {
+                        let (Some(u_dev), Some(u_dc)) = (pres.ui_d2d_device(), pres.ui_d2d_dc()) else {
+                            return false;
+                        };
+                        if let Ok(ui_factory) = u_dc.GetFactory() {
+                            if let Ok(ui_factory1) = ui_factory.cast::<ID2D1Factory1>() {
+                                let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                                    startCap: D2D1_CAP_STYLE_ROUND,
+                                    endCap: D2D1_CAP_STYLE_ROUND,
+                                    dashCap: D2D1_CAP_STYLE_ROUND,
+                                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                                    miterLimit: 2.0,
+                                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                                    dashOffset: 0.0,
+                                };
+                                self.round_stroke = ui_factory.CreateStrokeStyle(&stroke_props, None).ok();
+                                self.factory = ui_factory;
+                                self.factory1 = ui_factory1;
+                            }
+                        }
+                        (u_dev.clone(), u_dc.clone())
+                    } else {
+                        let d3d = shared.device();
+                        let Ok(dxgi_dev) = d3d.cast::<IDXGIDevice>() else {
+                            return false;
+                        };
+                        let Ok(d2d_dev) = self.factory1.CreateDevice(&dxgi_dev) else {
+                            return false;
+                        };
+                        let Ok(dc) = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) else {
+                            return false;
+                        };
+                        dc.SetDpi(96.0, 96.0);
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        // Grayscale text AA is required for transparent premultiplied offscreen UI textures!
+                        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                        (d2d_dev, dc)
+                    };
+                    let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
+                        return false;
+                    };
+                    self.d2d_device = Some(d2d_dev);
+                    self.d2d_dc = Some(dc);
+                    self.presenter = Some(pres);
+                    self.swap_chain = None;
+                    self.swap_target = None;
+                    self.swap_size = (w, h);
+                    self.brush = Some(brush);
+                    self.gpu_bmp_cache.clear();
+                    self.active_gpu_bmp = None;
+                    self.video_bmp = None;
+                    self.video_bmp_size = (0, 0);
+                    self.wp_thumb_bmps.clear();
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Dedicated D3D11 Single-Pass Presenter unavailable; falling back to DXGI+D2D1 SwapChain"
+                    );
+                }
+            }
+
             let d3d = shared.device();
             let Ok(dxgi_dev) = d3d.cast::<IDXGIDevice>() else {
                 return false;
@@ -1193,42 +1267,10 @@ mod win_impl {
             };
             dc.SetDpi(96.0, 96.0);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            // Grayscale text AA is required for transparent premultiplied offscreen UI textures!
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let Ok(brush) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
                 return false;
             };
-
-            // Phase 1.3 Primary Path: Dedicated MMCSS D3D11 Single-Pass Presentation Thread
-            // (Waitable FLIP_DISCARD + NV12 SRV + Lanczos + CAS + Offscreen Transparent UI Texture)!
-            match crate::presenter::DedicatedPresenter::spawn(
-                shared,
-                hwnd,
-                w,
-                h,
-                self.latency.clone(),
-            ) {
-                Ok(pres) => {
-                    self.d2d_device = Some(d2d_dev);
-                    self.d2d_dc = Some(dc);
-                    self.presenter = Some(pres);
-                    self.swap_chain = None;
-                    self.swap_target = None;
-                    self.swap_size = (w, h);
-                    self.brush = Some(brush);
-                    self.gpu_bmp_cache.clear();
-                    self.active_gpu_bmp = None;
-                    self.video_bmp = None;
-                    self.video_bmp_size = (0, 0);
-                    return true;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Dedicated D3D11 Single-Pass Presenter unavailable; falling back to DXGI+D2D1 SwapChain"
-                    );
-                }
-            }
 
             let Ok(adapter) = dxgi_dev.GetAdapter() else {
                 return false;
@@ -1275,6 +1317,7 @@ mod win_impl {
             self.active_gpu_bmp = None;
             self.video_bmp = None;
             self.video_bmp_size = (0, 0);
+            self.wp_thumb_bmps.clear();
             if !self.bind_swapchain_backbuffer() {
                 self.invalidate_device();
                 return false;
@@ -3873,11 +3916,28 @@ mod win_impl {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "正在连接服务器...".into());
 
-            // In Single-Pass Presenter mode, serialize D2D commands strictly against the Present thread's
-            // shared D3D11 Immediate Context (eliminating GPU state corruption, missing icon strokes & flicker!),
-            // then bind the offscreen transparent UI texture as D2D target.
+            let (Some(rt), Some(brush)) = (renderer.render_target(), renderer.brush.clone()) else {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            };
+            let factory = renderer.factory.clone();
+            let st_ref = renderer.round_stroke.as_ref();
+            let Some(ref fonts) = renderer.fonts else {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            };
+
+            // In decoupled UI-device mode, UI Direct2D paints on an independent same-adapter D3D11
+            // device synchronized via bidirectional GPU fences — ZERO `d3d_ctx_lock` contention!
+            // Only acquire `d3d_ctx_lock` when `QLINK_PRESENT_LOCKED_D3D=1` or fallback mode is active.
             let _d3d_ctx_guard = if nv12_shader {
-                renderer.presenter.as_ref().map(|p| p.lock_d3d_context())
+                renderer.presenter.as_ref().and_then(|p| {
+                    if p.needs_d3d_ctx_lock() {
+                        Some(p.lock_d3d_context())
+                    } else {
+                        None
+                    }
+                })
             } else {
                 None
             };
@@ -3892,17 +3952,6 @@ mod win_impl {
                     return;
                 }
             }
-
-            let (Some(rt), Some(brush)) = (renderer.render_target(), renderer.brush.clone()) else {
-                let _ = EndPaint(hwnd, &ps);
-                return;
-            };
-            let factory = renderer.factory.clone();
-            let st_ref = renderer.round_stroke.as_ref();
-            let Some(ref fonts) = renderer.fonts else {
-                let _ = EndPaint(hwnd, &ps);
-                return;
-            };
 
             rt.BeginDraw();
             // Offscreen UI texture clears to transparent (alpha=0) when video is active so video shows cleanly underneath!
@@ -5229,6 +5278,8 @@ mod win_impl {
                     if let (Some(ref pres), Some(ref dc)) = (&renderer.presenter, &renderer.d2d_dc) {
                         pres.end_offscreen_ui_paint(dc);
                     }
+                } else if let (Some(ref pres), Some(ref dc)) = (&renderer.presenter, &renderer.d2d_dc) {
+                    pres.cancel_offscreen_ui_paint(dc);
                 }
                 drop(_d3d_ctx_guard);
                 if !end_ok {

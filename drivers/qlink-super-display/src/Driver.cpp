@@ -217,18 +217,115 @@ struct Direct3DDevice {
     }
 };
 
+// Runtime Kill-Switch policy flags read non-blockingly from HKLM\SOFTWARE\Qlink\SuperDisplay.
+// Missing keys or values default to 0 (all Phase A2 improvements enabled).
+struct DriverPolicyFlags {
+    bool legacyHalfPeriodPacing{false};
+    bool disableHwCursor{false};
+    bool disableDirtyRects{false};
+};
+
+bool ReadRegistryDwordFlag(HKEY hKey, const wchar_t* valueName) {
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    LSTATUS st = RegQueryValueExW(
+        hKey,
+        valueName,
+        nullptr,
+        &type,
+        reinterpret_cast<LPBYTE>(&data),
+        &size);
+    if (st != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(DWORD)) {
+        return false;
+    }
+    return data != 0;
+}
+
+DriverPolicyFlags ReadDriverPolicyFlags() {
+    DriverPolicyFlags flags{};
+    HKEY hKey = nullptr;
+    LSTATUS st = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Qlink\\SuperDisplay",
+        0,
+        KEY_QUERY_VALUE,
+        &hKey);
+    if (st == ERROR_SUCCESS && hKey != nullptr) {
+        flags.legacyHalfPeriodPacing = ReadRegistryDwordFlag(hKey, L"LegacyHalfPeriodPacing");
+        flags.disableHwCursor = ReadRegistryDwordFlag(hKey, L"DisableHwCursor");
+        flags.disableDirtyRects = ReadRegistryDwordFlag(hKey, L"DisableDirtyRects");
+        RegCloseKey(hKey);
+    }
+    return flags;
+}
+
+void RunHardwareCursorLoop(
+    IDDCX_MONITOR monitor,
+    HANDLE cursorEvent,
+    HANDLE cursorStopEvent,
+    UINT* pLastShapeId) {
+    static constexpr UINT kMaxCursorW = 64;
+    static constexpr UINT kMaxCursorH = 64;
+    static constexpr UINT kCursorBufBytes = kMaxCursorW * kMaxCursorH * 4u;
+    std::vector<BYTE> shapeBuffer(kCursorBufBytes);
+    // Put stopEvent at index 0 so simultaneous stop + cursor signal always prioritizes exit.
+    HANDLE waitHandles[2] = {cursorStopEvent, cursorEvent};
+
+    for (;;) {
+        DWORD wait = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) {
+            break;
+        }
+        if (wait != WAIT_OBJECT_0 + 1) {
+            continue;
+        }
+        if (WaitForSingleObject(cursorStopEvent, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        IDARG_IN_QUERY_HWCURSOR inArgs{};
+        inArgs.LastShapeId = *pLastShapeId;
+        inArgs.ShapeBufferSizeInBytes = kCursorBufBytes;
+        inArgs.pShapeBuffer = shapeBuffer.data();
+
+        IDARG_OUT_QUERY_HWCURSOR outArgs{};
+        NTSTATUS st = IddCxMonitorQueryHardwareCursor(monitor, &inArgs, &outArgs);
+        if (!NT_SUCCESS(st)) {
+            continue;
+        }
+
+        if (outArgs.IsCursorShapeUpdated != FALSE) {
+            *pLastShapeId = outArgs.CursorShapeInfo.ShapeId;
+        }
+    }
+}
+
 // Zero-Overhead Virtual Sink SwapChainProcessor:
-// Drains DWM SwapChain frames on `NewFrameEvent` with ZERO CPU readback/staging copies
-// and exact high-resolution waitable timer VSync pacing.
+// Pure event-driven wakeup on `m_newFrameEvent` (`E_PENDING` -> WaitForMultipleObjects)
+// with ZERO CPU staging readback and IddCx0104 DirtyRects inspection.
 class SwapChainProcessor {
 public:
-    SwapChainProcessor(IDDCX_SWAPCHAIN swapChain, std::shared_ptr<Direct3DDevice> dev, HANDLE newFrameEvent, uint32_t targetHz)
-        : m_swapChain(swapChain), m_device(std::move(dev)), m_newFrameEvent(newFrameEvent), m_targetHz(targetHz) {
+    SwapChainProcessor(
+        IDDCX_SWAPCHAIN swapChain,
+        std::shared_ptr<Direct3DDevice> dev,
+        HANDLE newFrameEvent,
+        uint32_t targetHz,
+        bool legacyHalfPeriodPacing,
+        bool disableDirtyRects)
+        : m_swapChain(swapChain),
+          m_device(std::move(dev)),
+          m_newFrameEvent(newFrameEvent),
+          m_targetHz(targetHz),
+          m_legacyHalfPeriodPacing(legacyHalfPeriodPacing),
+          m_disableDirtyRects(disableDirtyRects) {
+        m_dirtyRects.resize(256);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_thread = std::thread([this]() { Run(); });
     }
 
     ~SwapChainProcessor() {
+        m_stopRequested.store(true, std::memory_order_release);
         if (m_stopEvent) SetEvent(m_stopEvent);
         if (m_thread.joinable()) m_thread.join();
         if (m_stopEvent) CloseHandle(m_stopEvent);
@@ -244,35 +341,56 @@ private:
         }
 
         HANDLE waitHandles[2] = {m_newFrameEvent, m_stopEvent};
-        HANDLE paceTimer = CreateWaitableTimerExW(
-            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        HANDLE paceTimer = nullptr;
+        if (m_legacyHalfPeriodPacing) {
+            paceTimer = CreateWaitableTimerExW(
+                nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
 
-        for (;;) {
+        while (!m_stopRequested.load(std::memory_order_acquire)) {
             ComPtr<IDXGIResource> acquiredBuffer;
             IDARG_OUT_RELEASEANDACQUIREBUFFER outBuf{};
             HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(m_swapChain, &outBuf);
             if (hr == E_PENDING) {
                 DWORD wait = WaitForMultipleObjects(2, waitHandles, FALSE, 100);
-                if (wait == WAIT_OBJECT_0 + 1) break;
+                if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED) break;
                 continue;
             }
             if (FAILED(hr)) {
                 break;
             }
             // Zero-copy sink: Qlink captures directly from DWM via DXGI DuplicateOutput1 on
-            // the same GPU VRAM, so we immediately release the acquired buffer back to DWM!
+            // the same GPU VRAM. Query dirty rects before releasing the surface and committing.
             acquiredBuffer.Attach(outBuf.MetaData.pSurface);
+
+            if (!m_disableDirtyRects && outBuf.MetaData.DirtyRectCount > 0) {
+                const UINT cappedCount = std::min<UINT>(outBuf.MetaData.DirtyRectCount, 4096u);
+                if (cappedCount > static_cast<UINT>(m_dirtyRects.size())) {
+                    m_dirtyRects.resize(cappedCount);
+                }
+                IDARG_IN_GETDIRTYRECTS dirtyIn{};
+                dirtyIn.DirtyRectInCount = static_cast<UINT>(m_dirtyRects.size());
+                dirtyIn.pDirtyRects = m_dirtyRects.data();
+                IDARG_OUT_GETDIRTYRECTS dirtyOut{};
+                HRESULT hrDirty = IddCxSwapChainGetDirtyRects(m_swapChain, &dirtyIn, &dirtyOut);
+                if (SUCCEEDED(hrDirty) && dirtyOut.DirtyRectOutCount <= dirtyIn.DirtyRectInCount) {
+                    m_dirtyRectBatches.fetch_add(1, std::memory_order_relaxed);
+                    m_lastDirtyRectCount.store(dirtyOut.DirtyRectOutCount, std::memory_order_relaxed);
+                }
+            }
+
             acquiredBuffer.Reset();
 
             hr = IddCxSwapChainFinishedProcessingFrame(m_swapChain);
             if (FAILED(hr)) {
                 break;
             }
+            m_framesProcessed.fetch_add(1, std::memory_order_relaxed);
 
-            // Pace VSync cleanly to requested refresh rate without busy-spinning CPU.
-            if (paceTimer && m_targetHz >= kMinHz) {
+            // Legacy Kill-Switch fallback only: default event-driven path does not sleep here.
+            if (m_legacyHalfPeriodPacing && paceTimer && m_targetHz >= kMinHz) {
                 LARGE_INTEGER due{};
-                // 100ns units, negative = relative; sleep ~50% of frame budget to stay phase-locked
+                // 100ns units, negative = relative; sleep ~50% of frame budget
                 due.QuadPart = -static_cast<LONGLONG>(10'000'000ull / (m_targetHz * 2ull));
                 SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE);
                 HANDLE paceHandles[2] = {paceTimer, m_stopEvent};
@@ -290,11 +408,19 @@ private:
     HANDLE m_newFrameEvent;
     HANDLE m_stopEvent{nullptr};
     uint32_t m_targetHz{60};
+    bool m_legacyHalfPeriodPacing{false};
+    bool m_disableDirtyRects{false};
+    std::vector<RECT> m_dirtyRects;
+    std::atomic<bool> m_stopRequested{false};
+    std::atomic<uint64_t> m_framesProcessed{0};
+    std::atomic<uint64_t> m_dirtyRectBatches{0};
+    std::atomic<uint32_t> m_lastDirtyRectCount{0};
     std::thread m_thread;
 };
 
 struct MonitorSlot {
     bool inUse{false};
+    bool departing{false};
     uint32_t slotId{0};
     uint32_t edidSerial{0};
     uint32_t width{1920};
@@ -305,6 +431,10 @@ struct MonitorSlot {
     WDFFILEOBJECT ownerFile{nullptr};
     IDDCX_MONITOR monitor{nullptr};
     std::unique_ptr<SwapChainProcessor> processor;
+    HANDLE cursorEvent{nullptr};
+    HANDLE cursorStopEvent{nullptr};
+    std::thread cursorThread;
+    UINT lastShapeId{0};
 };
 
 struct MonitorContext {
@@ -314,9 +444,11 @@ struct MonitorContext {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MonitorContext, GetMonitorContext);
 
 struct AdapterContext {
+    bool initialized{false};
     WDFDEVICE wdfDevice{nullptr};
     IDDCX_ADAPTER adapter{nullptr};
     LUID preferredRenderLuid{};
+    DriverPolicyFlags policy{};
     std::atomic<uint32_t> nextSerial{0x514C0001u};
     std::mutex lock;
     std::array<MonitorSlot, QLINK_VDD_MAX_MONITORS> slots{};
@@ -336,16 +468,46 @@ void TrySetRenderAdapter(IDDCX_ADAPTER adapter, LUID luid) {
 #endif
 }
 
-NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx) {
+NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx, std::unique_lock<std::mutex>& guard) {
     if (slotIdx >= QLINK_VDD_MAX_MONITORS) return STATUS_INVALID_PARAMETER;
     auto& slot = ctx->slots[slotIdx];
-    if (!slot.inUse) return STATUS_SUCCESS;
-    slot.processor.reset();
-    if (slot.monitor) {
-        IddCxMonitorDeparture(slot.monitor);
-        slot.monitor = nullptr;
+    if (!slot.inUse || slot.departing) return STATUS_SUCCESS;
+
+    slot.departing = true;
+    auto proc = std::move(slot.processor);
+    if (slot.cursorStopEvent) {
+        SetEvent(slot.cursorStopEvent);
     }
+    std::thread cursorThread = std::move(slot.cursorThread);
+    HANDLE cursorEvent = slot.cursorEvent;
+    HANDLE cursorStopEvent = slot.cursorStopEvent;
+    slot.cursorEvent = nullptr;
+    slot.cursorStopEvent = nullptr;
+
+    IDDCX_MONITOR monitor = slot.monitor;
+    slot.monitor = nullptr;
+
+    // Unlock before joining worker threads and calling IddCxMonitorDeparture to prevent any deadlock.
+    guard.unlock();
+
+    proc.reset();
+    if (cursorThread.joinable()) {
+        cursorThread.join();
+    }
+    if (cursorEvent) {
+        CloseHandle(cursorEvent);
+    }
+    if (cursorStopEvent) {
+        CloseHandle(cursorStopEvent);
+    }
+    if (monitor) {
+        IddCxMonitorDeparture(monitor);
+    }
+
+    guard.lock();
+    slot.lastShapeId = 0;
     slot.inUse = false;
+    slot.departing = false;
     slot.ownerFile = nullptr;
     return STATUS_SUCCESS;
 }
@@ -353,27 +515,56 @@ NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx) {
 NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* inArgs) {
     auto* mctx = GetMonitorContext(monitor);
     auto* actx = mctx->adapterCtx;
-    std::lock_guard<std::mutex> guard(actx->lock);
-    auto& slot = actx->slots[mctx->slotId];
-    slot.processor.reset();
 
+    std::unique_ptr<SwapChainProcessor> oldProcessor;
+    LUID targetLuid{};
+    uint32_t refreshHz = 60;
+    {
+        std::lock_guard<std::mutex> guard(actx->lock);
+        auto& slot = actx->slots[mctx->slotId];
+        if (!slot.inUse || slot.departing) {
+            return STATUS_GRAPHICS_ADAPTER_CHAIN_NOT_READY;
+        }
+        oldProcessor = std::move(slot.processor);
+        targetLuid = (slot.renderLuid.LowPart != 0 || slot.renderLuid.HighPart != 0)
+            ? slot.renderLuid
+            : inArgs->RenderAdapterLuid;
+        refreshHz = slot.refreshHz;
+    }
+    oldProcessor.reset();
+
+    DriverPolicyFlags policy = ReadDriverPolicyFlags();
     auto d3d = std::make_shared<Direct3DDevice>();
-    LUID targetLuid = (slot.renderLuid.LowPart != 0 || slot.renderLuid.HighPart != 0)
-        ? slot.renderLuid
-        : inArgs->RenderAdapterLuid;
     if (FAILED(d3d->Init(targetLuid))) {
         return STATUS_GRAPHICS_ADAPTER_CHAIN_NOT_READY;
     }
+
+    std::lock_guard<std::mutex> guard(actx->lock);
+    auto& slot = actx->slots[mctx->slotId];
+    if (!slot.inUse || slot.departing) {
+        return STATUS_GRAPHICS_ADAPTER_CHAIN_NOT_READY;
+    }
+    actx->policy = policy;
     slot.processor = std::make_unique<SwapChainProcessor>(
-        inArgs->hSwapChain, std::move(d3d), inArgs->hNextSurfaceAvailable, slot.refreshHz);
+        inArgs->hSwapChain,
+        std::move(d3d),
+        inArgs->hNextSurfaceAvailable,
+        refreshHz,
+        policy.legacyHalfPeriodPacing,
+        policy.disableDirtyRects);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS EvtMonitorUnassignSwapChain(IDDCX_MONITOR monitor) {
     auto* mctx = GetMonitorContext(monitor);
     auto* actx = mctx->adapterCtx;
-    std::lock_guard<std::mutex> guard(actx->lock);
-    actx->slots[mctx->slotId].processor.reset();
+    std::unique_ptr<SwapChainProcessor> proc;
+    {
+        std::lock_guard<std::mutex> guard(actx->lock);
+        proc = std::move(actx->slots[mctx->slotId].processor);
+    }
+    // Keep cursorThread alive across SwapChain unassign/reassign (mode/power transitions).
+    proc.reset();
     return STATUS_SUCCESS;
 }
 
@@ -500,6 +691,47 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
     }
 
     slot.monitor = createOut.MonitorObject;
+    slot.lastShapeId = 0;
+
+    if (!ctx->policy.disableHwCursor) {
+        HANDLE cursorEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (cursorEv && stopEv) {
+            IDARG_IN_SETUP_HWCURSOR setupHwCursor{};
+            setupHwCursor.CursorInfo.Size = sizeof(IDDCX_CURSOR_CAPS);
+            setupHwCursor.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_NONE;
+            setupHwCursor.CursorInfo.AlphaCursorSupport = TRUE;
+            setupHwCursor.CursorInfo.MaxX = 64;
+            setupHwCursor.CursorInfo.MaxY = 64;
+            setupHwCursor.hNewCursorDataAvailable = cursorEv;
+
+            NTSTATUS hwCursorStatus = IddCxMonitorSetupHardwareCursor(slot.monitor, &setupHwCursor);
+            if (NT_SUCCESS(hwCursorStatus)) {
+                try {
+                    slot.cursorEvent = cursorEv;
+                    slot.cursorStopEvent = stopEv;
+                    slot.cursorThread = std::thread(
+                        RunHardwareCursorLoop,
+                        slot.monitor,
+                        slot.cursorEvent,
+                        slot.cursorStopEvent,
+                        &slot.lastShapeId);
+                } catch (...) {
+                    slot.cursorEvent = nullptr;
+                    slot.cursorStopEvent = nullptr;
+                    CloseHandle(cursorEv);
+                    CloseHandle(stopEv);
+                }
+            } else {
+                // Non-fatal degradation: keep virtual monitor alive using OS software cursor.
+                CloseHandle(cursorEv);
+                CloseHandle(stopEv);
+            }
+        } else {
+            if (cursorEv) CloseHandle(cursorEv);
+            if (stopEv) CloseHandle(stopEv);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -508,10 +740,10 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
 VOID EvtFileClose(WDFFILEOBJECT fileObj) {
     WDFDEVICE device = WdfFileObjectGetDevice(fileObj);
     auto* ctx = GetAdapterContext(device);
-    std::lock_guard<std::mutex> guard(ctx->lock);
+    std::unique_lock<std::mutex> guard(ctx->lock);
     for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
-        if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
-            DepartSlotLocked(ctx, i);
+        if (ctx->slots[i].inUse && !ctx->slots[i].departing && ctx->slots[i].ownerFile == fileObj) {
+            DepartSlotLocked(ctx, i, guard);
         }
     }
 }
@@ -535,7 +767,7 @@ VOID EvtIoDeviceControl(
         if (NT_SUCCESS(status)) {
             std::lock_guard<std::mutex> guard(ctx->lock);
             uint32_t active = 0;
-            for (const auto& s : ctx->slots) if (s.inUse) ++active;
+            for (const auto& s : ctx->slots) if (s.inUse && !s.departing) ++active;
             out->abi_version = QLINK_VDD_ABI_VERSION;
             out->max_monitors = QLINK_VDD_MAX_MONITORS;
             out->active_monitors = active;
@@ -558,7 +790,9 @@ VOID EvtIoDeviceControl(
             if (in->abi_version != QLINK_VDD_ABI_VERSION || !ValidateModeBounds(in->width, in->height, in->refresh_hz)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
+                DriverPolicyFlags freshPolicy = ReadDriverPolicyFlags();
                 std::lock_guard<std::mutex> guard(ctx->lock);
+                ctx->policy = freshPolicy;
                 uint32_t freeIdx = QLINK_VDD_MAX_MONITORS;
                 for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
                     if (!ctx->slots[i].inUse) { freeIdx = i; break; }
@@ -573,6 +807,7 @@ VOID EvtIoDeviceControl(
 
                     auto& slot = ctx->slots[freeIdx];
                     slot.inUse = true;
+                    slot.departing = false;
                     slot.slotId = freeIdx;
                     slot.edidSerial = ctx->nextSerial.fetch_add(1);
                     slot.width = in->width;
@@ -610,7 +845,7 @@ VOID EvtIoDeviceControl(
             } else {
                 std::lock_guard<std::mutex> guard(ctx->lock);
                 auto& slot = ctx->slots[in->slot_id];
-                if (!slot.inUse || !slot.monitor) {
+                if (!slot.inUse || slot.departing || !slot.monitor) {
                     status = STATUS_NOT_FOUND;
                 } else {
                     slot.width = in->width;
@@ -639,16 +874,16 @@ VOID EvtIoDeviceControl(
             if (in->abi_version != QLINK_VDD_ABI_VERSION) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
-                std::lock_guard<std::mutex> guard(ctx->lock);
+                std::unique_lock<std::mutex> guard(ctx->lock);
                 if (in->slot_id == QLINK_VDD_SLOT_ALL) {
                     for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
-                        if (ctx->slots[i].inUse && ctx->slots[i].ownerFile == fileObj) {
-                            DepartSlotLocked(ctx, i);
+                        if (ctx->slots[i].inUse && !ctx->slots[i].departing && ctx->slots[i].ownerFile == fileObj) {
+                            DepartSlotLocked(ctx, i, guard);
                         }
                     }
                     status = STATUS_SUCCESS;
                 } else if (in->slot_id < QLINK_VDD_MAX_MONITORS) {
-                    status = DepartSlotLocked(ctx, in->slot_id);
+                    status = DepartSlotLocked(ctx, in->slot_id, guard);
                 } else {
                     status = STATUS_INVALID_PARAMETER;
                 }
@@ -706,10 +941,35 @@ NTSTATUS EvtDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
     return status;
 }
 
+NTSTATUS EvtDeviceD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE targetState) {
+    if (targetState != WdfPowerDeviceD3Final) {
+        return STATUS_SUCCESS;
+    }
+    auto* ctx = GetAdapterContext(device);
+    if (!ctx || !ctx->initialized) return STATUS_SUCCESS;
+    for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+        std::unique_lock<std::mutex> guard(ctx->lock);
+        DepartSlotLocked(ctx, i, guard);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID EvtAdapterContextCleanup(WDFOBJECT deviceObj) {
+    auto* ctx = GetAdapterContext(static_cast<WDFDEVICE>(deviceObj));
+    if (!ctx || !ctx->initialized) return;
+    for (uint32_t i = 0; i < QLINK_VDD_MAX_MONITORS; ++i) {
+        std::unique_lock<std::mutex> guard(ctx->lock);
+        DepartSlotLocked(ctx, i, guard);
+    }
+    ctx->initialized = false;
+    ctx->~AdapterContext();
+}
+
 NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp{};
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceD0Entry = EvtDeviceD0Entry;
+    pnp.EvtDeviceD0Exit = EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnp);
 
     WDF_FILEOBJECT_CONFIG fileCfg{};
@@ -731,17 +991,20 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit) {
 
     WDF_OBJECT_ATTRIBUTES attr{};
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, AdapterContext);
+    attr.EvtCleanupCallback = EvtAdapterContextCleanup;
 
     WDFDEVICE device = nullptr;
     status = WdfDeviceCreate(&deviceInit, &attr, &device);
     if (!NT_SUCCESS(status)) return status;
 
-    status = IddCxDeviceInitialize(device);
-    if (!NT_SUCCESS(status)) return status;
-
     auto* ctx = GetAdapterContext(device);
     new (ctx) AdapterContext();
+    ctx->initialized = true;
     ctx->wdfDevice = device;
+    ctx->policy = ReadDriverPolicyFlags();
+
+    status = IddCxDeviceInitialize(device);
+    if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG qcfg{};
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);

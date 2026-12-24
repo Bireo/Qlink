@@ -24,6 +24,114 @@ pub const ALPN_QLINK_V2: &[u8] = b"qlink/2";
 /// v2.0 isolated bulk QUIC congestion domain (file transfer, terminal, port-forward, Cubic).
 pub const ALPN_QLINK_BULK_V2: &[u8] = b"qlink-bulk/2";
 
+/// Path media/link profile used to select QUIC `AckFrequencyConfig` before handshake/accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckPathProfile {
+    /// Full-duplex wired LAN (Ethernet / USB direct, non-hotspot):
+    /// `ack_eliciting_threshold = 5` (in `4..=6`), `max_ack_delay = 2ms`, `reordering_threshold = 2`.
+    WiredFullDuplexLan,
+    /// Low-latency direct P2P over wired / non-hotspot link:
+    /// `ack_eliciting_threshold = 5`, `max_ack_delay = 3ms`, `reordering_threshold = 2`.
+    DirectLowLatency,
+    /// Half-duplex Wi-Fi / personal hotspot / 4G-5G cellular / Relay:
+    /// `ack_eliciting_threshold = 7` (in `6..=8`), `max_ack_delay = 4ms` (reverse ACK cap <= 250 pkt/s),
+    /// `reordering_threshold = 3`.
+    HalfDuplexWirelessOrCellular,
+}
+
+/// Resolved QUIC `AckFrequencyConfig` numeric parameters (shared by config builder & unit tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AckFrequencyParams {
+    pub ack_eliciting_threshold: u32,
+    pub max_ack_delay: std::time::Duration,
+    pub reordering_threshold: u32,
+}
+
+pub fn ack_profile_label(profile: AckPathProfile) -> &'static str {
+    if adaptive_ack_disabled() {
+        return "Baseline";
+    }
+    match profile {
+        AckPathProfile::WiredFullDuplexLan => "WiredFullDuplexLan",
+        AckPathProfile::DirectLowLatency => "DirectLowLatency",
+        AckPathProfile::HalfDuplexWirelessOrCellular => "HalfDuplexWirelessOrCellular",
+    }
+}
+
+/// Real-time kill-switch check for `QLINK_DISABLE_ADAPTIVE_ACK` (no `OnceLock` cache).
+pub fn adaptive_ack_disabled() -> bool {
+    let Some(raw) = std::env::var_os("QLINK_DISABLE_ADAPTIVE_ACK") else {
+        return false;
+    };
+    let v = raw.to_string_lossy();
+    let t = v.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
+/// Computes `AckFrequencyParams` for `profile`, honoring real-time `QLINK_DISABLE_ADAPTIVE_ACK`.
+pub fn ack_frequency_params(profile: AckPathProfile) -> AckFrequencyParams {
+    if adaptive_ack_disabled() {
+        return AckFrequencyParams {
+            ack_eliciting_threshold: 10,
+            max_ack_delay: std::time::Duration::from_millis(5),
+            reordering_threshold: 2,
+        };
+    }
+    match profile {
+        AckPathProfile::WiredFullDuplexLan => AckFrequencyParams {
+            ack_eliciting_threshold: 5,
+            max_ack_delay: std::time::Duration::from_millis(2),
+            reordering_threshold: 2,
+        },
+        AckPathProfile::DirectLowLatency => AckFrequencyParams {
+            ack_eliciting_threshold: 5,
+            max_ack_delay: std::time::Duration::from_millis(3),
+            reordering_threshold: 2,
+        },
+        AckPathProfile::HalfDuplexWirelessOrCellular => AckFrequencyParams {
+            ack_eliciting_threshold: 7,
+            max_ack_delay: std::time::Duration::from_millis(4),
+            reordering_threshold: 3,
+        },
+    }
+}
+
+/// Pure constructor for path-aware `quinn::AckFrequencyConfig` (real-time kill-switch, no `OnceLock`).
+pub fn build_ack_frequency_config(profile: AckPathProfile) -> quinn::AckFrequencyConfig {
+    let p = ack_frequency_params(profile);
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.ack_eliciting_threshold(quinn::VarInt::from_u32(p.ack_eliciting_threshold));
+    ack_freq.max_ack_delay(Some(p.max_ack_delay));
+    ack_freq.reordering_threshold(quinn::VarInt::from_u32(p.reordering_threshold));
+    ack_freq
+}
+
+/// Derives `AckPathProfile` from route flags and local physical outbound NIC medium.
+pub fn infer_ack_path_profile(
+    is_lan: bool,
+    is_relay: bool,
+    is_hotspot_or_cellular: bool,
+    local_wireless_or_cellular: bool,
+) -> AckPathProfile {
+    if is_relay || is_hotspot_or_cellular || local_wireless_or_cellular {
+        AckPathProfile::HalfDuplexWirelessOrCellular
+    } else if is_lan {
+        AckPathProfile::WiredFullDuplexLan
+    } else {
+        AckPathProfile::DirectLowLatency
+    }
+}
+
+/// Derives a conservative initial `AckPathProfile` from the host's local primary outbound NIC.
+pub fn local_default_ack_profile(is_lan: bool) -> AckPathProfile {
+    infer_ack_path_profile(
+        is_lan,
+        false,
+        false,
+        crate::nic::is_primary_interface_wireless_or_cellular(),
+    )
+}
+
 /// Dedicated ALPN for file-transfer-only ("tools") sessions. Negotiated during the TLS
 /// handshake — i.e. BEFORE the Host reads `Hello` — so the Host can:
 ///   1. join the session as a read-only Viewer WITHOUT preempting an active controller,
@@ -156,6 +264,26 @@ impl DeviceIdentity {
         allowed_viewer_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
     ) -> Result<quinn::ServerConfig> {
+        let profile = local_default_ack_profile(initial_mtu > 1200);
+        self.quic_server_config_with_mtu_and_profile(allowed_viewer_pubkey, initial_mtu, profile)
+    }
+
+    /// Builds a QUIC `ServerConfig` tuned for an explicit `AckPathProfile` (default initial MTU 1200).
+    pub fn quic_server_config_for_profile(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        profile: AckPathProfile,
+    ) -> Result<quinn::ServerConfig> {
+        self.quic_server_config_with_mtu_and_profile(allowed_viewer_pubkey, 1200, profile)
+    }
+
+    /// Builds a QUIC `ServerConfig` with explicit initial MTU and `AckPathProfile`.
+    pub fn quic_server_config_with_mtu_and_profile(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        profile: AckPathProfile,
+    ) -> Result<quinn::ServerConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedEd25519Verifier {
@@ -191,6 +319,7 @@ impl DeviceIdentity {
             mtu_upper,
             init_rtt_ms,
             init_win,
+            profile,
         )?));
         Ok(server_cfg)
     }
@@ -212,6 +341,24 @@ impl DeviceIdentity {
         is_lan: bool,
         is_ipv6: bool,
         is_hotspot: bool,
+    ) -> Result<quinn::ClientConfig> {
+        let profile = infer_ack_path_profile(
+            is_lan,
+            false,
+            is_hotspot,
+            crate::nic::is_primary_interface_wireless_or_cellular(),
+        );
+        self.quic_client_config_for_path(expected_host_pubkey, is_lan, is_ipv6, is_hotspot, profile)
+    }
+
+    /// Route-aware QUIC `ClientConfig` with explicit `AckPathProfile`.
+    pub fn quic_client_config_for_path(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        is_lan: bool,
+        is_ipv6: bool,
+        is_hotspot: bool,
+        profile: AckPathProfile,
     ) -> Result<quinn::ClientConfig> {
         let (mtu_upper, init_rtt_ms, init_win) = if is_lan && !is_ipv6 && !is_hotspot {
             (1452u16, 10u64, 1024 * 1024)
@@ -245,6 +392,7 @@ impl DeviceIdentity {
             mtu_upper,
             init_rtt_ms,
             init_win,
+            profile,
         )?));
         Ok(client_cfg)
     }
@@ -256,10 +404,27 @@ impl DeviceIdentity {
         expected_host_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
     ) -> Result<quinn::ClientConfig> {
-        self.quic_client_config_with_mtu_and_alpn(
+        let profile = local_default_ack_profile(initial_mtu > 1200);
+        self.quic_client_config_with_mtu_and_alpn_and_profile(
             expected_host_pubkey,
             initial_mtu,
             &[ALPN_QLINK_V2, ALPN_QLINK],
+            profile,
+        )
+    }
+
+    /// Builds a QUIC `ClientConfig` with explicit initial MTU and `AckPathProfile`.
+    pub fn quic_client_config_with_mtu_and_profile(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        profile: AckPathProfile,
+    ) -> Result<quinn::ClientConfig> {
+        self.quic_client_config_with_mtu_and_alpn_and_profile(
+            expected_host_pubkey,
+            initial_mtu,
+            &[ALPN_QLINK_V2, ALPN_QLINK],
+            profile,
         )
     }
 
@@ -301,6 +466,22 @@ impl DeviceIdentity {
         initial_mtu: u16,
         alpn: &[&[u8]],
     ) -> Result<quinn::ClientConfig> {
+        let profile = local_default_ack_profile(initial_mtu > 1200);
+        self.quic_client_config_with_mtu_and_alpn_and_profile(
+            expected_host_pubkey,
+            initial_mtu,
+            alpn,
+            profile,
+        )
+    }
+
+    fn quic_client_config_with_mtu_and_alpn_and_profile(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        alpn: &[&[u8]],
+        profile: AckPathProfile,
+    ) -> Result<quinn::ClientConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = Arc::new(PinnedEd25519Verifier {
@@ -316,7 +497,10 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(Arc::new(low_latency_transport_with_mtu(initial_mtu)?));
+        client_cfg.transport_config(Arc::new(low_latency_transport_with_mtu(
+            initial_mtu,
+            profile,
+        )?));
         Ok(client_cfg)
     }
 }
@@ -336,7 +520,10 @@ pub const QUIC_DGRAM_SEND_BUF_BYTES: usize = 8 * 1024 * 1024;
 /// regrows it slowly, so on Wi-Fi a single lost packet makes datagrams queue in the
 /// send buffer and latency climbs. BBR paces to the measured bottleneck bandwidth and
 /// does not collapse its window on random (non-congestive) loss, which RS-FEC already covers.
-fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
+fn low_latency_transport_with_mtu(
+    initial_mtu: u16,
+    profile: AckPathProfile,
+) -> Result<quinn::TransportConfig> {
     let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 65 };
     let init_win = if initial_mtu > 1200 {
         MEDIA_INITIAL_WINDOW
@@ -344,7 +531,7 @@ fn low_latency_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportCo
         192 * 1024
     };
     let upper = if initial_mtu > 1200 { initial_mtu } else { 1352 };
-    low_latency_transport_with_profile(initial_mtu, upper, init_rtt_ms, init_win)
+    low_latency_transport_with_profile(initial_mtu, upper, init_rtt_ms, init_win, profile)
 }
 
 fn low_latency_transport_with_profile(
@@ -352,20 +539,18 @@ fn low_latency_transport_with_profile(
     mtu_upper_bound: u16,
     init_rtt_ms: u64,
     initial_window: u64,
+    profile: AckPathProfile,
 ) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(2500)));
-    // Balance low-latency loss detection with reverse-channel airtime across ALL modes:
-    // threshold=2 used to flood 864-2500 reverse ACK UDP packets/sec at 144Hz/4K, contending with
-    // half-duplex Wi-Fi/hotspot/5G uplinks and Host mio poll loops. Threshold=10 + 5ms max delay
-    // cuts reverse ACK storms by ~80% while keeping RTT/loss feedback <=5ms!
-    let mut ack_freq = quinn::AckFrequencyConfig::default();
-    ack_freq.max_ack_delay(Some(std::time::Duration::from_millis(5)));
-    ack_freq.ack_eliciting_threshold(quinn::VarInt::from_u32(10));
-    transport.ack_frequency_config(Some(ack_freq));
+    // Path-aware AckFrequencyConfig (with real-time QLINK_DISABLE_ADAPTIVE_ACK kill-switch):
+    // - WiredFullDuplexLan: threshold 5, max_ack_delay 2ms, reordering 2
+    // - DirectLowLatency: threshold 5, max_ack_delay 3ms, reordering 2
+    // - HalfDuplexWirelessOrCellular: threshold 7, max_ack_delay 4ms (caps reverse ACKs <=250 pkt/s)
+    transport.ack_frequency_config(Some(build_ack_frequency_config(profile)));
     transport.initial_rtt(std::time::Duration::from_millis(init_rtt_ms));
     let mtu = initial_mtu.clamp(1200, 1472);
     transport.initial_mtu(mtu);
@@ -862,5 +1047,110 @@ mod tests {
             &sig_hex,
             &pk
         ));
+    }
+
+    struct DisableAdaptiveAckGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl DisableAdaptiveAckGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("QLINK_DISABLE_ADAPTIVE_ACK");
+            match val {
+                Some(v) => unsafe { std::env::set_var("QLINK_DISABLE_ADAPTIVE_ACK", v) },
+                None => unsafe { std::env::remove_var("QLINK_DISABLE_ADAPTIVE_ACK") },
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for DisableAdaptiveAckGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var("QLINK_DISABLE_ADAPTIVE_ACK", v) },
+                None => unsafe { std::env::remove_var("QLINK_DISABLE_ADAPTIVE_ACK") },
+            }
+        }
+    }
+
+    #[test]
+    fn ack_frequency_profiles_and_realtime_kill_switch() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = DisableAdaptiveAckGuard::set(None);
+
+        let lan = ack_frequency_params(AckPathProfile::WiredFullDuplexLan);
+        assert!((4..=6).contains(&lan.ack_eliciting_threshold));
+        assert_eq!(lan.max_ack_delay, std::time::Duration::from_millis(2));
+        assert_eq!(lan.reordering_threshold, 2);
+        let lan_cfg = build_ack_frequency_config(AckPathProfile::WiredFullDuplexLan);
+        let lan_dbg = format!("{lan_cfg:?}");
+        assert!(lan_dbg.contains("5") && lan_dbg.contains("2ms"), "unexpected lan debug: {lan_dbg}");
+
+        let direct = ack_frequency_params(AckPathProfile::DirectLowLatency);
+        assert_eq!(direct.ack_eliciting_threshold, 5);
+        assert_eq!(direct.max_ack_delay, std::time::Duration::from_millis(3));
+        assert_eq!(direct.reordering_threshold, 2);
+
+        let wireless = ack_frequency_params(AckPathProfile::HalfDuplexWirelessOrCellular);
+        assert!((6..=8).contains(&wireless.ack_eliciting_threshold));
+        assert_eq!(wireless.max_ack_delay, std::time::Duration::from_millis(4));
+        assert_eq!(wireless.reordering_threshold, 3);
+        let wireless_cfg = build_ack_frequency_config(AckPathProfile::HalfDuplexWirelessOrCellular);
+        let wireless_dbg = format!("{wireless_cfg:?}");
+        assert!(
+            wireless_dbg.contains("7") && wireless_dbg.contains("4ms"),
+            "unexpected wireless debug: {wireless_dbg}"
+        );
+
+        // Real-time kill-switch without OnceLock caching: enabling falls back to 10 / 5ms.
+        for on_val in ["1", "true", "ON"] {
+            let _g = DisableAdaptiveAckGuard::set(Some(on_val));
+            for p in [
+                AckPathProfile::WiredFullDuplexLan,
+                AckPathProfile::DirectLowLatency,
+                AckPathProfile::HalfDuplexWirelessOrCellular,
+            ] {
+                let fallback = ack_frequency_params(p);
+                assert_eq!(fallback.ack_eliciting_threshold, 10);
+                assert_eq!(fallback.max_ack_delay, std::time::Duration::from_millis(5));
+                let cfg_dbg = format!("{:?}", build_ack_frequency_config(p));
+                assert!(cfg_dbg.contains("10") && cfg_dbg.contains("5ms"), "fallback debug: {cfg_dbg}");
+            }
+        }
+
+        // Clearing immediately restores adaptive profiles in the same process.
+        unsafe { std::env::remove_var("QLINK_DISABLE_ADAPTIVE_ACK") };
+        assert_eq!(
+            ack_frequency_params(AckPathProfile::WiredFullDuplexLan).ack_eliciting_threshold,
+            5
+        );
+        assert_eq!(
+            ack_frequency_params(AckPathProfile::HalfDuplexWirelessOrCellular).ack_eliciting_threshold,
+            7
+        );
+    }
+
+    #[test]
+    fn infer_ack_path_profile_covers_wired_direct_and_wireless_paths() {
+        assert_eq!(
+            infer_ack_path_profile(true, false, false, false),
+            AckPathProfile::WiredFullDuplexLan
+        );
+        assert_eq!(
+            infer_ack_path_profile(false, false, false, false),
+            AckPathProfile::DirectLowLatency
+        );
+        assert_eq!(
+            infer_ack_path_profile(true, false, false, true),
+            AckPathProfile::HalfDuplexWirelessOrCellular
+        );
+        assert_eq!(
+            infer_ack_path_profile(false, true, false, false),
+            AckPathProfile::HalfDuplexWirelessOrCellular
+        );
+        assert_eq!(
+            infer_ack_path_profile(false, false, true, false),
+            AckPathProfile::HalfDuplexWirelessOrCellular
+        );
     }
 }

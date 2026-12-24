@@ -21,37 +21,46 @@ use qlink_win_codec::mf_h264::{
     detect_d3d11_gpu_vendor, GpuDecodedSurface, GpuVendor, SharedD3d11Device,
 };
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_MULTI_THREADED,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11Device5,
+    ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11PixelShader,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+    D3D11_FENCE_FLAG_SHARED, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
     D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIFactory5, IDXGIResource1, IDXGISurface,
+    IDXGISwapChain1, IDXGISwapChain2, DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SHARED_RESOURCE_READ,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
@@ -707,6 +716,140 @@ impl SinglePassShaderPipeline {
     }
 }
 
+/// Real-time Kill-Switch reader for `QLINK_PRESENT_LOCKED_D3D` (strictly NO `OnceLock` caching!).
+/// When `"1"`, `"true"`, or `"on"`, disables the decoupled UI D3D11 device + GPU fence bridge and
+/// falls back to the legacy `d3d_ctx_lock` single-device rendering path.
+#[inline]
+fn present_locked_d3d_by_env() -> bool {
+    std::env::var_os("QLINK_PRESENT_LOCKED_D3D").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Independent same-adapter UI D3D11/Direct2D device + bidirectional shared GPU fences (Node A4).
+struct DecoupledUiResources {
+    ui_device: ID3D11Device,
+    ui_ctx4: ID3D11DeviceContext4,
+    ui_d2d_device: ID2D1Device,
+    ui_d2d_dc: ID2D1DeviceContext,
+    ui_paint_tex: [Option<ID3D11Texture2D>; 2],
+    ui_read_fence: ID3D11Fence,
+    present_dev1: ID3D11Device1,
+}
+
+struct PresentFenceSync {
+    present_ctx4: ID3D11DeviceContext4,
+    present_ui_fence: ID3D11Fence,
+    present_read_fence: ID3D11Fence,
+}
+
+struct UiSignalSync {
+    ui_ctx4: ID3D11DeviceContext4,
+    ui_fence: ID3D11Fence,
+    next_seq: AtomicU64,
+}
+
+unsafe impl Send for DecoupledUiResources {}
+unsafe impl Send for PresentFenceSync {}
+unsafe impl Send for UiSignalSync {}
+unsafe impl Sync for UiSignalSync {}
+
+impl DecoupledUiResources {
+    unsafe fn try_new(
+        present_device: &ID3D11Device,
+        present_ctx: &ID3D11DeviceContext,
+    ) -> Result<(Self, PresentFenceSync, UiSignalSync)> {
+        let present_dev1: ID3D11Device1 = present_device.cast()?;
+        let present_dev5: ID3D11Device5 = present_device.cast()?;
+        let present_ctx4: ID3D11DeviceContext4 = present_ctx.cast()?;
+
+        let present_dxgi: IDXGIDevice = present_device.cast()?;
+        let adapter: IDXGIAdapter = present_dxgi.GetAdapter()?;
+
+        // Create independent UI D3D11 device on the exact same physical adapter.
+        // MUST pass ONLY `D3D11_CREATE_DEVICE_BGRA_SUPPORT` (NEVER `SINGLETHREADED`).
+        let levels = [D3D_FEATURE_LEVEL_11_0];
+        let mut ui_dev_opt = None;
+        let mut ui_ctx_opt = None;
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut ui_dev_opt),
+            None,
+            Some(&mut ui_ctx_opt),
+        )?;
+        let ui_device = ui_dev_opt.ok_or_else(|| anyhow!("D3D11CreateDevice(UI) returned None"))?;
+        let ui_ctx = ui_ctx_opt.ok_or_else(|| anyhow!("D3D11CreateDevice(UI ctx) returned None"))?;
+        if let Ok(mt) = ui_device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let ui_dev5: ID3D11Device5 = ui_device.cast()?;
+        let ui_ctx4: ID3D11DeviceContext4 = ui_ctx.cast()?;
+
+        // Bind a dedicated Direct2D device & device context onto `ui_device`.
+        let d2d_factory1: ID2D1Factory1 =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)?;
+        let ui_dxgi: IDXGIDevice = ui_device.cast()?;
+        let ui_d2d_device = d2d_factory1.CreateDevice(&ui_dxgi)?;
+        let ui_d2d_dc = ui_d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        ui_d2d_dc.SetDpi(96.0, 96.0);
+        ui_d2d_dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        ui_d2d_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+        // Bidirectional Fence 1 (UI -> Present): signaled by ui_ctx4, waited by present_ctx4.
+        let mut ui_fence_opt: Option<ID3D11Fence> = None;
+        ui_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut ui_fence_opt)?;
+        let ui_fence = ui_fence_opt.ok_or_else(|| anyhow!("CreateFence(UI->Present) returned None"))?;
+        let h_ui_fence = ui_fence.CreateSharedHandle(None, GENERIC_ALL.0, None)?;
+        let mut present_ui_fence_opt: Option<ID3D11Fence> = None;
+        let open_ui_res = present_dev5.OpenSharedFence(h_ui_fence, &mut present_ui_fence_opt);
+        let _ = CloseHandle(h_ui_fence);
+        open_ui_res?;
+        let present_ui_fence = present_ui_fence_opt
+            .ok_or_else(|| anyhow!("OpenSharedFence(UI->Present) returned None"))?;
+
+        // Bidirectional Fence 2 (Present -> UI): signaled by present_ctx4, waited by ui_ctx4.
+        let mut present_read_fence_opt: Option<ID3D11Fence> = None;
+        present_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut present_read_fence_opt)?;
+        let present_read_fence = present_read_fence_opt
+            .ok_or_else(|| anyhow!("CreateFence(Present->UI) returned None"))?;
+        let h_read_fence = present_read_fence.CreateSharedHandle(None, GENERIC_ALL.0, None)?;
+        let mut ui_read_fence_opt: Option<ID3D11Fence> = None;
+        let open_read_res = ui_dev5.OpenSharedFence(h_read_fence, &mut ui_read_fence_opt);
+        let _ = CloseHandle(h_read_fence);
+        open_read_res?;
+        let ui_read_fence =
+            ui_read_fence_opt.ok_or_else(|| anyhow!("OpenSharedFence(Present->UI) returned None"))?;
+
+        let ui_res = Self {
+            ui_device,
+            ui_ctx4: ui_ctx4.clone(),
+            ui_d2d_device,
+            ui_d2d_dc,
+            ui_paint_tex: [None, None],
+            ui_read_fence,
+            present_dev1,
+        };
+        let present_sync = PresentFenceSync {
+            present_ctx4,
+            present_ui_fence,
+            present_read_fence,
+        };
+        let ui_sync = UiSignalSync {
+            ui_ctx4,
+            ui_fence,
+            next_seq: AtomicU64::new(0),
+        };
+        Ok((ui_res, present_sync, ui_sync))
+    }
+}
+
 /// Shared state protected by Mutex between UI/WndProc thread and Dedicated MMCSS Present Thread (R2).
 ///
 /// Uses a **double-buffered offscreen transparent UI texture (`ui_tex[2]`, `ui_srv[2]`, `ui_d2d_bmp[2]`)**:
@@ -721,6 +864,11 @@ struct PresentShared {
     ui_d2d_bmp: [Option<ID2D1Bitmap1>; 2],
     ui_front: usize,
     ui_painting_slot: usize,
+    ui_painting_active: bool,
+    present_sampling_slot: Option<usize>,
+    ui_gpu_fence_seq: u64,
+    slot_read_gen: [u64; 2],
+    decoupled_ui: Option<DecoupledUiResources>,
     swap_size: (u32, u32),
     allow_tearing: bool,
     vsync_enabled: bool,
@@ -795,10 +943,13 @@ pub struct DedicatedPresenter {
     shared: Arc<(Mutex<PresentShared>, Condvar)>,
     /// Serializes ONLY SwapChain `Present` vs `ResizeBuffers` — NEVER held across UI/decode metadata locks!
     swapchain_op_lock: Arc<Mutex<()>>,
-    /// Serializes D3D11 Immediate Context passes between UI-thread Direct2D (`BeginDraw..EndDraw`)
-    /// and the Present thread (`upload_cpu_bgra` + `draw_pass`) so D2D and HLSL NEVER clobber each
-    /// other's pipeline state or cause flickering / missing vector icon strokes!
+    /// Serializes D3D11 Immediate Context passes ONLY in locked fallback mode (`QLINK_PRESENT_LOCKED_D3D=1`
+    /// or when decoupled UI device creation falls back).
     d3d_ctx_lock: Arc<Mutex<()>>,
+    ui_d2d_device: Option<ID2D1Device>,
+    ui_d2d_dc: Option<ID2D1DeviceContext>,
+    ui_signal_sync: Option<UiSignalSync>,
+    decoupled_ui_active: bool,
     active: Arc<AtomicBool>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -870,6 +1021,26 @@ impl DedicatedPresenter {
             (sc, allow_tearing, waitable)
         };
 
+        let locked_env = present_locked_d3d_by_env();
+        let (decoupled_ui, mut present_fences, mut ui_signal_sync) = if !locked_env {
+            match unsafe { DecoupledUiResources::try_new(&device, &pipeline.ctx) } {
+                Ok((ui_res, p_sync, u_sync)) => (Some(ui_res), Some(p_sync), Some(u_sync)),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Decoupled UI D3D11 device/fence init failed; falling back to locked single-device path"
+                    );
+                    (None, None, None)
+                }
+            }
+        } else {
+            tracing::info!("QLINK_PRESENT_LOCKED_D3D enabled: using locked single-device UI/Present path");
+            (None, None, None)
+        };
+
+        let mut ui_d2d_device = decoupled_ui.as_ref().map(|u| u.ui_d2d_device.clone());
+        let mut ui_d2d_dc = decoupled_ui.as_ref().map(|u| u.ui_d2d_dc.clone());
+
         let (gpu_vendor, gpu_adapter_name) = detect_d3d11_gpu_vendor(&device);
         let sr_profile = ClientSuperResProfile::for_vendor(gpu_vendor);
         tracing::info!(
@@ -877,6 +1048,7 @@ impl DedicatedPresenter {
             adapter = %gpu_adapter_name,
             super_res = sr_profile.engine_label,
             allow_tearing,
+            decoupled_ui = decoupled_ui.is_some(),
             "DedicatedPresenter initialized with client-side GPU super-resolution"
         );
 
@@ -889,6 +1061,11 @@ impl DedicatedPresenter {
             ui_d2d_bmp: [None, None],
             ui_front: 0,
             ui_painting_slot: 1,
+            ui_painting_active: false,
+            present_sampling_slot: None,
+            ui_gpu_fence_seq: 0,
+            slot_read_gen: [0, 0],
+            decoupled_ui,
             swap_size: (w, h),
             allow_tearing,
             // Default VSync OFF when DXGI ALLOW_TEARING is supported so PC-to-PC 90/120/144/Unlimited
@@ -907,8 +1084,28 @@ impl DedicatedPresenter {
             latency,
         };
         unsafe {
-            Self::create_size_dependent_resources(&mut state, w, h)?;
+            if let Err(e) = Self::create_size_dependent_resources(&mut state, w, h) {
+                if state.decoupled_ui.is_some() {
+                    tracing::warn!(
+                        error = %e,
+                        "Shared UI texture creation failed on decoupled device; falling back to locked single-device path"
+                    );
+                    state.decoupled_ui = None;
+                    state.ui_d2d_bmp = [None, None];
+                    state.ui_srv = [None, None];
+                    state.ui_tex = [None, None];
+                    state.backbuffer_rtv = None;
+                    ui_d2d_device = None;
+                    ui_d2d_dc = None;
+                    ui_signal_sync = None;
+                    present_fences = None;
+                    Self::create_size_dependent_resources(&mut state, w, h)?;
+                } else {
+                    return Err(e);
+                }
+            }
         }
+        let decoupled_ui_active = state.decoupled_ui.is_some();
 
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let swapchain_op_lock = Arc::new(Mutex::new(()));
@@ -929,6 +1126,7 @@ impl DedicatedPresenter {
                     worker_ctx_lock,
                     worker_active,
                     pipeline,
+                    present_fences,
                 );
             })?;
 
@@ -937,6 +1135,7 @@ impl DedicatedPresenter {
             height = h,
             allow_tearing,
             waitable = waitable_handle != 0,
+            decoupled_ui_active,
             "Dedicated MMCSS D3D11 Single-Pass Presentation Thread active (NV12 SRV + Lanczos + CAS + Offscreen UI)"
         );
 
@@ -944,13 +1143,36 @@ impl DedicatedPresenter {
             shared,
             swapchain_op_lock,
             d3d_ctx_lock,
+            ui_d2d_device,
+            ui_d2d_dc,
+            ui_signal_sync,
+            decoupled_ui_active,
             active,
             thread_handle: Some(thread_handle),
         })
     }
 
-    /// Acquires the shared D3D11 Immediate Context mutex so UI-thread Direct2D (`BeginDraw..EndDraw`)
-    /// never interleaves GPU pipeline state with the Present thread's HLSL shader pass.
+    pub fn has_decoupled_ui_device(&self) -> bool {
+        self.decoupled_ui_active
+    }
+
+    /// Single source of truth determined at `DedicatedPresenter::spawn()` (which reads
+    /// `QLINK_PRESENT_LOCKED_D3D` live without `OnceLock`): a running decoupled dual-device
+    /// instance NEVER switches into `d3d_ctx_lock` mid-flight, eliminating AB-BA lock-order
+    /// inversion against `present_sampling_slot`.
+    pub fn needs_d3d_ctx_lock(&self) -> bool {
+        !self.decoupled_ui_active
+    }
+
+    pub fn ui_d2d_device(&self) -> Option<&ID2D1Device> {
+        self.ui_d2d_device.as_ref()
+    }
+
+    pub fn ui_d2d_dc(&self) -> Option<&ID2D1DeviceContext> {
+        self.ui_d2d_dc.as_ref()
+    }
+
+    /// Acquires the shared D3D11 Immediate Context mutex (only required in locked fallback mode).
     pub fn lock_d3d_context(&self) -> std::sync::MutexGuard<'_, ()> {
         self.d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -977,93 +1199,212 @@ impl DedicatedPresenter {
         st.backbuffer_rtv = rtv;
 
         // Double-buffered offscreen transparent UI textures (R2 + zero SRV/RTV bind hazard!)
-        let ui_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        for slot in 0..2 {
-            let mut ui_tex = None;
-            st.device.CreateTexture2D(&ui_desc, None, Some(&mut ui_tex))?;
-            let ui_tex = ui_tex.ok_or_else(|| anyhow!("CreateTexture2D(offscreen UI) returned None"))?;
-            let mut ui_srv = None;
-            st.device.CreateShaderResourceView(&ui_tex, None, Some(&mut ui_srv))?;
-            st.ui_tex[slot] = Some(ui_tex);
-            st.ui_srv[slot] = ui_srv;
-            st.ui_d2d_bmp[slot] = None;
+        if let Some(ref mut ui) = st.decoupled_ui {
+            let ui_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED).0
+                    as u32,
+            };
+            let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            for slot in 0..2 {
+                let mut ui_paint_tex = None;
+                ui.ui_device
+                    .CreateTexture2D(&ui_desc, None, Some(&mut ui_paint_tex))?;
+                let ui_paint_tex = ui_paint_tex
+                    .ok_or_else(|| anyhow!("CreateTexture2D(shared UI) returned None"))?;
+                let dxgi_res: IDXGIResource1 = ui_paint_tex.cast()?;
+                let nt_handle =
+                    dxgi_res.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0, None)?;
+                let open_res = ui
+                    .present_dev1
+                    .OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
+                let _ = CloseHandle(nt_handle);
+                let present_tex =
+                    open_res.map_err(|e| anyhow!("OpenSharedResource1(UI tex) failed: {e}"))?;
+                let mut ui_srv = None;
+                st.device
+                    .CreateShaderResourceView(&present_tex, None, Some(&mut ui_srv))?;
+                let surf: IDXGISurface = ui_paint_tex.cast()?;
+                let bmp = ui
+                    .ui_d2d_dc
+                    .CreateBitmapFromDxgiSurface(&surf, Some(&bmp_props))?;
+                ui.ui_paint_tex[slot] = Some(ui_paint_tex);
+                st.ui_tex[slot] = Some(present_tex);
+                st.ui_srv[slot] = ui_srv;
+                st.ui_d2d_bmp[slot] = Some(bmp);
+            }
+        } else {
+            let ui_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            for slot in 0..2 {
+                let mut ui_tex = None;
+                st.device.CreateTexture2D(&ui_desc, None, Some(&mut ui_tex))?;
+                let ui_tex =
+                    ui_tex.ok_or_else(|| anyhow!("CreateTexture2D(offscreen UI) returned None"))?;
+                let mut ui_srv = None;
+                st.device
+                    .CreateShaderResourceView(&ui_tex, None, Some(&mut ui_srv))?;
+                st.ui_tex[slot] = Some(ui_tex);
+                st.ui_srv[slot] = ui_srv;
+                st.ui_d2d_bmp[slot] = None;
+            }
         }
         st.ui_front = 0;
         st.ui_painting_slot = 1;
+        st.slot_read_gen = [0, 0];
         st.swap_size = (w, h);
         Ok(())
     }
 
     /// Binds the BACK offscreen transparent UI texture as `d2d_dc`'s render target without holding
-    /// the presenter mutex during D2D drawing (zero D3D11 SRV/RTV hazard against the Present thread!).
+    /// the presenter mutex during D2D drawing. In decoupled mode, issues a non-blocking GPU
+    /// `Wait(&ui_read_fence, slot_read_gen[back])` so the UI device never overwrites a slot still
+    /// being sampled by the Present device's GPU queue.
     pub fn begin_offscreen_ui_paint(&self, d2d_dc: &ID2D1DeviceContext) -> bool {
-        let (lock, _) = &*self.shared;
-        let Ok(mut st) = lock.lock() else {
-            return false;
-        };
-        if st.closed {
-            return false;
-        }
-        let back = 1 - st.ui_front;
-        st.ui_painting_slot = back;
-        if st.ui_d2d_bmp[back].is_none() {
-            if let Some(ref tex) = st.ui_tex[back] {
-                unsafe {
-                    if let Ok(surf) = tex.cast::<IDXGISurface>() {
-                        let props = D2D1_BITMAP_PROPERTIES1 {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: 96.0,
-                            dpiY: 96.0,
-                            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                            colorContext: std::mem::ManuallyDrop::new(None),
-                        };
-                        st.ui_d2d_bmp[back] =
-                            d2d_dc.CreateBitmapFromDxgiSurface(&surf, Some(&props)).ok();
+        let (lock, cv) = &*self.shared;
+        let (bmp, fence_wait) = {
+            let Ok(mut st) = lock.lock() else {
+                return false;
+            };
+            while !st.closed
+                && st.decoupled_ui.is_some()
+                && st.present_sampling_slot == Some(1 - st.ui_front)
+            {
+                let (g, _) = cv
+                    .wait_timeout(st, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = g;
+            }
+            if st.closed {
+                return false;
+            }
+            let back = 1 - st.ui_front;
+            st.ui_painting_slot = back;
+            st.ui_painting_active = true;
+            if st.ui_d2d_bmp[back].is_none() {
+                let tex_opt = st
+                    .decoupled_ui
+                    .as_ref()
+                    .and_then(|u| u.ui_paint_tex[back].as_ref())
+                    .or_else(|| st.ui_tex[back].as_ref());
+                if let Some(tex) = tex_opt {
+                    unsafe {
+                        if let Ok(surf) = tex.cast::<IDXGISurface>() {
+                            let props = D2D1_BITMAP_PROPERTIES1 {
+                                pixelFormat: D2D1_PIXEL_FORMAT {
+                                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                },
+                                dpiX: 96.0,
+                                dpiY: 96.0,
+                                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                                colorContext: std::mem::ManuallyDrop::new(None),
+                            };
+                            st.ui_d2d_bmp[back] =
+                                d2d_dc.CreateBitmapFromDxgiSurface(&surf, Some(&props)).ok();
+                        }
                     }
                 }
             }
-        }
-        let Some(ref bmp) = st.ui_d2d_bmp[back] else {
-            return false;
+            let Some(bmp) = st.ui_d2d_bmp[back].clone() else {
+                st.ui_painting_active = false;
+                cv.notify_all();
+                return false;
+            };
+            let wait_gen = st.slot_read_gen[back];
+            let fence_wait = st.decoupled_ui.as_ref().and_then(|u| {
+                if wait_gen > 0 {
+                    Some((u.ui_ctx4.clone(), u.ui_read_fence.clone(), wait_gen))
+                } else {
+                    None
+                }
+            });
+            (bmp, fence_wait)
         };
+        if let Some((ui_ctx4, ui_read_fence, wait_gen)) = fence_wait {
+            unsafe {
+                let _ = ui_ctx4.Wait(&ui_read_fence, wait_gen);
+            }
+        }
         unsafe {
-            d2d_dc.SetTarget(bmp);
+            d2d_dc.SetTarget(&bmp);
         }
         true
     }
 
-    /// Finalizes offscreen UI paint, unbinds `d2d_dc` target, flips the completed back UI buffer
-    /// to front atomically, and wakes the dedicated Present thread.
+    /// Finalizes offscreen UI paint, unbinds `d2d_dc` target, signals the `UI -> Present` shared
+    /// GPU fence + flushes `ui_ctx4` (when decoupled), flips the completed back UI buffer to front,
+    /// and wakes the dedicated Present thread.
     pub fn end_offscreen_ui_paint(&self, d2d_dc: &ID2D1DeviceContext) {
+        unsafe {
+            d2d_dc.SetTarget(None);
+        }
+        let next_gpu_seq = if let Some(ref sync) = self.ui_signal_sync {
+            let seq = sync.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            unsafe {
+                let _ = sync.ui_ctx4.Signal(&sync.ui_fence, seq);
+                sync.ui_ctx4.Flush();
+            }
+            Some(seq)
+        } else {
+            None
+        };
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.ui_painting_active = false;
+            st.ui_front = st.ui_painting_slot;
+            st.has_ui_layer = true;
+            if let Some(seq) = next_gpu_seq {
+                st.ui_gpu_fence_seq = seq;
+            }
+            st.ui_seq = st.ui_seq.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    /// Aborts an in-flight offscreen UI paint cleanly if `EndDraw()` fails, releasing `SetTarget`
+    /// and `ui_painting_active` without advancing `ui_front`.
+    pub fn cancel_offscreen_ui_paint(&self, d2d_dc: &ID2D1DeviceContext) {
         unsafe {
             d2d_dc.SetTarget(None);
         }
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
-            st.ui_front = st.ui_painting_slot;
-            st.has_ui_layer = true;
-            st.ui_seq = st.ui_seq.wrapping_add(1);
-            cv.notify_one();
+            st.ui_painting_active = false;
+            cv.notify_all();
         }
     }
 
     /// Mutex-protected `WM_SIZE` resize: serializes strictly against SwapChain `Present` via
-    /// `swapchain_op_lock`, drops SwapChain RTV & offscreen UI texture cleanly, calls `ResizeBuffers`,
-    /// and recreates both targets atomically (R2).
+    /// `swapchain_op_lock`, detaches UI `SetTarget(None)`, drops SwapChain RTV & shared/offscreen
+    /// UI textures cleanly, calls `ResizeBuffers`, and recreates both targets atomically (R2).
     pub fn resize(&self, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 {
             return false;
@@ -1072,25 +1413,39 @@ impl DedicatedPresenter {
             .swapchain_op_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _ctx_guard = self
-            .d3d_ctx_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _ctx_guard = if self.needs_d3d_ctx_lock() {
+            Some(self.d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
         let (lock, cv) = &*self.shared;
         let Ok(mut st) = lock.lock() else {
             return false;
         };
+        while st.ui_painting_active && !st.closed {
+            let (g, _) = cv
+                .wait_timeout(st, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
         if st.closed {
             return false;
         }
         if st.swap_size == (width, height) && st.backbuffer_rtv.is_some() {
             return true;
         }
+        if let Some(ref mut ui) = st.decoupled_ui {
+            unsafe {
+                ui.ui_d2d_dc.SetTarget(None);
+            }
+            ui.ui_paint_tex = [None, None];
+        }
         st.backbuffer_rtv = None;
         st.ui_d2d_bmp = [None, None];
         st.ui_srv = [None, None];
         st.ui_tex = [None, None];
         st.has_ui_layer = false;
+        st.slot_read_gen = [0, 0];
         let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         if st.allow_tearing {
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
@@ -1103,7 +1458,7 @@ impl DedicatedPresenter {
         };
         if ok {
             st.ui_seq = st.ui_seq.wrapping_add(1);
-            cv.notify_one();
+            cv.notify_all();
         }
         ok
     }
@@ -1192,9 +1547,12 @@ impl DedicatedPresenter {
         d3d_ctx_lock: Arc<Mutex<()>>,
         active: Arc<AtomicBool>,
         mut pipeline: SinglePassShaderPipeline,
+        present_fences: Option<PresentFenceSync>,
     ) {
         let mut last_frame_seq = 0u64;
         let mut last_ui_seq = 0u64;
+        let mut last_waited_ui_seq = 0u64;
+        let mut next_read_gen = 0u64;
         let mut last_present_at: Option<Instant> = None;
         let mut ema_interval_ms: f32 = 0.0;
 
@@ -1243,10 +1601,19 @@ impl DedicatedPresenter {
 
                 let pending_cpu = st.cpu_bgra.take();
                 let gpu_surface = st.gpu_surface.clone();
-                let ui_srv = if st.has_ui_layer {
-                    st.ui_srv[st.ui_front].clone()
+                // Single Source of Truth + structural AB-BA guard: only track `present_sampling_slot`
+                // in decoupled fence mode (`present_fences.is_some()`), where `d3d_ctx_lock` is NEVER acquired.
+                let (ui_srv, ui_front_slot, ui_wait_seq) = if st.has_ui_layer && st.backbuffer_rtv.is_some() {
+                    let slot = st.ui_front;
+                    if present_fences.is_some() {
+                        st.present_sampling_slot = Some(slot);
+                    } else {
+                        st.present_sampling_slot = None;
+                    }
+                    (st.ui_srv[slot].clone(), Some(slot), st.ui_gpu_fence_seq)
                 } else {
-                    None
+                    st.present_sampling_slot = None;
+                    (None, None, 0)
                 };
                 let rtv = st.backbuffer_rtv.clone();
                 let swap_chain = st.swap_chain.clone();
@@ -1262,6 +1629,8 @@ impl DedicatedPresenter {
                     pending_cpu,
                     gpu_surface,
                     ui_srv,
+                    ui_front_slot,
+                    ui_wait_seq,
                     rtv,
                     swap_chain,
                     swap_size,
@@ -1279,6 +1648,8 @@ impl DedicatedPresenter {
                 pending_cpu,
                 gpu_surface,
                 ui_srv,
+                ui_front_slot,
+                ui_wait_seq,
                 backbuffer_rtv,
                 swap_chain,
                 (dst_w, dst_h),
@@ -1290,12 +1661,28 @@ impl DedicatedPresenter {
                 lat_opt,
             ) = snapshot;
 
+            let use_ctx_lock = present_fences.is_none();
             let mut presented_video = false;
             let present_ok = if let Some(ref rtv) = backbuffer_rtv {
                 let draw_ok = {
-                    // Serialize D3D11 Immediate Context submission strictly against UI-thread Direct2D
-                    // `BeginDraw..EndDraw` (<0.3ms), and drop BEFORE `swap_chain.Present()`!
-                    let _ctx_guard = d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // Only acquire `d3d_ctx_lock` when this presenter was spawned in locked/fallback
+                    // mode (`present_fences.is_none()`); never acquires while `present_sampling_slot`
+                    // is active, preventing AB-BA lock-order inversion even on runtime env toggles!
+                    let _ctx_guard = if use_ctx_lock {
+                        Some(d3d_ctx_lock.lock().unwrap_or_else(|e| e.into_inner()))
+                    } else {
+                        None
+                    };
+                    if ui_srv.is_some() && ui_wait_seq > last_waited_ui_seq {
+                        if let Some(ref fences) = present_fences {
+                            unsafe {
+                                let _ = fences
+                                    .present_ctx4
+                                    .Wait(&fences.present_ui_fence, ui_wait_seq);
+                            }
+                            last_waited_ui_seq = ui_wait_seq;
+                        }
+                    }
                     if let Some((cw, ch, bgra)) = pending_cpu {
                         if pipeline.upload_cpu_bgra(cw, ch, &bgra).is_ok() {
                             has_cpu_uploaded = true;
@@ -1322,7 +1709,7 @@ impl DedicatedPresenter {
                         fh_live,
                         scale_fill,
                     );
-                    unsafe {
+                    let ok = unsafe {
                         pipeline
                             .draw_pass(
                                 rtv,
@@ -1336,7 +1723,36 @@ impl DedicatedPresenter {
                                 None,
                             )
                             .is_ok()
+                    };
+                    if let Some(slot) = ui_front_slot {
+                        let signaled_gen = if ok {
+                            if let Some(ref fences) = present_fences {
+                                next_read_gen = next_read_gen.wrapping_add(1);
+                                unsafe {
+                                    let _ = fences
+                                        .present_ctx4
+                                        .Signal(&fences.present_read_fence, next_read_gen);
+                                    fences.present_ctx4.Flush();
+                                }
+                                Some(next_read_gen)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let (lock, cv) = &*shared;
+                        if let Ok(mut st) = lock.lock() {
+                            if let Some(gen) = signaled_gen {
+                                st.slot_read_gen[slot] = gen;
+                            }
+                            if st.present_sampling_slot == Some(slot) {
+                                st.present_sampling_slot = None;
+                            }
+                            cv.notify_all();
+                        }
                     }
+                    ok
                 };
                 if draw_ok {
                     let sync_interval = if vsync_enabled { 1 } else { 0 };
@@ -1877,6 +2293,8 @@ mod tests {
         assert!(p50_4k < 11.0, "4K NV12 SRV + Lanczos + CAS + UI p50 must be <11.0ms, got {p50_4k:.2}ms");
 
         // 3. Live DedicatedPresenter MMCSS thread + Waitable FLIP_DISCARD SwapChain + 30x concurrent WM_SIZE hammer (R2)!
+        let _env_lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_unset = EnvVarGuard::set("QLINK_PRESENT_LOCKED_D3D", None);
         unsafe extern "system" fn test_wnd_proc(
             h: HWND,
             m: u32,
@@ -2018,6 +2436,402 @@ mod tests {
         unsafe {
             assert!(compile_hlsl(PRESENT_HLSL, c"vs_main", c"vs_5_0").is_ok());
             assert!(compile_hlsl(PRESENT_HLSL, c"ps_main", c"ps_5_0").is_ok());
+        }
+    }
+
+    static ENV_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    unsafe fn make_test_hwnd(class_name: windows::core::PCWSTR, w: i32, h: i32) -> HWND {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassExW, WINDOW_EX_STYLE, WNDCLASSEXW,
+            WS_POPUP,
+        };
+        unsafe extern "system" fn wnd_proc(
+            h: HWND,
+            m: u32,
+            w: windows::Win32::Foundation::WPARAM,
+            l: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            class_name,
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .expect("CreateWindowExW test hwnd")
+    }
+
+    #[test]
+    fn a4_decoupled_presenter_500_concurrent_ui_and_video_stress_and_nonblocking_present() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let _env_lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set("QLINK_PRESENT_LOCKED_D3D", None);
+        let shared = qlink_win_codec::mf_h264::create_shared_video_d3d11_device()
+            .expect("create shared D3D11 device");
+        unsafe {
+            let hwnd = make_test_hwnd(w!("QlinkA4ConcurrentStressClass"), 1280, 720);
+            let latency = Arc::new(Mutex::new(SegmentedLatencyTracker::default()));
+            let presenter = Arc::new(
+                DedicatedPresenter::spawn(&shared, hwnd, 1280, 720, Some(latency.clone()))
+                    .expect("DedicatedPresenter::spawn"),
+            );
+            assert!(
+                presenter.has_decoupled_ui_device(),
+                "A4: decoupled UI device must be active when QLINK_PRESENT_LOCKED_D3D is unset"
+            );
+            assert!(
+                !presenter.needs_d3d_ctx_lock(),
+                "A4: d3d_ctx_lock must be disabled in decoupled UI device mode"
+            );
+            assert!(presenter.ui_d2d_device().is_some());
+            let ui_dc = presenter.ui_d2d_dc().expect("ui_d2d_dc").clone();
+
+            // 1. 500 concurrent UI paints + 500 concurrent video frame submissions (NO d3d_ctx_lock!)
+            let ui_pres = presenter.clone();
+            let ui_dc_thread = ui_dc.clone();
+            let ui_thread = std::thread::spawn(move || {
+                let brush = ui_dc_thread
+                    .CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.2,
+                            g: 0.6,
+                            b: 1.0,
+                            a: 0.85,
+                        },
+                        None,
+                    )
+                    .expect("CreateSolidColorBrush on ui_d2d_dc");
+                for i in 0..500u32 {
+                    assert!(
+                        ui_pres.begin_offscreen_ui_paint(&ui_dc_thread),
+                        "begin_offscreen_ui_paint failed at iter {i}"
+                    );
+                    ui_dc_thread.BeginDraw();
+                    ui_dc_thread.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    ui_dc_thread.FillRectangle(
+                        &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: 16.0,
+                            top: 16.0,
+                            right: 120.0 + (i % 100) as f32,
+                            bottom: 80.0,
+                        },
+                        &brush,
+                    );
+                    ui_dc_thread
+                        .EndDraw(None, None)
+                        .expect("ui_dc EndDraw must succeed without D2DERR_WRONG_RESOURCE_DOMAIN");
+                    ui_pres.end_offscreen_ui_paint(&ui_dc_thread);
+                }
+            });
+
+            let submit = presenter.submit_handle();
+            let mut recycle = vec![64u8; 640 * 360 * 4];
+            for i in 0..500u32 {
+                recycle[0] = (i & 0xFF) as u8;
+                let returned = submit.submit_cpu_bgra(640, 360, recycle, false);
+                recycle = returned.unwrap_or_else(|| vec![64u8; 640 * 360 * 4]);
+                if i % 10 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            ui_thread.join().expect("500x UI paint thread panicked");
+            assert!(presenter.is_active(), "presenter must stay active after 500x stress");
+
+            // 2. Long UI paint stall test: simulate 15ms sleep INSIDE BeginDraw..EndDraw while
+            // Present thread continues presenting video frames WITHOUT blocking on UI!
+            *latency.lock().unwrap() = SegmentedLatencyTracker::default();
+            let ui_pres2 = presenter.clone();
+            let ui_dc_slow = ui_dc.clone();
+            let slow_ui = std::thread::spawn(move || {
+                for _ in 0..8 {
+                    assert!(ui_pres2.begin_offscreen_ui_paint(&ui_dc_slow));
+                    ui_dc_slow.BeginDraw();
+                    ui_dc_slow.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                    std::thread::sleep(Duration::from_millis(15));
+                    ui_dc_slow.EndDraw(None, None).expect("slow UI EndDraw");
+                    ui_pres2.end_offscreen_ui_paint(&ui_dc_slow);
+                }
+            });
+
+            for step in 0..24u32 {
+                let frame = vec![(step % 250) as u8; 640 * 360 * 4];
+                let _ = submit.submit_cpu_bgra(640, 360, frame, false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            slow_ui.join().expect("slow UI thread panicked");
+            std::thread::sleep(Duration::from_millis(20));
+            let snap = latency.lock().unwrap().snapshot();
+            assert!(
+                snap.present_p50_ms > 0.0 && snap.present_p50_ms < 5.0,
+                "Present thread MUST NOT stall behind 15ms UI BeginDraw..EndDraw (p50={:.2}ms)",
+                snap.present_p50_ms
+            );
+
+            // 3. Resize after decoupled UI painting must recreate shared textures cleanly
+            assert!(presenter.resize(1600, 900));
+            assert!(presenter.begin_offscreen_ui_paint(&ui_dc));
+            ui_dc.BeginDraw();
+            ui_dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            ui_dc.EndDraw(None, None).expect("post-resize UI EndDraw");
+            presenter.end_offscreen_ui_paint(&ui_dc);
+            assert!(presenter.is_active());
+
+            drop(presenter);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a4_kill_switch_qlink_present_locked_d3d_realtime_toggle() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let _env_lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = qlink_win_codec::mf_h264::create_shared_video_d3d11_device()
+            .expect("create shared D3D11 device");
+        unsafe {
+            let hwnd = make_test_hwnd(w!("QlinkA4KillSwitchTestClass"), 800, 600);
+
+            // Phase 1: default (unset) -> decoupled mode active
+            let _guard = EnvVarGuard::set("QLINK_PRESENT_LOCKED_D3D", None);
+            {
+                let p1 = DedicatedPresenter::spawn(&shared, hwnd, 800, 600, None).expect("p1");
+                assert!(p1.has_decoupled_ui_device());
+                assert!(!p1.needs_d3d_ctx_lock());
+                let dc1 = p1.ui_d2d_dc().expect("dc1");
+                assert!(p1.begin_offscreen_ui_paint(dc1));
+                dc1.BeginDraw();
+                dc1.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                dc1.EndDraw(None, None).unwrap();
+                p1.end_offscreen_ui_paint(dc1);
+                p1.submit_cpu_bgra(320, 180, vec![128u8; 320 * 180 * 4], false);
+                std::thread::sleep(Duration::from_millis(15));
+                assert!(p1.is_active());
+            }
+
+            // Phase 2: QLINK_PRESENT_LOCKED_D3D=1 in same process -> locked fallback active immediately
+            std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "1");
+            {
+                let p2 = DedicatedPresenter::spawn(&shared, hwnd, 800, 600, None).expect("p2");
+                assert!(!p2.has_decoupled_ui_device());
+                assert!(p2.needs_d3d_ctx_lock());
+                assert!(p2.ui_d2d_device().is_none());
+                assert!(p2.ui_d2d_dc().is_none());
+
+                let factory1: ID2D1Factory1 =
+                    D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).unwrap();
+                let dxgi_dev: IDXGIDevice = shared.device().cast().unwrap();
+                let d2d_dev = factory1.CreateDevice(&dxgi_dev).unwrap();
+                let dc2 = d2d_dev
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                    .unwrap();
+                let _ctx_guard = p2.lock_d3d_context();
+                assert!(p2.begin_offscreen_ui_paint(&dc2));
+                dc2.BeginDraw();
+                dc2.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                dc2.EndDraw(None, None).unwrap();
+                p2.end_offscreen_ui_paint(&dc2);
+                drop(_ctx_guard);
+                p2.submit_cpu_bgra(320, 180, vec![90u8; 320 * 180 * 4], false);
+                std::thread::sleep(Duration::from_millis(15));
+                assert!(p2.is_active());
+            }
+
+            // Phase 3: QLINK_PRESENT_LOCKED_D3D=0 in same process -> flips back to decoupled!
+            std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "0");
+            {
+                let p3 = DedicatedPresenter::spawn(&shared, hwnd, 800, 600, None).expect("p3");
+                assert!(p3.has_decoupled_ui_device());
+                assert!(!p3.needs_d3d_ctx_lock());
+                assert!(p3.is_active());
+            }
+
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a4_runtime_env_toggle_while_decoupled_presenter_running_never_deadlocks() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let _env_lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = EnvVarGuard::set("QLINK_PRESENT_LOCKED_D3D", None);
+        let shared = qlink_win_codec::mf_h264::create_shared_video_d3d11_device()
+            .expect("create shared D3D11 device");
+
+        unsafe {
+            let hwnd = make_test_hwnd(w!("QlinkA4RuntimeEnvToggleClass"), 1024, 576);
+            let presenter = Arc::new(
+                DedicatedPresenter::spawn(&shared, hwnd, 1024, 576, None)
+                    .expect("DedicatedPresenter::spawn"),
+            );
+            assert!(presenter.has_decoupled_ui_device());
+            assert!(!presenter.needs_d3d_ctx_lock());
+            let ui_dc = presenter.ui_d2d_dc().expect("ui_d2d_dc").clone();
+
+            let stop = Arc::new(AtomicBool::new(false));
+
+            // Simulate WM_PAINT pattern: checks `needs_d3d_ctx_lock()` every frame before `begin_offscreen_ui_paint`
+            let ui_pres = presenter.clone();
+            let ui_dc_t = ui_dc.clone();
+            let stop_ui = stop.clone();
+            let ui_thread = std::thread::spawn(move || {
+                for i in 0..300u32 {
+                    if stop_ui.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ctx_guard = if ui_pres.needs_d3d_ctx_lock() {
+                        Some(ui_pres.lock_d3d_context())
+                    } else {
+                        None
+                    };
+                    assert!(
+                        ui_pres.begin_offscreen_ui_paint(&ui_dc_t),
+                        "begin_offscreen_ui_paint failed at iter {i}"
+                    );
+                    ui_dc_t.BeginDraw();
+                    ui_dc_t.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: (i % 2) as f32 * 0.1,
+                    }));
+                    ui_dc_t.EndDraw(None, None).expect("ui_dc_t EndDraw");
+                    ui_pres.end_offscreen_ui_paint(&ui_dc_t);
+                }
+            });
+
+            // Concurrent high-frequency video frames
+            let submit = presenter.submit_handle();
+            let stop_vid = stop.clone();
+            let vid_thread = std::thread::spawn(move || {
+                let mut buf = vec![42u8; 640 * 360 * 4];
+                for i in 0..300u32 {
+                    if stop_vid.load(Ordering::Acquire) {
+                        break;
+                    }
+                    buf[0] = (i & 0xFF) as u8;
+                    let ret = submit.submit_cpu_bgra(640, 360, buf, false);
+                    buf = ret.unwrap_or_else(|| vec![42u8; 640 * 360 * 4]);
+                    std::thread::yield_now();
+                }
+            });
+
+            // Toggle `QLINK_PRESENT_LOCKED_D3D` dynamically while both threads hammer the running presenter!
+            for cycle in 0..4 {
+                std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "1");
+                assert!(
+                    !presenter.needs_d3d_ctx_lock(),
+                    "running decoupled presenter must keep Single Source of Truth (cycle {cycle})"
+                );
+                std::thread::sleep(Duration::from_millis(8));
+                std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "0");
+                assert!(
+                    !presenter.needs_d3d_ctx_lock(),
+                    "running decoupled presenter must stay decoupled (cycle {cycle})"
+                );
+                std::thread::sleep(Duration::from_millis(8));
+            }
+
+            // Flip to "1" while threads finish joining to cover trailing frames under env="1"
+            std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "1");
+            ui_thread.join().expect("UI thread must not deadlock or panic");
+            vid_thread.join().expect("Video thread must not deadlock or panic");
+            assert!(presenter.is_active());
+            drop(presenter);
+
+            // Newly spawned presenter MUST still read QLINK_PRESENT_LOCKED_D3D live!
+            {
+                let p_locked = DedicatedPresenter::spawn(&shared, hwnd, 1024, 576, None)
+                    .expect("spawn under QLINK_PRESENT_LOCKED_D3D=1");
+                assert!(!p_locked.has_decoupled_ui_device());
+                assert!(p_locked.needs_d3d_ctx_lock());
+            }
+            std::env::set_var("QLINK_PRESENT_LOCKED_D3D", "0");
+            {
+                let p_decoupled = DedicatedPresenter::spawn(&shared, hwnd, 1024, 576, None)
+                    .expect("spawn under QLINK_PRESENT_LOCKED_D3D=0");
+                assert!(p_decoupled.has_decoupled_ui_device());
+                assert!(!p_decoupled.needs_d3d_ctx_lock());
+            }
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod governor;
 pub mod idr;
 pub mod link_coordinator;
 pub mod metrics;
+pub mod mmcss;
 pub mod operating_point;
 pub mod pacer;
 pub mod pipeline;

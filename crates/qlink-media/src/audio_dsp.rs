@@ -417,6 +417,7 @@ impl IsolatedAudioDspWorker {
         let handle = std::thread::Builder::new()
             .name("qlink-audio-dsp".into())
             .spawn(move || {
+                let _mmcss_guard = crate::mmcss::MmcssGuard::enter("Pro Audio");
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         DspCommand::RenderRef(r) => backend.feed_render_ref(&r),

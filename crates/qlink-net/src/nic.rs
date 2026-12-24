@@ -540,6 +540,212 @@ pub fn local_on_phone_hotspot() -> bool {
     detect_phone_hotspot().is_some()
 }
 
+/// Pure interface-name / adapter-description classifier for wireless (Wi-Fi / hotspot) or
+/// cellular (WWAN / LTE / 5G) links across Windows, Linux, Android, macOS, and iOS.
+pub fn is_wireless_or_cellular_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PREFIXES: &[&str] = &["wlan", "wlp", "wlx", "wwan", "rmnet", "ccmni", "pdp_ip", "awdl"];
+    const SUBSTRINGS: &[&str] = &[
+        "wi-fi",
+        "wifi",
+        "wlan",
+        "wireless",
+        "802.11",
+        "cellular",
+        "wwan",
+        "mobile broadband",
+        "hotspot",
+        "无线",
+        "蜂窝",
+    ];
+    const TOKENS: &[&str] = &["5g", "4g", "lte"];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+        || SUBSTRINGS.iter().any(|s| lower.contains(s))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .map(|tok| tok.trim_matches('.'))
+            .any(|tok| TOKENS.contains(&tok))
+}
+
+#[cfg(windows)]
+fn win_if_is_wireless_or_cellular(if_index: u32) -> Option<(bool, bool)> {
+    // Matches `windows::Win32::NetworkManagement::IpHelper::MIB_IFROW` exact C layout.
+    #[repr(C)]
+    struct MibIfRow {
+        wsz_name: [u16; 256],
+        dw_index: u32,
+        dw_type: u32,
+        dw_mtu: u32,
+        dw_speed: u32,
+        dw_phys_addr_len: u32,
+        b_phys_addr: [u8; 8],
+        dw_admin_status: u32,
+        dw_oper_status: i32,
+        dw_last_change: u32,
+        dw_in_octets: u32,
+        dw_in_ucast_pkts: u32,
+        dw_in_nucast_pkts: u32,
+        dw_in_discards: u32,
+        dw_in_errors: u32,
+        dw_in_unknown_protos: u32,
+        dw_out_octets: u32,
+        dw_out_ucast_pkts: u32,
+        dw_out_nucast_pkts: u32,
+        dw_out_discards: u32,
+        dw_out_errors: u32,
+        dw_out_qlen: u32,
+        dw_descr_len: u32,
+        b_descr: [u8; 256],
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIfEntry(p_if_row: *mut MibIfRow) -> u32;
+    }
+    const IF_TYPE_IEEE80211: u32 = 71;
+    const IF_TYPE_IEEE80216_WMAN: u32 = 237;
+    const IF_TYPE_WWANPP: u32 = 243;
+    const IF_TYPE_WWANPP2: u32 = 244;
+
+    let mut row: MibIfRow = unsafe { std::mem::zeroed() };
+    row.dw_index = if_index;
+    let rc = unsafe { GetIfEntry(&mut row) };
+    if rc != 0 {
+        return None;
+    }
+    let descr_len = (row.dw_descr_len as usize).min(row.b_descr.len());
+    let descr_str = String::from_utf8_lossy(&row.b_descr[..descr_len])
+        .trim_end_matches('\0')
+        .to_string();
+    let physical = descr_str.is_empty() || is_physical_interface(&descr_str);
+    let wireless = matches!(
+        row.dw_type,
+        IF_TYPE_IEEE80211 | IF_TYPE_IEEE80216_WMAN | IF_TYPE_WWANPP | IF_TYPE_WWANPP2
+    ) || is_wireless_or_cellular_interface_name(&descr_str);
+    Some((physical, wireless))
+}
+
+#[cfg(windows)]
+fn win_best_interface_index(dest: Ipv4Addr) -> Option<u32> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetBestInterface(dw_dest_addr: u32, pdw_best_if_index: *mut u32) -> u32;
+    }
+    let mut if_index: u32 = 0;
+    let rc = unsafe { GetBestInterface(u32::from_ne_bytes(dest.octets()), &mut if_index) };
+    (rc == 0 && if_index != 0).then_some(if_index)
+}
+
+#[cfg(windows)]
+fn is_primary_interface_wireless_or_cellular_platform() -> bool {
+    if let Some(best_idx) = win_best_interface_index(Ipv4Addr::new(223, 5, 5, 5)) {
+        if let Some((is_phys, is_wireless)) = win_if_is_wireless_or_cellular(best_idx) {
+            if is_phys {
+                return is_wireless;
+            }
+        }
+    }
+    let mut routes = read_default_routes();
+    routes.sort_by_key(|r| r.2);
+    for (gw, if_index, _) in routes {
+        if is_filtered_virtual_v4(gw) {
+            continue;
+        }
+        if let Some((is_phys, is_wireless)) = win_if_is_wireless_or_cellular(if_index) {
+            if is_phys {
+                return is_wireless;
+            }
+        }
+    }
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        let phys: Vec<_> = ifaces
+            .into_iter()
+            .filter(|i| !i.is_loopback() && is_physical_interface(&i.name))
+            .collect();
+        if !phys.is_empty() {
+            return phys
+                .iter()
+                .all(|i| is_wireless_or_cellular_interface_name(&i.name));
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_primary_interface_wireless_or_cellular_platform() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(route_txt) = std::fs::read_to_string("/proc/net/route") {
+            let mut best: Option<(u32, String)> = None;
+            for line in route_txt.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 7 && cols[1] == "00000000" && is_physical_interface(cols[0]) {
+                    let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+                    if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+                        best = Some((metric, cols[0].to_string()));
+                    }
+                }
+            }
+            if let Some((_, iface)) = best {
+                let sys_wireless = std::path::Path::new("/sys/class/net")
+                    .join(&iface)
+                    .join("wireless")
+                    .exists();
+                if sys_wireless || is_wireless_or_cellular_interface_name(&iface) {
+                    return true;
+                }
+                let uevent_path = std::path::Path::new("/sys/class/net")
+                    .join(&iface)
+                    .join("uevent");
+                if let Ok(uevent) = std::fs::read_to_string(uevent_path) {
+                    if uevent.contains("DEVTYPE=wlan") || uevent.contains("DEVTYPE=wwan") {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        let mut saw_wired = false;
+        let mut saw_wireless = false;
+        for iface in ifaces {
+            if iface.is_loopback() || !is_physical_interface(&iface.name) {
+                continue;
+            }
+            match iface.ip() {
+                IpAddr::V4(v4) if !v4.is_unspecified() && !is_filtered_virtual_v4(v4) => {}
+                IpAddr::V6(v6) if is_public_v6(v6) || is_ula_v6(v6) => {}
+                _ => continue,
+            }
+            if is_wireless_or_cellular_interface_name(&iface.name) {
+                saw_wireless = true;
+            } else {
+                saw_wired = true;
+            }
+        }
+        return saw_wireless && !saw_wired;
+    }
+    false
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_primary_interface_wireless_or_cellular_platform() -> bool {
+    false
+}
+
+/// Read-only best-effort check of whether the host's primary active outbound interface is
+/// wireless (Wi-Fi / personal hotspot) or cellular (WWAN/LTE/5G), isolated per OS platform.
+pub fn is_primary_interface_wireless_or_cellular() -> bool {
+    if local_on_phone_hotspot() {
+        return true;
+    }
+    is_primary_interface_wireless_or_cellular_platform()
+}
+
 /// Zero-packet OS route probe fallback for platforms where `getifaddrs()` / `NETLINK_ROUTE`
 /// is restricted by SELinux (notably Android 11+ / API 30+). Connecting an unconnected UDP
 /// socket sends ZERO packets on the wire and asks the kernel routing table for the real source
@@ -822,5 +1028,48 @@ mod tests {
                 IpAddr::V6(v6) => assert!(is_public_v6(*v6), "non-public IPv6 leaked: {v6}"),
             }
         }
+    }
+
+    #[test]
+    fn classifies_wireless_and_cellular_interface_names() {
+        for wireless in [
+            "Wi-Fi",
+            "WLAN",
+            "wlan0",
+            "wlp3s0",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            "Qualcomm Snapdragon X65 5G Modem",
+            "WWAN 5G",
+            "Fibocom L860-GL 4G LTE",
+            "Cellular 5G",
+            "Cellular",
+            "rmnet_data0",
+            "pdp_ip0",
+            "无线网络连接",
+        ] {
+            assert!(
+                is_wireless_or_cellular_interface_name(wireless),
+                "expected wireless/cellular for {wireless}"
+            );
+        }
+        for wired in [
+            "Ethernet",
+            "以太网",
+            "eth0",
+            "enp5s0",
+            "Realtek Gaming 2.5GbE Family Controller",
+            "Realtek Gaming 2.5G Ethernet",
+            "Intel(R) Ethernet Controller I225-V 2.5G",
+            "USB-C 2.5G LAN",
+            "1.5G Ethernet",
+            "Realtek PCIe 5GbE Family Controller",
+        ] {
+            assert!(
+                !is_wireless_or_cellular_interface_name(wired),
+                "expected wired for {wired}"
+            );
+        }
+        // Smoke-check read-only primary interface probe does not panic.
+        let _ = is_primary_interface_wireless_or_cellular();
     }
 }

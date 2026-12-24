@@ -1415,6 +1415,7 @@ async fn serve_peer(
     if cfg.mic_enabled {
         let mut mic_rx = peer.take_mic_rx();
         std::thread::spawn(move || {
+            let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
             while let Some(pkt) = mic_rx.blocking_recv() {
                 if let Some(pcm) = qlink_win_codec::audio::decode_stereo_adpcm(&pkt.payload) {
                     session_hub::MultiVoiceMixer::global().submit_pcm(&pcm);
@@ -5256,8 +5257,8 @@ impl VramEncodeWorker {
         let handle = std::thread::Builder::new()
             .name("qlink-win-encode".into())
             .spawn(move || {
-                // Keep heavy NVENC encode at normal OS priority so it never preempts Windows
-                // `audiodg.exe` / Realtek 5.33ms APO audio deadlines on ROG laptops.
+                // Register with MMCSS "Games" (below "Pro Audio" so `audiodg.exe` / audio threads keep priority).
+                let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
                 let mut gpu_nv12 = Vec::new();
                 let mut wait_idr_after_drop = false;
                 let mut consecutive_encode_errors: u32 = 0;
@@ -5903,6 +5904,7 @@ fn run_shared_ring_low_encode_loop(
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
+    let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
     let (src_w, src_h) = shared_ring.dimensions();
     // Low Rendition independent ceiling: up to 1080p @ 60fps / 10 Mbps, never interlocking High!
     let (enc_w, enc_h) = fit_dimensions(
@@ -6133,14 +6135,9 @@ fn run_win_capture_encode_loop(
     let frame_seq = ctrl.frame_seq.clone();
 
     let startup_started = Instant::now();
-    // Elevate capture+encode worker to ABOVE_NORMAL (keeps capture responsive under 99% game/video
-    // CPU load while staying strictly below Windows `audiodg.exe` realtime Pro Audio priority).
-    unsafe {
-        let _ = windows::Win32::System::Threading::SetThreadPriority(
-            windows::Win32::System::Threading::GetCurrentThread(),
-            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
-        );
-    }
+    // Register capture loop with MMCSS "Games" (falls back to ABOVE_NORMAL if disabled/unavailable,
+    // staying below "Pro Audio" realtime audio threads).
+    let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
 
     // Declared before capture resources so their handles are dropped before desktop restoration.
@@ -7874,7 +7871,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     let mut disc_win_count: u32 = 0;
 
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
-    qlink_win_codec::timer::boost_media_thread_priority();
+    let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
     loop {
         let (want_opus, want_adpcm) = reg.active_codec_demands();
         if !want_opus && !want_adpcm {

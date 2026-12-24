@@ -678,6 +678,7 @@ impl Drop for MicroPacer {
 fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramSink) {
     let mut waiter = HiResWaiter::new();
     waiter.elevate_current_thread();
+    let _mmcss_guard = crate::mmcss::MmcssGuard::enter("Games");
 
     let (lock, cv) = &*shared;
     loop {

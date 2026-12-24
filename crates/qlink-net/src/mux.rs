@@ -20,13 +20,14 @@ use crate::nic;
 use crate::signaling::SignalSender;
 use crate::stun;
 use anyhow::Result;
+use bytes::{BufMut, Bytes, BytesMut};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -50,6 +51,17 @@ pub const PMTU_KIND_ACK: u8 = 0x02;
 pub const PMTU_ACK_LEN: usize = 12; // [0x04 | 0x02 | 8B nonce | u16 BE recv_len]
 pub const RELAY_HEADER_LEN: usize = 1 + 16;
 const STACK_RELAY_BUF_LEN: usize = 1536;
+const MAX_QLINK_GSO_SEGMENTS: usize = 16;
+
+/// Real-time kill-switch check for `QLINK_DISABLE_GSO` (strictly uncached; no `OnceLock`).
+pub fn gso_disabled_by_env() -> bool {
+    let Some(raw) = std::env::var_os("QLINK_DISABLE_GSO") else {
+        return false;
+    };
+    let v = raw.to_string_lossy();
+    let t = v.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
 /// On Windows `mio`/AFD, returning 1 datagram per `poll_recv` call (while letting `quinn`'s own
 /// `drive_recv` loop drain ready packets) avoids clearing Tokio's `READABLE` bit via `try_recv_from`
 /// without re-registering `cx`, which otherwise stalls bursts until QUIC PTO (~115ms).
@@ -116,6 +128,44 @@ pub fn parse_relay_qad_echo(data: &[u8]) -> Option<([u8; 16], SocketAddr)> {
 struct SocketSlot {
     sock: Arc<UdpSocket>,
     local_addr: SocketAddr,
+    udp_state: Option<Arc<quinn::udp::UdpSocketState>>,
+    gso_disabled: Arc<AtomicBool>,
+}
+
+impl SocketSlot {
+    fn new(sock: Arc<UdpSocket>, local_addr: SocketAddr) -> Self {
+        match quinn::udp::UdpSocketState::new((&*sock).into()) {
+            Ok(state) => Self {
+                sock,
+                local_addr,
+                udp_state: Some(Arc::new(state)),
+                gso_disabled: Arc::new(AtomicBool::new(false)),
+            },
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    %local_addr,
+                    "UdpSocketState::new failed; gracefully disabling GSO for socket slot"
+                );
+                Self {
+                    sock,
+                    local_addr,
+                    udp_state: None,
+                    gso_disabled: Arc::new(AtomicBool::new(true)),
+                }
+            }
+        }
+    }
+
+    fn max_gso_segments(&self) -> usize {
+        if self.gso_disabled.load(Ordering::Acquire) {
+            return 1;
+        }
+        let Some(ref state) = self.udp_state else {
+            return 1;
+        };
+        state.max_gso_segments().clamp(1, MAX_QLINK_GSO_SEGMENTS)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +325,11 @@ impl MuxHandle {
             .is_ok()
     }
 
+    /// `bytes::Bytes` zero-copy-friendly extension for `0x06` BGP Assist side-channel sends.
+    pub fn try_send_assist_bytes(&self, payload: Bytes) -> bool {
+        self.try_send_assist_datagram(&payload)
+    }
+
     pub fn tun_bypass_if_index(&self) -> Option<u32> {
         *self.bypass_if_index.read().unwrap()
     }
@@ -329,6 +384,13 @@ impl MuxHandle {
         slot.sock.send_to(data, target).await
     }
 
+    /// `bytes::Bytes` zero-copy-friendly extension of `send_raw`.
+    pub async fn send_raw_bytes(&self, data: Bytes, to: SocketAddr) -> io::Result<usize> {
+        let slot = self.active_direct_slot();
+        let target = normalize_target(slot.local_addr, to);
+        slot.sock.send_to(&data, target).await
+    }
+
     /// Sends a raw datagram explicitly over the relay-anchored primary socket.
     pub async fn send_raw_on_relay_socket(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.relay_socket_slot();
@@ -354,10 +416,7 @@ impl MuxHandle {
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
-        *self.relay_slot.write().unwrap() = SocketSlot {
-            sock: new_socket,
-            local_addr: new_addr,
-        };
+        *self.relay_slot.write().unwrap() = SocketSlot::new(new_socket, new_addr);
         let _ = self.socket_swap_tx.try_send(());
         Ok(new_addr)
     }
@@ -368,10 +427,7 @@ impl MuxHandle {
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
-        *self.direct_slot.write().unwrap() = Some(SocketSlot {
-            sock: new_socket,
-            local_addr: new_addr,
-        });
+        *self.direct_slot.write().unwrap() = Some(SocketSlot::new(new_socket, new_addr));
         let _ = self.socket_swap_tx.try_send(());
         Ok(new_addr)
     }
@@ -613,10 +669,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     std_sock.set_nonblocking(true)?;
     let socket = Arc::new(UdpSocket::from_std(std_sock)?);
     let local_addr = socket.local_addr()?;
-    let relay_slot = Arc::new(RwLock::new(SocketSlot {
-        sock: socket,
-        local_addr,
-    }));
+    let relay_slot = Arc::new(RwLock::new(SocketSlot::new(socket, local_addr)));
     let direct_slot = Arc::new(RwLock::new(None));
     let relay = Arc::new(RwLock::new(None));
     let ws_relay = Arc::new(RwLock::new(None));
@@ -860,6 +913,53 @@ pub struct MuxUdpSocket {
     assist_tx: mpsc::Sender<Vec<u8>>,
 }
 
+fn sanitize_direct_src_ip(
+    raw_peer: SocketAddr,
+    normalized_dst: SocketAddr,
+    src_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    if raw_peer.is_ipv4() != normalized_dst.is_ipv4() {
+        return None;
+    }
+    match (src_ip, normalized_dst) {
+        (Some(IpAddr::V4(_)), SocketAddr::V4(_)) => src_ip,
+        (Some(IpAddr::V6(v6)), SocketAddr::V6(dst_v6))
+            if v6.to_ipv4_mapped().is_none() == dst_v6.ip().to_ipv4_mapped().is_none() =>
+        {
+            src_ip
+        }
+        _ => None,
+    }
+}
+
+fn is_gso_unsupported_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // WSAEINVAL (10022), WSAENOPROTOOPT (10042), WSAEOPNOTSUPP (10045)
+        return matches!(err.raw_os_error(), Some(10022 | 10042 | 10045));
+    }
+    #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+    {
+        // EINVAL (22), EIO (5), EOPNOTSUPP (95)
+        return matches!(err.raw_os_error(), Some(22 | 5 | 95));
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        // EINVAL (22), EIO (5), EOPNOTSUPP (45 on Darwin/BSD)
+        return matches!(err.raw_os_error(), Some(22 | 5 | 45));
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
 impl MuxUdpSocket {
     fn try_send_datagram(sock: &UdpSocket, payload: &[u8], target: SocketAddr) -> io::Result<()> {
         match sock.try_send_to(payload, target) {
@@ -874,43 +974,120 @@ impl MuxUdpSocket {
         }
     }
 
-    /// Sends one payload over the exact physical socket appropriate for `target`:
-    /// - `Direct`: uses `direct_slot` if installed, else `relay_slot`
-    /// - `UdpRelay`: ALWAYS uses `relay_slot` with zero-allocation stack framing (`<= 1536B`)
-    /// - `WsRelay`: dispatches onto signaling/CF WS relay tunnel
+    fn send_direct_transmit(
+        slot: &SocketSlot,
+        raw_peer: SocketAddr,
+        transmit: &Transmit<'_>,
+        allow_gso: bool,
+    ) -> io::Result<()> {
+        let dst = normalize_target(slot.local_addr, raw_peer);
+        if let Some(seg_size) = transmit.segment_size.filter(|&s| s > 0) {
+            if allow_gso
+                && !gso_disabled_by_env()
+                && !slot.gso_disabled.load(Ordering::Acquire)
+            {
+                if let Some(ref state) = slot.udp_state {
+                    let direct_transmit = Transmit {
+                        destination: dst,
+                        ecn: transmit.ecn,
+                        contents: transmit.contents,
+                        segment_size: Some(seg_size),
+                        src_ip: sanitize_direct_src_ip(raw_peer, dst, transmit.src_ip),
+                    };
+                    match slot.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                        state.try_send((&*slot.sock).into(), &direct_transmit)
+                    }) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                        Err(e) if is_gso_unsupported_error(&e) => {
+                            slot.gso_disabled.store(true, Ordering::Release);
+                            tracing::warn!(
+                                error = %e,
+                                %dst,
+                                seg_size,
+                                "UDP GSO unsupported on socket; persisting gso_disabled and falling back to single-segment sends"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                %dst,
+                                "Absorbing transient GSO UDP send error"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            for chunk in transmit.contents.chunks(seg_size) {
+                Self::try_send_datagram(&slot.sock, chunk, dst)?;
+            }
+            return Ok(());
+        }
+        Self::try_send_datagram(&slot.sock, transmit.contents, dst)
+    }
+
+    fn send_udp_relay_chunk(
+        relay_slot: &SocketSlot,
+        route: &RelayRoute,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let total = RELAY_HEADER_LEN + payload.len();
+        let dst = normalize_target(relay_slot.local_addr, route.server_addr);
+        if total <= STACK_RELAY_BUF_LEN {
+            let mut stack_buf = [0u8; STACK_RELAY_BUF_LEN];
+            stack_buf[0] = MAGIC_RELAY;
+            stack_buf[1..RELAY_HEADER_LEN].copy_from_slice(&route.session_token);
+            stack_buf[RELAY_HEADER_LEN..total].copy_from_slice(payload);
+            Self::try_send_datagram(&relay_slot.sock, &stack_buf[..total], dst)
+        } else {
+            let mut buf = BytesMut::with_capacity(total);
+            buf.put_u8(MAGIC_RELAY);
+            buf.extend_from_slice(&route.session_token);
+            buf.extend_from_slice(payload);
+            let frame = buf.freeze();
+            Self::try_send_datagram(&relay_slot.sock, &frame, dst)
+        }
+    }
+
+    /// Sends one `Transmit` over the exact physical socket appropriate for `target`:
+    /// - `Direct`: uses `direct_slot` if installed, else `relay_slot` (with GSO only when `allow_gso`)
+    /// - `UdpRelay`: ALWAYS uses `relay_slot`, splitting `segment_size` defensively so every packet carries `[0x03 | 16B token]`
+    /// - `WsRelay`: dispatches onto signaling/CF WS relay tunnel, splitting `segment_size` defensively
     fn send_via_target(
         &self,
         relay_slot: &SocketSlot,
         direct_slot: Option<&SocketSlot>,
         target: &PhysicalTarget,
-        contents: &[u8],
+        transmit: &Transmit<'_>,
+        allow_gso: bool,
     ) -> io::Result<()> {
         match target {
             PhysicalTarget::Direct(peer) => {
                 let slot = direct_slot.unwrap_or(relay_slot);
-                let dst = normalize_target(slot.local_addr, *peer);
-                Self::try_send_datagram(&slot.sock, contents, dst)
+                Self::send_direct_transmit(slot, *peer, transmit, allow_gso)
             }
             PhysicalTarget::UdpRelay(route) => {
-                let total = RELAY_HEADER_LEN + contents.len();
-                let dst = normalize_target(relay_slot.local_addr, route.server_addr);
-                if total <= STACK_RELAY_BUF_LEN {
-                    let mut stack_buf = [0u8; STACK_RELAY_BUF_LEN];
-                    stack_buf[0] = MAGIC_RELAY;
-                    stack_buf[1..RELAY_HEADER_LEN].copy_from_slice(&route.session_token);
-                    stack_buf[RELAY_HEADER_LEN..total].copy_from_slice(contents);
-                    Self::try_send_datagram(&relay_slot.sock, &stack_buf[..total], dst)
+                if let Some(seg_size) = transmit.segment_size.filter(|&s| s > 0) {
+                    for chunk in transmit.contents.chunks(seg_size) {
+                        Self::send_udp_relay_chunk(relay_slot, route, chunk)?;
+                    }
+                    Ok(())
                 } else {
-                    let mut wrapped = Vec::with_capacity(total);
-                    wrapped.push(MAGIC_RELAY);
-                    wrapped.extend_from_slice(&route.session_token);
-                    wrapped.extend_from_slice(contents);
-                    Self::try_send_datagram(&relay_slot.sock, &wrapped, dst)
+                    Self::send_udp_relay_chunk(relay_slot, route, transmit.contents)
                 }
             }
             PhysicalTarget::WsRelay => {
                 if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
-                    let _ = ws.sig_tx.try_send_ws_relay(&ws.session_id_16, contents);
+                    if let Some(seg_size) = transmit.segment_size.filter(|&s| s > 0) {
+                        for chunk in transmit.contents.chunks(seg_size) {
+                            let _ = ws.sig_tx.try_send_ws_relay(&ws.session_id_16, chunk);
+                        }
+                    } else {
+                        let _ = ws
+                            .sig_tx
+                            .try_send_ws_relay(&ws.session_id_16, transmit.contents);
+                    }
                 }
                 Ok(())
             }
@@ -1265,14 +1442,16 @@ impl AsyncUdpSocket for MuxUdpSocket {
                 &relay_slot,
                 direct_slot.as_ref(),
                 &primary,
-                transmit.contents,
+                transmit,
+                maybe_dual.is_none(),
             );
             if let Some(secondary) = maybe_dual {
                 let _ = self.send_via_target(
                     &relay_slot,
                     direct_slot.as_ref(),
                     &secondary,
-                    transmit.contents,
+                    transmit,
+                    false,
                 );
             }
             return res;
@@ -1285,20 +1464,27 @@ impl AsyncUdpSocket for MuxUdpSocket {
                     &relay_slot,
                     direct_slot.as_ref(),
                     &PhysicalTarget::UdpRelay(route.clone()),
-                    transmit.contents,
+                    transmit,
+                    false,
                 );
             }
         }
         // 2. WebSocket Relay Tunnel route
         if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
             if dest == unwrap_v4_mapped(ws.virtual_peer) {
-                let _ = ws.sig_tx.try_send_ws_relay(&ws.session_id_16, transmit.contents);
-                return Ok(());
+                return self.send_via_target(
+                    &relay_slot,
+                    direct_slot.as_ref(),
+                    &PhysicalTarget::WsRelay,
+                    transmit,
+                    false,
+                );
             }
         }
         let slot = direct_slot.as_ref().unwrap_or(&relay_slot);
-        let target = normalize_target(slot.local_addr, dest);
-        Self::try_send_datagram(&slot.sock, transmit.contents, target)
+        let pre_alias_gso_allowed =
+            self.relay.read().unwrap().is_none() && self.ws_relay.read().unwrap().is_none();
+        Self::send_direct_transmit(slot, dest, transmit, pre_alias_gso_allowed)
     }
 
     fn poll_recv(
@@ -1405,7 +1591,29 @@ impl AsyncUdpSocket for MuxUdpSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        1
+        if gso_disabled_by_env() {
+            return 1;
+        }
+        let direct_slot = self.direct_slot.read().unwrap().clone();
+        let relay_slot = self.relay_slot.read().unwrap().clone();
+        let active_slot = direct_slot.as_ref().unwrap_or(&relay_slot);
+
+        if let Some(ref alias) = *self.peer_alias.read().unwrap() {
+            let now = Instant::now();
+            let in_dual_send = alias
+                .dual_send
+                .as_ref()
+                .is_some_and(|(_, until)| now < *until);
+            if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_dual_send {
+                return active_slot.max_gso_segments();
+            }
+            return 1;
+        }
+
+        if self.relay.read().unwrap().is_some() || self.ws_relay.read().unwrap().is_some() {
+            return 1;
+        }
+        active_slot.max_gso_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -1503,5 +1711,377 @@ mod tests {
             "0x06 assist packet must NEVER flip active Direct P2P path back to Relay"
         );
         assert!(!snap.rescued_to_relay);
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gso_max_transmit_segments_direct_mode_respects_host_cap() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let direct_peer: SocketAddr = "127.0.0.1:45100".parse().unwrap();
+
+        let pre_alias_segs = mux_sock.max_transmit_segments();
+        assert!(
+            (1..=MAX_QLINK_GSO_SEGMENTS).contains(&pre_alias_segs),
+            "pre-alias max_transmit_segments must be in 1..={MAX_QLINK_GSO_SEGMENTS}, got {pre_alias_segs}"
+        );
+
+        mux.set_logical_peer_alias(direct_peer, PhysicalTarget::Direct(direct_peer), None);
+        let direct_segs = mux_sock.max_transmit_segments();
+        assert_eq!(direct_segs, pre_alias_segs);
+        let slot = mux.active_direct_slot();
+        if let Some(ref state) = slot.udp_state {
+            let raw_host_gso = state.max_gso_segments();
+            if raw_host_gso > 1 {
+                assert!(
+                    direct_segs > 1 && direct_segs <= MAX_QLINK_GSO_SEGMENTS,
+                    "host supports GSO ({raw_host_gso}), expected 1 < segs <= 16, got {direct_segs}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gso_kill_switch_env_var_toggles_in_real_time() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let direct_peer: SocketAddr = "127.0.0.1:45101".parse().unwrap();
+        mux.set_logical_peer_alias(direct_peer, PhysicalTarget::Direct(direct_peer), None);
+        let baseline = mux_sock.max_transmit_segments();
+
+        for val in ["1", "true", "on"] {
+            std::env::set_var("QLINK_DISABLE_GSO", val);
+            assert_eq!(
+                mux_sock.max_transmit_segments(),
+                1,
+                "QLINK_DISABLE_GSO={val} must immediately force max_transmit_segments() == 1"
+            );
+        }
+
+        std::env::remove_var("QLINK_DISABLE_GSO");
+        assert_eq!(
+            mux_sock.max_transmit_segments(),
+            baseline,
+            "removing QLINK_DISABLE_GSO must immediately restore direct GSO without OnceLock caching"
+        );
+    }
+
+    #[tokio::test]
+    async fn gso_disabled_for_udp_relay_ws_relay_and_pre_alias_relay() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let baseline = mux_sock.max_transmit_segments();
+        let relay = RelayRoute {
+            server_addr: "127.0.0.1:3479".parse().unwrap(),
+            session_token: [0x22; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+
+        // Pre-Alias with legacy UDP relay armed
+        mux.set_relay_route(Some(relay.clone()));
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+        mux.set_relay_route(None);
+        assert_eq!(mux_sock.max_transmit_segments(), baseline);
+
+        // Pre-Alias with WS relay armed
+        let (ws_tx, _ws_rx) = mpsc::channel::<Vec<u8>>(8);
+        mux.set_ws_relay(Some(WsRelayRoute {
+            sig_tx: SignalSender::from_channel(ws_tx),
+            session_id_16: [0x33; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+        mux.set_ws_relay(None);
+        assert_eq!(mux_sock.max_transmit_segments(), baseline);
+
+        // Alias with PhysicalTarget::UdpRelay
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(relay.clone()),
+            Some(relay),
+        );
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+
+        // Alias with PhysicalTarget::WsRelay
+        mux.switch_alias_with_dual_send(PhysicalTarget::WsRelay, Duration::ZERO);
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+    }
+
+    #[tokio::test]
+    async fn gso_disabled_during_dual_send_and_restores_after_expiry() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let direct_peer: SocketAddr = "127.0.0.1:45102".parse().unwrap();
+        let relay = RelayRoute {
+            server_addr: "127.0.0.1:3479".parse().unwrap(),
+            session_token: [0x44; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(relay.clone()),
+            Some(relay),
+        );
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+
+        mux.switch_alias_with_dual_send(
+            PhysicalTarget::Direct(direct_peer),
+            Duration::from_millis(80),
+        );
+        assert_eq!(
+            mux_sock.max_transmit_segments(),
+            1,
+            "GSO must remain disabled while dual_send overlap is active"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let expected = mux.active_direct_slot().max_gso_segments();
+        assert_eq!(mux_sock.max_transmit_segments(), expected);
+    }
+
+    #[tokio::test]
+    async fn gso_disabled_persists_across_slot_clone_and_absorbs_transient_udp_errors() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let dead_peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        mux.set_logical_peer_alias(dead_peer, PhysicalTarget::Direct(dead_peer), None);
+        mux.active_direct_slot().sock.writable().await.unwrap();
+
+        // Address family mismatch sanitizer checks
+        let v4_peer: SocketAddr = "192.168.1.10:5000".parse().unwrap();
+        let v6_local: SocketAddr = "[::]:1234".parse().unwrap();
+        let norm_v6 = normalize_target(v6_local, v4_peer);
+        assert!(
+            sanitize_direct_src_ip(v4_peer, norm_v6, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)))).is_none(),
+            "IPv4 -> v4-mapped IPv6 conversion must clear src_ip"
+        );
+        assert!(
+            sanitize_direct_src_ip(v4_peer, v4_peer, Some(IpAddr::V6(Ipv6Addr::LOCALHOST))).is_none(),
+            "mismatched src_ip family must be cleared"
+        );
+        assert_eq!(
+            sanitize_direct_src_ip(v4_peer, v4_peer, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)))),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)))
+        );
+
+        // Clone slot and flip gso_disabled; must persist across SocketSlot::clone()
+        let cloned_slot = mux.active_direct_slot();
+        cloned_slot.gso_disabled.store(true, Ordering::Release);
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+
+        // Transient send error to unreachable peer must be absorbed (Ok(())) even with segment_size
+        let payload = [0x55u8; 2400];
+        let tx = Transmit {
+            destination: dead_peer,
+            ecn: None,
+            contents: &payload,
+            segment_size: Some(1200),
+            src_ip: None,
+        };
+        assert!(mux_sock.try_send(&tx).is_ok());
+
+        // Test GSO error absorption even when GSO is enabled on the slot
+        cloned_slot.gso_disabled.store(false, Ordering::Release);
+        assert!(mux_sock.try_send(&tx).is_ok());
+    }
+
+    #[tokio::test]
+    async fn buffered_transmit_defensive_segmentation_for_udp_relay_and_pre_alias_relay() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let relay_rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_rx.local_addr().unwrap();
+        let direct_rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_rx.local_addr().unwrap();
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        mux.relay_socket_slot().sock.writable().await.unwrap();
+
+        let token = [0x7Bu8; 16];
+        let route = RelayRoute {
+            server_addr: relay_addr,
+            session_token: token,
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+
+        let mut payload = vec![0u8; 2400];
+        payload[..1200].fill(0xAA);
+        payload[1200..].fill(0xBB);
+
+        // 1) Alias PhysicalTarget::UdpRelay with buffered GSO Transmit (segment_size = 1200, len = 2400)
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(route.clone()),
+            Some(route.clone()),
+        );
+        let tx = Transmit {
+            destination: RELAY_VIRTUAL_PEER_V4,
+            ecn: None,
+            contents: &payload,
+            segment_size: Some(1200),
+            src_ip: None,
+        };
+        mux_sock.try_send(&tx).unwrap();
+
+        let mut buf = [0u8; 2048];
+        for expected_fill in [0xAAu8, 0xBBu8] {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), relay_rx.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, RELAY_HEADER_LEN + 1200);
+            assert_eq!(buf[0], MAGIC_RELAY);
+            assert_eq!(&buf[1..RELAY_HEADER_LEN], &token);
+            assert!(buf[RELAY_HEADER_LEN..n].iter().all(|&b| b == expected_fill));
+        }
+
+        // 2) Active dual_send (Direct + UdpRelay) with buffered GSO Transmit must defensively split BOTH paths
+        mux.switch_alias_with_dual_send(
+            PhysicalTarget::Direct(direct_addr),
+            Duration::from_millis(500),
+        );
+        mux_sock.try_send(&tx).unwrap();
+        for expected_fill in [0xAAu8, 0xBBu8] {
+            let (n_dir, _) =
+                tokio::time::timeout(Duration::from_secs(1), direct_rx.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(n_dir, 1200);
+            assert!(buf[..n_dir].iter().all(|&b| b == expected_fill));
+
+            let (n_rel, _) =
+                tokio::time::timeout(Duration::from_secs(1), relay_rx.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(n_rel, RELAY_HEADER_LEN + 1200);
+            assert_eq!(buf[0], MAGIC_RELAY);
+            assert_eq!(&buf[1..RELAY_HEADER_LEN], &token);
+            assert!(buf[RELAY_HEADER_LEN..n_rel].iter().all(|&b| b == expected_fill));
+        }
+
+        // 3) Pre-Alias legacy `self.relay` branch with buffered GSO Transmit
+        *mux.peer_alias.write().unwrap() = None;
+        mux.set_relay_route(Some(route));
+        mux_sock.try_send(&tx).unwrap();
+        for expected_fill in [0xAAu8, 0xBBu8] {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), relay_rx.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, RELAY_HEADER_LEN + 1200);
+            assert_eq!(buf[0], MAGIC_RELAY);
+            assert_eq!(&buf[1..RELAY_HEADER_LEN], &token);
+            assert!(buf[RELAY_HEADER_LEN..n].iter().all(|&b| b == expected_fill));
+        }
+    }
+
+    #[tokio::test]
+    async fn quinn_loopback_gso_high_throughput_transfer() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        let host_id = crate::identity::DeviceIdentity::generate();
+        let viewer_id = crate::identity::DeviceIdentity::generate();
+
+        let (srv_mux_sock, srv_mux, _srv_ch) = bind_mux_socket(0).unwrap();
+        let (cli_mux_sock, cli_mux, _cli_ch) = bind_mux_socket(0).unwrap();
+
+        let srv_segs = srv_mux_sock.max_transmit_segments();
+        let cli_segs = cli_mux_sock.max_transmit_segments();
+        eprintln!("[A5 GSO loopback] srv_max_segs={srv_segs}, cli_max_segs={cli_segs}");
+
+        let srv_cfg = host_id
+            .quic_server_config(Some(viewer_id.public_key_bytes()))
+            .unwrap();
+        let cli_cfg = viewer_id
+            .quic_client_config(host_id.public_key_bytes())
+            .unwrap();
+
+        let srv_ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(srv_cfg),
+            Arc::new(srv_mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let mut cli_ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(cli_mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        cli_ep.set_default_client_config(cli_cfg);
+
+        let srv_port = srv_mux.local_addr().port();
+        let connect_addr: SocketAddr = format!("127.0.0.1:{srv_port}").parse().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let incoming = srv_ep.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let mut recv = conn.accept_uni().await.unwrap();
+            recv.read_to_end(2 * 1024 * 1024 + 1024).await.unwrap()
+        });
+
+        let conn = cli_ep
+            .connect(connect_addr, "qlink.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let total_bytes = 1024 * 1024;
+        let payload: Vec<u8> = (0..total_bytes).map(|i| (i % 251) as u8).collect();
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.finish().unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), srv_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.len(), total_bytes);
+        assert_eq!(received, payload);
+        eprintln!(
+            "[A5 GSO loopback] transferred {} bytes; cli_gso_disabled={}, srv_gso_disabled={}",
+            total_bytes,
+            cli_mux.active_direct_slot().gso_disabled.load(Ordering::Acquire),
+            srv_mux.active_direct_slot().gso_disabled.load(Ordering::Acquire),
+        );
     }
 }

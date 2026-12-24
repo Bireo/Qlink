@@ -20,6 +20,10 @@ pub mod netmon;
 pub mod nic;
 pub mod pmtu;
 pub mod portmap;
+pub mod qlog;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
