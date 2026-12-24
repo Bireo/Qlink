@@ -759,16 +759,17 @@ async fn main() -> Result<()> {
     }
 
     // Phase 4: Bidirectional remote microphone capture (Viewer -> Host `MEDIA_MIC_ADPCM 0x22`)
-    // M3: Isolated AEC3/NLMS DSP worker cancels remote speaker echo picked up by local mic.
-    let audio_dsp: Option<qlink_media::audio_dsp::IsolatedAudioDspWorker> =
+    // Node B4: Isolated pure-Rust PBFDAF AEC3 + Wait-Free SPSC worker (live kill-switch `QLINK_AUDIO_AEC=legacy_nlms`).
+    let mut audio_dsp: Option<qlink_media::audio_dsp::IsolatedAudioDspWorker> =
         if !args.no_audio && !args.headless && !is_one_shot_cli {
             Some(qlink_media::audio_dsp::IsolatedAudioDspWorker::spawn(Box::new(
-                qlink_media::audio_dsp::SubbandAec3Backend::new(true, true),
+                qlink_media::audio_dsp::AdaptiveAec3Backend::new(true, true),
             )))
         } else {
             None
         };
-    let audio_dsp_render = audio_dsp.as_ref().map(|d| d.render_ref_handle());
+    let mut audio_dsp_render: Option<qlink_media::audio_dsp::SpscRenderRefProducer> =
+        audio_dsp.as_mut().and_then(|d| d.take_render_ref_producer());
     let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
     if !is_one_shot_cli && !args.headless {
         let mic_flag = local_mic_enabled.clone();
@@ -816,18 +817,22 @@ async fn main() -> Result<()> {
                         while pcm_buf.len() >= frame_samples {
                             let mut frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
                             if let Some(ref d) = dsp_for_mic {
-                                // Process in 10ms (480-sample mono) AEC3/NLMS slices off-thread.
+                                // 10ms (480-sample mono) PBFDAF AEC3 via Wait-Free SPSC fixed-frame ring (0 heap alloc).
                                 let chunk_pairs = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
                                 let mut clean_stereo = Vec::with_capacity(frame.len());
                                 let mut failed = false;
                                 for slice in frame.chunks_exact(chunk_pairs * 2) {
-                                    let mono: Vec<i16> = slice
-                                        .chunks_exact(2)
-                                        .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
-                                        .collect();
-                                    if d.try_submit_mic(mono) {
-                                        if let Some(out_mono) = d.recv_clean_mic_timeout(Duration::from_millis(8)) {
-                                            for s in out_mono {
+                                    let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
+                                    for (i, lr) in slice.chunks_exact(2).enumerate() {
+                                        mono_frame.samples[i] =
+                                            ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
+                                    }
+                                    mono_frame.len = chunk_pairs as u16;
+                                    if d.try_submit_mic_frame(mono_frame) {
+                                        if let Some(out_frame) =
+                                            d.recv_clean_frame_timeout(Duration::from_millis(8))
+                                        {
+                                            for &s in out_frame.as_slice() {
                                                 clean_stereo.push(s);
                                                 clean_stereo.push(s);
                                             }
@@ -1598,7 +1603,7 @@ async fn main() -> Result<()> {
     if !args.no_audio && !args.headless {
         if let Some(mut audio_rx) = session.take_audio_rx() {
             let muted_flag = local_audio_muted.clone();
-            let dsp_for_play = audio_dsp_render.clone();
+            let mut dsp_for_play = audio_dsp_render.take();
             let av_pts_pub = av_audio_pts_us.clone();
             let av_wall_pub = av_audio_wall_us.clone();
             let av_clk_play = av_clock_origin.clone();
@@ -1668,14 +1673,16 @@ async fn main() -> Result<()> {
                             for chunk in playable {
                                 drift_resampler.process_stereo(&chunk, &mut resampled_buf);
                                 let _ = player.write_samples(&resampled_buf);
-                                if let Some(ref d) = dsp_for_play {
+                                if let Some(ref mut d) = dsp_for_play {
                                     let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
                                     for slice in resampled_buf.chunks_exact(aec_n * 2) {
-                                        let mono: Vec<i16> = slice
-                                            .chunks_exact(2)
-                                            .map(|lr| ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16)
-                                            .collect();
-                                        let _ = d.try_feed_render_ref(mono);
+                                        let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
+                                        for (i, lr) in slice.chunks_exact(2).enumerate() {
+                                            mono_frame.samples[i] =
+                                                ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
+                                        }
+                                        mono_frame.len = aec_n as u16;
+                                        let _ = d.try_feed_render_ref_frame(mono_frame);
                                     }
                                 }
                                 let wall_us = av_clk_play.now_us();

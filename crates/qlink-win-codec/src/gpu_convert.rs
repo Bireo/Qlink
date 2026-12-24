@@ -12,6 +12,8 @@
 use anyhow::{anyhow, ensure, Result};
 use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -863,6 +865,9 @@ pub struct GpuConverter {
     outputs: Vec<ID3D11Texture2D>,
     output_views: Vec<ID3D11VideoProcessorOutputView>,
     slot: Cell<usize>,
+    /// B1: GPU 异步围栏（替代 `render_desktop_to_nv12_surface` 热路径同步 `Flush()`）。
+    fence: Option<(ID3D11DeviceContext4, ID3D11Fence)>,
+    fence_seq: Cell<u64>,
     /// Lazily allocated NV12 staging texture (synchronous exact readback).
     staging: RefCell<Option<ID3D11Texture2D>>,
     /// Lazily allocated 2-slot ping-pong NV12 staging ring for pipelined async cross-adapter readback
@@ -933,6 +938,13 @@ impl GpuConverter {
                 }
             }
             let context = device.GetImmediateContext()?;
+            let fence = (|| -> Option<(ID3D11DeviceContext4, ID3D11Fence)> {
+                let dev5: ID3D11Device5 = device.cast().ok()?;
+                let ctx4: ID3D11DeviceContext4 = context.cast().ok()?;
+                let mut f_opt: Option<ID3D11Fence> = None;
+                dev5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut f_opt).ok()?;
+                Some((ctx4, f_opt?))
+            })();
             let vd: ID3D11VideoDevice = device.cast()?;
             let video: ID3D11VideoContext = context.cast()?;
             let is_upscaling = dw > sw || dh > sh;
@@ -1278,6 +1290,8 @@ impl GpuConverter {
                 outputs,
                 output_views,
                 slot: Cell::new(0),
+                fence,
+                fence_seq: Cell::new(0),
                 staging: RefCell::new(None),
                 staging_ring: RefCell::new(None),
                 cursor_staging: RefCell::new(None),
@@ -1314,6 +1328,35 @@ impl GpuConverter {
 
     pub fn clean_desktop_texture(&self) -> &ID3D11Texture2D {
         &self.clean_desktop
+    }
+
+    /// B1: 在 `GpuConverter` 所属上下文排队等待同设备上的 `ID3D11Fence`（0 CPU 阻塞）。
+    /// 若 `QLINK_DISABLE_GPU_FENCE=1` 或围栏属于其他适配器设备（跨卡走 `CrossAdapterBridge`），安全忽略。
+    pub fn wait_gpu_fence(&self, fence: &ID3D11Fence, value: u64) {
+        if value == 0 || crate::vram_ring::is_gpu_fence_disabled() {
+            return;
+        }
+        if let Some((ref ctx4, _)) = self.fence {
+            unsafe {
+                if let Ok(f_dev) = fence.GetDevice() {
+                    if f_dev.as_raw() == self.device.as_raw() {
+                        let _ = ctx4.Wait(fence, value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// B1: 返回最近一次 `render_desktop_to_nv12_surface` 发出的 `ID3D11Fence` 信号值。
+    pub fn last_output_fence(&self) -> Option<(&ID3D11Fence, u64)> {
+        if crate::vram_ring::is_gpu_fence_disabled() {
+            return None;
+        }
+        let seq = self.fence_seq.get();
+        match (&self.fence, seq) {
+            (Some((_, f)), s) if s > 0 => Some((f, s)),
+            _ => None,
+        }
     }
 
     /// Phase 3A: Zero-copy VRAM desktop upload with **in-VRAM HDR 10-bit / FP16 Tone-Map Shader**!
@@ -1479,7 +1522,19 @@ impl GpuConverter {
                     }
                 }
             };
-            self.context.Flush();
+            if !crate::vram_ring::is_gpu_fence_disabled() {
+                if let Some((ref ctx4, ref fence)) = self.fence {
+                    let next = self.fence_seq.get().wrapping_add(1).max(1);
+                    self.fence_seq.set(next);
+                    if ctx4.Signal(fence, next).is_err() {
+                        self.context.Flush();
+                    }
+                } else {
+                    self.context.Flush();
+                }
+            } else {
+                self.context.Flush();
+            }
             Ok(out_tex)
         }
     }
@@ -1858,19 +1913,48 @@ impl GpuConverter {
     }
 }
 
-/// Zero-copy DXGI cross-adapter shared BGRA texture bridge (`SHARED_NTHANDLE | SHARED_KEYEDMUTEX`).
+/// Zero-copy DXGI cross-adapter shared BGRA texture bridge (Node B1: Ping-Pong 双槽 + 双向跨卡共享
+/// `ID3D11Fence`, 带 `QLINK_DISABLE_GPU_FENCE` 实时回退 `SHARED_NTHANDLE | SHARED_KEYEDMUTEX`).
 ///
 /// On hybrid-GPU laptops (AMD/Intel iGPU driving a 144/240/300Hz panel + NVIDIA RTX dGPU):
-/// - The panel-owning iGPU ONLY executes a `<0.2ms` VRAM `CopyResource` (ZERO `VideoProcessorBlt`,
-///   ZERO `Map(D3D11_MAP_READ)` readback stall, ZERO 300Hz DWM stutter!).
+/// - The panel-owning iGPU ONLY executes a `<0.2ms` VRAM `CopyResource` + `Signal` into the
+///   inactive Ping-Pong slot (ZERO `VideoProcessorBlt`, ZERO `Map(READ)` stall, ZERO KeyedMutex contention!).
 /// - WDDM DMA transfers the shared BGRA texture directly into RTX dGPU VRAM where `GpuConverter`
-///   runs `BGRA -> NV12` and feeds `NvencEncoder::encode_d3d11_texture` 100% zero-copy!
-pub struct CrossAdapterBridge {
-    src_ctx: ID3D11DeviceContext,
+///   waits on the cross-adapter `ID3D11Fence` and runs `BGRA -> NV12` + NVENC 100% zero-copy!
+struct CrossAdapterSlot {
+    src_tex: ID3D11Texture2D,
+    dst_tex: ID3D11Texture2D,
+}
+
+struct LegacyKeyedMutexSlot {
     src_tex: ID3D11Texture2D,
     src_mutex: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
     dst_tex: ID3D11Texture2D,
     dst_mutex: windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+}
+
+struct PingPongFenceState {
+    slots: [CrossAdapterSlot; 2],
+    src_write_fence: ID3D11Fence,
+    dst_write_fence: ID3D11Fence,
+    dst_read_fence: ID3D11Fence,
+    src_read_fence: ID3D11Fence,
+    write_slot: AtomicUsize,
+    next_write_seq: AtomicU64,
+    next_read_seq: AtomicU64,
+    slot_read_gen: [AtomicU64; 2],
+    fence_dirty: AtomicBool,
+}
+
+pub struct CrossAdapterBridge {
+    src_dev: ID3D11Device,
+    dst_dev: ID3D11Device,
+    src_ctx: ID3D11DeviceContext,
+    dst_ctx: ID3D11DeviceContext,
+    src_ctx4: Option<ID3D11DeviceContext4>,
+    dst_ctx4: Option<ID3D11DeviceContext4>,
+    ping_pong: Option<PingPongFenceState>,
+    legacy_mutex_slot: Mutex<Option<LegacyKeyedMutexSlot>>,
     width: u32,
     height: u32,
 }
@@ -1878,55 +1962,226 @@ pub struct CrossAdapterBridge {
 unsafe impl Send for CrossAdapterBridge {}
 
 impl CrossAdapterBridge {
-    pub fn new(
+    unsafe fn create_shared_fence_pair(
+        owner_dev5: &ID3D11Device5,
+        peer_dev5: &ID3D11Device5,
+    ) -> Result<(ID3D11Fence, ID3D11Fence)> {
+        use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL};
+
+        let mut owner_fence_opt: Option<ID3D11Fence> = None;
+        if owner_dev5
+            .CreateFence(
+                0,
+                D3D11_FENCE_FLAG_SHARED | D3D11_FENCE_FLAG_SHARED_CROSS_ADAPTER,
+                &mut owner_fence_opt,
+            )
+            .is_err()
+        {
+            owner_fence_opt = None;
+            owner_dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut owner_fence_opt)?;
+        }
+        let owner_fence =
+            owner_fence_opt.ok_or_else(|| anyhow!("CreateFence(shared) returned None"))?;
+        let nt_handle = owner_fence.CreateSharedHandle(None, GENERIC_ALL.0, None)?;
+        let mut peer_fence_opt: Option<ID3D11Fence> = None;
+        let open_res = peer_dev5.OpenSharedFence(nt_handle, &mut peer_fence_opt);
+        let _ = CloseHandle(nt_handle);
+        open_res.map_err(|e| anyhow!("OpenSharedFence failed: {e}"))?;
+        let peer_fence =
+            peer_fence_opt.ok_or_else(|| anyhow!("OpenSharedFence returned None"))?;
+        Ok((owner_fence, peer_fence))
+    }
+
+    unsafe fn create_legacy_keyed_mutex_slot(
         src_dev: &ID3D11Device,
         dst_dev: &ID3D11Device,
         width: u32,
         height: u32,
-    ) -> Result<Self> {
+    ) -> Result<LegacyKeyedMutexSlot> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Dxgi::{
             IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
         };
-        ensure!(width > 0 && height > 0, "CrossAdapterBridge requires non-zero dimensions");
-        unsafe {
-            let td = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
-                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
-            };
+
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+        };
+        let mut src_tex_opt = None;
+        src_dev.CreateTexture2D(&td, None, Some(&mut src_tex_opt))?;
+        let src_tex =
+            src_tex_opt.ok_or_else(|| anyhow!("failed to create legacy cross-adapter src texture"))?;
+        let src_mutex: IDXGIKeyedMutex = src_tex.cast()?;
+        let dxgi_res: IDXGIResource1 = src_tex.cast()?;
+        let nt_handle = dxgi_res.CreateSharedHandle(
+            None,
+            DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+            None,
+        )?;
+        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
+        let open_res = dst_dev1.OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
+        let _ = CloseHandle(nt_handle);
+        let dst_tex = open_res.map_err(|e| anyhow!("OpenSharedResource1(legacy) failed: {e}"))?;
+        let dst_mutex: IDXGIKeyedMutex = dst_tex.cast()?;
+        Ok(LegacyKeyedMutexSlot {
+            src_tex,
+            src_mutex,
+            dst_tex,
+            dst_mutex,
+        })
+    }
+
+    unsafe fn try_init_ping_pong(
+        src_dev: &ID3D11Device,
+        dst_dev: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<PingPongFenceState> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+        };
+
+        let src_dev5: ID3D11Device5 = src_dev.cast()?;
+        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
+        let dst_dev5: ID3D11Device5 = dst_dev.cast()?;
+
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0)
+                as u32,
+        };
+
+        let make_slot = || -> Result<CrossAdapterSlot> {
             let mut src_tex_opt = None;
             src_dev.CreateTexture2D(&td, None, Some(&mut src_tex_opt))?;
-            let src_tex = src_tex_opt.ok_or_else(|| anyhow!("failed to create cross-adapter src texture"))?;
-            let src_mutex: IDXGIKeyedMutex = src_tex.cast()?;
+            let src_tex = src_tex_opt
+                .ok_or_else(|| anyhow!("failed to create Ping-Pong cross-adapter src texture"))?;
             let dxgi_res: IDXGIResource1 = src_tex.cast()?;
             let nt_handle = dxgi_res.CreateSharedHandle(
                 None,
                 DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
                 None,
             )?;
-
-            let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
             let open_res = dst_dev1.OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
             let _ = CloseHandle(nt_handle);
-            let dst_tex = open_res.map_err(|e| anyhow!("OpenSharedResource1 failed: {e}"))?;
-            let dst_mutex: IDXGIKeyedMutex = dst_tex.cast()?;
+            let dst_tex =
+                open_res.map_err(|e| anyhow!("OpenSharedResource1(PingPong) failed: {e}"))?;
+            Ok(CrossAdapterSlot { src_tex, dst_tex })
+        };
+
+        let slot0 = make_slot()?;
+        let slot1 = make_slot()?;
+        let (src_write_fence, dst_write_fence) =
+            Self::create_shared_fence_pair(&src_dev5, &dst_dev5)?;
+        let (dst_read_fence, src_read_fence) =
+            Self::create_shared_fence_pair(&dst_dev5, &src_dev5)?;
+
+        Ok(PingPongFenceState {
+            slots: [slot0, slot1],
+            src_write_fence,
+            dst_write_fence,
+            dst_read_fence,
+            src_read_fence,
+            write_slot: AtomicUsize::new(0),
+            next_write_seq: AtomicU64::new(0),
+            next_read_seq: AtomicU64::new(0),
+            slot_read_gen: [AtomicU64::new(0), AtomicU64::new(0)],
+            fence_dirty: AtomicBool::new(false),
+        })
+    }
+
+    unsafe fn drain_fence(fence: &ID3D11Fence, target: u64) {
+        if target == 0 || fence.GetCompletedValue() >= target {
+            return;
+        }
+        if let Ok(ev) =
+            windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+        {
+            if fence.SetEventOnCompletion(target, ev).is_ok() {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 2000);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+        }
+    }
+
+    pub fn new(
+        src_dev: &ID3D11Device,
+        dst_dev: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        ensure!(
+            width > 0 && height > 0,
+            "CrossAdapterBridge requires non-zero dimensions"
+        );
+        unsafe {
+            if let Ok(mt) = src_dev.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            if let Ok(mt) = dst_dev.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
             let src_ctx = src_dev.GetImmediateContext()?;
+            let dst_ctx = dst_dev.GetImmediateContext()?;
+            let src_ctx4 = src_ctx.cast::<ID3D11DeviceContext4>().ok();
+            let dst_ctx4 = dst_ctx.cast::<ID3D11DeviceContext4>().ok();
+
+            let ping_pong = if src_ctx4.is_some() && dst_ctx4.is_some() {
+                match Self::try_init_ping_pong(src_dev, dst_dev, width, height) {
+                    Ok(pp) => Some(pp),
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            "CrossAdapterBridge Ping-Pong shared fence init fell back to legacy KeyedMutex"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let initial_legacy = if ping_pong.is_none() {
+                Some(Self::create_legacy_keyed_mutex_slot(
+                    src_dev, dst_dev, width, height,
+                )?)
+            } else {
+                None
+            };
 
             Ok(Self {
+                src_dev: src_dev.clone(),
+                dst_dev: dst_dev.clone(),
                 src_ctx,
-                src_tex,
-                src_mutex,
-                dst_tex,
-                dst_mutex,
+                dst_ctx,
+                src_ctx4,
+                dst_ctx4,
+                ping_pong,
+                legacy_mutex_slot: Mutex::new(initial_legacy),
                 width,
                 height,
             })
@@ -1937,28 +2192,92 @@ impl CrossAdapterBridge {
         (self.width, self.height)
     }
 
-    /// Copies `src_bgra` (iGPU VRAM) into the shared texture (`<0.2ms`), flushes, and hands the
-    /// dGPU texture to `f` under `IDXGIKeyedMutex` synchronization (always releasing the mutex).
+    pub fn src_context(&self) -> &ID3D11DeviceContext {
+        &self.src_ctx
+    }
+
+    pub fn is_fence_ping_pong_active(&self) -> bool {
+        self.ping_pong.is_some() && !crate::vram_ring::is_gpu_fence_disabled()
+    }
+
+    /// 跨卡传输 `src_bgra`（iGPU 显存）至 dGPU 并调用 `f(&dst_tex)`：
+    /// - 正常路径（`!is_gpu_fence_disabled()`）：双缓冲 Ping-Pong + 双向跨卡 `ID3D11Fence`，解除单纹理互锁；
+    /// - 回退路径（`QLINK_DISABLE_GPU_FENCE=1` 或老驱动）：先安全排空在飞 `read_fence`，再路由至 `legacy_mutex_slot`。
     pub fn with_transferred_bgra<R>(
         &self,
         src_bgra: &ID3D11Texture2D,
         f: impl FnOnce(&ID3D11Texture2D) -> Result<R>,
     ) -> Result<R> {
         unsafe {
-            self.src_mutex
+            if !crate::vram_ring::is_gpu_fence_disabled() {
+                if let (Some(ref pp), Some(ref src_ctx4), Some(ref dst_ctx4)) =
+                    (&self.ping_pong, &self.src_ctx4, &self.dst_ctx4)
+                {
+                    let slot = pp.write_slot.fetch_xor(1, Ordering::AcqRel);
+                    let prev_gen = pp.slot_read_gen[slot].load(Ordering::Acquire);
+                    if prev_gen > 0 {
+                        src_ctx4
+                            .Wait(&pp.src_read_fence, prev_gen)
+                            .map_err(|e| anyhow!("CrossAdapterBridge src Wait(read_fence) failed: {e}"))?;
+                    }
+                    let w_seq = pp.next_write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    src_ctx4.CopyResource(&pp.slots[slot].src_tex, src_bgra);
+                    src_ctx4
+                        .Signal(&pp.src_write_fence, w_seq)
+                        .map_err(|e| anyhow!("CrossAdapterBridge src Signal(write_fence) failed: {e}"))?;
+                    pp.fence_dirty.store(true, Ordering::Release);
+
+                    dst_ctx4
+                        .Wait(&pp.dst_write_fence, w_seq)
+                        .map_err(|e| anyhow!("CrossAdapterBridge dst Wait(write_fence) failed: {e}"))?;
+                    let res = f(&pp.slots[slot].dst_tex);
+                    let r_seq = pp.next_read_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = dst_ctx4.Signal(&pp.dst_read_fence, r_seq);
+                    pp.slot_read_gen[slot].store(r_seq, Ordering::Release);
+                    return res;
+                }
+            }
+
+            // Kill-Switch (`QLINK_DISABLE_GPU_FENCE=1`) 动态开启或无共享 Fence：先排空在飞 `read_fence`
+            if let Some(ref pp) = self.ping_pong {
+                if pp.fence_dirty.swap(false, Ordering::AcqRel) {
+                    self.src_ctx.Flush();
+                    self.dst_ctx.Flush();
+                    let target_r = pp.next_read_seq.load(Ordering::Acquire);
+                    Self::drain_fence(&pp.dst_read_fence, target_r);
+                }
+            }
+
+            let mut legacy_guard = self
+                .legacy_mutex_slot
+                .lock()
+                .map_err(|_| anyhow!("CrossAdapterBridge legacy_mutex_slot poisoned"))?;
+            if legacy_guard.is_none() {
+                *legacy_guard = Some(Self::create_legacy_keyed_mutex_slot(
+                    &self.src_dev,
+                    &self.dst_dev,
+                    self.width,
+                    self.height,
+                )?);
+            }
+            let legacy = legacy_guard.as_ref().unwrap();
+            legacy
+                .src_mutex
                 .AcquireSync(0, 16)
                 .map_err(|e| anyhow!("CrossAdapterBridge src AcquireSync(0) failed: {e}"))?;
-            self.src_ctx.CopyResource(&self.src_tex, src_bgra);
+            self.src_ctx.CopyResource(&legacy.src_tex, src_bgra);
             self.src_ctx.Flush();
-            self.src_mutex
+            legacy
+                .src_mutex
                 .ReleaseSync(1)
                 .map_err(|e| anyhow!("CrossAdapterBridge src ReleaseSync(1) failed: {e}"))?;
 
-            self.dst_mutex
+            legacy
+                .dst_mutex
                 .AcquireSync(1, 32)
                 .map_err(|e| anyhow!("CrossAdapterBridge dst AcquireSync(1) failed: {e}"))?;
-            let res = f(&self.dst_tex);
-            let _ = self.dst_mutex.ReleaseSync(0);
+            let res = f(&legacy.dst_tex);
+            let _ = legacy.dst_mutex.ReleaseSync(0);
             res
         }
     }
@@ -2382,6 +2701,211 @@ mod tests {
                 "{sw}x{sh}->{dw}x{dh} 2K P-frame readback must average < 3.0ms (got {avg_ms:.3}ms)"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn b1_cross_adapter_ping_pong_120frames_zero_tear_zero_handle_leak_and_kill_switch() -> Result<()> {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
+        crate::mf_h264::ensure_mf_started()?;
+        struct EnvReset(Option<String>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_GPU_FENCE", v),
+                    None => std::env::remove_var("QLINK_DISABLE_GPU_FENCE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var("QLINK_DISABLE_GPU_FENCE").ok());
+        std::env::set_var("QLINK_DISABLE_GPU_FENCE", "0");
+
+        let make_hw_dev = |adapter: Option<&IDXGIAdapter1>| -> Result<ID3D11Device> {
+            let mut dev = None;
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            unsafe {
+                if let Some(adp) = adapter {
+                    D3D11CreateDevice(
+                        adp,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        None,
+                        flags,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev),
+                        None,
+                        None,
+                    )?;
+                } else {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        None,
+                        flags,
+                        Some(&levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev),
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            dev.ok_or_else(|| anyhow!("D3D11CreateDevice failed"))
+        };
+
+        // 优先枚举真机双卡（iGPU + dGPU）；若单卡环境则用同卡双独立设备测试共享纹理+Fence路径
+        let mut hw_adapters: Vec<IDXGIAdapter1> = Vec::new();
+        unsafe {
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut i = 0u32;
+                while let Ok(adp) = factory.EnumAdapters1(i) {
+                    i += 1;
+                    if let Ok(desc) = adp.GetDesc1() {
+                        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                            hw_adapters.push(adp);
+                        }
+                    }
+                }
+            }
+        }
+        let (src_dev, dst_dev, is_real_dual_gpu) = if hw_adapters.len() >= 2 {
+            // 让非 NVIDIA 适配器（如 AMD/Intel iGPU）作为 src，另一块（dGPU）作为 dst
+            let d0 = unsafe { hw_adapters[0].GetDesc1()?.VendorId };
+            let (s_idx, d_idx) = if d0 == 0x10DE { (1, 0) } else { (0, 1) };
+            let s_desc = unsafe { hw_adapters[s_idx].GetDesc1()? };
+            let d_desc = unsafe { hw_adapters[d_idx].GetDesc1()? };
+            eprintln!(
+                "[B1 PROBE] adapters: src=0x{:04X} dst=0x{:04X}",
+                s_desc.VendorId, d_desc.VendorId
+            );
+            match (
+                make_hw_dev(Some(&hw_adapters[s_idx])),
+                make_hw_dev(Some(&hw_adapters[d_idx])),
+            ) {
+                (Ok(s), Ok(d)) => match CrossAdapterBridge::new(&s, &d, 1280, 720) {
+                    Ok(_) => (s, d, true),
+                    Err(e) => {
+                        eprintln!("[B1 PROBE] Cross-adapter OpenSharedResource1 unsupported on this hybrid driver ({e}); falling back to same-adapter dual-device Ping-Pong verification");
+                        (make_hw_dev(None)?, make_hw_dev(None)?, false)
+                    }
+                },
+                _ => (make_hw_dev(None)?, make_hw_dev(None)?, false),
+            }
+        } else {
+            (make_hw_dev(None)?, make_hw_dev(None)?, false)
+        };
+
+        let w = 1280u32;
+        let h = 720u32;
+        let make_pattern_bgra = |dev: &ID3D11Device, val: u8| -> Result<ID3D11Texture2D> {
+            let pixels = vec![val; (w * h * 4) as usize];
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe { dev.CreateTexture2D(&td, Some(&init), Some(&mut tex))? };
+            Ok(tex.unwrap())
+        };
+        let src_a = make_pattern_bgra(&src_dev, 40)?;
+        let src_b = make_pattern_bgra(&src_dev, 210)?;
+        let dst_conv = GpuConverter::new_bt709(w, h, w, h, Some(&dst_dev))?;
+
+        let verify_frame = |bridge: &CrossAdapterBridge, idx: u32, nv12_buf: &mut Vec<u8>| -> Result<()> {
+            let src = if idx % 2 == 0 { &src_a } else { &src_b };
+            let nv12_tex = bridge.with_transferred_bgra(src, |dgpu_bgra| {
+                dst_conv.render_bgra_texture_to_nv12_surface(dgpu_bgra, None)
+            })?;
+            dst_conv.readback_nv12_surface(&nv12_tex, nv12_buf)?;
+            let y_top = nv12_buf[(16 * w + w / 2) as usize];
+            let y_mid = nv12_buf[((h / 2) * w + w / 2) as usize];
+            let y_bot = nv12_buf[((h - 16) * w + w / 2) as usize];
+            if idx % 2 == 0 {
+                assert!(
+                    y_top < 90 && y_mid < 90 && y_bot < 90,
+                    "frame {idx} dark tear/mismatch: top={y_top} mid={y_mid} bot={y_bot}"
+                );
+            } else {
+                assert!(
+                    y_top > 160 && y_mid > 160 && y_bot > 160,
+                    "frame {idx} bright tear/mismatch: top={y_top} mid={y_mid} bot={y_bot}"
+                );
+            }
+            Ok(())
+        };
+
+        // 预热一轮桥接构建以稳定系统底层 DXGI/WDDM 一次性句柄
+        {
+            let warmup_bridge = CrossAdapterBridge::new(&src_dev, &dst_dev, w, h)?;
+            let mut tmp = Vec::new();
+            verify_frame(&warmup_bridge, 0, &mut tmp)?;
+        }
+
+        let mut handles_before = 0u32;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles_before)? };
+
+        let mut nv12_buf = Vec::new();
+        {
+            let bridge = CrossAdapterBridge::new(&src_dev, &dst_dev, w, h)?;
+            assert!(
+                bridge.is_fence_ping_pong_active(),
+                "Ping-Pong Fence mode must be active when QLINK_DISABLE_GPU_FENCE=0"
+            );
+
+            // 1. 120 帧连续 Ping-Pong 零撕裂传输
+            for i in 0..120u32 {
+                verify_frame(&bridge, i, &mut nv12_buf)?;
+            }
+
+            // 2. 同进程实时切换 `QLINK_DISABLE_GPU_FENCE=1` -> 安全排空 read_fence + 切回 KeyedMutex
+            std::env::set_var("QLINK_DISABLE_GPU_FENCE", "1");
+            assert!(!bridge.is_fence_ping_pong_active());
+            for i in 120..140u32 {
+                verify_frame(&bridge, i, &mut nv12_buf)?;
+            }
+
+            // 3. 同进程切回 `QLINK_DISABLE_GPU_FENCE=0` -> 恢复 Ping-Pong Fence
+            std::env::set_var("QLINK_DISABLE_GPU_FENCE", "0");
+            assert!(bridge.is_fence_ping_pong_active());
+            for i in 140..160u32 {
+                verify_frame(&bridge, i, &mut nv12_buf)?;
+            }
+        }
+
+        // 重复创建/销毁 10 轮桥接，验证 NT 共享句柄与 Event 零泄漏
+        for _ in 0..10 {
+            let b = CrossAdapterBridge::new(&src_dev, &dst_dev, w, h)?;
+            verify_frame(&b, 0, &mut nv12_buf)?;
+        }
+
+        let mut handles_after = 0u32;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles_after)? };
+        let handle_delta = handles_after as i64 - handles_before as i64;
+        println!(
+            "[B1 CrossAdapterBridge Ping-Pong] dual_gpu={is_real_dual_gpu} frames=160 handle_before={handles_before} handle_after={handles_after} delta={handle_delta}"
+        );
+        assert!(
+            handle_delta <= 4,
+            "NT handle leak detected across CrossAdapterBridge lifecycle: before={handles_before} after={handles_after}"
+        );
         Ok(())
     }
 }

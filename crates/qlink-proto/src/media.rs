@@ -480,10 +480,24 @@ impl FastDiscreteInputDatagram {
 /// `[1..5]   frame_id (u32 BE)`
 /// `[5..7]   base_shard (u16 BE)` — lowest missing shard index in this bitmap
 /// `[7..13]  missing_mask_48 (6 bytes BE)` — bit `i` (0..48) set means shard `base_shard + i` is missing
-/// `[13]     flags (bit0 = keyframe)`
+/// `[13]     flags (bit0 = keyframe, bit1 = invalidate_ltr)`
 pub const NACK_SHARDS_LEN: usize = 14;
 pub const NACK_FLAG_KEYFRAME: u8 = 0x01;
+/// Node B3：置位表示携带受污染坏帧 `frame_id` 的 LTR 参考帧失效指令（无需 shard 位图）。
+pub const NACK_FLAG_INVALIDATE_LTR: u8 = 0x02;
 const NACK_MASK_48_BITS: u64 = (1u64 << 48) - 1;
+
+/// Node B3：实时读取 `QLINK_DISABLE_LTR` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 当环境变量为 `"1"` / `"true"` / `"on"`（忽略大小写）时返回 `true`。
+#[inline]
+pub fn is_ltr_disabled() -> bool {
+    std::env::var("QLINK_DISABLE_LTR")
+        .ok()
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NackShardsDatagram {
@@ -497,6 +511,21 @@ pub struct NackShardsDatagram {
 impl NackShardsDatagram {
     pub fn is_keyframe(&self) -> bool {
         (self.flags & NACK_FLAG_KEYFRAME) != 0
+    }
+
+    /// Node B3：判断是否为 `0x24` LTR 参考帧失效指令。
+    pub fn is_ltr_invalidate(&self) -> bool {
+        (self.flags & NACK_FLAG_INVALIDATE_LTR) != 0
+    }
+
+    /// Node B3：构造 14B `0x24` LTR 参考帧失效请求（`base_shard = 0, missing_mask_48 = 0, flags = 0x02`）。
+    pub fn for_ltr_invalidate(frame_id: u32) -> Self {
+        Self {
+            frame_id,
+            base_shard: 0,
+            missing_mask_48: 0,
+            flags: NACK_FLAG_INVALIDATE_LTR,
+        }
     }
 
     /// Builds a `NackShardsDatagram` from sorted or unsorted missing shard indices (covers up to 48-shard span).
@@ -558,7 +587,7 @@ impl NackShardsDatagram {
         data.copy_to_slice(&mut mask_be[2..8]);
         let missing_mask_48 = u64::from_be_bytes(mask_be);
         let flags = data.get_u8();
-        if missing_mask_48 == 0 {
+        if missing_mask_48 == 0 && (flags & NACK_FLAG_INVALIDATE_LTR) == 0 {
             return None;
         }
         Some(Self {
@@ -691,5 +720,17 @@ mod tests {
         };
         assert!(NackShardsDatagram::decode(zero_mask.encode()).is_none());
         assert!(NackShardsDatagram::decode(Bytes::from_static(&[MEDIA_NACK_SHARDS; 13])).is_none());
+
+        // Node B3: NACK_FLAG_INVALIDATE_LTR (0x02) allows zero missing_mask_48
+        let ltr = NackShardsDatagram::for_ltr_invalidate(4242);
+        let ltr_raw = ltr.encode();
+        assert_eq!(ltr_raw.len(), NACK_SHARDS_LEN);
+        assert_eq!(ltr_raw[0], MEDIA_NACK_SHARDS);
+        let ltr_dec = NackShardsDatagram::decode(ltr_raw).unwrap();
+        assert_eq!(ltr_dec, ltr);
+        assert!(ltr_dec.is_ltr_invalidate());
+        assert!(!ltr_dec.is_keyframe());
+        assert_eq!(ltr_dec.frame_id, 4242);
+        assert!(ltr_dec.missing_indices().is_empty());
     }
 }

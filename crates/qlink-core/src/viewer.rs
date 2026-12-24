@@ -1228,6 +1228,7 @@ impl ViewerSession {
             }
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+            decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
             let mut migration_ctrl = PathMigrationController::new(if safe_mode_plan1 {
                 PathMigrationConfig::safe_plan1()
             } else {
@@ -1384,6 +1385,7 @@ impl ViewerSession {
                     }
                     _ = tick.tick() => {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+                        decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
                         let out = decoder.expire(Instant::now());
                         for nack in out.nack_requests {
                             let encoded = nack.encode();
@@ -2469,6 +2471,7 @@ impl ViewerSession {
         tokio::spawn(async move {
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+            decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
             let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_idr_req = Instant::now();
@@ -2535,6 +2538,7 @@ impl ViewerSession {
                     }
                     _ = tick.tick() => {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
+                        decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
                         let out = decoder.expire(Instant::now());
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());

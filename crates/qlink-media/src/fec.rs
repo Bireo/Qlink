@@ -7,6 +7,7 @@
 //! Receiving ANY `K` shards out of `K + M` reconstructs the full frame in 0 RTT!
 
 use bytes::Bytes;
+pub use qlink_proto::media::is_ltr_disabled;
 use qlink_proto::media::{NackShardsDatagram, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -268,6 +269,16 @@ pub struct FecDecoder {
     /// Recently parity-reconstructed frames waiting briefly to verify whether missing data
     /// shards were genuinely lost or merely arrived 0.1-15ms out-of-order behind a parity shard.
     verify_missing: BTreeMap<u32, (Instant, Vec<usize>)>,
+    /// Node B3：是否启用高 RTT 1-RTT LTR 局部参考帧自愈（默认 `false` 保持既有单测 100% 不变）。
+    ltr_enabled: bool,
+    /// Node B3：是否已至少完整收到过一个 IDR 关键帧（未见首个关键帧前严禁抑制 `need_idr`）。
+    has_seen_keyframe: bool,
+    /// Node B3：已观测到的最大 `frame_id`（使用 `Option<u32>` 避免 `0` 与回绕边界歧义）。
+    highest_frame_id_seen: Option<u32>,
+    ltr_last_sent_at: Option<Instant>,
+    ltr_sent_at: Option<Instant>,
+    ltr_min_frame_id: Option<u32>,
+    ltr_recovery_until: Option<Instant>,
 }
 
 impl Default for FecDecoder {
@@ -286,7 +297,35 @@ impl FecDecoder {
             reorder_grace: REORDER_GRACE,
             rtt_ms: 0.0,
             verify_missing: BTreeMap::new(),
+            ltr_enabled: false,
+            has_seen_keyframe: false,
+            highest_frame_id_seen: None,
+            ltr_last_sent_at: None,
+            ltr_sent_at: None,
+            ltr_min_frame_id: None,
+            ltr_recovery_until: None,
         }
+    }
+
+    /// Node B3：配置是否启用高 RTT LTR 参考帧局部失效自愈（运行期仍受 `QLINK_DISABLE_LTR` 实时门控）。
+    pub fn set_ltr_enabled(&mut self, enabled: bool) {
+        self.ltr_enabled = enabled;
+    }
+
+    #[inline]
+    fn ltr_active(&self) -> bool {
+        self.ltr_enabled && !is_ltr_disabled()
+    }
+
+    fn clear_ltr_pending(&mut self) {
+        self.ltr_sent_at = None;
+        self.ltr_min_frame_id = None;
+        self.ltr_recovery_until = None;
+    }
+
+    #[inline]
+    fn is_frame_id_newer(candidate: u32, baseline: u32) -> bool {
+        candidate != baseline && candidate.wrapping_sub(baseline) < 0x8000_0000
     }
 
     /// Updates the reorder grace window and R9 NACK time-budget gate from live QUIC RTT so cross-network
@@ -424,8 +463,22 @@ impl FecDecoder {
         Some(nack)
     }
 
-    fn oldest_pending_id(&self) -> Option<u32> {
-        self.pending.keys().next().copied()
+    fn oldest_deferred_id(&self) -> Option<u32> {
+        self.deferred_p_frames.keys().copied().find(|&id| {
+            !self
+                .deferred_p_frames
+                .keys()
+                .any(|&other| Self::is_frame_id_newer(id, other))
+        })
+    }
+
+    fn newest_deferred_id(&self) -> Option<u32> {
+        self.deferred_p_frames.keys().copied().find(|&id| {
+            !self
+                .deferred_p_frames
+                .keys()
+                .any(|&other| Self::is_frame_id_newer(other, id))
+        })
     }
 
     /// True if `frame_id` can be decoded directly on top of `last_completed_frame` without a missing gap.
@@ -444,16 +497,53 @@ impl FecDecoder {
         out.need_idr = true;
     }
 
+    /// Node B3：当满足前置守卫且未处于挂起恢复窗口时，发射 `0x24` LTR-NACK 并开启受控时间窗；
+    /// 若在恢复窗内二次断裂、未见关键帧、无 RTT 或实时关闭 LTR，立即退回传统 `need_idr = true` 兜底。
+    fn trigger_ltr_or_break_chain(&mut self, bad_frame_id: u32, now: Instant, out: &mut FecOutput) {
+        let can_use_ltr = self.ltr_active()
+            && self.has_seen_keyframe
+            && self.rtt_ms.is_finite()
+            && self.rtt_ms > 0.0;
+        if !can_use_ltr || self.ltr_recovery_until.is_some() {
+            self.clear_ltr_pending();
+            self.break_chain(out);
+            return;
+        }
+        let cooldown = Duration::from_millis((self.rtt_ms * 1.1).max(25.0) as u64);
+        if self
+            .ltr_last_sent_at
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+        {
+            self.clear_ltr_pending();
+            self.break_chain(out);
+            return;
+        }
+        self.broken_chain = true;
+        self.deferred_p_frames.clear();
+        self.pending.retain(|_, a| a.meta.is_keyframe());
+        self.ltr_sent_at = Some(now);
+        self.ltr_last_sent_at = Some(now);
+        self.ltr_min_frame_id = self.highest_frame_id_seen;
+        let deadline_ms = (self.rtt_ms * 2.2).clamp(150.0, 380.0) as u64;
+        self.ltr_recovery_until = Some(now + Duration::from_millis(deadline_ms));
+        out.nack_requests
+            .push(NackShardsDatagram::for_ltr_invalidate(bad_frame_id));
+    }
+
     fn flush_ready_deferred(&mut self, out: &mut FecOutput) {
         if self.broken_chain {
             self.deferred_p_frames.clear();
             return;
         }
         loop {
-            let Some(&next_id) = self.deferred_p_frames.keys().next() else {
+            let Some(next_id) = self.oldest_deferred_id() else {
                 break;
             };
-            if self.oldest_pending_id().is_some_and(|b| b <= next_id) {
+            if self
+                .pending
+                .keys()
+                .any(|&b| b == next_id || Self::is_frame_id_newer(next_id, b))
+            {
                 break;
             }
             if !self.is_contiguous_next(next_id) {
@@ -485,6 +575,16 @@ impl FecDecoder {
         if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty() {
             return out;
         }
+        if self
+            .highest_frame_id_seen
+            .is_none_or(|prev| Self::is_frame_id_newer(hdr.frame_id, prev))
+        {
+            self.highest_frame_id_seen = Some(hdr.frame_id);
+        }
+        if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
+            self.clear_ltr_pending();
+            self.break_chain(&mut out);
+        }
         // Record late-arriving data shards for recently parity-completed frames so benign
         // Wi-Fi/5G UDP reordering (parity arriving 0.1-15ms before data) is NEVER miscounted
         // as transport packet loss!
@@ -510,10 +610,23 @@ impl FecDecoder {
             let has_older_recovery_kf = self
                 .pending
                 .iter()
-                .any(|(&id, a)| id < hdr.frame_id && a.meta.is_keyframe());
+                .any(|(&id, a)| Self::is_frame_id_newer(hdr.frame_id, id) && a.meta.is_keyframe());
             if !has_older_recovery_kf {
-                out.need_idr = true;
-                return out;
+                if self.ltr_recovery_until.is_some() && self.ltr_active() {
+                    let wait_floor = Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                    let elapsed = self
+                        .ltr_sent_at
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                    let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                    let strictly_after_trigger = Self::is_frame_id_newer(hdr.frame_id, min_fid);
+                    if !strictly_after_trigger || elapsed < wait_floor {
+                        return out;
+                    }
+                } else {
+                    self.clear_ltr_pending();
+                    out.need_idr = true;
+                    return out;
+                }
             }
         }
         // Ignore duplicate shards for an already-reassembled deferred P-frame.
@@ -590,13 +703,17 @@ impl FecDecoder {
                         .pending
                         .keys()
                         .copied()
-                        .filter(|&id| id < frame.frame_id)
+                        .filter(|&id| Self::is_frame_id_newer(frame.frame_id, id))
                         .collect();
                     for id in obsolete {
                         self.pending.remove(&id);
                     }
-                    self.deferred_p_frames.retain(|&id, _| id > frame.frame_id);
+                    self.deferred_p_frames
+                        .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                    self.has_seen_keyframe = true;
+                    self.clear_ltr_pending();
                     self.broken_chain = false;
+                    out.need_idr = false;
                     self.last_completed_frame = Some(frame.frame_id);
                     out.completed.push(frame);
                     self.flush_ready_deferred(&mut out);
@@ -604,10 +721,9 @@ impl FecDecoder {
                 }
 
                 // Non-keyframe (P-frame): NEVER evict an older pending keyframe!
-                let older_pending_kf = self
-                    .pending
-                    .iter()
-                    .any(|(&id, a)| id < frame.frame_id && a.meta.is_keyframe());
+                let older_pending_kf = self.pending.iter().any(|(&id, a)| {
+                    Self::is_frame_id_newer(frame.frame_id, id) && a.meta.is_keyframe()
+                });
                 if older_pending_kf {
                     self.push_deferred(frame, now, MAX_DEFERRED_BEHIND_KEYFRAME);
                     return out;
@@ -624,7 +740,7 @@ impl FecDecoder {
                     .iter()
                     .filter(|(&id, a)| {
                         let eff_grace = self.pframe_effective_grace(a);
-                        id < frame.frame_id
+                        Self::is_frame_id_newer(frame.frame_id, id)
                             && !a.meta.is_keyframe()
                             && (now.saturating_duration_since(a.created_at) >= eff_grace
                                 || self.deferred_p_frames.len() >= deferred_cap)
@@ -632,18 +748,72 @@ impl FecDecoder {
                     .map(|(&id, _)| id)
                     .collect();
                 if !evictable_p.is_empty() {
+                    let bad_id = evictable_p
+                        .iter()
+                        .copied()
+                        .find(|&id| {
+                            !evictable_p
+                                .iter()
+                                .any(|&other| Self::is_frame_id_newer(id, other))
+                        })
+                        .unwrap_or(evictable_p[0]);
                     out.dropped_frames += evictable_p.len() as u32 + 1;
                     for id in evictable_p {
                         self.pending.remove(&id);
                     }
-                    // Reference frame lost -> break chain immediately so decoders NEVER render corrupted P-frames!
-                    self.break_chain(&mut out);
+                    // Reference frame lost -> attempt 1-RTT LTR invalidation or break chain for IDR!
+                    self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
+                    return out;
+                }
+
+                // Node B3：若处于 LTR 恢复窗口且无更老待决帧，则此完整重组的新 P 帧即完成 1-RTT 局部续接！
+                let still_older = self
+                    .pending
+                    .keys()
+                    .any(|&id| Self::is_frame_id_newer(frame.frame_id, id));
+                if self.ltr_recovery_until.is_some() {
+                    if !self.ltr_active() {
+                        self.clear_ltr_pending();
+                        self.break_chain(&mut out);
+                        return out;
+                    }
+                    if !still_older {
+                        let wait_floor =
+                            Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                        let elapsed = self
+                            .ltr_sent_at
+                            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                        let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                        if elapsed >= wait_floor && Self::is_frame_id_newer(frame.frame_id, min_fid)
+                        {
+                            self.deferred_p_frames
+                                .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                            let gap_in_deferred = self
+                                .oldest_deferred_id()
+                                .is_some_and(|next_id| next_id != frame.frame_id.wrapping_add(1));
+                            if gap_in_deferred {
+                                self.clear_ltr_pending();
+                                self.break_chain(&mut out);
+                                return out;
+                            }
+                            self.broken_chain = false;
+                            self.clear_ltr_pending();
+                            self.last_completed_frame = Some(frame.frame_id);
+                            out.completed.push(frame);
+                            self.flush_ready_deferred(&mut out);
+                            return out;
+                        } else {
+                            self.clear_ltr_pending();
+                            self.break_chain(&mut out);
+                            return out;
+                        }
+                    }
+                    self.push_deferred(frame, now, deferred_cap);
                     return out;
                 }
 
                 // If any fresh older P-frame is still in-flight OR there is a frame_id gap (whole-frame reorder/loss),
                 // defer briefly within REORDER_GRACE before declaring chain broken.
-                let still_older = self.pending.keys().any(|&id| id < frame.frame_id);
                 if still_older || !self.is_contiguous_next(frame.frame_id) {
                     self.push_deferred(frame, now, deferred_cap);
                 } else {
@@ -662,6 +832,11 @@ impl FecDecoder {
     /// stuck behind a totally-lost missing frame_id gap), and emits tail-loss R9 gated NACKs.
     pub fn expire(&mut self, now: Instant) -> FecOutput {
         let mut out = FecOutput::default();
+        if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
+            self.clear_ltr_pending();
+            self.break_chain(&mut out);
+            return out;
+        }
         // Flush parity-recovered frames whose missing data shards still never arrived after the
         // reorder verification window -> these are genuine confirmed packet drops!
         let verify_win = Duration::from_millis((self.rtt_ms * 0.5).clamp(18.0, 60.0) as u64);
@@ -681,7 +856,7 @@ impl FecDecoder {
                 out.confirmed_lost_shards += rem.len() as u32;
             }
         }
-        let newest_deferred = self.deferred_p_frames.keys().next_back().copied();
+        let newest_deferred = self.newest_deferred_id();
         let grace = self.reorder_grace;
         let kf_expire = self.keyframe_expire_limit();
         // A keyframe is paced out at wire rate and may legitimately occupy the chain for up to
@@ -697,7 +872,9 @@ impl FecDecoder {
                 let is_kf = a.meta.is_keyframe();
                 let limit = if is_kf {
                     kf_expire
-                } else if !keyframe_in_flight && newest_deferred.is_some_and(|d| d > id) {
+                } else if !keyframe_in_flight
+                    && newest_deferred.is_some_and(|d| Self::is_frame_id_newer(d, id))
+                {
                     self.pframe_effective_grace(a)
                 } else {
                     self.pframe_expire_limit(a)
@@ -711,20 +888,40 @@ impl FecDecoder {
             .collect();
 
         if !expired.is_empty() {
-            let mut max_expired_id = 0u32;
+            let mut max_expired_id: Option<u32> = None;
             for &(id, _) in &expired {
                 self.pending.remove(&id);
                 out.dropped_frames += 1;
-                max_expired_id = max_expired_id.max(id);
+                if max_expired_id.is_none_or(|prev| Self::is_frame_id_newer(id, prev)) {
+                    max_expired_id = Some(id);
+                }
             }
             // If a newer recovery keyframe is already assembling in `pending`, expiring pre-keyframe
             // P-frames is harmless — do NOT wipe post-keyframe deferred P-frames or trigger a new IDR!
-            let newer_kf_in_flight = self
-                .pending
-                .iter()
-                .any(|(&id, a)| id > max_expired_id && a.meta.is_keyframe());
+            let newer_kf_in_flight = max_expired_id.is_some_and(|max_id| {
+                self.pending
+                    .iter()
+                    .any(|(&id, a)| Self::is_frame_id_newer(id, max_id) && a.meta.is_keyframe())
+            });
             if !newer_kf_in_flight {
-                self.break_chain(&mut out);
+                let any_kf_expired = expired.iter().any(|&(_, is_kf)| is_kf);
+                let bad_id = expired
+                    .iter()
+                    .filter(|&&(_, is_kf)| !is_kf)
+                    .map(|&(id, _)| id)
+                    .find(|&id| {
+                        !expired
+                            .iter()
+                            .filter(|&&(_, is_kf)| !is_kf)
+                            .any(|&(other, _)| Self::is_frame_id_newer(id, other))
+                    })
+                    .unwrap_or(expired[0].0);
+                if any_kf_expired {
+                    self.clear_ltr_pending();
+                    self.break_chain(&mut out);
+                } else {
+                    self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
+                }
             }
             // Still check surviving pending keyframes for tail-loss NACK so a new IDR is rescued immediately.
             let rtt_ms = self.rtt_ms;
@@ -749,18 +946,23 @@ impl FecDecoder {
         // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`):
         // if deferred frame N+1 has waited past reorder_grace, declare the gap lost and request an IDR cleanly.
         if !self.broken_chain {
-            let stale_gap = self
-                .deferred_p_frames
-                .iter()
-                .next()
-                .is_some_and(|(&id, (_, arrived_at))| {
-                    !self.is_contiguous_next(id)
-                        && !self.pending.keys().any(|&p| p < id)
-                        && now.saturating_duration_since(*arrived_at) >= grace
-                });
+            let stale_id = self.oldest_deferred_id();
+            let stale_gap = stale_id.is_some_and(|id| {
+                let arrived_at = self.deferred_p_frames[&id].1;
+                !self.is_contiguous_next(id)
+                    && !self
+                        .pending
+                        .keys()
+                        .any(|&p| Self::is_frame_id_newer(id, p))
+                    && now.saturating_duration_since(arrived_at) >= grace
+            });
             if stale_gap {
+                let bad_id = self
+                    .last_completed_frame
+                    .map(|l| l.wrapping_add(1))
+                    .unwrap_or_else(|| stale_id.unwrap_or(0));
                 out.dropped_frames += 1;
-                self.break_chain(&mut out);
+                self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
                 return out;
             }
         }
@@ -1398,4 +1600,272 @@ mod tests {
         let exp2 = dec.expire(t0 + Duration::from_millis(90));
         assert_eq!(exp2.confirmed_lost_shards, 1, "genuinely lost shard must be confirmed after verify window");
     }
+
+    #[test]
+    fn b3_high_rtt_ltr_nack_recovers_in_1rtt_and_guards_fallback() {
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct ResetEnv(Option<String>);
+        impl Drop for ResetEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset = ResetEnv(prev);
+
+        // 1. 守卫验证：未见关键帧或 rtt_ms == 0 时严禁抑制 need_idr
+        let mut dec_guard = FecDecoder::new();
+        dec_guard.set_ltr_enabled(true);
+        dec_guard.set_rtt_ms(100.0);
+        let p_only = encode_frame(
+            &vec![0x11u8; 2_500],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p_next = encode_frame(
+            &vec![0x22u8; 1_200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 3500, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let t0 = Instant::now();
+        dec_guard.push_datagram(p_only[0].clone(), t0);
+        let mut got_idr_no_kf = false;
+        for s in &p_next {
+            got_idr_no_kf |= dec_guard.push_datagram(s.clone(), t0 + Duration::from_millis(50)).need_idr;
+        }
+        assert!(got_idr_no_kf, "must fall back to need_idr before first keyframe");
+
+        // 2. 高 RTT (100ms >= 75ms) 1-RTT LTR 局部自愈闭环
+        let mut dec = FecDecoder::new();
+        dec.set_ltr_enabled(true);
+        dec.set_rtt_ms(100.0);
+        let s_kf = encode_frame(
+            &vec![0xAAu8; 4_000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in s_kf {
+            let out = dec.push_datagram(s, t0);
+            if !out.completed.is_empty() {
+                assert!(out.completed[0].keyframe);
+            }
+        }
+        // P#2 丢尾包，P#3 在 reorder_grace (35ms) 后到达触发 P#2 淘汰 -> 必须发出 0x24 LTR-NACK 且不设 need_idr
+        let s_p2 = encode_frame(
+            &vec![0x22u8; 3_000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2500, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        dec.push_datagram(s_p2[0].clone(), t0 + Duration::from_millis(5));
+        let mut ltr_nacks = Vec::new();
+        for s in &p_next {
+            let out = dec.push_datagram(s.clone(), t0 + Duration::from_millis(45));
+            assert!(!out.need_idr, "LTR path must suppress IDR pulse on first break");
+            assert!(out.completed.is_empty());
+            ltr_nacks.extend(out.nack_requests);
+        }
+        assert_eq!(ltr_nacks.len(), 1);
+        assert!(ltr_nacks[0].is_ltr_invalidate());
+        assert_eq!(ltr_nacks[0].frame_id, 2);
+
+        // 在下限隔离窗 wait_floor = 90ms 内到达的旧链 P#4 必须丢弃
+        let s_p4_old = encode_frame(
+            &vec![0x44u8; 1_200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 4, rtp_ts_90k: 5000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in s_p4_old {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(80));
+            assert!(out.completed.is_empty());
+            assert!(!out.need_idr);
+        }
+
+        // 超过 wait_floor (t0 + 45ms + 100ms = t0 + 145ms) 到达的 LTR 恢复 P#5 必须成功续接并清除 broken_chain！
+        let p5_data = vec![0x55u8; 1_500];
+        let s_p5 = encode_frame(
+            &p5_data,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 5, rtp_ts_90k: 6500, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let mut recovered = Vec::new();
+        for s in s_p5 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(145));
+            assert!(!out.need_idr);
+            recovered.extend(out.completed);
+        }
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].frame_id, 5);
+        assert!(!recovered[0].keyframe);
+        assert_eq!(recovered[0].data.as_ref(), p5_data.as_slice());
+
+        // 3. 超时兜底验证：触发二次 LTR 后若截止时间到仍无恢复帧，必须立即退回 need_idr = true
+        let s_p6 = encode_frame(
+            &vec![0x66u8; 2_500],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 6, rtp_ts_90k: 8000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        dec.push_datagram(s_p6[0].clone(), t0 + Duration::from_millis(200));
+        let exp_trigger = dec.expire(t0 + Duration::from_millis(330));
+        assert!(exp_trigger.nack_requests.iter().any(|n| n.is_ltr_invalidate()));
+        assert!(!exp_trigger.need_idr);
+        let exp_timeout = dec.expire(t0 + Duration::from_millis(600));
+        assert!(exp_timeout.need_idr, "expired LTR recovery window must fall back to need_idr");
+    }
+
+    #[test]
+    fn b3_ltr_recovery_survives_1frame_udp_reorder_after_wait_floor() {
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct ResetEnv(Option<String>);
+        impl Drop for ResetEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset = ResetEnv(prev);
+
+        let mut dec = FecDecoder::new();
+        dec.set_ltr_enabled(true);
+        dec.set_rtt_ms(100.0);
+        let t0 = Instant::now();
+
+        let kf = encode_frame(
+            &vec![0xAA; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in kf { dec.push_datagram(s, t0); }
+
+        let p2 = encode_frame(
+            &vec![0x22; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p3 = encode_frame(
+            &vec![0x33; 1200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 3000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        dec.push_datagram(p2[0].clone(), t0 + Duration::from_millis(5));
+        for s in p3 { dec.push_datagram(s, t0 + Duration::from_millis(45)); }
+
+        let p5 = encode_frame(
+            &vec![0x55; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 5, rtp_ts_90k: 5000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p6 = encode_frame(
+            &vec![0x66; 1200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 6, rtp_ts_90k: 6000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        // P#5 分片 0 先到，随后 P#6 完整先于 P#5 尾片到达（1ms UDP 乱序）
+        dec.push_datagram(p5[0].clone(), t0 + Duration::from_millis(143));
+        for s in p6 { dec.push_datagram(s, t0 + Duration::from_millis(145)); }
+        let mut completed = Vec::new();
+        for s in p5.into_iter().skip(1) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(146));
+            assert!(!out.need_idr);
+            completed.extend(out.completed.iter().map(|f| f.frame_id));
+        }
+        assert_eq!(completed, vec![5, 6], "1-frame reorder after wait_floor must recover P#5 & flush P#6");
+        assert!(!dec.expire(t0 + Duration::from_millis(280)).need_idr);
+    }
+
+    #[test]
+    fn b3_ltr_timeout_in_push_datagram_early_return_still_triggers_need_idr() {
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct ResetEnv(Option<String>);
+        impl Drop for ResetEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset = ResetEnv(prev);
+
+        let mut dec = FecDecoder::new();
+        dec.set_ltr_enabled(true);
+        dec.set_rtt_ms(100.0);
+        let t0 = Instant::now();
+
+        let kf = encode_frame(
+            &vec![0xAA; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in &kf { dec.push_datagram(s.clone(), t0); }
+
+        let p2 = encode_frame(
+            &vec![0x22; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p3 = encode_frame(
+            &vec![0x33; 1200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 3000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        dec.push_datagram(p2[0].clone(), t0 + Duration::from_millis(5));
+        for s in p3 { dec.push_datagram(s, t0 + Duration::from_millis(45)); }
+
+        // 超过 ltr_recovery_until (45ms + 220ms = 265ms) 时恰好收到一个旧帧早退包（如 kf[0] 重复分片）
+        let timeout_out = dec.push_datagram(kf[0].clone(), t0 + Duration::from_millis(300));
+        assert!(
+            timeout_out.need_idr,
+            "push_datagram hitting ltr_recovery_until before early return must emit need_idr immediately"
+        );
+    }
+
+    #[test]
+    fn b3_frame_id_wraparound_u32_max_to_zero_ordering_safe() {
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+
+        let p_prev = encode_frame(
+            &vec![0x11; 1200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: u32::MAX - 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in p_prev { dec.push_datagram(s, t0); }
+
+        let kf_max = encode_frame(
+            &vec![0xAA; 3000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: u32::MAX, rtp_ts_90k: 2000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p0 = encode_frame(
+            &vec![0x22; 1200],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 0, rtp_ts_90k: 3000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+
+        // KF(u32::MAX) 分片 0 先到，P#0 完整先到（跨 u32::MAX -> 0 边界乱序）
+        dec.push_datagram(kf_max[0].clone(), t0 + Duration::from_millis(2));
+        for s in p0 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(4));
+            assert!(out.completed.is_empty(), "P#0 must defer behind pending KF(u32::MAX)");
+        }
+        // KF(u32::MAX) 尾片到达 -> 必须按序先输出 KF(u32::MAX)，再输出 P#0！
+        let mut ids = Vec::new();
+        for s in kf_max.into_iter().skip(1) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(6));
+            ids.extend(out.completed.iter().map(|f| f.frame_id));
+        }
+        assert_eq!(ids, vec![u32::MAX, 0], "wraparound u32::MAX -> 0 must preserve [KF, P#0] order");
+    }
+
+    static B3_FEC_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

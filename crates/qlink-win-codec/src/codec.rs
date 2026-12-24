@@ -217,6 +217,23 @@ pub fn ensure_hevc_idr_has_param_sets(
     (bytes, is_kf)
 }
 
+/// Node B2 异步编码提交结果（供 `VramEncodeWorker` + `NvencBitstreamReaper` 流水线与直调测试共用）。
+pub enum AsyncSubmitOutcome {
+    /// 已非阻塞提交至 NVENC 硬件，调用方可在锁外等待 `event_handle`（Win32 `HANDLE`），
+    /// 触发后再调用 `finish_async_slot(slot_idx)` 取出码流并解除输入映射。
+    Pending {
+        slot_idx: usize,
+        event_handle: usize,
+        frame_idx: u32,
+        /// 若提交前 3 槽已满，先同步回收的最老槽码流（正常 Reaper 流水线因提前预占槽位恒为 `None`）。
+        reaped: Option<(u64, Vec<EncodedPacket>)>,
+    },
+    /// 当前运行在帧级同步路径（如 MF 编码器、4:4:4 或 `QLINK_DISABLE_NVENC_ASYNC=1`），已直接产出码流。
+    Immediate(Vec<EncodedPacket>),
+    /// 硬件编码器暂需更多输入帧（`NV_ENC_ERR_NEED_MORE_INPUT`）。
+    NeedMoreInput,
+}
+
 /// Unified hardware/software video encoder abstraction (Phase 3A MF H.264/HEVC/AV1 + Phase 3B Native NVENC).
 pub trait VideoEncoder: Send {
     fn codec(&self) -> VideoCodecKind;
@@ -272,6 +289,63 @@ pub trait VideoEncoder: Send {
         nv12_tex: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>>;
+    /// Node B2：实时查询当前是否激活整帧事件异步编码（受 `QLINK_DISABLE_NVENC_ASYNC` 实时控制）。
+    fn supports_async_encode(&self) -> bool {
+        false
+    }
+    /// Node B2：返回异步编码环形槽位上限（默认 1，NVENC 异步模式为 3）。
+    fn async_slot_count(&self) -> usize {
+        1
+    }
+    /// Node B2（接口 B）：非阻塞提交 D3D11 NV12 纹理到异步编码槽；不支持异步或同步回落时直接执行同步编码。
+    fn submit_d3d11_async(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+        _user_tag: u64,
+    ) -> Result<AsyncSubmitOutcome> {
+        self.encode_d3d11_texture(nv12_tex, force_idr)
+            .map(AsyncSubmitOutcome::Immediate)
+    }
+    /// Node B2：在异步完成事件触发后锁定拷贝码流、解锁并解除输入纹理映射。
+    fn finish_async_slot(&mut self, _slot_idx: usize) -> Result<Vec<EncodedPacket>> {
+        Ok(Vec::new())
+    }
+    /// Node B2：当等待超时或异常中断时清理指定异步槽位状态与映射句柄，防止泄漏。
+    fn abort_async_slot(&mut self, _slot_idx: usize) {}
+    /// Node B2：尝试等待并回收最老一个在飞异步槽位（锁外 `WaitForSingleObject`）。
+    fn try_reap_async(&mut self, _timeout_ms: u32) -> Result<Option<(u64, Vec<EncodedPacket>)>> {
+        Ok(None)
+    }
+    /// Node B2：按提交序排空并回收所有在飞异步编码槽位输出。
+    fn drain_async_outputs(&mut self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        Ok(Vec::new())
+    }
+    /// Node B2：标记当前编码器是否挂载了外部 `NvencBitstreamReaper` 线程。
+    /// 挂载后 `submit_d3d11_async` 严禁在存在在飞槽时内部抢占 `slot.event`。
+    fn set_external_async_reaper(&mut self, _enabled: bool) {}
+    /// Node B2：实时检查 `QLINK_NVENC_SLICES` 变化是否需要重配切片模式。
+    fn needs_slice_reconfigure(&self) -> bool {
+        false
+    }
+    /// Node B2：实时查询会话初始化时是否激活了硬件异步编码（不读取环境 Kill-Switch）。
+    fn is_async_initialized_hw(&self) -> bool {
+        false
+    }
+    /// Node B2：取回在 `set_rate_and_qp` / `reconfigure_resolution` / `invalidate_ref_frame`
+    /// 内部排空阶段已硬件取流完成的缓存包（0 静默丢帧）。
+    fn take_drained_async_outputs(&mut self) -> Vec<(u64, Vec<EncodedPacket>)> {
+        Vec::new()
+    }
+    /// Node B3：实时查询编码器是否激活 LTR 参考帧失效自愈能力。
+    fn supports_ltr(&self) -> bool {
+        false
+    }
+    /// Node B3：使指定编码时间戳（`inputTimeStamp`）及其后受污染的短期参考帧失效，
+    /// 令下一帧基于安全 LTR 锚点编出紧凑 P 帧（零 IDR 自愈）。
+    fn invalidate_ref_frame(&mut self, _timestamp: u64) -> bool {
+        false
+    }
     /// Direct BGRA8 VRAM encode (used by Phase 3B Native NVENC True HEVC 4:4:4 via `ARGB` input).
     fn encode_bgra_d3d11_texture(
         &mut self,

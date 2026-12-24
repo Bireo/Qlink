@@ -140,6 +140,8 @@ pub struct HostPeer {
     _portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>>,
     /// `[Phase A]` zero-overhead IETF `.sqlog` sampler (held until `HostPeer` drops).
     _qlog: Option<QlogSamplerHandle>,
+    /// Node B3：接收 Viewer `0x24` (`NACK_FLAG_INVALIDATE_LTR`) 局部参考帧失效请求的 `frame_id`。
+    ltr_invalidate_rx: mpsc::UnboundedReceiver<u32>,
 }
 
 impl Drop for HostPeer {
@@ -610,6 +612,12 @@ impl HostPeer {
     pub fn take_fast_input_rx(&mut self) -> mpsc::Receiver<InputEvent> {
         let (_tx, dummy) = mpsc::channel(1);
         std::mem::replace(&mut self.fast_input_rx, dummy)
+    }
+
+    /// Node B3：接管 `0x24` LTR 参考帧失效事件通道（供 Host `video_tx_task` 消费）。
+    pub fn take_ltr_invalidate_rx(&mut self) -> mpsc::UnboundedReceiver<u32> {
+        let (_tx, dummy) = mpsc::unbounded_channel();
+        std::mem::replace(&mut self.ltr_invalidate_rx, dummy)
     }
 
     /// Returns a handler closure for `STREAM_INPUT_V2 (0x04)` to register with `qlink-tools`'s
@@ -1772,6 +1780,7 @@ async fn accept_peer_session(
     let last_mouse_seq = Arc::new(AtomicU32::new(0));
     let last_rel_seq = Arc::new(AtomicU32::new(0));
     let last_wheel_seq = Arc::new(AtomicU32::new(0));
+    let (ltr_invalidate_tx, ltr_invalidate_rx) = mpsc::unbounded_channel::<u32>();
 
     // P4: Inbound `0x06` E2EE BGP Assist pump (handles mirrored 0x24 NACK, 0x23..0x27 Input, IDR, and Hints).
     let assist_pump_handle = match (bgp_assist.clone(), mux_handle.take_assist_rx()) {
@@ -1782,6 +1791,7 @@ async fn accept_peer_session(
             let a_input_tx = fast_input_tx.clone();
             let a_discrete_seq = discrete_seq.clone();
             let a_idr = idr_requested.clone();
+            let a_ltr_tx = ltr_invalidate_tx.clone();
             let a_mouse_seq = last_mouse_seq.clone();
             let a_rel_seq = last_rel_seq.clone();
             let a_wheel_seq = last_wheel_seq.clone();
@@ -1831,7 +1841,15 @@ async fn accept_peer_session(
                                         live_caps,
                                         qlink_proto::capability::CAP_VIEW,
                                     ) {
-                                        let _ = a_pacer.handle_nack(nack);
+                                        if nack.is_ltr_invalidate() {
+                                            if !qlink_proto::media::is_ltr_disabled() {
+                                                let _ = a_ltr_tx.send(nack.frame_id);
+                                            } else {
+                                                a_idr.store(true, AtomicOrdering::Release);
+                                            }
+                                        } else {
+                                            let _ = a_pacer.handle_nack(nack);
+                                        }
                                     }
                                     continue;
                                 }
@@ -1901,6 +1919,8 @@ async fn accept_peer_session(
     let dg_mouse_seq = last_mouse_seq.clone();
     let dg_rel_seq = last_rel_seq.clone();
     let dg_wheel_seq = last_wheel_seq.clone();
+    let dg_ltr_tx = ltr_invalidate_tx.clone();
+    let dg_idr = idr_requested.clone();
     tokio::spawn(async move {
         let accept_newer = |atom: &AtomicU32, seq: u32| -> bool {
             let mut cur = atom.load(AtomicOrdering::Relaxed);
@@ -1925,7 +1945,15 @@ async fn accept_peer_session(
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
                 // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW`.
                 if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
-                    let _ = dg_pacer.handle_nack(nack);
+                    if nack.is_ltr_invalidate() {
+                        if !qlink_proto::media::is_ltr_disabled() {
+                            let _ = dg_ltr_tx.send(nack.frame_id);
+                        } else {
+                            dg_idr.store(true, AtomicOrdering::Release);
+                        }
+                    } else {
+                        let _ = dg_pacer.handle_nack(nack);
+                    }
                 }
                 continue;
             }
@@ -2205,6 +2233,7 @@ async fn accept_peer_session(
         bgp_assist,
         _portmap_lease: host_portmap_lease,
         _qlog: qlog_handle,
+        ltr_invalidate_rx,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2418,11 +2447,13 @@ async fn accept_direct_lan_connection(
     let max_shard_payload = Arc::new(AtomicUsize::new(initial_payload));
 
     let capability_mask = Arc::new(AtomicU32::new(qlink_proto::capability::CAP_ALL_KNOWN));
+    let (ltr_invalidate_tx, ltr_invalidate_rx) = mpsc::unbounded_channel::<u32>();
     let dg_conn = conn.clone();
     let dg_input_tx = fast_input_tx.clone();
     let dg_discrete_seq = discrete_seq.clone();
     let dg_pacer = pacer.clone();
     let dg_cap_mask = capability_mask.clone();
+    let dg_idr = idr_requested.clone();
     tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
         let mut last_rel_seq: Option<u32> = None;
@@ -2432,7 +2463,15 @@ async fn accept_direct_lan_connection(
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
                 // v3.1 #11: `0x24` video shard NACK gated by `CAP_VIEW`.
                 if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
-                    let _ = dg_pacer.handle_nack(nack);
+                    if nack.is_ltr_invalidate() {
+                        if !qlink_proto::media::is_ltr_disabled() {
+                            let _ = ltr_invalidate_tx.send(nack.frame_id);
+                        } else {
+                            dg_idr.store(true, AtomicOrdering::Release);
+                        }
+                    } else {
+                        let _ = dg_pacer.handle_nack(nack);
+                    }
                 }
                 continue;
             }
@@ -2600,6 +2639,7 @@ async fn accept_direct_lan_connection(
         bgp_assist: None,
         _portmap_lease: Arc::new(Mutex::new(None)),
         _qlog: qlog_handle,
+        ltr_invalidate_rx,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2763,5 +2803,91 @@ mod relay_negotiation_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b3_ltr_nack_routes_to_ltr_rx_and_respects_kill_switch() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct Reset(Option<String>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("QLINK_DISABLE_LTR", v) },
+                    None => unsafe { std::env::remove_var("QLINK_DISABLE_LTR") },
+                }
+            }
+        }
+        let _reset = Reset(prev);
+
+        let host_id = DeviceIdentity::generate();
+        let viewer_id = DeviceIdentity::generate();
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let assist_code = "TEST-B3-LTR-88".to_string();
+        let listener = HostDirectLanListener::bind(
+            host_id,
+            0,
+            None,
+            None,
+            Ipv4Addr::LOCALHOST,
+            assist_code.clone(),
+            peer_tx,
+        )
+        .await
+        .expect("HostDirectLanListener::bind");
+        let port = listener.local_quic_addr().port();
+        let target = qlink_net::lan_discovery::parse_direct_lan_target(
+            &format!("127.0.0.1:{port}"),
+            &assist_code,
+        )
+        .unwrap();
+
+        let viewer = crate::viewer::ViewerSession::connect_direct_lan(&viewer_id, target)
+            .await
+            .expect("connect_direct_lan");
+        let mut host_peer = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .unwrap()
+            .expect("HostPeer accepted");
+
+        // 等待并清空 Viewer 连接后自动发出的首帧 RequestIdr 控制消息
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = host_peer.take_idr_request();
+        let mut ltr_rx = host_peer.take_ltr_invalidate_rx();
+
+        // 1. 发送 0x24 LTR-NACK -> 必须送达 ltr_invalidate_rx，不触发 idr_requested
+        viewer
+            .conn
+            .send_datagram(NackShardsDatagram::for_ltr_invalidate(77).encode())
+            .unwrap();
+        let got_fid = tokio::time::timeout(Duration::from_secs(2), ltr_rx.recv())
+            .await
+            .unwrap()
+            .expect("expected LTR frame_id");
+        assert_eq!(got_fid, 77);
+        assert!(!host_peer.take_idr_request());
+
+        // 2. 实时开启 QLINK_DISABLE_LTR=1 -> 同一连接的 0x24 LTR-NACK 直接退回 idr_requested
+        unsafe { std::env::set_var("QLINK_DISABLE_LTR", "1") };
+        viewer
+            .conn
+            .send_datagram(NackShardsDatagram::for_ltr_invalidate(88).encode())
+            .unwrap();
+        let mut idr_triggered = false;
+        for _ in 0..40 {
+            if host_peer.take_idr_request() {
+                idr_triggered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(idr_triggered, "QLINK_DISABLE_LTR=1 must immediately fall back to IDR request");
+        assert!(ltr_rx.try_recv().is_err());
+
+        drop(viewer);
+        drop(host_peer);
+        drop(listener);
     }
 }

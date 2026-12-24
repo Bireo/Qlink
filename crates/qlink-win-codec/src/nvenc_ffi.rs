@@ -32,6 +32,7 @@ pub const NV_ENC_REGISTER_RESOURCE_VER: u32 = nvencapi_struct_version(3);
 pub const NV_ENC_MAP_INPUT_RESOURCE_VER: u32 = nvencapi_struct_version(4);
 pub const NV_ENC_PIC_PARAMS_VER: u32 = nvencapi_struct_version(4) | (1 << 31);
 pub const NV_ENC_LOCK_BITSTREAM_VER: u32 = nvencapi_struct_version(1);
+pub const NV_ENC_EVENT_PARAMS_VER: u32 = nvencapi_struct_version(1);
 
 // Status codes (`NVENCSTATUS`)
 pub type NVENCSTATUS = u32;
@@ -211,6 +212,10 @@ pub const NV_ENC_CAPS_HEIGHT_MAX: u32 = 17;
 pub const NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE: u32 = 19;
 pub const NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE: u32 = 20;
 pub const NV_ENC_CAPS_SUPPORT_INTRA_REFRESH: u32 = 25;
+/// 异步编码硬件能力探测（注意：`14` 为 `LEVEL_MIN`，必须使用 `30`）。
+pub const NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT: u32 = 30;
+/// Node B3：参考帧失效（`nvEncInvalidateRefFrames` + LTR）硬件能力探测。
+pub const NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION: u32 = 28;
 pub const NV_ENC_CAPS_SUPPORT_YUV444_ENCODE: u32 = 33;
 
 // Multi-pass (`NV_ENC_MULTI_PASS`)
@@ -473,6 +478,20 @@ impl NV_ENC_CONFIG_H264 {
             self.intraRefreshCnt = 0;
         }
     }
+
+    /// Node B3：开启/关闭 H.264 LTR（`flags` bit 14）并设置锚点数量与信任模式。
+    #[inline]
+    pub fn set_enable_ltr(&mut self, enable: bool, num_frames: u32, trust_mode: u32) {
+        if enable {
+            self.flags |= 1 << 14;
+            self.ltrNumFrames = num_frames;
+            self.ltrTrustMode = trust_mode;
+        } else {
+            self.flags &= !(1 << 14);
+            self.ltrNumFrames = 0;
+            self.ltrTrustMode = 0;
+        }
+    }
 }
 
 /// `NV_ENC_CONFIG_HEVC` (NVENC API 11.1, 1400 bytes).
@@ -553,6 +572,20 @@ impl NV_ENC_CONFIG_HEVC {
     #[inline]
     pub fn chroma_format_idc(&self) -> u32 {
         (self.flags >> 9) & 0x3
+    }
+
+    /// Node B3：开启/关闭 HEVC LTR（`flags` bit 5）并设置锚点数量与信任模式。
+    #[inline]
+    pub fn set_enable_ltr(&mut self, enable: bool, num_frames: u32, trust_mode: u32) {
+        if enable {
+            self.flags |= 1 << 5;
+            self.ltrNumFrames = num_frames;
+            self.ltrTrustMode = trust_mode;
+        } else {
+            self.flags &= !(1 << 5);
+            self.ltrNumFrames = 0;
+            self.ltrTrustMode = 0;
+        }
     }
 }
 
@@ -735,8 +768,136 @@ impl Default for NV_ENC_MAP_INPUT_RESOURCE {
     }
 }
 
-/// `NV_ENC_PIC_PARAMS_H264` / `NV_ENC_PIC_PARAMS_HEVC` union placeholder (exact size matching SDK 11.1).
-/// `NV_ENC_CODEC_PIC_PARAMS`: max member is `NV_ENC_PIC_PARAMS_H264` (256 u32s + ptrs = 1568 bytes).
+/// Node B3：`NV_ENC_PIC_PARAMS_H264`（NVENC API 11.1，1536 bytes，含 LTR 标记/引用位域）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NV_ENC_PIC_PARAMS_H264 {
+    pub displayPOCSyntax: u32,
+    pub reserved3: u32,
+    pub refPicFlag: u32,
+    pub colourPlaneId: u32,
+    pub forceIntraRefreshWithFrameCnt: u32,
+    /// Bitfields:
+    /// - bit 0: constrainedFrame
+    /// - bit 1: sliceModeDataUpdate
+    /// - bit 2: ltrMarkFrame
+    /// - bit 3: ltrUseFrames
+    /// - bits 4..=31: reservedBitFields
+    pub flags: u32,
+    pub sliceTypeData: *mut u8,
+    pub sliceTypeArrayCnt: u32,
+    pub sliceMode: u32,
+    pub sliceModeData: u32,
+    pub ltrMarkFrameIdx: u32,
+    pub ltrUseFrameBitmap: u32,
+    pub ltrUsageMode: u32,
+    pub seiPayloadArrayCnt: u32,
+    pub _pad_sei: u32,
+    pub seiPayloadArray: *mut c_void,
+    /// 涵盖 `h264ExtPicParams` + `timeCode` + `reserved[202]`（共 244 * u32 = 976 bytes）。
+    pub reserved: [u32; 244],
+    pub reserved2: [*mut c_void; 61],
+}
+
+impl NV_ENC_PIC_PARAMS_H264 {
+    #[inline]
+    pub fn set_ltr_mark(&mut self, mark: bool, idx: u32) {
+        if mark {
+            self.flags |= 1 << 2;
+            self.ltrMarkFrameIdx = idx;
+        } else {
+            self.flags &= !(1 << 2);
+            self.ltrMarkFrameIdx = 0;
+        }
+    }
+
+    #[inline]
+    pub fn ltr_mark_frame(&self) -> bool {
+        (self.flags & (1 << 2)) != 0
+    }
+
+    #[inline]
+    pub fn set_ltr_use(&mut self, enable: bool, bitmap: u32) {
+        if enable {
+            self.flags |= 1 << 3;
+            self.ltrUseFrameBitmap = bitmap;
+        } else {
+            self.flags &= !(1 << 3);
+            self.ltrUseFrameBitmap = 0;
+        }
+    }
+
+    #[inline]
+    pub fn ltr_use_frames(&self) -> bool {
+        (self.flags & (1 << 3)) != 0
+    }
+}
+
+/// Node B3：`NV_ENC_PIC_PARAMS_HEVC`（NVENC API 11.1，1536 bytes，含 LTR 标记/引用位域）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NV_ENC_PIC_PARAMS_HEVC {
+    pub displayPOCSyntax: u32,
+    pub refPicFlag: u32,
+    pub temporalId: u32,
+    pub forceIntraRefreshWithFrameCnt: u32,
+    /// Bitfields:
+    /// - bit 0: constrainedFrame
+    /// - bit 1: sliceModeDataUpdate
+    /// - bit 2: ltrMarkFrame
+    /// - bit 3: ltrUseFrames
+    /// - bits 4..=31: reservedBitFields
+    pub flags: u32,
+    pub _pad_slice_ptr: u32,
+    pub sliceTypeData: *mut u8,
+    pub sliceTypeArrayCnt: u32,
+    pub sliceMode: u32,
+    pub sliceModeData: u32,
+    pub ltrMarkFrameIdx: u32,
+    pub ltrUseFrameBitmap: u32,
+    pub ltrUsageMode: u32,
+    pub seiPayloadArrayCnt: u32,
+    pub reserved: u32,
+    pub seiPayloadArray: *mut c_void,
+    pub reserved2: [u32; 244],
+    pub reserved3: [*mut c_void; 61],
+}
+
+impl NV_ENC_PIC_PARAMS_HEVC {
+    #[inline]
+    pub fn set_ltr_mark(&mut self, mark: bool, idx: u32) {
+        if mark {
+            self.flags |= 1 << 2;
+            self.ltrMarkFrameIdx = idx;
+        } else {
+            self.flags &= !(1 << 2);
+            self.ltrMarkFrameIdx = 0;
+        }
+    }
+
+    #[inline]
+    pub fn ltr_mark_frame(&self) -> bool {
+        (self.flags & (1 << 2)) != 0
+    }
+
+    #[inline]
+    pub fn set_ltr_use(&mut self, enable: bool, bitmap: u32) {
+        if enable {
+            self.flags |= 1 << 3;
+            self.ltrUseFrameBitmap = bitmap;
+        } else {
+            self.flags &= !(1 << 3);
+            self.ltrUseFrameBitmap = 0;
+        }
+    }
+
+    #[inline]
+    pub fn ltr_use_frames(&self) -> bool {
+        (self.flags & (1 << 3)) != 0
+    }
+}
+
+/// `NV_ENC_CODEC_PIC_PARAMS` union 原始占位（保持与 SDK 11.1 一致的 1568 bytes / 8-byte 对齐）。
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NV_ENC_CODEC_PIC_PARAMS_RAW {
@@ -744,6 +905,21 @@ pub struct NV_ENC_CODEC_PIC_PARAMS_RAW {
 }
 
 impl Default for NV_ENC_CODEC_PIC_PARAMS_RAW {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// Node B3：`NV_ENC_CODEC_PIC_PARAMS` 显式联合体（保持 1568 bytes / 8-byte 对齐不变）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union NV_ENC_CODEC_PIC_PARAMS {
+    pub h264PicParams: NV_ENC_PIC_PARAMS_H264,
+    pub hevcPicParams: NV_ENC_PIC_PARAMS_HEVC,
+    pub raw: NV_ENC_CODEC_PIC_PARAMS_RAW,
+}
+
+impl Default for NV_ENC_CODEC_PIC_PARAMS {
     fn default() -> Self {
         unsafe { std::mem::zeroed() }
     }
@@ -767,7 +943,7 @@ pub struct NV_ENC_PIC_PARAMS {
     pub bufferFmt: u32,
     pub pictureStruct: u32,
     pub pictureType: u32,
-    pub codecPicParams: NV_ENC_CODEC_PIC_PARAMS_RAW,
+    pub codecPicParams: NV_ENC_CODEC_PIC_PARAMS,
     /// `NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE[2]` (32 bytes).
     pub meHintCountsPerBlock: [u32; 8],
     pub meExternalHints: *mut c_void,
@@ -829,6 +1005,23 @@ impl Default for NV_ENC_LOCK_BITSTREAM {
     }
 }
 
+/// `NV_ENC_EVENT_PARAMS`（NVENC API 11.1，x64 精确 1544 字节，`completionEvent` 偏移 8）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NV_ENC_EVENT_PARAMS {
+    pub version: u32,
+    pub reserved: u32,
+    pub completionEvent: *mut c_void,
+    pub reserved1: [u32; 253],
+    pub reserved2: [*mut c_void; 64],
+}
+
+impl Default for NV_ENC_EVENT_PARAMS {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 // Function pointer typedefs matching NVENC API 11.1
 pub type PNVENCOPENENCODESESSIONEX = Option<
     unsafe extern "system" fn(
@@ -874,7 +1067,13 @@ pub type PNVENCLOCKBITSTREAM =
     Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS>;
 pub type PNVENCUNLOCKBITSTREAM =
     Option<unsafe extern "system" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> NVENCSTATUS>;
+pub type PNVENCREGISTERASYNCEVENT =
+    Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_EVENT_PARAMS) -> NVENCSTATUS>;
+pub type PNVENCUNREGISTERASYNCEVENT =
+    Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_EVENT_PARAMS) -> NVENCSTATUS>;
 pub type PNVENCDESTROYENCODER = Option<unsafe extern "system" fn(*mut c_void) -> NVENCSTATUS>;
+pub type PNVENCINVALIDATEREFFRAMES =
+    Option<unsafe extern "system" fn(*mut c_void, u64) -> NVENCSTATUS>;
 pub type PNVENCGETLASTERRORSTRING =
     Option<unsafe extern "system" fn(*mut c_void) -> *const std::ffi::c_char>;
 
@@ -906,12 +1105,12 @@ pub struct NV_ENCODE_API_FUNCTION_LIST {
     pub nvEncUnlockInputBuffer: *mut c_void,
     pub nvEncGetEncodeStats: *mut c_void,
     pub nvEncGetSequenceParams: *mut c_void,
-    pub nvEncRegisterAsyncEvent: *mut c_void,
-    pub nvEncUnregisterAsyncEvent: *mut c_void,
+    pub nvEncRegisterAsyncEvent: PNVENCREGISTERASYNCEVENT,
+    pub nvEncUnregisterAsyncEvent: PNVENCUNREGISTERASYNCEVENT,
     pub nvEncMapInputResource: PNVENCMAPINPUTRESOURCE,
     pub nvEncUnmapInputResource: PNVENCUNMAPINPUTRESOURCE,
     pub nvEncDestroyEncoder: PNVENCDESTROYENCODER,
-    pub nvEncInvalidateRefFrames: *mut c_void,
+    pub nvEncInvalidateRefFrames: PNVENCINVALIDATEREFFRAMES,
     pub nvEncOpenEncodeSessionEx: PNVENCOPENENCODESESSIONEX,
     pub nvEncRegisterResource: PNVENCREGISTERRESOURCE,
     pub nvEncUnregisterResource: PNVENCUNREGISTERRESOURCE,
@@ -953,14 +1152,31 @@ const _: () = {
     assert!(offset_of!(NV_ENC_RC_PARAMS, multiPass) == 100);
     assert!(size_of::<NV_ENC_CONFIG_VUI_PARAMETERS>() == 112);
     assert!(size_of::<NV_ENC_CONFIG_H264>() == 1792);
+    assert!(offset_of!(NV_ENC_CONFIG_H264, sliceMode) == 64);
+    assert!(offset_of!(NV_ENC_CONFIG_HEVC, sliceMode) == 52);
     assert!(size_of::<NV_ENC_CODEC_CONFIG>() == 1792);
+    assert!(size_of::<NV_ENC_EVENT_PARAMS>() == 1544);
+    assert!(offset_of!(NV_ENC_EVENT_PARAMS, completionEvent) == 8);
     assert!(size_of::<NV_ENCODE_API_FUNCTION_LIST>() == 2568);
+    assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncRegisterAsyncEvent) == 8 + 23 * 8);
+    assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncUnregisterAsyncEvent) == 8 + 24 * 8);
+    assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncInvalidateRefFrames) == 8 + 28 * 8);
     assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncOpenEncodeSessionEx) == 8 + 29 * 8);
     assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncReconfigureEncoder) == 8 + 32 * 8);
     assert!(offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncGetEncodePresetConfigEx) == 8 + 39 * 8);
+    assert!(size_of::<NV_ENC_PIC_PARAMS_H264>() == 1536);
+    assert!(size_of::<NV_ENC_PIC_PARAMS_HEVC>() == 1536);
+    assert!(size_of::<NV_ENC_CODEC_PIC_PARAMS>() == 1568);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_H264, flags) == 20);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_H264, ltrMarkFrameIdx) == 44);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_H264, ltrUseFrameBitmap) == 48);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, flags) == 16);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, ltrMarkFrameIdx) == 44);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, ltrUseFrameBitmap) == 48);
     assert!(offset_of!(NV_ENC_INITIALIZE_PARAMS, encodeConfig) == 88);
     assert!(offset_of!(NV_ENC_INITIALIZE_PARAMS, tuningInfo) == 136);
     assert!(offset_of!(NV_ENC_INITIALIZE_PARAMS, bufferFormat) == 140);
+    assert!(offset_of!(NV_ENC_PIC_PARAMS, completionEvent) == 56);
     assert!(offset_of!(NV_ENC_CREATE_BITSTREAM_BUFFER, bitstreamBuffer) == 16);
     assert!(offset_of!(NV_ENC_LOCK_BITSTREAM, bitstreamSizeInBytes) == 36);
     assert!(offset_of!(NV_ENC_LOCK_BITSTREAM, bitstreamBufferPtr) == 56);
@@ -975,11 +1191,23 @@ mod tests {
     fn phase3b_r14_nvenc_abi_11_1_sizes_and_offsets_exact() {
         assert_eq!(size_of::<GUID>(), 16);
         assert_eq!(size_of::<NV_ENCODE_API_FUNCTION_LIST>(), 2568);
+        assert_eq!(
+            offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncRegisterAsyncEvent),
+            8 + 23 * 8
+        );
+        assert_eq!(
+            offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncUnregisterAsyncEvent),
+            8 + 24 * 8
+        );
+        assert_eq!(size_of::<NV_ENC_EVENT_PARAMS>(), 1544);
+        assert_eq!(offset_of!(NV_ENC_EVENT_PARAMS, completionEvent), 8);
         assert_eq!(size_of::<NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS>(), 1552);
         assert_eq!(size_of::<NV_ENC_CAPS_PARAM>(), 256);
         assert_eq!(size_of::<NV_ENC_RC_PARAMS>(), 128);
         assert_eq!(size_of::<NV_ENC_CONFIG_VUI_PARAMETERS>(), 112);
         assert_eq!(size_of::<NV_ENC_CONFIG_H264>(), 1792);
+        assert_eq!(offset_of!(NV_ENC_CONFIG_H264, sliceMode), 64);
+        assert_eq!(offset_of!(NV_ENC_CONFIG_HEVC, sliceMode), 52);
         assert_eq!(size_of::<NV_ENC_CODEC_CONFIG>(), 1792);
         assert_eq!(offset_of!(NV_ENC_CONFIG, gopLength), 20);
         assert_eq!(offset_of!(NV_ENC_CONFIG, rcParams), 40);
@@ -988,7 +1216,43 @@ mod tests {
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, encodeConfig), 88);
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, inputBuffer), 40);
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, outputBitstream), 48);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, completionEvent), 56);
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, bufferFmt), 64);
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, codecPicParams), 80);
+        assert_eq!(
+            offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncInvalidateRefFrames),
+            8 + 28 * 8
+        );
+        assert_eq!(size_of::<NV_ENC_PIC_PARAMS_H264>(), 1536);
+        assert_eq!(size_of::<NV_ENC_PIC_PARAMS_HEVC>(), 1536);
+        assert_eq!(size_of::<NV_ENC_CODEC_PIC_PARAMS>(), 1568);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_H264, flags), 20);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_H264, ltrMarkFrameIdx), 44);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_H264, ltrUseFrameBitmap), 48);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, flags), 16);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, ltrMarkFrameIdx), 44);
+        assert_eq!(offset_of!(NV_ENC_PIC_PARAMS_HEVC, ltrUseFrameBitmap), 48);
+
+        let mut h264_cfg: NV_ENC_CONFIG_H264 = unsafe { std::mem::zeroed() };
+        h264_cfg.set_enable_ltr(true, 2, 0);
+        assert_ne!(h264_cfg.flags & (1 << 14), 0);
+        assert_eq!(h264_cfg.ltrNumFrames, 2);
+        assert_eq!(h264_cfg.ltrTrustMode, 0);
+
+        let mut hevc_cfg: NV_ENC_CONFIG_HEVC = unsafe { std::mem::zeroed() };
+        hevc_cfg.set_enable_ltr(true, 2, 0);
+        assert_ne!(hevc_cfg.flags & (1 << 5), 0);
+        assert_eq!(hevc_cfg.ltrNumFrames, 2);
+        assert_eq!(hevc_cfg.ltrTrustMode, 0);
+
+        let mut codec_pic = NV_ENC_CODEC_PIC_PARAMS::default();
+        unsafe {
+            codec_pic.h264PicParams.set_ltr_mark(true, 1);
+            assert!(codec_pic.h264PicParams.ltr_mark_frame());
+            assert_eq!(codec_pic.h264PicParams.ltrMarkFrameIdx, 1);
+            codec_pic.h264PicParams.set_ltr_use(true, 0b10);
+            assert!(codec_pic.h264PicParams.ltr_use_frames());
+            assert_eq!(codec_pic.h264PicParams.ltrUseFrameBitmap, 0b10);
+        }
     }
 }

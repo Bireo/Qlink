@@ -11,24 +11,95 @@
 #![cfg(windows)]
 
 use crate::codec::{
-    ensure_hevc_idr_has_param_sets, is_hevc_idr, VideoCodecKind, VideoEncoder,
+    ensure_hevc_idr_has_param_sets, is_hevc_idr, AsyncSubmitOutcome, VideoCodecKind, VideoEncoder,
 };
 use crate::mf_h264::{ensure_idr_has_sps_pps, is_h264_idr, EncodedPacket};
 use crate::nvenc_ffi::*;
 use anyhow::{anyhow, ensure, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{Interface, PCWSTR, s};
-use windows::Win32::Foundation::HMODULE;
+use windows::core::{s, Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 const MAX_REGISTERED_CACHE: usize = 8;
+/// Node B2：NVENC 异步输出/事件环形槽位数（`<= gpu_convert::NV12_RING_SLOTS - 1 = 3`）。
+pub const NVENC_ASYNC_SLOTS: usize = 3;
+/// Node B2：内部排空暂存包有界容量（防止 `set_rate_and_qp`/`reconfigure_resolution` 静默丢帧）。
+const MAX_DRAINED_PENDING: usize = 64;
+/// Node B3：双安全 LTR 锚点数量（槽位 `0` / `1` 周期交替轮转，`ltrTrustMode = 0`）。
+const LTR_NUM_FRAMES: u32 = 2;
+/// Node B3：稳态下每 15 帧轮转标记一个新 LTR 安全锚点。
+const LTR_ROTATE_PERIOD_FRAMES: u32 = 15;
+/// Node B3：`encoder_frame_idx <-> inputTimeStamp` 有界映射环容量。
+const LTR_TS_RING_CAP: usize = 128;
+/// Node B3：有效可失效短期参考窗口深度（对齐 DPB + 120fps@100ms 1-RTT ≈ 12 帧，防过期 `ts` 诱发 4× 巨帧脉冲）。
+const MAX_LTR_INVALIDATE_LOOKBACK: usize = 16;
+
+/// Node B3：实时读取 `QLINK_DISABLE_LTR` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 当环境变量为 `"1"` / `"true"` / `"on"`（忽略大小写）时实时禁用 LTR 局部参考帧自愈。
+#[inline]
+pub fn is_ltr_disabled() -> bool {
+    std::env::var("QLINK_DISABLE_LTR")
+        .ok()
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
+
+/// 实时读取 `QLINK_DISABLE_NVENC_ASYNC` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 当设为 `"1"` / `"true"` / `"on"`（忽略大小写）时强制禁用异步编码提交并退回单槽同步等待。
+#[inline]
+pub fn is_nvenc_async_disabled() -> bool {
+    std::env::var("QLINK_DISABLE_NVENC_ASYNC")
+        .ok()
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
+
+/// 实时读取 `QLINK_NVENC_SLICES` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 当显式设为 `"1"` 时强制关闭多 Slice，退回单 Slice（`sliceMode = 0, sliceModeData = 0`）。
+#[inline]
+pub fn is_nvenc_single_slice_forced() -> bool {
+    std::env::var("QLINK_NVENC_SLICES")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// 计算当前编码配置的 `(sliceMode, sliceModeData)`：
+/// - `QLINK_NVENC_SLICES=1` 或静态 4:4:4 阅读模式：`(0, 0)`（单 Slice）；
+/// - `height >= 1080 || fps >= 90`：`(3, 4)`（4-Slice 按帧高均分并行编码/解码）；
+/// - 其余低分辨率低帧率场景：`(0, 0)`。
+#[inline]
+fn compute_slice_config(chroma: NvencChromaMode, height: u32, fps: u32) -> (u32, u32) {
+    if is_nvenc_single_slice_forced() || chroma == NvencChromaMode::Yuv444 {
+        (0, 0)
+    } else if height >= 1080 || fps >= 90 {
+        (3, 4)
+    } else {
+        (0, 0)
+    }
+}
+
+#[inline]
+fn pack_slice_config(mode: u32, data: u32) -> u64 {
+    ((mode as u64) << 32) | (data as u64)
+}
+
+#[inline]
+fn unpack_slice_config(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NvencChromaMode {
@@ -213,6 +284,44 @@ struct RegisteredTexEntry {
     format: u32,
 }
 
+struct AsyncEncodeSlot {
+    bitstream: NV_ENC_OUTPUT_PTR,
+    event: HANDLE,
+    registered: bool,
+    mapped_input: Option<NV_ENC_INPUT_PTR>,
+    user_tag: u64,
+    frame_idx: u32,
+    encode_ts: u64,
+    in_flight: bool,
+}
+
+struct NvencSessionState {
+    slots: Vec<AsyncEncodeSlot>,
+    in_flight_order: VecDeque<usize>,
+    drained_pending: VecDeque<(u64, Vec<EncodedPacket>)>,
+    next_slot: usize,
+    registered_cache: HashMap<usize, RegisteredTexEntry>,
+    /// Node B3：`encoder_frame_idx <-> inputTimeStamp` 有界映射环（容量 128）。
+    ts_ring: VecDeque<(u32, u64)>,
+    /// Node B3：当前仍驻留于 DPB 两个 LTR 槽位的编码时间戳（未建立或已失效为 `0`）。
+    ltr_slot_ts: [u64; LTR_NUM_FRAMES as usize],
+    /// Node B3：最近一次编码 IDR 的时间戳（跨 IDR 严禁再失效旧参考）。
+    last_idr_ts: u64,
+    ltr_next_slot: u32,
+    ltr_frames_since_mark: u32,
+    ltr_has_initial_anchor: bool,
+    ltr_holdoff_frames: u32,
+    last_ltr_marked_slot: Option<(u32, u32)>,
+    width: u32,
+    height: u32,
+    frame_idx: u32,
+    cached_vps: Option<Vec<u8>>,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
+}
+
+unsafe impl Send for NvencSessionState {}
+
 struct NvencReconfigState {
     init_params: NV_ENC_INITIALIZE_PARAMS,
     enc_config: Box<NV_ENC_CONFIG>,
@@ -231,24 +340,22 @@ pub struct NvencEncoder {
     encoder: *mut c_void,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    bitstream: NV_ENC_OUTPUT_PTR,
-    registered_cache: HashMap<usize, RegisteredTexEntry>,
+    session: Mutex<NvencSessionState>,
+    reconfig: Mutex<NvencReconfigState>,
     staging_nv12: Option<ID3D11Texture2D>,
     staging_bgra: Option<ID3D11Texture2D>,
-    reconfig: Mutex<NvencReconfigState>,
     pending_clarity_idr: AtomicBool,
+    slice_config_packed: AtomicU64,
+    height_fps_packed: AtomicU64,
+    external_async_reaper: AtomicBool,
+    async_initialized: bool,
+    ltr_active: bool,
     codec: VideoCodecKind,
     chroma: NvencChromaMode,
     intra_refresh_active: bool,
     spatial_aq_active: bool,
-    width: u32,
-    height: u32,
     fps: u32,
-    frame_idx: u32,
     name: String,
-    cached_vps: Option<Vec<u8>>,
-    cached_sps: Option<Vec<u8>>,
-    cached_pps: Option<Vec<u8>>,
     cross_adapter: bool,
 }
 
@@ -318,13 +425,36 @@ impl NvencEncoder {
             "D3D11 device is not an NVIDIA GPU (Optimus iGPU stays on same-GPU MF zero-copy)"
         );
         let lib = load_nvenc_library()?;
-        let fns = lib.create_function_list()?;
         let context = unsafe { device.GetImmediateContext()? };
         unsafe {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
         }
+
+        let try_async = !is_nvenc_async_disabled();
+        match Self::open_session_inner(device, &context, lib, opts, try_async) {
+            Ok(enc) => Ok(enc),
+            Err(e) if try_async => {
+                // 若异步事件注册或 enableEncodeAsync=1 被驱动拒绝，自动安全退回 enableEncodeAsync=0。
+                tracing::warn!(
+                    error = %e,
+                    "NVENC enableEncodeAsync=1 初始化或事件注册失败，安全回退至同步编码模式"
+                );
+                Self::open_session_inner(device, &context, lib, opts, false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_session_inner(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        lib: &'static NvencLibrary,
+        opts: NvencEncoderOptions,
+        try_async: bool,
+    ) -> Result<Self> {
+        let fns = lib.create_function_list()?;
 
         // 1. Open NVENC encode session on the shared D3D11 device
         let open_fn = fns
@@ -346,16 +476,47 @@ impl NvencEncoder {
             ));
         }
 
-        // Guard ensures `nvEncDestroyEncoder` runs if any subsequent setup step fails!
-        struct SessionGuard {
-            destroy: PNVENCDESTROYENCODER,
+        // Guard ensures all created async events, bitstream buffers, and `nvEncDestroyEncoder`
+        // run cleanly if any subsequent setup step fails!
+        struct SessionGuard<'a> {
+            fns: &'a NV_ENCODE_API_FUNCTION_LIST,
             enc: *mut c_void,
+            slots: Vec<AsyncEncodeSlot>,
             disarm: bool,
         }
-        impl Drop for SessionGuard {
+        impl Drop for SessionGuard<'_> {
             fn drop(&mut self) {
                 if !self.disarm && !self.enc.is_null() {
-                    if let Some(destroy) = self.destroy {
+                    for slot in &mut self.slots {
+                        if slot.registered {
+                            if let Some(unreg_ev) = self.fns.nvEncUnregisterAsyncEvent {
+                                let mut evp = NV_ENC_EVENT_PARAMS {
+                                    version: NV_ENC_EVENT_PARAMS_VER,
+                                    completionEvent: slot.event.0,
+                                    ..Default::default()
+                                };
+                                unsafe {
+                                    let _ = unreg_ev(self.enc, &mut evp);
+                                }
+                            }
+                            slot.registered = false;
+                        }
+                        if !slot.event.is_invalid() && !slot.event.0.is_null() {
+                            unsafe {
+                                let _ = CloseHandle(slot.event);
+                            }
+                            slot.event = HANDLE::default();
+                        }
+                        if !slot.bitstream.is_null() {
+                            if let Some(destroy_bs) = self.fns.nvEncDestroyBitstreamBuffer {
+                                unsafe {
+                                    let _ = destroy_bs(self.enc, slot.bitstream);
+                                }
+                            }
+                            slot.bitstream = std::ptr::null_mut();
+                        }
+                    }
+                    if let Some(destroy) = self.fns.nvEncDestroyEncoder {
                         unsafe {
                             let _ = destroy(self.enc);
                         }
@@ -364,8 +525,9 @@ impl NvencEncoder {
             }
         }
         let mut guard = SessionGuard {
-            destroy: fns.nvEncDestroyEncoder,
+            fns: &fns,
             enc: encoder,
+            slots: Vec::with_capacity(NVENC_ASYNC_SLOTS),
             disarm: false,
         };
 
@@ -375,9 +537,9 @@ impl NvencEncoder {
             VideoCodecKind::Av1 => unreachable!(),
         };
 
-        // 2. Query hardware capabilities (4:4:4, Intra-Refresh, dynamic bitrate, max dims)
+        // 2. Query hardware capabilities (4:4:4, Intra-Refresh, Async Encode, max dims)
         let query_cap = |cap_id: u32| -> i32 {
-            let Some(cap_fn) = fns.nvEncGetEncodeCaps else {
+            let Some(cap_fn) = guard.fns.nvEncGetEncodeCaps else {
                 return 0;
             };
             let mut param = NV_ENC_CAPS_PARAM {
@@ -406,12 +568,12 @@ impl NvencEncoder {
         }
         let supports_ir = query_cap(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
         let intra_refresh_active = opts.enable_intra_refresh && supports_ir;
+        let hw_async_supported = query_cap(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT) != 0;
+        let want_async = try_async && hw_async_supported && !is_nvenc_async_disabled();
+        let hw_ltr_supported = query_cap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
+        let mut ltr_active = hw_ltr_supported && !is_ltr_disabled();
 
-        // 3. Adaptive FPS-aware ULL preset (with >=30% headroom for weaker laptop GPUs / Optimus):
-        // - >=90 FPS (120/144 FPS Gaming): P1+ULL maximizes encode margin even under cross-adapter readback.
-        // - 61..89 FPS: P2+ULL keeps 2K encode ~3.5ms/frame.
-        // - <=60 FPS (Office / Auto / HD / UHD / Original): P3+ULL + Spatial AQ=6 delivers crisp
-        //   fine UI text at ~5ms/frame (avoiding P4's 8.2ms 2K latency).
+        // 3. Adaptive FPS-aware ULL preset
         let preset_guid = if opts.fps >= 90 {
             NV_ENC_PRESET_P1_GUID
         } else if opts.fps > 60 || opts.bitrate_kbps >= 10_000 {
@@ -428,7 +590,7 @@ impl NvencEncoder {
             },
             ..Default::default()
         };
-        if let Some(get_preset_ex) = fns.nvEncGetEncodePresetConfigEx {
+        if let Some(get_preset_ex) = guard.fns.nvEncGetEncodePresetConfigEx {
             let st = unsafe {
                 get_preset_ex(encoder, codec_guid, preset_guid, tuning, &mut preset_cfg)
             };
@@ -438,7 +600,7 @@ impl NvencEncoder {
                     status_name(st)
                 ));
             }
-        } else if let Some(get_preset) = fns.nvEncGetEncodePresetConfig {
+        } else if let Some(get_preset) = guard.fns.nvEncGetEncodePresetConfig {
             let st = unsafe { get_preset(encoder, codec_guid, preset_guid, &mut preset_cfg) };
             if st != NV_ENC_SUCCESS {
                 return Err(anyhow!(
@@ -467,21 +629,19 @@ impl NvencEncoder {
         enc_config.rcParams.vbvBufferSize = vbv_buf;
         enc_config.rcParams.vbvInitialDelay = vbv_buf;
         enc_config.rcParams.lowDelayKeyFrameScale = 2;
-        // Use zero-pass ULL single-pass encoding for >=90fps, >=1440p, or >=10 Mbps (HD/UHD/Original)
-        // streams to shave ~1.5-2.5ms off every frame and hit target bitrates without 2-pass conservatism.
         enc_config.rcParams.multiPass = if fps >= 90 || opts.bitrate_kbps >= 10_000 || opts.height >= 1440 {
             NV_ENC_MULTI_PASS_DISABLED
         } else {
             NV_ENC_TWO_PASS_QUARTER_RESOLUTION
         };
         enc_config.rcParams.set_zero_reorder_delay(true);
-        // Gentle Spatial AQ strength (3 vs 10) keeps crisp desktop text edges sharp without
-        // over-smoothing fine UI glyphs at high bitrates.
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
         enc_config.rcParams.set_qp_bounds(init_min_qp, init_max_qp);
 
         let ir_period = (fps * 2).clamp(30, 240);
         let ir_cnt = 10u32;
+        // Node B2：4-Slice 并行编码策略（受 QLINK_NVENC_SLICES=1 与 4:4:4 静态阅读模式约束）
+        let (slice_mode, slice_mode_data) = compute_slice_config(opts.chroma, opts.height, fps);
 
         match opts.codec {
             VideoCodecKind::Hevc => {
@@ -498,6 +658,12 @@ impl NvencEncoder {
                         NvencChromaMode::Yuv420 => 1,
                     });
                     h.set_intra_refresh(intra_refresh_active, ir_period, ir_cnt);
+                    h.sliceMode = slice_mode;
+                    h.sliceModeData = slice_mode_data;
+                    if ltr_active {
+                        h.set_enable_ltr(true, LTR_NUM_FRAMES, 0);
+                        h.maxNumRefFramesInDPB = h.maxNumRefFramesInDPB.max(4);
+                    }
                     h.hevcVUIParameters.set_bt709(opts.full_range_bt709);
                 }
             }
@@ -515,6 +681,12 @@ impl NvencEncoder {
                         NvencChromaMode::Yuv420 => 1,
                     };
                     h.set_intra_refresh(intra_refresh_active, ir_period, ir_cnt);
+                    h.sliceMode = slice_mode;
+                    h.sliceModeData = slice_mode_data;
+                    if ltr_active {
+                        h.set_enable_ltr(true, LTR_NUM_FRAMES, 0);
+                        h.maxNumRefFrames = h.maxNumRefFrames.max(4);
+                    }
                     h.h264VUIParameters.set_bt709(opts.full_range_bt709);
                 }
             }
@@ -538,7 +710,7 @@ impl NvencEncoder {
             darHeight: opts.height,
             frameRateNum: fps,
             frameRateDen: 1,
-            enableEncodeAsync: 0,
+            enableEncodeAsync: u32::from(want_async),
             enablePTD: 1,
             encodeConfig: (&mut *enc_config) as *mut NV_ENC_CONFIG,
             maxEncodeWidth: max_enc_w,
@@ -548,12 +720,45 @@ impl NvencEncoder {
             ..Default::default()
         };
 
-        let init_fn = fns
+        let init_fn = guard
+            .fns
             .nvEncInitializeEncoder
             .ok_or_else(|| anyhow!("nvEncInitializeEncoder missing"))?;
-        let st = unsafe { init_fn(encoder, &mut init_params) };
+        let mut st = unsafe { init_fn(encoder, &mut init_params) };
+        if st != NV_ENC_SUCCESS && init_params.enableEncodeAsync == 1 {
+            tracing::warn!(
+                status = status_name(st),
+                code = st,
+                "nvEncInitializeEncoder(enableEncodeAsync=1) 被驱动拒绝，自动回退 enableEncodeAsync=0"
+            );
+            init_params.enableEncodeAsync = 0;
+            st = unsafe { init_fn(encoder, &mut init_params) };
+        }
+        if st != NV_ENC_SUCCESS && ltr_active {
+            tracing::warn!(
+                status = status_name(st),
+                code = st,
+                "nvEncInitializeEncoder(enableLTR=1) 被驱动拒绝，自动回退 enableLTR=0 继续正常初始化"
+            );
+            match opts.codec {
+                VideoCodecKind::Hevc => unsafe {
+                    enc_config.encodeCodecConfig.hevcConfig.set_enable_ltr(false, 0, 0);
+                },
+                VideoCodecKind::H264 => unsafe {
+                    enc_config.encodeCodecConfig.h264Config.set_enable_ltr(false, 0, 0);
+                },
+                VideoCodecKind::Av1 => {}
+            }
+            ltr_active = false;
+            init_params.enableEncodeAsync = u32::from(want_async);
+            st = unsafe { init_fn(encoder, &mut init_params) };
+            if st != NV_ENC_SUCCESS && init_params.enableEncodeAsync == 1 {
+                init_params.enableEncodeAsync = 0;
+                st = unsafe { init_fn(encoder, &mut init_params) };
+            }
+        }
         if st != NV_ENC_SUCCESS {
-            let detail = Self::last_error_string_raw(&fns, encoder);
+            let detail = Self::last_error_string_raw(guard.fns, encoder);
             return Err(anyhow!(
                 "nvEncInitializeEncoder({:?}, {:?}, {}x{}) failed: {} ({st}) {detail}",
                 opts.codec,
@@ -564,23 +769,62 @@ impl NvencEncoder {
             ));
         }
 
-        // 5. Allocate reusable output bitstream buffer
-        let create_bs = fns
+        let async_initialized = init_params.enableEncodeAsync == 1;
+
+        // 5. 分配 3 槽可复用输出码流缓冲，并在 enableEncodeAsync=1 时为每槽创建并注册独立自动重置 Win32 Event
+        let create_bs = guard
+            .fns
             .nvEncCreateBitstreamBuffer
             .ok_or_else(|| anyhow!("nvEncCreateBitstreamBuffer missing"))?;
-        let mut bs_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
-            version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-            ..Default::default()
-        };
-        let st = unsafe { create_bs(encoder, &mut bs_params) };
-        if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
-            return Err(anyhow!(
-                "nvEncCreateBitstreamBuffer failed: {} ({st})",
-                status_name(st)
-            ));
+        let reg_ev = guard.fns.nvEncRegisterAsyncEvent;
+        for slot_i in 0..NVENC_ASYNC_SLOTS {
+            let mut bs_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
+                version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
+                ..Default::default()
+            };
+            let st = unsafe { create_bs(encoder, &mut bs_params) };
+            if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
+                return Err(anyhow!(
+                    "nvEncCreateBitstreamBuffer(slot {slot_i}) failed: {} ({st})",
+                    status_name(st)
+                ));
+            }
+            let mut slot = AsyncEncodeSlot {
+                bitstream: bs_params.bitstreamBuffer,
+                event: HANDLE::default(),
+                registered: false,
+                mapped_input: None,
+                user_tag: 0,
+                frame_idx: 0,
+                encode_ts: 0,
+                in_flight: false,
+            };
+            if async_initialized {
+                let reg_fn = reg_ev.ok_or_else(|| anyhow!("nvEncRegisterAsyncEvent missing"))?;
+                let ev = unsafe { CreateEventW(None, false, false, None) }
+                    .map_err(|e| anyhow!("CreateEventW(slot {slot_i}) failed: {e}"))?;
+                slot.event = ev;
+                let mut ev_params = NV_ENC_EVENT_PARAMS {
+                    version: NV_ENC_EVENT_PARAMS_VER,
+                    completionEvent: ev.0,
+                    ..Default::default()
+                };
+                let ev_st = unsafe { reg_fn(encoder, &mut ev_params) };
+                if ev_st != NV_ENC_SUCCESS {
+                    guard.slots.push(slot);
+                    return Err(anyhow!(
+                        "nvEncRegisterAsyncEvent(slot {slot_i}) failed: {} ({ev_st})",
+                        status_name(ev_st)
+                    ));
+                }
+                slot.registered = true;
+            }
+            guard.slots.push(slot);
         }
 
         guard.disarm = true;
+        let slots = std::mem::take(&mut guard.slots);
+        drop(guard);
 
         let chroma_tag = match opts.chroma {
             NvencChromaMode::Yuv444 => "4:4:4",
@@ -601,18 +845,40 @@ impl NvencEncoder {
             bitrate_kbps = opts.bitrate_kbps,
             intra_refresh = intra_refresh_active,
             spatial_aq = opts.enable_spatial_aq,
+            async_encode = async_initialized,
+            ltr_active,
+            slice_mode,
+            slice_mode_data,
             "Phase 3B isolated Native NVENC ULL encoder initialized"
         );
 
+        let slice_packed = pack_slice_config(slice_mode, slice_mode_data);
         Ok(Self {
             fns,
             encoder,
             device: device.clone(),
-            context,
-            bitstream: bs_params.bitstreamBuffer,
-            registered_cache: HashMap::with_capacity(MAX_REGISTERED_CACHE),
-            staging_nv12: None,
-            staging_bgra: None,
+            context: context.clone(),
+            session: Mutex::new(NvencSessionState {
+                slots,
+                in_flight_order: VecDeque::with_capacity(NVENC_ASYNC_SLOTS),
+                drained_pending: VecDeque::with_capacity(NVENC_ASYNC_SLOTS),
+                next_slot: 0,
+                registered_cache: HashMap::with_capacity(MAX_REGISTERED_CACHE),
+                ts_ring: VecDeque::with_capacity(LTR_TS_RING_CAP),
+                ltr_slot_ts: [0; LTR_NUM_FRAMES as usize],
+                last_idr_ts: 0,
+                ltr_next_slot: 0,
+                ltr_frames_since_mark: 0,
+                ltr_has_initial_anchor: false,
+                ltr_holdoff_frames: 0,
+                last_ltr_marked_slot: None,
+                width: opts.width,
+                height: opts.height,
+                frame_idx: 0,
+                cached_vps: None,
+                cached_sps: None,
+                cached_pps: None,
+            }),
             reconfig: Mutex::new(NvencReconfigState {
                 init_params,
                 enc_config,
@@ -622,19 +888,20 @@ impl NvencEncoder {
                 current_fps: fps,
                 current_tight_vbv: false,
             }),
+            staging_nv12: None,
+            staging_bgra: None,
             pending_clarity_idr: AtomicBool::new(false),
+            slice_config_packed: AtomicU64::new(slice_packed),
+            height_fps_packed: AtomicU64::new(pack_slice_config(opts.height, fps)),
+            external_async_reaper: AtomicBool::new(false),
+            async_initialized,
+            ltr_active,
             codec: opts.codec,
             chroma: opts.chroma,
             intra_refresh_active,
             spatial_aq_active: opts.enable_spatial_aq,
-            width: opts.width,
-            height: opts.height,
             fps,
-            frame_idx: 0,
             name,
-            cached_vps: None,
-            cached_sps: None,
-            cached_pps: None,
             cross_adapter: false,
         })
     }
@@ -674,34 +941,138 @@ impl NvencEncoder {
         self.spatial_aq_active
     }
 
-    fn get_or_register_texture(
-        &mut self,
+    /// 返回当前会话在初始化时是否启用了硬件事件异步编码（`enableEncodeAsync = 1`）。
+    pub fn is_async_initialized(&self) -> bool {
+        self.async_initialized
+    }
+
+    /// Node B3：返回当前会话在初始化时是否成功开启 `enableLTR = 1`。
+    pub fn is_ltr_initialized(&self) -> bool {
+        self.ltr_active
+    }
+
+    /// Node B3：返回最近一次打标为 LTR 安全锚点的 `(frame_idx, ltr_slot)`（仅观测用途）。
+    pub fn last_ltr_marked_slot(&self) -> Option<(u32, u32)> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|s| s.last_ltr_marked_slot)
+    }
+
+    /// Node B3：按双安全锚点周期（0/1 轮转）设置 `NV_ENC_PIC_PARAMS` 的 LTR 标记位域。
+    fn prepare_ltr_pic_params(
+        codec: VideoCodecKind,
+        ltr_active: bool,
+        sess: &mut NvencSessionState,
+        is_idr: bool,
+        pic: &mut NV_ENC_PIC_PARAMS,
+    ) {
+        if is_idr {
+            sess.last_idr_ts = pic.inputTimeStamp;
+            sess.ltr_slot_ts = [0; LTR_NUM_FRAMES as usize];
+            sess.ltr_frames_since_mark = 0;
+            sess.ltr_has_initial_anchor = false;
+            sess.ltr_holdoff_frames = 0;
+            sess.ltr_next_slot = 0;
+            return;
+        }
+        if !ltr_active || is_ltr_disabled() {
+            return;
+        }
+        if sess.ltr_holdoff_frames > 0 {
+            sess.ltr_holdoff_frames -= 1;
+            sess.ltr_frames_since_mark = sess.ltr_frames_since_mark.saturating_add(1);
+            return;
+        }
+        sess.ltr_frames_since_mark = sess.ltr_frames_since_mark.saturating_add(1);
+        if !sess.ltr_has_initial_anchor || sess.ltr_frames_since_mark >= LTR_ROTATE_PERIOD_FRAMES {
+            let mark_slot = sess.ltr_next_slot;
+            sess.ltr_next_slot = (mark_slot + 1) % LTR_NUM_FRAMES;
+            sess.ltr_frames_since_mark = 0;
+            sess.ltr_has_initial_anchor = true;
+            sess.ltr_slot_ts[mark_slot as usize] = pic.inputTimeStamp;
+            sess.last_ltr_marked_slot = Some((pic.frameIdx, mark_slot));
+            match codec {
+                VideoCodecKind::H264 => unsafe {
+                    pic.codecPicParams.h264PicParams.set_ltr_mark(true, mark_slot);
+                },
+                VideoCodecKind::Hevc => unsafe {
+                    pic.codecPicParams.hevcPicParams.set_ltr_mark(true, mark_slot);
+                },
+                VideoCodecKind::Av1 => {}
+            }
+        }
+    }
+
+    fn record_ts_ring(sess: &mut NvencSessionState, frame_idx: u32, encode_ts: u64) {
+        if sess.ts_ring.len() >= LTR_TS_RING_CAP {
+            sess.ts_ring.pop_front();
+        }
+        sess.ts_ring.push_back((frame_idx, encode_ts));
+    }
+
+    /// 返回当前生效的 `(sliceMode, sliceModeData)` 配置（如 `(3, 4)` 表示 4-Slice，`(0, 0)` 表示单 Slice）。
+    pub fn active_slice_config(&self) -> (u32, u32) {
+        unpack_slice_config(self.slice_config_packed.load(Ordering::Acquire))
+    }
+
+    fn current_dims(&self) -> (u32, u32) {
+        self.session
+            .lock()
+            .map(|s| (s.width, s.height))
+            .unwrap_or((0, 0))
+    }
+
+    /// 若运行期 `QLINK_NVENC_SLICES` 热切换导致期望 Slice 模式与当前配置不一致，立即排空并重配。
+    fn sync_slice_config_if_needed(&self) {
+        let (cur_mode, cur_data) = unpack_slice_config(self.slice_config_packed.load(Ordering::Acquire));
+        let (cur_h, cur_fps) = unpack_slice_config(self.height_fps_packed.load(Ordering::Acquire));
+        let (want_mode, want_data) = compute_slice_config(self.chroma, cur_h, cur_fps);
+        if (want_mode, want_data) != (cur_mode, cur_data) {
+            let params = self.reconfig.lock().ok().map(|g| {
+                (
+                    g.current_bitrate_kbps,
+                    g.current_min_qp,
+                    g.current_max_qp,
+                    g.current_fps,
+                    g.current_tight_vbv,
+                )
+            });
+            if let Some((br, min_qp, max_qp, fps, tight)) = params {
+                let _ = self.set_rate_and_qp(br, min_qp, max_qp, fps, tight);
+            }
+        }
+    }
+
+    fn get_or_register_texture_locked(
+        fns: &NV_ENCODE_API_FUNCTION_LIST,
+        encoder: *mut c_void,
+        sess: &mut NvencSessionState,
         tex: &ID3D11Texture2D,
         expected_fmt: u32,
     ) -> Result<NV_ENC_REGISTERED_PTR> {
         let key = tex.as_raw() as usize;
-        if let Some(entry) = self.registered_cache.get(&key) {
+        if let Some(entry) = sess.registered_cache.get(&key) {
             if entry.format == expected_fmt {
                 return Ok(entry.registered);
             }
         }
         // Evict entire cache if > MAX_REGISTERED_CACHE (prevents unbounded COM holds on resize)
-        if self.registered_cache.len() >= MAX_REGISTERED_CACHE {
-            self.clear_registered_cache();
+        if sess.registered_cache.len() >= MAX_REGISTERED_CACHE {
+            Self::clear_registered_cache_locked(fns, encoder, sess);
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         ensure!(
-            desc.Width == self.width && desc.Height == self.height,
+            desc.Width == sess.width && desc.Height == sess.height,
             "NVENC texture dimension mismatch: got {}x{}, expected {}x{}",
             desc.Width,
             desc.Height,
-            self.width,
-            self.height
+            sess.width,
+            sess.height
         );
 
-        let reg_fn = self
-            .fns
+        let reg_fn = fns
             .nvEncRegisterResource
             .ok_or_else(|| anyhow!("nvEncRegisterResource missing"))?;
         let mut reg = NV_ENC_REGISTER_RESOURCE {
@@ -716,16 +1087,16 @@ impl NvencEncoder {
             bufferUsage: NV_ENC_INPUT_IMAGE,
             ..Default::default()
         };
-        let st = unsafe { reg_fn(self.encoder, &mut reg) };
+        let st = unsafe { reg_fn(encoder, &mut reg) };
         if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
-            let detail = Self::last_error_string_raw(&self.fns, self.encoder);
+            let detail = Self::last_error_string_raw(fns, encoder);
             return Err(anyhow!(
                 "nvEncRegisterResource(fmt=0x{expected_fmt:x}) failed: {} ({st}) {detail}",
                 status_name(st)
             ));
         }
         let handle = reg.registeredResource;
-        self.registered_cache.insert(
+        sess.registered_cache.insert(
             key,
             RegisteredTexEntry {
                 _tex: tex.clone(),
@@ -736,25 +1107,261 @@ impl NvencEncoder {
         Ok(handle)
     }
 
-    fn clear_registered_cache(&mut self) {
-        if let Some(unreg) = self.fns.nvEncUnregisterResource {
-            for (_, entry) in self.registered_cache.drain() {
+    fn clear_registered_cache_locked(
+        fns: &NV_ENCODE_API_FUNCTION_LIST,
+        encoder: *mut c_void,
+        sess: &mut NvencSessionState,
+    ) {
+        if let Some(unreg) = fns.nvEncUnregisterResource {
+            for (_, entry) in sess.registered_cache.drain() {
                 unsafe {
-                    let _ = unreg(self.encoder, entry.registered);
+                    let _ = unreg(encoder, entry.registered);
                 }
             }
         } else {
-            self.registered_cache.clear();
+            sess.registered_cache.clear();
         }
     }
 
+    /// 在持有 `session` 锁的前提下完成已触发事件的异步槽：
+    /// `nvEncLockBitstream` -> 拷贝并修补参数集 -> `nvEncUnlockBitstream` -> `nvEncUnmapInputResource`。
+    fn finish_async_slot_locked(
+        fns: &NV_ENCODE_API_FUNCTION_LIST,
+        encoder: *mut c_void,
+        codec: VideoCodecKind,
+        sess: &mut NvencSessionState,
+        slot_idx: usize,
+    ) -> Result<(u64, Vec<EncodedPacket>)> {
+        ensure!(slot_idx < sess.slots.len(), "invalid async slot index {slot_idx}");
+        ensure!(sess.slots[slot_idx].in_flight, "async slot {slot_idx} is not in-flight");
+
+        let lock_fn = fns
+            .nvEncLockBitstream
+            .ok_or_else(|| anyhow!("nvEncLockBitstream missing"))?;
+        let unlock_fn = fns
+            .nvEncUnlockBitstream
+            .ok_or_else(|| anyhow!("nvEncUnlockBitstream missing"))?;
+        let unmap_fn = fns.nvEncUnmapInputResource;
+
+        let bitstream = sess.slots[slot_idx].bitstream;
+        let user_tag = sess.slots[slot_idx].user_tag;
+        let encode_ts = sess.slots[slot_idx].encode_ts;
+        let mut lock = NV_ENC_LOCK_BITSTREAM {
+            version: NV_ENC_LOCK_BITSTREAM_VER,
+            outputBitstream: bitstream,
+            ..Default::default()
+        };
+        let st = unsafe { lock_fn(encoder, &mut lock) };
+        if st != NV_ENC_SUCCESS {
+            Self::abort_async_slot_locked(fns, encoder, sess, slot_idx);
+            let detail = Self::last_error_string_raw(fns, encoder);
+            return Err(anyhow!(
+                "nvEncLockBitstream(slot {slot_idx}) failed: {} ({st}) {detail}",
+                status_name(st)
+            ));
+        }
+
+        let bytes = if !lock.bitstreamBufferPtr.is_null() && lock.bitstreamSizeInBytes > 0 {
+            unsafe {
+                std::slice::from_raw_parts(
+                    lock.bitstreamBufferPtr as *const u8,
+                    lock.bitstreamSizeInBytes as usize,
+                )
+                .to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        let is_idr_type =
+            lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I;
+        unsafe {
+            let _ = unlock_fn(encoder, bitstream);
+            if let Some(mapped_ptr) = sess.slots[slot_idx].mapped_input.take() {
+                if let Some(unmap) = unmap_fn {
+                    let _ = unmap(encoder, mapped_ptr);
+                }
+            }
+        }
+        sess.slots[slot_idx].in_flight = false;
+        sess.in_flight_order.retain(|&i| i != slot_idx);
+
+        if bytes.is_empty() {
+            return Ok((user_tag, Vec::new()));
+        }
+        let (patched, keyframe) = match codec {
+            VideoCodecKind::Hevc => {
+                let kf = is_idr_type || is_hevc_idr(&bytes);
+                ensure_hevc_idr_has_param_sets(
+                    bytes,
+                    kf,
+                    &mut sess.cached_vps,
+                    &mut sess.cached_sps,
+                    &mut sess.cached_pps,
+                )
+            }
+            VideoCodecKind::H264 => {
+                let kf = is_idr_type || is_h264_idr(&bytes);
+                ensure_idr_has_sps_pps(bytes, kf, &mut sess.cached_sps, &mut sess.cached_pps)
+            }
+            VideoCodecKind::Av1 => (bytes, is_idr_type),
+        };
+        Ok((
+            user_tag,
+            vec![EncodedPacket {
+                data: patched,
+                keyframe,
+                encode_timestamp: encode_ts,
+            }],
+        ))
+    }
+
+    fn abort_async_slot_locked(
+        fns: &NV_ENCODE_API_FUNCTION_LIST,
+        encoder: *mut c_void,
+        sess: &mut NvencSessionState,
+        slot_idx: usize,
+    ) {
+        if slot_idx < sess.slots.len() {
+            if let Some(mapped_ptr) = sess.slots[slot_idx].mapped_input.take() {
+                if let Some(unmap) = fns.nvEncUnmapInputResource {
+                    unsafe {
+                        let _ = unmap(encoder, mapped_ptr);
+                    }
+                }
+            }
+            sess.slots[slot_idx].in_flight = false;
+            sess.in_flight_order.retain(|&i| i != slot_idx);
+        }
+    }
+
+    /// 锁外 `WaitForSingleObject` 排空所有在飞异步槽位（绝不在持有 `session` 或 `reconfig` 锁时等待事件）。
+    fn drain_in_flight_internal(&self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        let mut drained = Vec::new();
+        loop {
+            let next = {
+                let sess = self
+                    .session
+                    .lock()
+                    .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+                sess.in_flight_order
+                    .front()
+                    .copied()
+                    .map(|slot_idx| (slot_idx, sess.slots[slot_idx].event.0 as usize))
+            };
+            let Some((slot_idx, ev_raw)) = next else {
+                break;
+            };
+            if ev_raw != 0 {
+                let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
+                if wait_rc != WAIT_OBJECT_0 {
+                    if let Ok(mut sess) = self.session.lock() {
+                        Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
+                    }
+                    return Err(anyhow!(
+                        "NVENC async WaitForSingleObject failed/timed out during drain: 0x{:x}",
+                        wait_rc.0
+                    ));
+                }
+            }
+            let mut sess = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            if sess.slots[slot_idx].in_flight {
+                let item = Self::finish_async_slot_locked(
+                    &self.fns,
+                    self.encoder,
+                    self.codec,
+                    &mut sess,
+                    slot_idx,
+                )?;
+                drained.push(item);
+            } else {
+                sess.in_flight_order.retain(|&i| i != slot_idx);
+            }
+        }
+        Ok(drained)
+    }
+
+    fn push_drained_pending_locked(
+        sess: &mut NvencSessionState,
+        item: (u64, Vec<EncodedPacket>),
+    ) {
+        if item.1.is_empty() {
+            return;
+        }
+        if sess.drained_pending.len() >= MAX_DRAINED_PENDING {
+            sess.drained_pending.pop_front();
+        }
+        sess.drained_pending.push_back(item);
+    }
+
+    /// 最佳努力排空所有在飞异步槽（用于 `Drop` / `reconfigure_resolution` / `set_rate_and_qp` 前置清理）。
+    /// 当 `preserve_outputs == true` 时将已编码完成的包写入 `drained_pending`，确保 0 静默丢帧。
+    fn drain_in_flight_best_effort(&self, preserve_outputs: bool) {
+        while let Ok(next) = self.session.lock().map(|s| {
+            s.in_flight_order
+                .front()
+                .copied()
+                .map(|slot_idx| (slot_idx, s.slots[slot_idx].event.0 as usize))
+        }) {
+            let Some((slot_idx, ev_raw)) = next else {
+                break;
+            };
+            if ev_raw != 0 {
+                let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
+                if wait_rc != WAIT_OBJECT_0 {
+                    if let Ok(mut sess) = self.session.lock() {
+                        Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
+                    }
+                    continue;
+                }
+            }
+            if let Ok(mut sess) = self.session.lock() {
+                if sess.slots[slot_idx].in_flight {
+                    match Self::finish_async_slot_locked(
+                        &self.fns,
+                        self.encoder,
+                        self.codec,
+                        &mut sess,
+                        slot_idx,
+                    ) {
+                        Ok(item) => {
+                            if preserve_outputs {
+                                Self::push_drained_pending_locked(&mut sess, item);
+                            }
+                        }
+                        Err(_) => {
+                            Self::abort_async_slot_locked(
+                                &self.fns,
+                                self.encoder,
+                                &mut sess,
+                                slot_idx,
+                            );
+                        }
+                    }
+                } else {
+                    sess.in_flight_order.retain(|&i| i != slot_idx);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 接口 A（同步帧级语义）：即使会话以 `enableEncodeAsync = 1` 初始化或运行期触发了
+    /// `QLINK_DISABLE_NVENC_ASYNC=1`，仍传有效已注册 `slot.event` 并立即 `WaitForSingleObject`
+    /// （绝不传 `NULL` 导致 `NV_ENC_ERR_INVALID_EVENT`），然后取流解锁并解除映射。
     fn encode_registered_d3d11(
         &mut self,
         tex: &ID3D11Texture2D,
         expected_fmt: u32,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>> {
-        let reg_handle = self.get_or_register_texture(tex, expected_fmt)?;
+        self.sync_slice_config_if_needed();
+        // 若此前存在未回收异步槽，先安全排空（保留已完成包至 drained_pending）以保证编码序与 DPB 一致。
+        self.drain_in_flight_best_effort(true);
+
         let map_fn = self
             .fns
             .nvEncMapInputResource
@@ -767,132 +1374,134 @@ impl NvencEncoder {
             .fns
             .nvEncEncodePicture
             .ok_or_else(|| anyhow!("nvEncEncodePicture missing"))?;
-        let lock_fn = self
-            .fns
-            .nvEncLockBitstream
-            .ok_or_else(|| anyhow!("nvEncLockBitstream missing"))?;
-        let unlock_fn = self
-            .fns
-            .nvEncUnlockBitstream
-            .ok_or_else(|| anyhow!("nvEncUnlockBitstream missing"))?;
 
-        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
-            version: NV_ENC_MAP_INPUT_RESOURCE_VER,
-            registeredResource: reg_handle,
-            ..Default::default()
-        };
-        let st = unsafe { map_fn(self.encoder, &mut map) };
-        if st != NV_ENC_SUCCESS || map.mappedResource.is_null() {
-            return Err(anyhow!(
-                "nvEncMapInputResource failed: {} ({st})",
-                status_name(st)
-            ));
-        }
+        let (slot_idx, ev_raw, mapped_ptr) = {
+            let mut sess = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            let slot_idx = sess.next_slot % sess.slots.len();
+            let reg_handle = Self::get_or_register_texture_locked(
+                &self.fns,
+                self.encoder,
+                &mut sess,
+                tex,
+                expected_fmt,
+            )?;
 
-        let mapped_ptr = map.mappedResource;
-        let mapped_fmt = if map.mappedBufferFmt != 0 {
-            map.mappedBufferFmt
-        } else {
-            expected_fmt
-        };
+            let mut map = NV_ENC_MAP_INPUT_RESOURCE {
+                version: NV_ENC_MAP_INPUT_RESOURCE_VER,
+                registeredResource: reg_handle,
+                ..Default::default()
+            };
+            let st = unsafe { map_fn(self.encoder, &mut map) };
+            if st != NV_ENC_SUCCESS || map.mappedResource.is_null() {
+                return Err(anyhow!(
+                    "nvEncMapInputResource failed: {} ({st})",
+                    status_name(st)
+                ));
+            }
+            let mapped_ptr = map.mappedResource;
+            let mapped_fmt = if map.mappedBufferFmt != 0 {
+                map.mappedBufferFmt
+            } else {
+                expected_fmt
+            };
 
-        let encode_res = (|| -> Result<Vec<EncodedPacket>> {
+            let ev_handle = if self.async_initialized {
+                let ev = sess.slots[slot_idx].event;
+                unsafe {
+                    let _ = ResetEvent(ev);
+                }
+                ev.0
+            } else {
+                std::ptr::null_mut()
+            };
             let clarity_idr = self.pending_clarity_idr.swap(false, Ordering::AcqRel);
+            let cur_frame_idx = sess.frame_idx;
+            let is_idr = force_idr || clarity_idr || cur_frame_idx == 0;
+            let encode_ts = (cur_frame_idx as u64).saturating_add(1);
             let mut pic = NV_ENC_PIC_PARAMS {
                 version: NV_ENC_PIC_PARAMS_VER,
-                inputWidth: self.width,
-                inputHeight: self.height,
-                inputPitch: self.width,
-                encodePicFlags: if force_idr || clarity_idr || self.frame_idx == 0 {
+                inputWidth: sess.width,
+                inputHeight: sess.height,
+                inputPitch: sess.width,
+                encodePicFlags: if is_idr {
                     NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
                 } else {
                     0
                 },
-                frameIdx: self.frame_idx,
-                inputTimeStamp: self.frame_idx as u64,
+                frameIdx: cur_frame_idx,
+                inputTimeStamp: encode_ts,
                 inputDuration: 1,
                 inputBuffer: mapped_ptr,
-                outputBitstream: self.bitstream,
+                outputBitstream: sess.slots[slot_idx].bitstream,
+                completionEvent: ev_handle,
                 bufferFmt: mapped_fmt,
                 pictureStruct: NV_ENC_PIC_STRUCT_FRAME,
                 ..Default::default()
             };
+            Self::prepare_ltr_pic_params(self.codec, self.ltr_active, &mut sess, is_idr, &mut pic);
 
             let st = unsafe { enc_fn(self.encoder, &mut pic) };
             if st == NV_ENC_ERR_NEED_MORE_INPUT {
-                self.frame_idx = self.frame_idx.wrapping_add(1);
+                sess.frame_idx = sess.frame_idx.wrapping_add(1);
+                unsafe {
+                    let _ = unmap_fn(self.encoder, mapped_ptr);
+                }
                 return Ok(Vec::new());
             }
             if st != NV_ENC_SUCCESS {
                 let detail = Self::last_error_string_raw(&self.fns, self.encoder);
+                unsafe {
+                    let _ = unmap_fn(self.encoder, mapped_ptr);
+                }
                 return Err(anyhow!(
                     "nvEncEncodePicture failed: {} ({st}) {detail}",
                     status_name(st)
                 ));
             }
+            Self::record_ts_ring(&mut sess, cur_frame_idx, encode_ts);
+            sess.slots[slot_idx].mapped_input = Some(mapped_ptr);
+            sess.slots[slot_idx].user_tag = cur_frame_idx as u64;
+            sess.slots[slot_idx].frame_idx = cur_frame_idx;
+            sess.slots[slot_idx].encode_ts = encode_ts;
+            sess.slots[slot_idx].in_flight = true;
+            sess.in_flight_order.push_back(slot_idx);
+            sess.frame_idx = sess.frame_idx.wrapping_add(1);
+            sess.next_slot = (slot_idx + 1) % sess.slots.len();
+            (slot_idx, ev_handle as usize, mapped_ptr)
+        };
 
-            let mut lock = NV_ENC_LOCK_BITSTREAM {
-                version: NV_ENC_LOCK_BITSTREAM_VER,
-                outputBitstream: self.bitstream,
-                ..Default::default()
-            };
-            let st = unsafe { lock_fn(self.encoder, &mut lock) };
-            if st != NV_ENC_SUCCESS {
+        if ev_raw != 0 {
+            let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
+            if wait_rc != WAIT_OBJECT_0 {
+                if let Ok(mut sess) = self.session.lock() {
+                    Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
+                } else {
+                    unsafe {
+                        let _ = unmap_fn(self.encoder, mapped_ptr);
+                    }
+                }
                 return Err(anyhow!(
-                    "nvEncLockBitstream failed: {} ({st})",
-                    status_name(st)
+                    "NVENC sync-wait WaitForSingleObject failed/timed out: 0x{:x}",
+                    wait_rc.0
                 ));
             }
-
-            let bytes = if !lock.bitstreamBufferPtr.is_null() && lock.bitstreamSizeInBytes > 0 {
-                unsafe {
-                    std::slice::from_raw_parts(
-                        lock.bitstreamBufferPtr as *const u8,
-                        lock.bitstreamSizeInBytes as usize,
-                    )
-                    .to_vec()
-                }
-            } else {
-                Vec::new()
-            };
-            let is_idr_type =
-                lock.pictureType == NV_ENC_PIC_TYPE_IDR || lock.pictureType == NV_ENC_PIC_TYPE_I;
-            unsafe {
-                let _ = unlock_fn(self.encoder, self.bitstream);
-            }
-
-            self.frame_idx = self.frame_idx.wrapping_add(1);
-            if bytes.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let (patched, keyframe) = match self.codec {
-                VideoCodecKind::Hevc => {
-                    let kf = is_idr_type || is_hevc_idr(&bytes);
-                    ensure_hevc_idr_has_param_sets(
-                        bytes,
-                        kf,
-                        &mut self.cached_vps,
-                        &mut self.cached_sps,
-                        &mut self.cached_pps,
-                    )
-                }
-                VideoCodecKind::H264 => {
-                    let kf = is_idr_type || is_h264_idr(&bytes);
-                    ensure_idr_has_sps_pps(bytes, kf, &mut self.cached_sps, &mut self.cached_pps)
-                }
-                VideoCodecKind::Av1 => (bytes, is_idr_type),
-            };
-            Ok(vec![EncodedPacket {
-                data: patched,
-                keyframe,
-            }])
-        })();
-
-        unsafe {
-            let _ = unmap_fn(self.encoder, mapped_ptr);
         }
-        encode_res
+
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+        let (_, pkts) = Self::finish_async_slot_locked(
+            &self.fns,
+            self.encoder,
+            self.codec,
+            &mut sess,
+            slot_idx,
+        )?;
+        Ok(pkts)
     }
 }
 
@@ -933,6 +1542,387 @@ impl VideoEncoder for NvencEncoder {
         self.intra_refresh_active
     }
 
+    fn supports_async_encode(&self) -> bool {
+        self.async_initialized && !is_nvenc_async_disabled()
+    }
+
+    fn async_slot_count(&self) -> usize {
+        if self.supports_async_encode() {
+            NVENC_ASYNC_SLOTS
+        } else {
+            1
+        }
+    }
+
+    /// Node B2（接口 B）：非阻塞提交 D3D11 NV12 纹理到 3 槽循环异步流水；
+    /// 若运行期触发 `QLINK_DISABLE_NVENC_ASYNC=1` 且外部无在飞 Reaper 槽时安全退回单槽同步等待模式。
+    /// 若外部 Reaper 尚持有在飞槽位（`external_async_reaper == true && !in_flight_order.is_empty()`），
+    /// 绝不调用 `drain_in_flight_best_effort()` 争抢自动重置 `slot.event`。
+    fn submit_d3d11_async(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+        user_tag: u64,
+    ) -> Result<AsyncSubmitOutcome> {
+        let external_reaper = self.external_async_reaper.load(Ordering::Acquire);
+        let has_reaper_in_flight = external_reaper
+            && self
+                .session
+                .lock()
+                .map(|s| !s.in_flight_order.is_empty())
+                .unwrap_or(false);
+        if !has_reaper_in_flight {
+            self.sync_slice_config_if_needed();
+            if !self.supports_async_encode() {
+                let expected_fmt = match self.chroma {
+                    NvencChromaMode::Yuv420 => NV_ENC_BUFFER_FORMAT_NV12,
+                    NvencChromaMode::Yuv444 => NV_ENC_BUFFER_FORMAT_ARGB,
+                };
+                let pkts = self.encode_registered_d3d11(nv12_tex, expected_fmt, force_idr)?;
+                return Ok(AsyncSubmitOutcome::Immediate(pkts));
+            }
+        } else if !self.async_initialized {
+            return Err(anyhow!(
+                "NVENC async slot in-flight while session is not async-initialized"
+            ));
+        }
+
+        // 若直调方（非外部 Reaper 模式）未及时回收导致 3 槽全满，锁外等待最老槽完成并返回其包
+        let mut reaped: Option<(u64, Vec<EncodedPacket>)> = None;
+        if !external_reaper {
+            loop {
+                let oldest_full = {
+                    let sess = self
+                        .session
+                        .lock()
+                        .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+                    if sess.in_flight_order.len() >= sess.slots.len() {
+                        sess.in_flight_order
+                            .front()
+                            .copied()
+                            .map(|idx| (idx, sess.slots[idx].event.0 as usize))
+                    } else {
+                        None
+                    }
+                };
+                let Some((old_slot, old_ev)) = oldest_full else {
+                    break;
+                };
+                if old_ev != 0 {
+                    let wait_rc = unsafe { WaitForSingleObject(HANDLE(old_ev as *mut c_void), 2000) };
+                    if wait_rc != WAIT_OBJECT_0 {
+                        if let Ok(mut sess) = self.session.lock() {
+                            Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, old_slot);
+                        }
+                        return Err(anyhow!(
+                            "NVENC async WaitForSingleObject failed on full ring: 0x{:x}",
+                            wait_rc.0
+                        ));
+                    }
+                }
+                let mut sess = self
+                    .session
+                    .lock()
+                    .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+                if sess.slots[old_slot].in_flight {
+                    reaped = Some(Self::finish_async_slot_locked(
+                        &self.fns,
+                        self.encoder,
+                        self.codec,
+                        &mut sess,
+                        old_slot,
+                    )?);
+                    break;
+                } else {
+                    sess.in_flight_order.retain(|&i| i != old_slot);
+                }
+            }
+        }
+
+        let expected_fmt = match self.chroma {
+            NvencChromaMode::Yuv420 => NV_ENC_BUFFER_FORMAT_NV12,
+            NvencChromaMode::Yuv444 => NV_ENC_BUFFER_FORMAT_ARGB,
+        };
+        let map_fn = self
+            .fns
+            .nvEncMapInputResource
+            .ok_or_else(|| anyhow!("nvEncMapInputResource missing"))?;
+        let unmap_fn = self
+            .fns
+            .nvEncUnmapInputResource
+            .ok_or_else(|| anyhow!("nvEncUnmapInputResource missing"))?;
+        let enc_fn = self
+            .fns
+            .nvEncEncodePicture
+            .ok_or_else(|| anyhow!("nvEncEncodePicture missing"))?;
+
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+        let slot_count = sess.slots.len();
+        let slot_idx = (0..slot_count)
+            .map(|offset| (sess.next_slot + offset) % slot_count)
+            .find(|&idx| !sess.slots[idx].in_flight)
+            .ok_or_else(|| anyhow!("no free NVENC async slot available"))?;
+
+        let reg_handle = Self::get_or_register_texture_locked(
+            &self.fns,
+            self.encoder,
+            &mut sess,
+            nv12_tex,
+            expected_fmt,
+        )?;
+        let mut map = NV_ENC_MAP_INPUT_RESOURCE {
+            version: NV_ENC_MAP_INPUT_RESOURCE_VER,
+            registeredResource: reg_handle,
+            ..Default::default()
+        };
+        let st = unsafe { map_fn(self.encoder, &mut map) };
+        if st != NV_ENC_SUCCESS || map.mappedResource.is_null() {
+            return Err(anyhow!(
+                "nvEncMapInputResource failed: {} ({st})",
+                status_name(st)
+            ));
+        }
+        let mapped_ptr = map.mappedResource;
+        let mapped_fmt = if map.mappedBufferFmt != 0 {
+            map.mappedBufferFmt
+        } else {
+            expected_fmt
+        };
+
+        let ev = sess.slots[slot_idx].event;
+        unsafe {
+            let _ = ResetEvent(ev);
+        }
+        let clarity_idr = self.pending_clarity_idr.swap(false, Ordering::AcqRel);
+        let cur_frame_idx = sess.frame_idx;
+        let is_idr = force_idr || clarity_idr || cur_frame_idx == 0;
+        let encode_ts = (cur_frame_idx as u64).saturating_add(1);
+        let mut pic = NV_ENC_PIC_PARAMS {
+            version: NV_ENC_PIC_PARAMS_VER,
+            inputWidth: sess.width,
+            inputHeight: sess.height,
+            inputPitch: sess.width,
+            encodePicFlags: if is_idr {
+                NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
+            } else {
+                0
+            },
+            frameIdx: cur_frame_idx,
+            inputTimeStamp: encode_ts,
+            inputDuration: 1,
+            inputBuffer: mapped_ptr,
+            outputBitstream: sess.slots[slot_idx].bitstream,
+            completionEvent: ev.0,
+            bufferFmt: mapped_fmt,
+            pictureStruct: NV_ENC_PIC_STRUCT_FRAME,
+            ..Default::default()
+        };
+        Self::prepare_ltr_pic_params(self.codec, self.ltr_active, &mut sess, is_idr, &mut pic);
+
+        let st = unsafe { enc_fn(self.encoder, &mut pic) };
+        if st == NV_ENC_ERR_NEED_MORE_INPUT {
+            sess.frame_idx = sess.frame_idx.wrapping_add(1);
+            unsafe {
+                let _ = unmap_fn(self.encoder, mapped_ptr);
+            }
+            if let Some((_, pkts)) = reaped {
+                return Ok(AsyncSubmitOutcome::Immediate(pkts));
+            }
+            return Ok(AsyncSubmitOutcome::NeedMoreInput);
+        }
+        if st != NV_ENC_SUCCESS {
+            let detail = Self::last_error_string_raw(&self.fns, self.encoder);
+            unsafe {
+                let _ = unmap_fn(self.encoder, mapped_ptr);
+            }
+            return Err(anyhow!(
+                "nvEncEncodePicture(async slot {slot_idx}) failed: {} ({st}) {detail}",
+                status_name(st)
+            ));
+        }
+
+        Self::record_ts_ring(&mut sess, cur_frame_idx, encode_ts);
+        sess.slots[slot_idx].mapped_input = Some(mapped_ptr);
+        sess.slots[slot_idx].user_tag = user_tag;
+        sess.slots[slot_idx].frame_idx = cur_frame_idx;
+        sess.slots[slot_idx].encode_ts = encode_ts;
+        sess.slots[slot_idx].in_flight = true;
+        sess.in_flight_order.push_back(slot_idx);
+        sess.next_slot = (slot_idx + 1) % slot_count;
+        sess.frame_idx = sess.frame_idx.wrapping_add(1);
+
+        Ok(AsyncSubmitOutcome::Pending {
+            slot_idx,
+            event_handle: ev.0 as usize,
+            frame_idx: cur_frame_idx,
+            reaped,
+        })
+    }
+
+    fn finish_async_slot(&mut self, slot_idx: usize) -> Result<Vec<EncodedPacket>> {
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+        let (_, pkts) = Self::finish_async_slot_locked(
+            &self.fns,
+            self.encoder,
+            self.codec,
+            &mut sess,
+            slot_idx,
+        )?;
+        Ok(pkts)
+    }
+
+    fn abort_async_slot(&mut self, slot_idx: usize) {
+        if let Ok(mut sess) = self.session.lock() {
+            Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
+        }
+    }
+
+    fn try_reap_async(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<EncodedPacket>)>> {
+        {
+            let mut sess = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            if let Some(item) = sess.drained_pending.pop_front() {
+                return Ok(Some(item));
+            }
+        }
+        let next = {
+            let sess = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            sess.in_flight_order
+                .front()
+                .copied()
+                .map(|slot_idx| (slot_idx, sess.slots[slot_idx].event.0 as usize))
+        };
+        let Some((slot_idx, ev_raw)) = next else {
+            return Ok(None);
+        };
+        if ev_raw != 0 {
+            let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), timeout_ms) };
+            if wait_rc == WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if wait_rc != WAIT_OBJECT_0 {
+                if let Ok(mut sess) = self.session.lock() {
+                    Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
+                }
+                return Err(anyhow!(
+                    "try_reap_async WaitForSingleObject failed: 0x{:x}",
+                    wait_rc.0
+                ));
+            }
+        }
+        let mut sess = self
+            .session
+            .lock()
+            .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+        if !sess.slots[slot_idx].in_flight {
+            sess.in_flight_order.retain(|&i| i != slot_idx);
+            return Ok(None);
+        }
+        let item = Self::finish_async_slot_locked(
+            &self.fns,
+            self.encoder,
+            self.codec,
+            &mut sess,
+            slot_idx,
+        )?;
+        Ok(Some(item))
+    }
+
+    fn drain_async_outputs(&mut self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        let mut drained: Vec<(u64, Vec<EncodedPacket>)> = {
+            let mut sess = self
+                .session
+                .lock()
+                .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            sess.drained_pending.drain(..).collect()
+        };
+        drained.extend(self.drain_in_flight_internal()?);
+        Ok(drained)
+    }
+
+    fn set_external_async_reaper(&mut self, enabled: bool) {
+        self.external_async_reaper.store(enabled, Ordering::Release);
+    }
+
+    fn needs_slice_reconfigure(&self) -> bool {
+        let (cur_mode, cur_data) = unpack_slice_config(self.slice_config_packed.load(Ordering::Acquire));
+        let (cur_h, cur_fps) = unpack_slice_config(self.height_fps_packed.load(Ordering::Acquire));
+        let (want_mode, want_data) = compute_slice_config(self.chroma, cur_h, cur_fps);
+        (want_mode, want_data) != (cur_mode, cur_data)
+    }
+
+    fn is_async_initialized_hw(&self) -> bool {
+        self.async_initialized
+    }
+
+    fn take_drained_async_outputs(&mut self) -> Vec<(u64, Vec<EncodedPacket>)> {
+        if let Ok(mut sess) = self.session.lock() {
+            sess.drained_pending.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn supports_ltr(&self) -> bool {
+        self.ltr_active && !is_ltr_disabled()
+    }
+
+    fn invalidate_ref_frame(&mut self, bad_ts: u64) -> bool {
+        if !self.supports_ltr() || bad_ts == 0 {
+            return false;
+        }
+        let Some(inv_fn) = self.fns.nvEncInvalidateRefFrames else {
+            return false;
+        };
+        // 先在锁外排空在飞异步槽位（保留已完成的包至 drained_pending），确保不与 Reaper 并发调用 NVENC C API。
+        self.drain_in_flight_best_effort(true);
+        let Ok(mut sess) = self.session.lock() else {
+            return false;
+        };
+        if bad_ts < sess.last_idr_ts {
+            return false;
+        }
+        let in_recent_window = sess
+            .ts_ring
+            .iter()
+            .rev()
+            .take(MAX_LTR_INVALIDATE_LOOKBACK)
+            .any(|&(_, ts)| ts == bad_ts);
+        let is_live_ltr_anchor = sess.ltr_slot_ts.contains(&bad_ts);
+        if !in_recent_window && !is_live_ltr_anchor {
+            return false;
+        }
+        let st = unsafe { inv_fn(self.encoder, bad_ts) };
+        if st == NV_ENC_SUCCESS {
+            for slot_ts in &mut sess.ltr_slot_ts {
+                if *slot_ts == bad_ts {
+                    *slot_ts = 0;
+                }
+            }
+            sess.ltr_holdoff_frames = 2;
+            true
+        } else {
+            tracing::warn!(
+                bad_ts,
+                status = status_name(st),
+                code = st,
+                "nvEncInvalidateRefFrames failed; caller should fall back to IDR"
+            );
+            false
+        }
+    }
+
     /// Phase 3B Hero Feature: Zero-stall `< 1ms` live bitrate change via `nvEncReconfigureEncoder`
     /// (`resetEncoder = 0`, `forceIDR = 0`) — eliminates the 51ms MF encoder teardown/rebuild!
     fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
@@ -954,18 +1944,51 @@ impl VideoEncoder for NvencEncoder {
         let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
             return false;
         };
-        let Ok(mut st_guard) = self.reconfig.lock() else {
-            return false;
-        };
         let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
         let clamped_min_qp = min_qp.clamp(1, 46);
         let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
         let clamped_fps = fps.clamp(5, 240);
+
+        // 先在未持锁状态下排空全部在飞异步槽（保留已完成包至 drained_pending），随后严格按 `session_lock -> reconfig` 顺序加锁。
+        let mut _sess_guard = loop {
+            self.drain_in_flight_best_effort(true);
+            let Ok(guard) = self.session.lock() else {
+                return false;
+            };
+            if guard.in_flight_order.is_empty() {
+                break guard;
+            }
+        };
+        let Ok(mut st_guard) = self.reconfig.lock() else {
+            return false;
+        };
+        let cur_height = st_guard.init_params.encodeHeight;
+        let (cur_slice_mode, cur_slice_data) = match self.codec {
+            VideoCodecKind::Hevc => unsafe {
+                (
+                    st_guard.enc_config.encodeCodecConfig.hevcConfig.sliceMode,
+                    st_guard.enc_config.encodeCodecConfig.hevcConfig.sliceModeData,
+                )
+            },
+            VideoCodecKind::H264 => unsafe {
+                (
+                    st_guard.enc_config.encodeCodecConfig.h264Config.sliceMode,
+                    st_guard.enc_config.encodeCodecConfig.h264Config.sliceModeData,
+                )
+            },
+            VideoCodecKind::Av1 => (0, 0),
+        };
+        let (want_slice_mode, want_slice_data) =
+            compute_slice_config(self.chroma, cur_height, clamped_fps);
+        let slice_changed =
+            cur_slice_mode != want_slice_mode || cur_slice_data != want_slice_data;
+
         if clamped_kbps == st_guard.current_bitrate_kbps
             && clamped_min_qp == st_guard.current_min_qp
             && clamped_max_qp == st_guard.current_max_qp
             && clamped_fps == st_guard.current_fps
             && tight_vbv == st_guard.current_tight_vbv
+            && !slice_changed
         {
             return true;
         }
@@ -980,20 +2003,30 @@ impl VideoEncoder for NvencEncoder {
         next_cfg.rcParams.vbvBufferSize = vbv_buf;
         next_cfg.rcParams.vbvInitialDelay = vbv_buf;
         next_cfg.rcParams.set_qp_bounds(clamped_min_qp, clamped_max_qp);
+        if slice_changed {
+            match self.codec {
+                VideoCodecKind::Hevc => {
+                    next_cfg.encodeCodecConfig.hevcConfig.sliceMode = want_slice_mode;
+                    next_cfg.encodeCodecConfig.hevcConfig.sliceModeData = want_slice_data;
+                }
+                VideoCodecKind::H264 => {
+                    next_cfg.encodeCodecConfig.h264Config.sliceMode = want_slice_mode;
+                    next_cfg.encodeCodecConfig.h264Config.sliceModeData = want_slice_data;
+                }
+                VideoCodecKind::Av1 => {}
+            }
+        }
         next_init.frameRateNum = clamped_fps;
         next_init.encodeConfig = (&mut next_cfg) as *mut NV_ENC_CONFIG;
 
         let mut reconf = NV_ENC_RECONFIGURE_PARAMS {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
             reInitEncodeParams: next_init,
-            // First try seamless live reconfigure (`flags: 0`). Standalone `1 << 1` without `1 << 0`
-            // is rejected by NVIDIA with NV_ENC_ERR_INVALID_PARAM; clarity-upgrade IDRs are emitted
-            // via `pending_clarity_idr` on the next `encode_registered_d3d11` call!
             flags: 0,
         };
         let mut used_reset_idr = false;
         let mut rc = unsafe { reconf_fn(self.encoder, &mut reconf) };
-        if rc != NV_ENC_SUCCESS && clamped_fps != st_guard.current_fps {
+        if rc != NV_ENC_SUCCESS && (clamped_fps != st_guard.current_fps || slice_changed) {
             let mut retry_reconf = NV_ENC_RECONFIGURE_PARAMS {
                 version: NV_ENC_RECONFIGURE_PARAMS_VER,
                 reInitEncodeParams: next_init,
@@ -1013,6 +2046,12 @@ impl VideoEncoder for NvencEncoder {
             st_guard.current_max_qp = clamped_max_qp;
             st_guard.current_fps = clamped_fps;
             st_guard.current_tight_vbv = tight_vbv;
+            self.slice_config_packed.store(
+                pack_slice_config(want_slice_mode, want_slice_data),
+                Ordering::Release,
+            );
+            self.height_fps_packed
+                .store(pack_slice_config(cur_height, clamped_fps), Ordering::Release);
             if upgraded_clarity && !used_reset_idr {
                 self.pending_clarity_idr.store(true, Ordering::Release);
             }
@@ -1051,18 +2090,32 @@ impl VideoEncoder for NvencEncoder {
         if width < 320 || height < 240 || width > max_w || height > max_h {
             return false;
         }
+        // 先排空在飞异步槽（保留已完成包至 drained_pending），随后严格按 `session_lock -> reconfig` 顺序加锁。
+        let mut sess_guard = loop {
+            self.drain_in_flight_best_effort(true);
+            let Ok(guard) = self.session.lock() else {
+                return false;
+            };
+            if guard.in_flight_order.is_empty() {
+                break guard;
+            }
+        };
         // Unregister old-sized D3D11 textures before reinitializing internal NVENC surfaces.
-        self.clear_registered_cache();
-        let ok = {
+        Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess_guard);
+
+        let (ok, new_slice_cfg, cur_fps) = {
             let Ok(mut st_guard) = self.reconfig.lock() else {
                 return false;
             };
             let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+            let cur_fps = st_guard.current_fps;
             let (avg_bps, max_bps, vbv_buf) = compute_nvenc_rc_params(
                 clamped_kbps,
-                st_guard.current_fps,
+                cur_fps,
                 st_guard.current_tight_vbv,
             );
+            let (want_slice_mode, want_slice_data) =
+                compute_slice_config(self.chroma, height, cur_fps);
             let mut next_cfg = *st_guard.enc_config;
             let mut next_init = st_guard.init_params;
             next_cfg.rcParams.averageBitRate = avg_bps;
@@ -1071,6 +2124,17 @@ impl VideoEncoder for NvencEncoder {
             next_cfg.rcParams.vbvInitialDelay = vbv_buf;
             if min_qp > 0 && max_qp >= min_qp {
                 next_cfg.rcParams.set_qp_bounds(min_qp.min(51), max_qp.min(51));
+            }
+            match self.codec {
+                VideoCodecKind::Hevc => {
+                    next_cfg.encodeCodecConfig.hevcConfig.sliceMode = want_slice_mode;
+                    next_cfg.encodeCodecConfig.hevcConfig.sliceModeData = want_slice_data;
+                }
+                VideoCodecKind::H264 => {
+                    next_cfg.encodeCodecConfig.h264Config.sliceMode = want_slice_mode;
+                    next_cfg.encodeCodecConfig.h264Config.sliceModeData = want_slice_data;
+                }
+                VideoCodecKind::Av1 => {}
             }
             next_init.encodeWidth = width;
             next_init.encodeHeight = height;
@@ -1095,7 +2159,7 @@ impl VideoEncoder for NvencEncoder {
                     st_guard.current_min_qp = min_qp.min(51);
                     st_guard.current_max_qp = max_qp.min(51);
                 }
-                true
+                (true, (want_slice_mode, want_slice_data), cur_fps)
             } else {
                 tracing::warn!(
                     status = status_name(rc),
@@ -1104,16 +2168,30 @@ impl VideoEncoder for NvencEncoder {
                     height,
                     "nvEncReconfigureEncoder rejected live resolution switch"
                 );
-                false
+                (false, (0, 0), cur_fps)
             }
         };
         if ok {
-            self.width = width;
-            self.height = height;
+            sess_guard.width = width;
+            sess_guard.height = height;
+            sess_guard.ts_ring.clear();
+            sess_guard.ltr_slot_ts = [0; LTR_NUM_FRAMES as usize];
+            sess_guard.last_idr_ts = 0;
+            sess_guard.ltr_frames_since_mark = 0;
+            sess_guard.ltr_has_initial_anchor = false;
+            sess_guard.ltr_holdoff_frames = 0;
+            sess_guard.ltr_next_slot = 0;
+            sess_guard.cached_vps = None;
+            sess_guard.cached_sps = None;
+            sess_guard.cached_pps = None;
+            drop(sess_guard);
             self.staging_nv12 = None;
-            self.cached_vps = None;
-            self.cached_sps = None;
-            self.cached_pps = None;
+            self.slice_config_packed.store(
+                pack_slice_config(new_slice_cfg.0, new_slice_cfg.1),
+                Ordering::Release,
+            );
+            self.height_fps_packed
+                .store(pack_slice_config(height, cur_fps), Ordering::Release);
         }
         ok
     }
@@ -1147,12 +2225,13 @@ impl VideoEncoder for NvencEncoder {
             self.chroma == NvencChromaMode::Yuv420,
             "encode_nv12_buffer requires 4:2:0 mode"
         );
-        let expected_len = (self.width * self.height * 3 / 2) as usize;
+        let (w, h) = self.current_dims();
+        let expected_len = (w * h * 3 / 2) as usize;
         ensure!(nv12.len() >= expected_len, "NV12 buffer too small");
         if self.staging_nv12.is_none() {
             let td = D3D11_TEXTURE2D_DESC {
-                Width: self.width,
-                Height: self.height,
+                Width: w,
+                Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
@@ -1173,7 +2252,7 @@ impl VideoEncoder for NvencEncoder {
                 0,
                 None,
                 nv12.as_ptr() as *const _,
-                self.width,
+                w,
                 0,
             );
             self.context.Flush();
@@ -1189,15 +2268,16 @@ impl VideoEncoder for NvencEncoder {
         src_stride: usize,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>> {
+        let (w, h) = self.current_dims();
         ensure!(
-            src_w == self.width && src_h == self.height,
+            src_w == w && src_h == h,
             "Native NVENC CPU BGRA fallback requires matching dimensions"
         );
         if self.chroma == NvencChromaMode::Yuv444 {
             if self.staging_bgra.is_none() {
                 let td = D3D11_TEXTURE2D_DESC {
-                    Width: self.width,
-                    Height: self.height,
+                    Width: w,
+                    Height: h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1226,7 +2306,7 @@ impl VideoEncoder for NvencEncoder {
             self.encode_registered_d3d11(&tex, NV_ENC_BUFFER_FORMAT_ARGB, force_idr)
         } else {
             let mut nv12 = Vec::new();
-            crate::color::bgra_to_nv12_bt709(bgra, src_w, src_h, src_stride, self.width, self.height, &mut nv12);
+            crate::color::bgra_to_nv12_bt709(bgra, src_w, src_h, src_stride, w, h, &mut nv12);
             self.encode_nv12_buffer(&nv12, force_idr)
         }
     }
@@ -1234,14 +2314,46 @@ impl VideoEncoder for NvencEncoder {
 
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
-        self.clear_registered_cache();
-        if !self.bitstream.is_null() {
-            if let Some(destroy_bs) = self.fns.nvEncDestroyBitstreamBuffer {
-                unsafe {
-                    let _ = destroy_bs(self.encoder, self.bitstream);
+        // 先排空在飞异步编码（锁外等待事件 + 解除输入映射），再注销异步事件并释放 Win32 句柄与码流缓冲。
+        self.drain_in_flight_best_effort(false);
+        if let Ok(mut sess) = self.session.lock() {
+            Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess);
+            for slot in &mut sess.slots {
+                if let Some(mapped) = slot.mapped_input.take() {
+                    if let Some(unmap) = self.fns.nvEncUnmapInputResource {
+                        unsafe {
+                            let _ = unmap(self.encoder, mapped);
+                        }
+                    }
+                }
+                if slot.registered {
+                    if let Some(unreg_ev) = self.fns.nvEncUnregisterAsyncEvent {
+                        let mut evp = NV_ENC_EVENT_PARAMS {
+                            version: NV_ENC_EVENT_PARAMS_VER,
+                            completionEvent: slot.event.0,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            let _ = unreg_ev(self.encoder, &mut evp);
+                        }
+                    }
+                    slot.registered = false;
+                }
+                if !slot.event.is_invalid() && !slot.event.0.is_null() {
+                    unsafe {
+                        let _ = CloseHandle(slot.event);
+                    }
+                    slot.event = HANDLE::default();
+                }
+                if !slot.bitstream.is_null() {
+                    if let Some(destroy_bs) = self.fns.nvEncDestroyBitstreamBuffer {
+                        unsafe {
+                            let _ = destroy_bs(self.encoder, slot.bitstream);
+                        }
+                    }
+                    slot.bitstream = std::ptr::null_mut();
                 }
             }
-            self.bitstream = std::ptr::null_mut();
         }
         if !self.encoder.is_null() {
             if let Some(destroy) = self.fns.nvEncDestroyEncoder {
@@ -1733,5 +2845,869 @@ mod tests {
 
         let after_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
         assert!(!after_pkts.is_empty(), "encode after rejected/clamped reconfig must still succeed");
+    }
+
+    static B2_TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        vars: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvVarGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let vars = keys
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect();
+            Self { vars }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, old) in &self.vars {
+                match old {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    fn current_process_handle_count() -> u32 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessHandleCount(process: *mut c_void, count: *mut u32) -> i32;
+        }
+        let mut count = 0u32;
+        unsafe {
+            let ok = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+            assert_ne!(ok, 0, "GetProcessHandleCount failed");
+        }
+        count
+    }
+
+    #[test]
+    fn b2_async_3slot_submit_reap_20cycle_reconf_and_10cycle_zero_handle_leak() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_NVENC_ASYNC", "QLINK_NVENC_SLICES"]);
+        std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC");
+        std::env::remove_var("QLINK_NVENC_SLICES");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+
+        // 1. 验证 3 槽异步提交/回收流水线与 20 轮在线分辨率/码率热切
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, Some(&dev)).unwrap();
+        let mut bgra = vec![0u8; 1920 * 1080 * 4];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i & 0xFF) as u8;
+            px[1] = ((i >> 3) & 0xFF) as u8;
+            px[2] = ((i >> 6) & 0xFF) as u8;
+            px[3] = 255;
+        }
+        gpu.upload_desktop_bgra(&bgra, 1920 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: 1920,
+                height: 1080,
+                max_width: 3840,
+                max_height: 2160,
+                fps: 60,
+                bitrate_kbps: 18_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: true,
+                enable_spatial_aq: true,
+            },
+        )
+        .expect("NVENC async init");
+        assert!(
+            enc.is_async_initialized(),
+            "RTX 3060 Windows WDDM must initialize enableEncodeAsync=1"
+        );
+        assert!(enc.supports_async_encode());
+        assert_eq!(enc.async_slot_count(), 3);
+        assert_eq!(enc.active_slice_config(), (3, 4));
+
+        // 连续提交 30 帧（测试 3 槽循环、满槽回收与最终 drain_async_outputs）
+        let mut collected = Vec::new();
+        for f in 0..30u64 {
+            let nv12_f = gpu.render_desktop_to_nv12_surface(None).unwrap();
+            match enc.submit_d3d11_async(&nv12_f, f == 0, f + 1).unwrap() {
+                AsyncSubmitOutcome::Pending { reaped, .. } => {
+                    if let Some(item) = reaped {
+                        collected.push(item);
+                    }
+                    if f % 3 == 2 {
+                        if let Some(item) = enc.try_reap_async(500).unwrap() {
+                            collected.push(item);
+                        }
+                    }
+                }
+                AsyncSubmitOutcome::Immediate(pkts) => {
+                    collected.push((f + 1, pkts));
+                }
+                AsyncSubmitOutcome::NeedMoreInput => {}
+            }
+        }
+        collected.extend(enc.drain_async_outputs().unwrap());
+        assert_eq!(collected.len(), 30, "3-slot async pipeline must output all 30 frames");
+        assert!(collected[0].1[0].keyframe, "frame 0 must be keyframe");
+
+        // 20 轮在线 reconfigure_resolution + set_rate_and_qp（且每轮前带有在飞异步帧验证自动排空）
+        let steps = [
+            (2560u32, 1440u32, 20_000u32),
+            (1920, 1080, 14_000),
+            (1280, 720, 6_000),
+            (1600, 900, 9_000),
+            (1920, 1080, 18_000),
+        ];
+        let mut max_reconf_ms = 0.0f64;
+        for cycle in 0..20usize {
+            let (w, h, br) = steps[cycle % steps.len()];
+            // 提交 2 帧在飞异步编码不手工 reap，验证 reconfigure_resolution/set_rate_and_qp 自动排空不死锁
+            let cur_dims = enc.current_dims();
+            let pre_gpu = GpuConverter::new_bt709(cur_dims.0, cur_dims.1, cur_dims.0, cur_dims.1, Some(&dev)).unwrap();
+            let pre_bgra = vec![0x66u8; (cur_dims.0 * cur_dims.1 * 4) as usize];
+            pre_gpu.upload_desktop_bgra(&pre_bgra, (cur_dims.0 * 4) as usize).unwrap();
+            let pre_nv12 = pre_gpu.render_desktop_to_nv12_surface(None).unwrap();
+            let _ = enc.submit_d3d11_async(&pre_nv12, false, 100 + cycle as u64).unwrap();
+            let _ = enc.submit_d3d11_async(&pre_nv12, false, 200 + cycle as u64).unwrap();
+
+            let t0 = Instant::now();
+            assert!(enc.reconfigure_resolution(w, h, br, 8, 28));
+            assert!(enc.set_rate_and_qp(br + 1_000, 6, 26, 60, false));
+            max_reconf_ms = max_reconf_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let expected_slices = if h >= 1080 { (3, 4) } else { (0, 0) };
+            assert_eq!(enc.active_slice_config(), expected_slices);
+        }
+        drop(enc);
+
+        // 2. 10 轮快速建毁防泄漏风暴：校验 Win32 句柄数严格零增长（handle_after == handle_before）
+        // 先预热 1 轮避免系统全局缓存首轮延迟打开句柄干扰差值
+        {
+            let mut warm = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec: VideoCodecKind::H264,
+                    width: 1920,
+                    height: 1080,
+                    max_width: 1920,
+                    max_height: 1080,
+                    fps: 120,
+                    bitrate_kbps: 16_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: false,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            let _ = warm.submit_d3d11_async(&nv12, true, 1).unwrap();
+            let _ = warm.drain_async_outputs().unwrap();
+        }
+
+        let handle_before = current_process_handle_count();
+        for round in 0..10u64 {
+            let mut e = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec: if round % 2 == 0 { VideoCodecKind::Hevc } else { VideoCodecKind::H264 },
+                    width: 1920,
+                    height: 1080,
+                    max_width: 1920,
+                    max_height: 1080,
+                    fps: 120,
+                    bitrate_kbps: 16_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: true,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            let _ = e.submit_d3d11_async(&nv12, true, 1).unwrap();
+            let _ = e.submit_d3d11_async(&nv12, false, 2).unwrap();
+            let _ = e.submit_d3d11_async(&nv12, false, 3).unwrap();
+            // 故意留 1~3 帧未收尾直接 Drop，验证 Drop 自动排空+注销事件+CloseHandle
+            if round % 2 == 0 {
+                let outs = e.drain_async_outputs().unwrap();
+                assert_eq!(outs.len(), 3);
+            }
+        }
+        let handle_after = current_process_handle_count();
+        println!(
+            "[B2 ASYNC+LEAK GATE] max_reconf_ms={max_reconf_ms:.2}ms | handle_before={handle_before} handle_after={handle_after}"
+        );
+        assert_eq!(
+            handle_after, handle_before,
+            "10-round rapid async NVENC create/destroy must leak 0 Win32 handles (before={handle_before}, after={handle_after})"
+        );
+    }
+
+    #[test]
+    fn b2_live_kill_switch_disable_async_and_single_slice_hot_toggle() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_NVENC_ASYNC", "QLINK_NVENC_SLICES"]);
+        std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC");
+        std::env::remove_var("QLINK_NVENC_SLICES");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, Some(&dev)).unwrap();
+        let bgra = vec![0x88u8; 1920 * 1080 * 4];
+        gpu.upload_desktop_bgra(&bgra, 1920 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        // 1. 默认态：1080p@60 应启用 async + 4-Slice
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: 1920,
+                height: 1080,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 60,
+                bitrate_kbps: 16_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: true,
+                enable_spatial_aq: true,
+            },
+        )
+        .unwrap();
+        assert!(enc.is_async_initialized());
+        assert!(enc.supports_async_encode());
+        assert_eq!(enc.active_slice_config(), (3, 4));
+        assert!(matches!(
+            enc.submit_d3d11_async(&nv12, true, 1).unwrap(),
+            AsyncSubmitOutcome::Pending { .. }
+        ));
+        assert_eq!(enc.drain_async_outputs().unwrap().len(), 1);
+
+        // 2. 同进程热切 Kill-Switch: QLINK_DISABLE_NVENC_ASYNC=1 + QLINK_NVENC_SLICES=1
+        // 必须在已启用 enableEncodeAsync=1 的同一会话上零报错切换单槽同步等待（不传 NULL 触发 INVALID_EVENT）
+        std::env::set_var("QLINK_DISABLE_NVENC_ASYNC", "1");
+        std::env::set_var("QLINK_NVENC_SLICES", "1");
+        assert!(!enc.supports_async_encode());
+        match enc.submit_d3d11_async(&nv12, false, 2).unwrap() {
+            AsyncSubmitOutcome::Immediate(pkts) => {
+                assert!(!pkts.is_empty());
+            }
+            other => panic!("expected Immediate when QLINK_DISABLE_NVENC_ASYNC=1, got {:?}", std::mem::discriminant(&other)),
+        }
+        assert_eq!(enc.active_slice_config(), (0, 0), "QLINK_NVENC_SLICES=1 must force single slice");
+        let sync_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
+        assert!(!sync_pkts.is_empty());
+
+        // 验证新初始化会话在 QLINK_DISABLE_NVENC_ASYNC=1 下直接使用 enableEncodeAsync=0
+        let enc_sync_init = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::H264,
+                width: 1920,
+                height: 1080,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 120,
+                bitrate_kbps: 16_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: false,
+                enable_spatial_aq: true,
+            },
+        )
+        .unwrap();
+        assert!(!enc_sync_init.is_async_initialized());
+        assert!(!enc_sync_init.supports_async_encode());
+        assert_eq!(enc_sync_init.active_slice_config(), (0, 0));
+        drop(enc_sync_init);
+
+        // 3. 同进程热恢复：QLINK_DISABLE_NVENC_ASYNC=0 + QLINK_NVENC_SLICES=0
+        std::env::set_var("QLINK_DISABLE_NVENC_ASYNC", "0");
+        std::env::set_var("QLINK_NVENC_SLICES", "0");
+        assert!(enc.supports_async_encode());
+        assert!(matches!(
+            enc.submit_d3d11_async(&nv12, false, 3).unwrap(),
+            AsyncSubmitOutcome::Pending { .. }
+        ));
+        assert_eq!(enc.active_slice_config(), (3, 4), "restored 4-Slice mode");
+        assert_eq!(enc.drain_async_outputs().unwrap().len(), 1);
+
+        // 4. 静态 4:4:4 阅读模式在 1080p@120fps 下亦必须自动退回单 Slice (0, 0)
+        let enc444 = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: 1920,
+                height: 1080,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 120,
+                bitrate_kbps: 25_000,
+                chroma: NvencChromaMode::Yuv444,
+                full_range_bt709: false,
+                enable_intra_refresh: false,
+                enable_spatial_aq: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            enc444.active_slice_config(),
+            (0, 0),
+            "HEVC 4:4:4 reading mode must stay 1-slice"
+        );
+    }
+
+    #[test]
+    fn b2_rtx3060_4slice_vs_1slice_luma_psnr_gate() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_NVENC_ASYNC", "QLINK_NVENC_SLICES"]);
+        std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC");
+        std::env::remove_var("QLINK_NVENC_SLICES");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let (w, h) = (1920u32, 1080u32);
+        let mut src_bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let (r, g, b) = if (x < 64 && y < 64) || (x >= w - 64 && y >= h - 64) {
+                    (245u8, 245u8, 245u8)
+                } else if x % 32 < 2 || y % 32 < 2 {
+                    (235u8, 30u8, 45u8)
+                } else if (x / 16 + y / 16) % 7 == 0 {
+                    (30u8, 220u8, 235u8)
+                } else {
+                    (26u8, 28u8, 36u8)
+                };
+                src_bgra[idx] = b;
+                src_bgra[idx + 1] = g;
+                src_bgra[idx + 2] = r;
+                src_bgra[idx + 3] = 255;
+            }
+        }
+        let gt_y_studio: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| {
+                let b = src_bgra[i * 4] as f64;
+                let g = src_bgra[i * 4 + 1] as f64;
+                let r = src_bgra[i * 4 + 2] as f64;
+                (16.0 + (0.1826 * r + 0.6142 * g + 0.0620 * b))
+                    .clamp(16.0, 235.0)
+                    .round() as u8
+            })
+            .collect();
+
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+        gpu.upload_desktop_bgra(&src_bgra, (w * 4) as usize).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+        let shared = crate::mf_h264::SharedD3d11Device::from_device(dev.clone());
+
+        let measure_psnr = |codec: VideoCodecKind, single_slice: bool| -> f64 {
+            if single_slice {
+                std::env::set_var("QLINK_NVENC_SLICES", "1");
+            } else {
+                std::env::remove_var("QLINK_NVENC_SLICES");
+            }
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: w,
+                    height: h,
+                    max_width: w,
+                    max_height: h,
+                    fps: 60,
+                    bitrate_kbps: 24_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: true,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                enc.active_slice_config(),
+                if single_slice { (0, 0) } else { (3, 4) }
+            );
+            let mut dec = crate::codec::open_video_decoder_for_codec(codec, Some(&shared)).unwrap();
+            let mut recycle = None;
+            let mut last_y: Option<Vec<u8>> = None;
+            let readback_gpu_y = |tex: &ID3D11Texture2D| -> Option<Vec<u8>> {
+                unsafe {
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut src_desc);
+                    let mut st_desc = src_desc;
+                    st_desc.ArraySize = 1;
+                    st_desc.MipLevels = 1;
+                    st_desc.BindFlags = 0;
+                    st_desc.MiscFlags = 0;
+                    st_desc.Usage = D3D11_USAGE_STAGING;
+                    st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    let mut staging = None;
+                    dev.CreateTexture2D(&st_desc, None, Some(&mut staging)).ok()?;
+                    let staging = staging?;
+                    let ctx = dev.GetImmediateContext().ok()?;
+                    ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, tex, 0, None);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+                    let pitch = mapped.RowPitch as usize;
+                    let ptr = mapped.pData as *const u8;
+                    let mut y_out = Vec::with_capacity((w * h) as usize);
+                    for row in 0..h as usize {
+                        y_out.extend_from_slice(std::slice::from_raw_parts(ptr.add(row * pitch), w as usize));
+                    }
+                    ctx.Unmap(&staging, 0);
+                    Some(y_out)
+                }
+            };
+            for f in 0..30u32 {
+                let pkts = enc.encode_d3d11_texture(&nv12, f == 0).unwrap();
+                assert!(!pkts.is_empty());
+                if let Ok(outs) = dec.decode_annex_b_zero_copy(&pkts[0].data, (f + 1) * 1500, &mut recycle) {
+                    for o in outs {
+                        match o {
+                            crate::mf_h264::DecodedOutput::Gpu(surf) => {
+                                if f == 29 || last_y.is_none() {
+                                    last_y = readback_gpu_y(surf.texture());
+                                }
+                            }
+                            crate::mf_h264::DecodedOutput::Cpu(last) => {
+                                let yv: Vec<u8> = (0..(w * h) as usize)
+                                    .map(|i| {
+                                        let b = last.bgra[i * 4] as f64;
+                                        let g = last.bgra[i * 4 + 1] as f64;
+                                        let r = last.bgra[i * 4 + 2] as f64;
+                                        (16.0 + (0.1826 * r + 0.6142 * g + 0.0620 * b))
+                                            .clamp(16.0, 235.0)
+                                            .round() as u8
+                                    })
+                                    .collect();
+                                last_y = Some(yv);
+                            }
+                        }
+                    }
+                }
+            }
+            let y_dec = last_y.expect("must decode frames for PSNR");
+            let mut mse = 0.0f64;
+            for (&s, &d) in gt_y_studio.iter().zip(y_dec.iter()) {
+                let diff = (s as f64) - (d as f64);
+                mse += diff * diff;
+            }
+            mse /= gt_y_studio.len() as f64;
+            if mse < 1e-6 {
+                99.0
+            } else {
+                10.0 * (255.0_f64.powi(2) / mse).log10()
+            }
+        };
+
+        for codec in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let psnr_4 = measure_psnr(codec, false);
+            let psnr_1 = measure_psnr(codec, true);
+            let delta = psnr_1 - psnr_4;
+            println!(
+                "[B2 4-SLICE PSNR {:?}] 4-slice={psnr_4:.2} dB vs 1-slice={psnr_1:.2} dB (delta={delta:+.3} dB)",
+                codec
+            );
+            assert!(
+                psnr_4 >= 57.0,
+                "{:?} 4-slice Luma PSNR {psnr_4:.2} dB < 57.0 dB gate",
+                codec
+            );
+            assert!(
+                delta <= 0.5,
+                "{:?} 4-slice PSNR degradation {delta:.3} dB > 0.5 dB vs 1-slice",
+                codec
+            );
+        }
+    }
+
+    #[test]
+    fn b3_rtx3060_ltr_invalidation_recovers_with_compact_pframe_and_kill_switch() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_LTR"]);
+        std::env::remove_var("QLINK_DISABLE_LTR");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+        let shared = crate::mf_h264::SharedD3d11Device::from_device(dev.clone());
+
+        // 构造真实桌面场景：静态复杂网格背景 + 移动小窗口块，确保 LTR 续接 P 帧显著小于全量 IDR
+        let make_frame = |step: u32| -> Vec<u8> {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            let box_x = 120 + (step * 18) % (w - 300);
+            let box_y = 140 + (step * 9) % (h - 300);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let in_box = x >= box_x && x < box_x + 140 && y >= box_y && y < box_y + 120;
+                    if in_box {
+                        v[i] = ((x * 3 + step * 11) & 0xFF) as u8;
+                        v[i + 1] = ((y * 5 + step * 7) & 0xFF) as u8;
+                        v[i + 2] = 220;
+                    } else if (x % 16 == 0) || (y % 16 == 0) {
+                        v[i] = 210;
+                        v[i + 1] = 220;
+                        v[i + 2] = 230;
+                    } else {
+                        v[i] = ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0x7F) as u8;
+                        v[i + 1] = ((x.wrapping_mul(13) + y.wrapping_mul(7)) & 0x7F) as u8;
+                        v[i + 2] = (((x ^ y).wrapping_mul(23)) & 0x7F) as u8;
+                    }
+                    v[i + 3] = 255;
+                }
+            }
+            v
+        };
+
+        for codec in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: w,
+                    height: h,
+                    max_width: w,
+                    max_height: h,
+                    fps: 60,
+                    bitrate_kbps: 12_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: false,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            if !enc.is_ltr_initialized() {
+                println!("[B3 LTR] {:?} GPU driver reported no REF_PIC_INVALIDATION support; skipping", codec);
+                continue;
+            }
+            assert!(enc.supports_ltr());
+
+            let mut dec = crate::codec::open_video_decoder_for_codec(codec, Some(&shared)).unwrap();
+            let mut recycle = None;
+
+            // 编码 IDR #0 + 连续 18 帧动态画面，确认双 LTR 锚点周期 0/1 轮转标记且记录 encode_timestamp
+            let mut idr_bytes = 0usize;
+            let mut bad_ts = 0u64;
+            for f in 0..19u32 {
+                let bgra = make_frame(f);
+                gpu.upload_desktop_bgra(&bgra, (w * 4) as usize).unwrap();
+                let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+                let pkts = enc.encode_d3d11_texture(&nv12, f == 0).unwrap();
+                assert_eq!(pkts.len(), 1);
+                assert!(pkts[0].encode_timestamp >= 1);
+                if f == 0 {
+                    assert!(pkts[0].keyframe);
+                    idr_bytes = pkts[0].data.len();
+                } else {
+                    assert!(!pkts[0].keyframe);
+                }
+                // 模拟丢掉第 17 帧（含其后续依赖帧），前 16 帧正常送解码器
+                if f < 17 {
+                    let _ = dec.decode_annex_b_with_recycle(&pkts[0].data, (f + 1) * 1500, &mut recycle);
+                } else if f == 17 {
+                    bad_ts = pkts[0].encode_timestamp;
+                }
+            }
+            assert!(enc.last_ltr_marked_slot().is_some(), "LTR anchor must have been rotated");
+            assert!(bad_ts > 0);
+
+            // 触发 nvEncInvalidateRefFrames(bad_ts)：下一帧必须是紧凑的非 IDR P 帧且字节显著小于 IDR，并可正常解码！
+            assert!(
+                enc.invalidate_ref_frame(bad_ts),
+                "{:?} nvEncInvalidateRefFrames(bad_ts={bad_ts}) must succeed",
+                codec
+            );
+            let bgra_rec = make_frame(19);
+            gpu.upload_desktop_bgra(&bgra_rec, (w * 4) as usize).unwrap();
+            let nv12_rec = gpu.render_desktop_to_nv12_surface(None).unwrap();
+            let rec_pkts = enc.encode_d3d11_texture(&nv12_rec, false).unwrap();
+            assert_eq!(rec_pkts.len(), 1);
+            assert!(
+                !rec_pkts[0].keyframe && !codec.is_keyframe(&rec_pkts[0].data),
+                "{:?} LTR recovery frame MUST be a compact non-IDR P-frame (no IDR spike!)",
+                codec
+            );
+            let rec_p_bytes = rec_pkts[0].data.len();
+            println!(
+                "[B3 RTX3060 {:?}] IDR={}B vs LTR-recovered P={}B (ratio={:.1}%)",
+                codec,
+                idr_bytes,
+                rec_p_bytes,
+                (rec_p_bytes as f64 / idr_bytes.max(1) as f64) * 100.0
+            );
+            assert!(
+                rec_p_bytes * 2 < idr_bytes,
+                "{:?} LTR recovery P-frame ({rec_p_bytes}B) must be significantly smaller than IDR ({idr_bytes}B)",
+                codec
+            );
+            let dec_frames = dec
+                .decode_annex_b_with_recycle(&rec_pkts[0].data, 30_000, &mut recycle)
+                .expect("decoder must decode LTR recovery P-frame cleanly without flush");
+            // 连续再喂一帧保证解码器 DPB 输出正常
+            let bgra_next = make_frame(20);
+            gpu.upload_desktop_bgra(&bgra_next, (w * 4) as usize).unwrap();
+            let nv12_next = gpu.render_desktop_to_nv12_surface(None).unwrap();
+            let next_pkts = enc.encode_d3d11_texture(&nv12_next, false).unwrap();
+            let dec_frames2 = dec
+                .decode_annex_b_with_recycle(&next_pkts[0].data, 31_500, &mut recycle)
+                .expect("decoder must continue decoding cleanly after LTR recovery");
+            assert!(
+                !dec_frames.is_empty() || !dec_frames2.is_empty(),
+                "{:?} decoder must output valid frames after LTR recovery",
+                codec
+            );
+
+            // Kill-Switch 实时切换测试：QLINK_DISABLE_LTR=1 立即生效且新会话不开启 enableLTR
+            std::env::set_var("QLINK_DISABLE_LTR", "1");
+            assert!(is_ltr_disabled());
+            assert!(!enc.supports_ltr());
+            assert!(!enc.invalidate_ref_frame(next_pkts[0].encode_timestamp));
+
+            let enc_disabled = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: w,
+                    height: h,
+                    max_width: w,
+                    max_height: h,
+                    fps: 60,
+                    bitrate_kbps: 12_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: false,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            assert!(!enc_disabled.is_ltr_initialized());
+            assert!(!enc_disabled.supports_ltr());
+
+            std::env::set_var("QLINK_DISABLE_LTR", "0");
+            assert!(!is_ltr_disabled());
+            assert!(enc.supports_ltr());
+        }
+    }
+
+    #[test]
+    fn regression_b2_48frame_async_with_set_rate_and_qp_zero_loss_zero_handle_leak() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_NVENC_ASYNC", "QLINK_NVENC_SLICES"]);
+        std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC");
+        std::env::remove_var("QLINK_NVENC_SLICES");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, Some(&dev)).unwrap();
+        let bgra = vec![0x64u8; 1920 * 1080 * 4];
+        gpu.upload_desktop_bgra(&bgra, 1920 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        // 预热消除首次句柄缓存偏差
+        {
+            let mut warm = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec: VideoCodecKind::Hevc,
+                    width: 1920,
+                    height: 1080,
+                    max_width: 2560,
+                    max_height: 1440,
+                    fps: 60,
+                    bitrate_kbps: 16_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: true,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            let _ = warm.submit_d3d11_async(&nv12, true, 1).unwrap();
+            let _ = warm.drain_async_outputs().unwrap();
+        }
+
+        let handle_before = current_process_handle_count();
+        {
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec: VideoCodecKind::Hevc,
+                    width: 1920,
+                    height: 1080,
+                    max_width: 2560,
+                    max_height: 1440,
+                    fps: 60,
+                    bitrate_kbps: 16_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: true,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+
+            let mut collected: Vec<u64> = Vec::with_capacity(48);
+            for f in 0..48u64 {
+                match enc.submit_d3d11_async(&nv12, f == 0, f + 1).unwrap() {
+                    AsyncSubmitOutcome::Pending { reaped, .. } => {
+                        if let Some((tag, pkts)) = reaped {
+                            assert!(!pkts.is_empty());
+                            collected.push(tag);
+                        }
+                    }
+                    AsyncSubmitOutcome::Immediate(pkts) => {
+                        assert!(!pkts.is_empty());
+                        collected.push(f + 1);
+                    }
+                    AsyncSubmitOutcome::NeedMoreInput => {}
+                }
+                // 高并发异步提交途中在有在飞槽位时直接插入 set_rate_and_qp 与切片翻转
+                if f % 4 == 1 {
+                    if (f / 4) % 2 == 0 {
+                        std::env::set_var("QLINK_NVENC_SLICES", "1");
+                    } else {
+                        std::env::set_var("QLINK_NVENC_SLICES", "0");
+                    }
+                    let br = 14_000 + ((f as u32 % 3) * 2_000);
+                    assert!(enc.set_rate_and_qp(br, 4, 24, 60, false));
+                }
+            }
+            for (tag, pkts) in enc.drain_async_outputs().unwrap() {
+                assert!(!pkts.is_empty());
+                collected.push(tag);
+            }
+            assert_eq!(
+                collected.len(),
+                48,
+                "48-frame async submit with mid-stream set_rate_and_qp must recover all 48 frames (got {})",
+                collected.len()
+            );
+            collected.sort_unstable();
+            collected.dedup();
+            assert_eq!(collected.len(), 48, "all 48 user_tags must be unique");
+        }
+        let handle_after = current_process_handle_count();
+        assert_eq!(
+            handle_after, handle_before,
+            "48-frame async + set_rate_and_qp must leak 0 Win32 handles (before={handle_before}, after={handle_after})"
+        );
+    }
+
+    #[test]
+    fn regression_b3_1rtt_lookback_succeeds_and_expired_ts_rejected_without_idr_spike() {
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap();
+        let _guard = EnvVarGuard::new(&["QLINK_DISABLE_LTR"]);
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, Some(&dev)).unwrap();
+        let bgra = vec![0x50u8; (w * h * 4) as usize];
+        gpu.upload_desktop_bgra(&bgra, (w * 4) as usize).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        for codec in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: w,
+                    height: h,
+                    max_width: w,
+                    max_height: h,
+                    fps: 120,
+                    bitrate_kbps: 12_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    full_range_bt709: false,
+                    enable_intra_refresh: false,
+                    enable_spatial_aq: true,
+                },
+            )
+            .unwrap();
+            if !enc.is_ltr_initialized() {
+                continue;
+            }
+            let mut first_ts = 0u64;
+            let mut rtt_12f_ago_ts = 0u64;
+            let mut idr_bytes = 0usize;
+            for f in 0..75u32 {
+                let pkts = enc.encode_d3d11_texture(&nv12, f == 0).unwrap();
+                assert_eq!(pkts.len(), 1);
+                if f == 0 {
+                    first_ts = pkts[0].encode_timestamp;
+                    idr_bytes = pkts[0].data.len();
+                }
+                // 75 - 12 = 63（模拟 120fps @ 100ms 1-RTT 约 12 帧前）
+                if f == 63 {
+                    rtt_12f_ago_ts = pkts[0].encode_timestamp;
+                }
+            }
+
+            // 1. 超过安全参考深度（75 帧前的过期 bad_ts = 1）必须拒绝，不再诱发 4x 巨帧惩罚
+            assert!(
+                !enc.invalidate_ref_frame(first_ts),
+                "{:?} expired ts={first_ts} (75 frames old) must be rejected by invalidate_ref_frame",
+                codec
+            );
+
+            // 2. 正常 1-RTT（12 帧前）局部失效仍返回 true 且输出紧凑非 IDR P 帧
+            assert!(
+                enc.invalidate_ref_frame(rtt_12f_ago_ts),
+                "{:?} 12-frame 1-RTT ts={rtt_12f_ago_ts} must still succeed",
+                codec
+            );
+            let next = enc.encode_d3d11_texture(&nv12, false).unwrap();
+            assert_eq!(next.len(), 1);
+            assert!(
+                !next[0].keyframe && !codec.is_keyframe(&next[0].data),
+                "{:?} 1-RTT recovery frame must be a compact non-IDR P-frame",
+                codec
+            );
+            assert!(
+                next[0].data.len() < idr_bytes,
+                "{:?} 1-RTT recovery P-frame ({}B) must be smaller than IDR ({idr_bytes}B)",
+                codec,
+                next[0].data.len()
+            );
+        }
     }
 }

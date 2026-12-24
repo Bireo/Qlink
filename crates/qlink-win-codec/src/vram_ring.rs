@@ -14,11 +14,24 @@
 
 use crate::gpu_convert::GpuConverter;
 use anyhow::{anyhow, ensure, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// 实时读取 `QLINK_DISABLE_GPU_FENCE` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 当设为 `"1"` / `"true"` / `"on"`（忽略大小写）时强制回退同步 `Flush()` 与 `KeyedMutex`。
+#[inline]
+pub fn is_gpu_fence_disabled() -> bool {
+    std::env::var("QLINK_DISABLE_GPU_FENCE")
+        .ok()
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
 
 /// Red-Team R12 minimum VRAM ring depth (`>= 4` slots prevents capture/encode slot collisions at 144fps).
 pub const CAPTURE_VRAM_RING_SLOTS: usize = 4;
@@ -56,6 +69,7 @@ struct RingSlot {
     tex: ID3D11Texture2D,
     state: SlotState,
     seq: u64,
+    fence_val: u64,
     meta: Option<CapturedSlotMeta>,
 }
 
@@ -77,6 +91,8 @@ pub struct ConsumedVramSlot {
     ring: Arc<VramInputRing>,
     slot_idx: usize,
     tex: ID3D11Texture2D,
+    fence: Option<ID3D11Fence>,
+    fence_val: u64,
     pub meta: CapturedSlotMeta,
 }
 
@@ -90,6 +106,28 @@ impl ConsumedVramSlot {
     pub fn slot_index(&self) -> usize {
         self.slot_idx
     }
+
+    /// 返回当前槽位对应的 GPU 异步围栏与单调序号（`QLINK_DISABLE_GPU_FENCE=1` 或硬件不支持时返回 `None`）。
+    pub fn fence_sync(&self) -> Option<(&ID3D11Fence, u64)> {
+        if is_gpu_fence_disabled() {
+            return None;
+        }
+        match (&self.fence, self.fence_val) {
+            (Some(f), v) if v > 0 => Some((f, v)),
+            _ => None,
+        }
+    }
+
+    /// 在目标 `ID3D11DeviceContext` 上执行 GPU 端 `Wait` 排队，无 CPU 阻塞。
+    pub fn wait_on_context(&self, ctx: &ID3D11DeviceContext) {
+        if let Some((fence, val)) = self.fence_sync() {
+            if let Ok(ctx4) = ctx.cast::<ID3D11DeviceContext4>() {
+                unsafe {
+                    let _ = ctx4.Wait(fence, val);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ConsumedVramSlot {
@@ -98,6 +136,7 @@ impl Drop for ConsumedVramSlot {
         if let Some(slot) = inner.slots.get_mut(self.slot_idx) {
             if slot.state == SlotState::InUseByEncoder {
                 slot.state = SlotState::Free;
+                slot.fence_val = 0;
                 slot.meta = None;
             }
         }
@@ -111,6 +150,7 @@ impl Drop for ConsumedVramSlot {
                         inner.next_seq += 1;
                         inner.slots[idx].state = SlotState::LatestReady;
                         inner.slots[idx].seq = seq;
+                        inner.slots[idx].fence_val = 0;
                         inner.slots[idx].meta = Some(pending);
                         inner.latest_slot = Some(idx);
                         inner.stats.frames_produced += 1;
@@ -126,6 +166,8 @@ impl Drop for ConsumedVramSlot {
 pub struct VramInputRing {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    fence: Option<(ID3D11DeviceContext4, ID3D11Fence)>,
+    next_fence_val: AtomicU64,
     width: u32,
     height: u32,
     inner: Mutex<RingInner>,
@@ -143,6 +185,14 @@ impl VramInputRing {
                 let _ = mt.SetMultithreadProtected(true);
             }
             let context = device.GetImmediateContext()?;
+            // 尝试初始化 `ID3D11Device5::CreateFence` + `ID3D11DeviceContext4`；若硬件/驱动不支持则安全退回 `Flush()`。
+            let fence = (|| -> Option<(ID3D11DeviceContext4, ID3D11Fence)> {
+                let dev5: ID3D11Device5 = device.cast().ok()?;
+                let ctx4: ID3D11DeviceContext4 = context.cast().ok()?;
+                let mut fence_opt: Option<ID3D11Fence> = None;
+                dev5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence_opt).ok()?;
+                Some((ctx4, fence_opt?))
+            })();
             let mut slots = Vec::with_capacity(CAPTURE_VRAM_RING_SLOTS);
             for _ in 0..CAPTURE_VRAM_RING_SLOTS {
                 let td = D3D11_TEXTURE2D_DESC {
@@ -163,12 +213,15 @@ impl VramInputRing {
                     tex: tex.ok_or_else(|| anyhow!("failed to create VramInputRing slot texture"))?,
                     state: SlotState::Free,
                     seq: 0,
+                    fence_val: 0,
                     meta: None,
                 });
             }
             Ok(Arc::new(Self {
                 device: device.clone(),
                 context,
+                fence,
+                next_fence_val: AtomicU64::new(1),
                 width,
                 height,
                 inner: Mutex::new(RingInner {
@@ -223,7 +276,7 @@ impl VramInputRing {
             inner.slots[free_idx].state = SlotState::Filling;
             (free_idx, inner.slots[free_idx].tex.clone())
         };
-        unsafe {
+        let fence_val = unsafe {
             self.context.UpdateSubresource(
                 &dst_tex,
                 0,
@@ -232,8 +285,24 @@ impl VramInputRing {
                 stride as u32,
                 0,
             );
-            self.context.Flush();
-        }
+            if !is_gpu_fence_disabled() {
+                if let Some((ref ctx4, ref fence)) = self.fence {
+                    let fv = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
+                    if ctx4.Signal(fence, fv).is_ok() {
+                        fv
+                    } else {
+                        self.context.Flush();
+                        0
+                    }
+                } else {
+                    self.context.Flush();
+                    0
+                }
+            } else {
+                self.context.Flush();
+                0
+            }
+        };
         meta.hdr_tonemapped = false;
         let mut inner = self.inner.lock().unwrap();
         if inner.pending_republish.take().is_some_and(|p| p.force_idr) {
@@ -243,6 +312,7 @@ impl VramInputRing {
         inner.next_seq += 1;
         inner.slots[slot_idx].state = SlotState::LatestReady;
         inner.slots[slot_idx].seq = seq;
+        inner.slots[slot_idx].fence_val = fence_val;
         inner.slots[slot_idx].meta = Some(meta);
         inner.latest_slot = Some(slot_idx);
         inner.last_valid_slot = Some(slot_idx);
@@ -341,7 +411,7 @@ impl VramInputRing {
 
         // 2. Ultra-short D3D11 copy outside ring mutex (<0.3ms R12 redline!)
         let t_copy = Instant::now();
-        unsafe {
+        let fence_val = unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&mut desc);
             if desc.Width != self.width || desc.Height != self.height {
@@ -360,8 +430,25 @@ impl VramInputRing {
                 | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                 | DXGI_FORMAT_B8G8R8X8_UNORM => {
                     self.context.CopyResource(&dst_tex, src_tex);
-                    self.context.Flush();
+                    let fv = if !is_gpu_fence_disabled() {
+                        if let Some((ref ctx4, ref fence)) = self.fence {
+                            let val = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
+                            if ctx4.Signal(fence, val).is_ok() {
+                                val
+                            } else {
+                                self.context.Flush();
+                                0
+                            }
+                        } else {
+                            self.context.Flush();
+                            0
+                        }
+                    } else {
+                        self.context.Flush();
+                        0
+                    };
                     meta.hdr_tonemapped = false;
+                    fv
                 }
                 _ => {
                     let mut inner = self.inner.lock().unwrap();
@@ -372,7 +459,7 @@ impl VramInputRing {
                     ));
                 }
             }
-        }
+        };
         let copy_us = t_copy.elapsed().as_micros() as u64;
         if meta.cap_delta_10us == 0 {
             let total_cap_us = meta.capture_started.elapsed().as_micros() as u64;
@@ -394,6 +481,7 @@ impl VramInputRing {
                     meta.force_idr = true;
                 }
                 inner.slots[prev_idx].state = SlotState::Free;
+                inner.slots[prev_idx].fence_val = 0;
                 inner.slots[prev_idx].meta = None;
                 inner.stats.frames_superseded += 1;
             }
@@ -402,6 +490,7 @@ impl VramInputRing {
         inner.next_seq += 1;
         inner.slots[slot_idx].state = SlotState::LatestReady;
         inner.slots[slot_idx].seq = seq;
+        inner.slots[slot_idx].fence_val = fence_val;
         inner.slots[slot_idx].meta = Some(meta);
         inner.latest_slot = Some(slot_idx);
         inner.last_valid_slot = Some(slot_idx);
@@ -455,12 +544,15 @@ impl VramInputRing {
                 if inner.slots[idx].state == SlotState::LatestReady {
                     inner.slots[idx].state = SlotState::InUseByEncoder;
                     let tex = inner.slots[idx].tex.clone();
+                    let fence_val = inner.slots[idx].fence_val;
                     let meta = inner.slots[idx].meta.take()?;
                     inner.stats.frames_consumed += 1;
                     return Some(ConsumedVramSlot {
                         ring: self.clone(),
                         slot_idx: idx,
                         tex,
+                        fence: self.fence.as_ref().map(|(_, f)| f.clone()),
+                        fence_val,
                         meta,
                     });
                 }
@@ -500,10 +592,16 @@ impl VramInputRing {
         }
         let idx = inner.latest_slot.or(inner.last_valid_slot)?;
         let src_tex = inner.slots[idx].tex.clone();
+        let fence_val = inner.slots[idx].fence_val;
         let meta = inner.slots[idx].meta.clone()?;
         let seq = inner.stats.frames_produced;
         drop(inner);
         unsafe {
+            if !is_gpu_fence_disabled() && fence_val > 0 {
+                if let Some((ref ctx4, ref fence)) = self.fence {
+                    let _ = ctx4.Wait(fence, fence_val);
+                }
+            }
             self.context.CopyResource(dst_tex, &src_tex);
         }
         Some((seq, meta))
@@ -669,6 +767,135 @@ mod tests {
             .acquire_latest_for_encode(Duration::from_millis(20))
             .expect("pending_republish must wake encoder immediately on slot drop");
         assert!(promoted.meta.force_idr, "promoted slot must preserve force_idr=true");
+        Ok(())
+    }
+
+    #[test]
+    fn b1_vram_ring_4slot_fence_signal_wait_and_live_kill_switch() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        struct EnvReset(Option<String>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_GPU_FENCE", v),
+                    None => std::env::remove_var("QLINK_DISABLE_GPU_FENCE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var("QLINK_DISABLE_GPU_FENCE").ok());
+        std::env::set_var("QLINK_DISABLE_GPU_FENCE", "0");
+        assert!(!is_gpu_fence_disabled());
+
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, None)?;
+        let ring = VramInputRing::new(gpu.device(), 1920, 1080)?;
+        let make_src = |val: u8| -> Result<ID3D11Texture2D> {
+            let pixels = vec![val; 1920 * 1080 * 4];
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: 1920,
+                Height: 1080,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: 1920 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe { gpu.device().CreateTexture2D(&td, Some(&init), Some(&mut tex))? };
+            Ok(tex.unwrap())
+        };
+        let src = make_src(0x7F)?;
+        let make_meta = || CapturedSlotMeta {
+            capture_started: Instant::now(),
+            cap_delta_10us: 10,
+            extra_flags: 0,
+            hdr_tonemapped: false,
+            cursor_baked_needed: false,
+            cursor_patch: None,
+            force_idr: false,
+        };
+
+        // 1. Fence 模式：先进行 2 帧预热发布/消费，随后采集 20 帧稳态 `CopyResource+Signal` 耗时
+        //    校验 `fence_sync` 单调递增、GPU 端等待及 `p50 < 300us && p95 < 300us`
+        let mut prev_fv = 0u64;
+        for _ in 0..2 {
+            let _ = ring.publish_bgra_texture(&src, make_meta())?;
+            let slot = ring
+                .acquire_latest_for_encode(Duration::from_millis(50))
+                .expect("must acquire warmup slot in fence mode");
+            let (f, fv) = slot
+                .fence_sync()
+                .expect("ID3D11Fence must be active during warmup when QLINK_DISABLE_GPU_FENCE=0");
+            assert!(fv > prev_fv, "fence value must strictly increase ({fv} <= {prev_fv})");
+            prev_fv = fv;
+            gpu.wait_gpu_fence(f, fv);
+            slot.wait_on_context(gpu.context());
+            let _nv12 = gpu.render_bgra_texture_to_nv12_surface(slot.texture(), None)?;
+            assert!(gpu.last_output_fence().is_some());
+        }
+
+        let mut copy_us_samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let copy_us = ring.publish_bgra_texture(&src, make_meta())?;
+            copy_us_samples.push(copy_us);
+            let slot = ring
+                .acquire_latest_for_encode(Duration::from_millis(50))
+                .expect("must acquire slot in fence mode");
+            let (f, fv) = slot
+                .fence_sync()
+                .expect("ID3D11Fence must be active when QLINK_DISABLE_GPU_FENCE=0");
+            assert!(fv > prev_fv, "fence value must strictly increase ({fv} <= {prev_fv})");
+            prev_fv = fv;
+            gpu.wait_gpu_fence(f, fv);
+            slot.wait_on_context(gpu.context());
+            let _nv12 = gpu.render_bgra_texture_to_nv12_surface(slot.texture(), None)?;
+            assert!(gpu.last_output_fence().is_some());
+        }
+        copy_us_samples.sort_unstable();
+        let p50_us = copy_us_samples[copy_us_samples.len() / 2];
+        let p95_us = copy_us_samples[((copy_us_samples.len() - 1) * 95) / 100];
+        let max_us = *copy_us_samples.last().unwrap_or(&0);
+        eprintln!(
+            "[B1 VRAM RING FENCE 1080p] copy_p50={p50_us}us copy_p95={p95_us}us max={max_us}us"
+        );
+        assert!(
+            p50_us < 300 && p95_us < 300,
+            "CopyResource+Signal steady-state p50/p95 must be < 300us (p50={p50_us}us, p95={p95_us}us, max={max_us}us)"
+        );
+
+        // 2. 同进程实时切换为 `QLINK_DISABLE_GPU_FENCE=1` -> 退回 `Flush()`
+        std::env::set_var("QLINK_DISABLE_GPU_FENCE", "1");
+        assert!(is_gpu_fence_disabled());
+        let _ = ring.publish_bgra_texture(&src, make_meta())?;
+        let slot_fallback = ring
+            .acquire_latest_for_encode(Duration::from_millis(50))
+            .expect("must acquire slot in fallback Flush mode");
+        assert!(
+            slot_fallback.fence_sync().is_none(),
+            "fence_sync must return None immediately after QLINK_DISABLE_GPU_FENCE=1"
+        );
+        let _nv12_fb = gpu.render_bgra_texture_to_nv12_surface(slot_fallback.texture(), None)?;
+        assert!(gpu.last_output_fence().is_none());
+        drop(slot_fallback);
+
+        // 3. 同进程切回 `QLINK_DISABLE_GPU_FENCE=0` -> 恢复 `ID3D11Fence` 信号
+        std::env::set_var("QLINK_DISABLE_GPU_FENCE", "0");
+        assert!(!is_gpu_fence_disabled());
+        let _ = ring.publish_bgra_texture(&src, make_meta())?;
+        let slot_resumed = ring
+            .acquire_latest_for_encode(Duration::from_millis(50))
+            .expect("must acquire slot after restoring fence mode");
+        let (_, fv_resumed) = slot_resumed
+            .fence_sync()
+            .expect("fence_sync must resume after QLINK_DISABLE_GPU_FENCE=0");
+        assert!(fv_resumed > prev_fv);
         Ok(())
     }
 }

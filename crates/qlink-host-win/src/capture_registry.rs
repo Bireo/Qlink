@@ -7,7 +7,7 @@
 //! - I6: Lock hierarchy `CaptureRegistry -> Rendition -> Subscription`; last subscriber leaving triggers clean teardown.
 
 use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
@@ -85,6 +85,8 @@ pub struct VideoProducerControl {
     pub stream_state_tx: watch::Sender<ActiveStreamState>,
     pub cursor_tx: broadcast::Sender<CursorShape>,
     pub frame_seq: Arc<AtomicU32>,
+    /// Node B3：Host `1-to-1` 待失效编码时间戳队列（容量上限 16，编码线程弹出并触发 `nvEncInvalidateRefFrames`）。
+    pub pending_ltr_invalidate: Arc<Mutex<VecDeque<u64>>>,
 }
 
 impl VideoProducerControl {
@@ -149,7 +151,30 @@ impl VideoProducerControl {
             stream_state_tx,
             cursor_tx,
             frame_seq: Arc::new(AtomicU32::new(1)),
+            pending_ltr_invalidate: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
         })
+    }
+
+    /// Node B3：压入待失效的编码时间戳（去重连续重复项并限制队列上限为 16）。
+    #[cfg(test)]
+    pub fn push_ltr_invalidate(&self, encode_ts: u64) {
+        Self::push_ltr_invalidate_into(&self.pending_ltr_invalidate, encode_ts);
+    }
+
+    /// Node B3：向指定队列压入待失效的编码时间戳（去重连续重复项并限制队列上限为 16）。
+    pub fn push_ltr_invalidate_into(queue: &Arc<Mutex<VecDeque<u64>>>, encode_ts: u64) {
+        if encode_ts == 0 {
+            return;
+        }
+        if let Ok(mut q) = queue.lock() {
+            if q.back().copied() == Some(encode_ts) {
+                return;
+            }
+            if q.len() >= 16 {
+                q.pop_front();
+            }
+            q.push_back(encode_ts);
+        }
     }
 }
 
@@ -172,6 +197,8 @@ pub struct SharedEncodedFrame {
     pub cap_delta_10us: u16,
     pub enc_delta_10us: u16,
     pub extra_flags: u8,
+    /// Node B3：来自编码器的单调 `inputTimeStamp`（NVENC >= 1，非 NVENC 为 0）。
+    pub encode_timestamp: u64,
 }
 
 #[derive(Clone)]
@@ -496,6 +523,15 @@ impl CaptureRegistry {
             .map_or(0, |r| r.subscribers.len())
     }
 
+    /// Node B3：统计全局所有显示器与码流档位的活跃 Viewer 订阅总数（用于 `<= 1` 单端 LTR vs `> 1` 回退 IDR 判定）。
+    pub fn total_subscriber_count(&self) -> usize {
+        let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        g.values()
+            .flat_map(|d| d.renditions.values())
+            .map(|r| r.subscribers.len())
+            .sum()
+    }
+
     pub fn has_subscribers(&self, display_index: u32, tier: RenditionTier) -> bool {
         self.subscriber_count(display_index, tier) > 0
     }
@@ -730,6 +766,7 @@ mod tests {
                 cap_delta_10us: 10,
                 enc_delta_10us: 20,
                 extra_flags: 0,
+                encode_timestamp: 0,
             });
             reg.fanout_frame(0, RenditionTier::High, f);
             let got = ctrl.rx.try_recv().expect("controller must receive frame immediately");
@@ -786,5 +823,40 @@ mod tests {
         drop(sub2);
         assert!(reg.release_producer_if_empty(0, RenditionTier::High, &ctrl1));
         assert_eq!(reg.snapshot().active_displays, 0);
+    }
+
+    #[test]
+    fn total_subscriber_count_tracks_across_tiers_and_ltr_queue_bounded() {
+        let reg = Arc::new(CaptureRegistry::new());
+        assert_eq!(reg.total_subscriber_count(), 0);
+        let (s1, ctrl, _) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H265,
+                "v1".into(),
+                true,
+                || VideoProducerControl::new(60, 12_000, 1920, 1080, true, true, VideoCodec::H265),
+            )
+            .unwrap();
+        assert_eq!(reg.total_subscriber_count(), 1);
+        let s2 = reg
+            .subscribe(0, RenditionTier::Low, VideoCodec::H264, "v2".into(), false)
+            .unwrap();
+        assert_eq!(reg.total_subscriber_count(), 2);
+
+        for ts in 1..=25u64 {
+            ctrl.push_ltr_invalidate(ts);
+        }
+        let q = ctrl.pending_ltr_invalidate.lock().unwrap();
+        assert_eq!(q.len(), 16);
+        assert_eq!(q.front().copied(), Some(10));
+        assert_eq!(q.back().copied(), Some(25));
+        drop(q);
+
+        drop(s2);
+        assert_eq!(reg.total_subscriber_count(), 1);
+        drop(s1);
+        assert_eq!(reg.total_subscriber_count(), 0);
     }
 }

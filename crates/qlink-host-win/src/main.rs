@@ -150,6 +150,40 @@ fn emit_host_sessions_event() {
 }
 
 #[cfg(windows)]
+/// Node B3：Host `video_tx_task` 收到 `0x24` LTR-NACK 后的分流决策：
+/// - 单 Viewer (`total_subs <= 1`) 且 `!is_ltr_disabled()` 且在 `wire_ts_ring` 查得 `bad_ts` -> 压入编码器 `pending_ltr_invalidate` 队列走局部零 IDR 自愈；
+/// - 多 Viewer (`total_subs > 1`)、实时开关关闭或映射环未命中 -> 退回 `IdrArbiter`。
+fn route_ltr_invalidate(
+    bad_wire_fid: u32,
+    total_subs: usize,
+    wire_ts_ring: &std::collections::VecDeque<(u32, u64)>,
+    video_ltr_queue: &Arc<std::sync::Mutex<std::collections::VecDeque<u64>>>,
+    idr_arbiter_tx: &Arc<std::sync::Mutex<qlink_media::idr::IdrArbiter>>,
+    video_idr: &Arc<AtomicBool>,
+) -> bool {
+    let mapped_ts = wire_ts_ring
+        .iter()
+        .rev()
+        .find(|&&(fid, _)| fid == bad_wire_fid)
+        .map(|&(_, ts)| ts);
+    if !qlink_proto::media::is_ltr_disabled() && total_subs <= 1 {
+        if let Some(bad_ts) = mapped_ts {
+            capture_registry::VideoProducerControl::push_ltr_invalidate_into(
+                video_ltr_queue,
+                bad_ts,
+            );
+            return true;
+        }
+    }
+    let idr_allowed = idr_arbiter_tx.lock().ok().is_some_and(|mut a| {
+        a.request(qlink_media::idr::IdrReason::ViewerRequest, Instant::now())
+    });
+    if idr_allowed {
+        video_idr.store(true, Ordering::Release);
+    }
+    false
+}
+
 fn enable_dpi_and_timer_precision() {
     use std::ffi::c_void;
     use windows::core::s;
@@ -1890,7 +1924,11 @@ async fn serve_peer(
         )
     };
     let (sub_switch_tx, mut sub_switch_rx) =
-        mpsc::unbounded_channel::<(capture_registry::SubscriptionHandle, Arc<AtomicBool>)>();
+        mpsc::unbounded_channel::<(
+            capture_registry::SubscriptionHandle,
+            Arc<AtomicBool>,
+            Arc<std::sync::Mutex<std::collections::VecDeque<u64>>>,
+        )>();
 
     let mut force_idr_flag = producer_ctrl.force_idr.clone();
     let mut peer_protocol_v2 = producer_ctrl.peer_protocol_v2.clone();
@@ -2022,6 +2060,8 @@ async fn serve_peer(
     let video_auto_flag = auto_quality_flag.clone();
     let video_target_fps = target_fps.clone();
     let video_perms = session_perms.clone();
+    let mut ltr_invalidate_rx = peer.take_ltr_invalidate_rx();
+    let mut video_ltr_queue = producer_ctrl.pending_ltr_invalidate.clone();
     let video_tx_task = tokio::spawn(async move {
         // Tools-only (file-transfer) sessions carry no media: exit immediately so the
         // connection is left entirely to the file stream.
@@ -2034,6 +2074,9 @@ async fn serve_peer(
         let mut timeline = WallClockTimeline::default();
         let mono_origin = Instant::now();
         let mut frame_id = 1u32;
+        let mut wire_ts_ring: std::collections::VecDeque<(u32, u64)> =
+            std::collections::VecDeque::with_capacity(128);
+        let mut ltr_rx_open = true;
         let mut dropping = false;
         let mut dropping_since: Option<Instant> = None;
         let mut sent_frames = 0u64;
@@ -2050,13 +2093,31 @@ async fn serve_peer(
         loop {
             let ready = tokio::select! {
                 biased;
-                Some((new_sub, new_idr)) = sub_switch_rx.recv() => {
+                Some((new_sub, new_idr, new_ltr_q)) = sub_switch_rx.recv() => {
                     active_sub = new_sub;
                     video_idr = new_idr;
+                    video_ltr_queue = new_ltr_q;
+                    wire_ts_ring.clear();
                     dropping = true;
                     dropping_since = Some(Instant::now());
                     video_idr.store(true, Ordering::Release);
                     last_backlog_idr = Instant::now();
+                    continue;
+                }
+                res = ltr_invalidate_rx.recv(), if ltr_rx_open => {
+                    let Some(bad_wire_fid) = res else {
+                        ltr_rx_open = false;
+                        continue;
+                    };
+                    let total_subs = capture_registry::CaptureRegistry::global().total_subscriber_count();
+                    route_ltr_invalidate(
+                        bad_wire_fid,
+                        total_subs,
+                        &wire_ts_ring,
+                        &video_ltr_queue,
+                        &idr_arbiter_tx,
+                        &video_idr,
+                    );
                     continue;
                 }
                 item = active_sub.rx.recv() => {
@@ -2369,6 +2430,12 @@ async fn serve_peer(
                     }
                 }
                 Ok(_) => {
+                    if ready.encode_timestamp > 0 {
+                        if wire_ts_ring.len() >= 128 {
+                            wire_ts_ring.pop_front();
+                        }
+                        wire_ts_ring.push_back((frame_id, ready.encode_timestamp));
+                    }
                     if meta.keyframe {
                         if let Ok(mut a) = idr_arbiter_tx.lock() {
                             a.on_idr_sent(tx_rtt_ms, Instant::now());
@@ -2958,7 +3025,11 @@ async fn serve_peer(
                                         user_scale_pct = producer_ctrl.user_scale_pct.clone();
                                         stream_state_rx = producer_ctrl.stream_state_tx.subscribe();
                                         cursor_rx = producer_ctrl.cursor_tx.subscribe();
-                                        let _ = sub_switch_tx.send((low_sub, producer_ctrl.force_idr.clone()));
+                                        let _ = sub_switch_tx.send((
+                                            low_sub,
+                                            producer_ctrl.force_idr.clone(),
+                                            producer_ctrl.pending_ltr_invalidate.clone(),
+                                        ));
                                         if spawn_low {
                                             let reg_bg = cap_reg.clone();
                                             let ctrl_bg = low_ctrl;
@@ -5039,6 +5110,490 @@ fn open_negotiated_video_encoder(
     )
 }
 
+/// Node B2：NVENC 异步槽位池（严格限制 `in_flight < max_slots <= 3`，在 `GpuConverter::render_*` 之前预占）。
+#[cfg(windows)]
+struct AsyncSlotPoolState {
+    in_flight: usize,
+    max_slots: usize,
+    draining: bool,
+}
+
+#[cfg(windows)]
+struct AsyncSlotPool {
+    state: std::sync::Mutex<AsyncSlotPoolState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+struct AsyncSlotPermit {
+    pool: Arc<AsyncSlotPool>,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl AsyncSlotPermit {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AsyncSlotPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.release_slot();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsyncSlotPool {
+    fn new(max_slots: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(AsyncSlotPoolState {
+                in_flight: 0,
+                max_slots: max_slots.max(1),
+                draining: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn reserve_slot(
+        self: &Arc<Self>,
+        stop_local: &AtomicBool,
+        stop_global: &AtomicBool,
+    ) -> Option<AsyncSlotPermit> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.draining || guard.in_flight >= guard.max_slots {
+            if stop_local.load(Ordering::Relaxed) || stop_global.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (g, _) = self.cv.wait_timeout(guard, Duration::from_millis(20)).ok()?;
+            guard = g;
+        }
+        if stop_local.load(Ordering::Relaxed) || stop_global.load(Ordering::Relaxed) {
+            return None;
+        }
+        guard.in_flight += 1;
+        Some(AsyncSlotPermit {
+            pool: self.clone(),
+            armed: true,
+        })
+    }
+
+    fn release_slot(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            self.cv.notify_all();
+        }
+    }
+
+    fn drain_all(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.draining = true;
+            while guard.in_flight > 0 {
+                let Ok((g, _)) = self.cv.wait_timeout(guard, Duration::from_millis(50)) else {
+                    return;
+                };
+                guard = g;
+            }
+            guard.draining = false;
+            self.cv.notify_all();
+        }
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.state.lock().map(|g| g.in_flight).unwrap_or(0)
+    }
+
+    fn notify_all(&self) {
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(windows)]
+struct ReapJob {
+    slot_idx: usize,
+    event_handle: usize,
+    encode_started: Instant,
+    capture_started: Instant,
+    cap_delta_10us: u16,
+    extra_flags: u8,
+    do_idr: bool,
+    wire_codec: u8,
+    zero_copy: bool,
+}
+
+#[cfg(windows)]
+struct PostEncodeState {
+    wait_idr_after_drop: bool,
+    consecutive_encode_errors: u32,
+    consecutive_empty_zero_copy: u32,
+    last_seen_user_fps_epoch: u64,
+    enc_ewma_ms: f64,
+    enc_overload_since: Option<Instant>,
+    enc_recovery_since: Option<Instant>,
+    guard_saved_fps: Option<u32>,
+    last_guard_applied_fps: Option<u32>,
+    last_enc_guard_step: Instant,
+    cur_enc_fps: u32,
+}
+
+#[cfg(windows)]
+impl PostEncodeState {
+    fn reset_ewma_on_resize(&mut self, cur_enc_fps: u32) {
+        self.enc_ewma_ms = 0.0;
+        self.enc_overload_since = None;
+        self.enc_recovery_since = None;
+        self.guard_saved_fps = None;
+        self.last_guard_applied_fps = None;
+        self.cur_enc_fps = cur_enc_fps;
+    }
+}
+
+#[cfg(windows)]
+struct PostEncodeFanoutCtx {
+    state: std::sync::Mutex<PostEncodeState>,
+    fallback_to_mf_requested: AtomicBool,
+    disable_zero_copy_requested: AtomicBool,
+    capture_reg: Arc<capture_registry::CaptureRegistry>,
+    disp_key: u32,
+    tier: capture_registry::RenditionTier,
+    frame_seq: Arc<AtomicU32>,
+    force_idr: Arc<AtomicBool>,
+    target_fps_live: Arc<AtomicU32>,
+    peer_max_fps_live: Arc<AtomicU32>,
+    thermal_fps_cap_live: Arc<AtomicU32>,
+    user_fps_epoch_live: Arc<AtomicU64>,
+    headroom_fps_cap_live: Arc<AtomicU32>,
+    stream_state_tx: watch::Sender<ActiveStreamState>,
+    instant_bitrate_reconfig: bool,
+    applied_fps: u32,
+}
+
+#[cfg(windows)]
+impl PostEncodeFanoutCtx {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_packets(
+        &self,
+        packets: Vec<qlink_win_codec::mf_h264::EncodedPacket>,
+        encode_started: Instant,
+        capture_started: Instant,
+        cap_delta_10us: u16,
+        extra_flags: u8,
+        do_idr: bool,
+        wire_codec: u8,
+        zero_copy: bool,
+    ) {
+        let completed_at = Instant::now();
+        let enc_us = completed_at
+            .saturating_duration_since(encode_started)
+            .as_micros() as u64;
+        let enc_delta_10us = qlink_proto::media::us_to_10us(enc_us);
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+
+        let cur_user_fps_epoch = self.user_fps_epoch_live.load(Ordering::Acquire);
+        if cur_user_fps_epoch != st.last_seen_user_fps_epoch {
+            st.last_seen_user_fps_epoch = cur_user_fps_epoch;
+            st.enc_overload_since = None;
+            st.enc_recovery_since = None;
+            st.guard_saved_fps = None;
+            st.last_guard_applied_fps = None;
+            st.enc_ewma_ms = 0.0;
+            self.headroom_fps_cap_live.store(0, Ordering::Release);
+            st.cur_enc_fps = effective_fps_cap(
+                self.target_fps_live.load(Ordering::Relaxed),
+                self.peer_max_fps_live.load(Ordering::Acquire),
+                self.thermal_fps_cap_live.load(Ordering::Acquire),
+            );
+        }
+        let has_keyframe = do_idr || packets.iter().any(|p| p.keyframe);
+        if !has_keyframe {
+            let enc_ms = enc_us as f64 / 1000.0;
+            st.enc_ewma_ms = if st.enc_ewma_ms <= 0.0 {
+                enc_ms
+            } else {
+                st.enc_ewma_ms * 0.80 + enc_ms * 0.20
+            };
+        }
+        let raw_target_live = self.target_fps_live.load(Ordering::Relaxed);
+        let peer_cap_live = self.peer_max_fps_live.load(Ordering::Acquire);
+        let is_unlimited_live =
+            raw_target_live >= qlink_proto::quality::UNLIMITED_FPS && peer_cap_live < 30;
+        let frame_budget_ms = 1000.0 / (st.cur_enc_fps.max(15) as f64);
+        if !is_unlimited_live
+            && st.enc_ewma_ms > 0.0
+            && st.enc_ewma_ms > frame_budget_ms * 1.15
+        {
+            st.enc_recovery_since = None;
+            st.enc_overload_since.get_or_insert(completed_at);
+            if st.enc_overload_since.is_some_and(|t| {
+                completed_at.saturating_duration_since(t) >= Duration::from_millis(4000)
+            }) && completed_at.saturating_duration_since(st.last_enc_guard_step)
+                >= Duration::from_secs(4)
+            {
+                let safe_fps = headroom_step_down(st.cur_enc_fps, st.enc_ewma_ms);
+                if safe_fps < st.cur_enc_fps {
+                    let from_fps = st.cur_enc_fps;
+                    let unthrottled_fps =
+                        effective_fps_cap(raw_target_live, peer_cap_live, 0);
+                    st.guard_saved_fps.get_or_insert(unthrottled_fps);
+                    st.last_guard_applied_fps = Some(safe_fps);
+                    st.last_enc_guard_step = completed_at;
+                    st.enc_overload_since = None;
+                    st.cur_enc_fps = safe_fps;
+                    self.headroom_fps_cap_live.store(safe_fps, Ordering::Release);
+                    let rep_fps = if self.instant_bitrate_reconfig {
+                        safe_fps
+                    } else {
+                        self.applied_fps.min(safe_fps)
+                    };
+                    self.stream_state_tx.send_if_modified(|s| {
+                        if s.fps != rep_fps {
+                            s.fps = rep_fps;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    qlink_media::diagnostics::dev_telemetry().emit(
+                        "WARN",
+                        "CONNECTED",
+                        "media.encoder",
+                        "headroom_fps_guard",
+                        "ok",
+                        0,
+                        "",
+                        "",
+                        &serde_json::json!({
+                            "enc_ewma_ms": (st.enc_ewma_ms * 10.0).round() / 10.0,
+                            "budget_ms": (frame_budget_ms * 10.0).round() / 10.0,
+                            "from_fps": from_fps,
+                            "to_fps": safe_fps,
+                            "saved_fps": st.guard_saved_fps,
+                            "zero_copy": zero_copy,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        } else {
+            if st.enc_ewma_ms > 0.0 && st.enc_ewma_ms < frame_budget_ms * 0.70 {
+                st.enc_overload_since = None;
+            }
+            if let Some(saved_fps) = st.guard_saved_fps {
+                let peer_cap = self.peer_max_fps_live.load(Ordering::Acquire);
+                let therm_cap = self.thermal_fps_cap_live.load(Ordering::Acquire);
+                if let Some((next_up, max_recoverable)) =
+                    headroom_step_up(st.cur_enc_fps, saved_fps, peer_cap, therm_cap)
+                {
+                    let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
+                    if st.enc_ewma_ms > 0.0 && st.enc_ewma_ms < next_budget_ms * 0.78 {
+                        st.enc_recovery_since.get_or_insert(completed_at);
+                        if st.enc_recovery_since.is_some_and(|t| {
+                            completed_at.saturating_duration_since(t) >= Duration::from_millis(2500)
+                        }) && completed_at.saturating_duration_since(st.last_enc_guard_step)
+                            >= Duration::from_millis(2500)
+                        {
+                            st.last_enc_guard_step = completed_at;
+                            st.enc_recovery_since = None;
+                            if next_up >= max_recoverable {
+                                st.guard_saved_fps = None;
+                                st.last_guard_applied_fps = None;
+                                self.headroom_fps_cap_live.store(0, Ordering::Release);
+                            } else {
+                                st.last_guard_applied_fps = Some(next_up);
+                                self.headroom_fps_cap_live.store(next_up, Ordering::Release);
+                            }
+                            st.cur_enc_fps = next_up;
+                            let rep_fps = if self.instant_bitrate_reconfig {
+                                next_up
+                            } else {
+                                self.applied_fps.min(next_up)
+                            };
+                            self.stream_state_tx.send_if_modified(|s| {
+                                if s.fps != rep_fps {
+                                    s.fps = rep_fps;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                    } else {
+                        st.enc_recovery_since = None;
+                    }
+                } else {
+                    let max_rec = effective_fps_cap(saved_fps, peer_cap, therm_cap);
+                    if st.cur_enc_fps >= max_rec {
+                        st.guard_saved_fps = None;
+                        st.last_guard_applied_fps = None;
+                        st.enc_recovery_since = None;
+                        self.headroom_fps_cap_live.store(0, Ordering::Release);
+                    }
+                }
+                let _ = st.last_guard_applied_fps;
+            }
+        }
+
+        let produced = !packets.is_empty();
+        for pkt in packets {
+            let keyframe = pkt.keyframe;
+            if st.wait_idr_after_drop {
+                if !keyframe {
+                    self.force_idr.store(true, Ordering::Release);
+                    continue;
+                }
+                st.wait_idr_after_drop = false;
+            }
+            let fid = self.frame_seq.fetch_add(1, Ordering::Relaxed);
+            let shared = Arc::new(capture_registry::SharedEncodedFrame {
+                frame_id: fid,
+                codec: wire_codec,
+                keyframe,
+                data: Arc::from(pkt.data),
+                encoded_at: completed_at,
+                capture_started,
+                cap_delta_10us,
+                enc_delta_10us,
+                extra_flags,
+                encode_timestamp: pkt.encode_timestamp,
+            });
+            let _ = self.capture_reg.fanout_frame(self.disp_key, self.tier, shared);
+        }
+        if produced {
+            st.consecutive_encode_errors = 0;
+            st.consecutive_empty_zero_copy = 0;
+        } else if zero_copy {
+            st.consecutive_empty_zero_copy = st.consecutive_empty_zero_copy.saturating_add(1);
+            if st.consecutive_empty_zero_copy >= 12 {
+                st.consecutive_empty_zero_copy = 0;
+                self.disable_zero_copy_requested.store(true, Ordering::Release);
+                self.force_idr.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn handle_error(&self, codec_label: &str, err: &anyhow::Error) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        st.consecutive_encode_errors = st.consecutive_encode_errors.saturating_add(1);
+        tracing::warn!(
+            codec = codec_label,
+            error = %err,
+            consecutive = st.consecutive_encode_errors,
+            "Async VRAM encode frame error"
+        );
+        if st.consecutive_encode_errors >= 3 {
+            st.consecutive_encode_errors = 0;
+            self.fallback_to_mf_requested.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ReaperSlotGuard {
+    pool: Arc<AsyncSlotPool>,
+}
+
+#[cfg(windows)]
+impl Drop for ReaperSlotGuard {
+    fn drop(&mut self) {
+        // 严格在 `finish_async_slot` 与 `handle_packets`/`handle_error` 全部落定后释放槽位，
+        // 防止 `drain_all()` 提前返回导致 `frame_seq` 与扇出乱序。
+        self.pool.release_slot();
+    }
+}
+
+#[cfg(windows)]
+fn spawn_nvenc_bitstream_reaper(
+    reaper_enc: Arc<std::sync::Mutex<Box<dyn qlink_win_codec::codec::VideoEncoder>>>,
+    reaper_pool: Arc<AsyncSlotPool>,
+    reaper_post: Arc<PostEncodeFanoutCtx>,
+    reaper_q: Arc<(std::sync::Mutex<std::collections::VecDeque<ReapJob>>, std::sync::Condvar)>,
+    reaper_stop: Arc<AtomicBool>,
+) -> anyhow::Result<std::thread::JoinHandle<()>> {
+    Ok(std::thread::Builder::new()
+        .name("qlink-nvenc-reaper".into())
+        .spawn(move || {
+            // 绑定 MMCSS "Games"，锁外执行 WaitForSingleObject 后持短 session_lock 取流扇出。
+            let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
+            'reaper_loop: loop {
+                let job = {
+                    let (ref lock, ref cv) = *reaper_q;
+                    let Ok(mut q) = lock.lock() else {
+                        break;
+                    };
+                    while q.is_empty() && !reaper_stop.load(Ordering::Acquire) {
+                        let Ok((g, _)) = cv.wait_timeout(q, Duration::from_millis(50)) else {
+                            break 'reaper_loop;
+                        };
+                        q = g;
+                    }
+                    match q.pop_front() {
+                        Some(j) => j,
+                        None => {
+                            if reaper_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                };
+
+                let _slot_guard = ReaperSlotGuard {
+                    pool: reaper_pool.clone(),
+                };
+                let wait_rc = unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(
+                        windows::Win32::Foundation::HANDLE(job.event_handle as *mut std::ffi::c_void),
+                        2000,
+                    )
+                };
+                if wait_rc == windows::Win32::Foundation::WAIT_OBJECT_0 {
+                    let finish_res = {
+                        let Ok(mut enc) = reaper_enc.lock() else {
+                            break;
+                        };
+                        enc.finish_async_slot(job.slot_idx)
+                    };
+                    match finish_res {
+                        Ok(packets) => {
+                            reaper_post.handle_packets(
+                                packets,
+                                job.encode_started,
+                                job.capture_started,
+                                job.cap_delta_10us,
+                                job.extra_flags,
+                                job.do_idr,
+                                job.wire_codec,
+                                job.zero_copy,
+                            );
+                        }
+                        Err(e) => {
+                            reaper_post.handle_error("NVENC-Async", &e);
+                        }
+                    }
+                } else {
+                    if let Ok(mut enc) = reaper_enc.lock() {
+                        enc.abort_async_slot(job.slot_idx);
+                    }
+                    reaper_post.handle_error(
+                        "NVENC-Async",
+                        &anyhow::anyhow!(
+                            "NvencBitstreamReaper WaitForSingleObject failed/timed out: 0x{:x}",
+                            wait_rc.0
+                        ),
+                    );
+                }
+            }
+        })?)
+}
+
 /// Phase 3A.3 (R12) + Phase 3B (R13/R14): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
 /// Keeps Capture thread D3D11 immediate context lock `< 0.3ms` while overlapping GPU color
 /// conversion (`VideoProcessorBlt`, BT.709 Studio) and isolated Native NVENC ULL (or MF HEVC/AV1/H.264).
@@ -5046,6 +5601,7 @@ fn open_negotiated_video_encoder(
 struct VramEncodeWorker {
     ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
     hdr_converter: qlink_win_codec::gpu_convert::GpuConverter,
+    slot_pool: Arc<AsyncSlotPool>,
     stop_local: Arc<AtomicBool>,
     needs_rebuild: Arc<AtomicBool>,
     vram_fatal: Arc<AtomicBool>,
@@ -5094,6 +5650,7 @@ impl VramEncodeWorker {
         target_max_qp: Arc<AtomicU32>,
         tight_vbv_live: Arc<AtomicBool>,
         stream_state_tx: watch::Sender<ActiveStreamState>,
+        pending_ltr_invalidate: Arc<std::sync::Mutex<std::collections::VecDeque<u64>>>,
     ) -> anyhow::Result<Self> {
         let color_mode = if v2_color {
             qlink_win_codec::gpu_convert::ColorSpaceMode::Bt709Studio
@@ -5248,11 +5805,62 @@ impl VramEncodeWorker {
         let pending_resize: Arc<std::sync::Mutex<Option<(u32, u32, u32, u32)>>> =
             Arc::new(std::sync::Mutex::new(None));
         let can_hot_resize = instant_bitrate_reconfig && !chroma_444_active;
+        let slot_pool = AsyncSlotPool::new(qlink_win_codec::nvenc::NVENC_ASYNC_SLOTS);
+        encoder.set_external_async_reaper(true);
+        let encoder_shared: Arc<std::sync::Mutex<Box<dyn qlink_win_codec::codec::VideoEncoder>>> =
+            Arc::new(std::sync::Mutex::new(encoder));
+        let post_ctx = Arc::new(PostEncodeFanoutCtx {
+            state: std::sync::Mutex::new(PostEncodeState {
+                wait_idr_after_drop: false,
+                consecutive_encode_errors: 0,
+                consecutive_empty_zero_copy: 0,
+                last_seen_user_fps_epoch: user_fps_epoch_live.load(Ordering::Acquire),
+                enc_ewma_ms: 0.0,
+                enc_overload_since: None,
+                enc_recovery_since: None,
+                guard_saved_fps: None,
+                last_guard_applied_fps: None,
+                last_enc_guard_step: Instant::now() - Duration::from_secs(10),
+                cur_enc_fps: init_fps_eff,
+            }),
+            fallback_to_mf_requested: AtomicBool::new(false),
+            disable_zero_copy_requested: AtomicBool::new(false),
+            capture_reg,
+            disp_key,
+            tier,
+            frame_seq,
+            force_idr: force_idr.clone(),
+            target_fps_live: target_fps_live.clone(),
+            peer_max_fps_live: peer_max_fps_live.clone(),
+            thermal_fps_cap_live: thermal_fps_cap_live.clone(),
+            user_fps_epoch_live,
+            headroom_fps_cap_live: headroom_fps_cap_live.clone(),
+            stream_state_tx: stream_state_tx.clone(),
+            instant_bitrate_reconfig,
+            applied_fps,
+        });
+
+        let reap_queue: Arc<(std::sync::Mutex<std::collections::VecDeque<ReapJob>>, std::sync::Condvar)> =
+            Arc::new((
+                std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)),
+                std::sync::Condvar::new(),
+            ));
+        let stop_reaper = Arc::new(AtomicBool::new(false));
+
+        let mut reaper_handle = Some(spawn_nvenc_bitstream_reaper(
+            encoder_shared.clone(),
+            slot_pool.clone(),
+            post_ctx.clone(),
+            reap_queue.clone(),
+            stop_reaper.clone(),
+        )?);
+
         let ring_for_enc = ring.clone();
         let stop_local_for_enc = stop_local.clone();
         let needs_rebuild_for_enc = needs_rebuild.clone();
         let vram_fatal_for_enc = vram_fatal.clone();
         let pending_resize_for_enc = pending_resize.clone();
+        let slot_pool_for_enc = slot_pool.clone();
 
         let handle = std::thread::Builder::new()
             .name("qlink-win-encode".into())
@@ -5260,9 +5868,6 @@ impl VramEncodeWorker {
                 // Register with MMCSS "Games" (below "Pro Audio" so `audiodg.exe` / audio threads keep priority).
                 let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
                 let mut gpu_nv12 = Vec::new();
-                let mut wait_idr_after_drop = false;
-                let mut consecutive_encode_errors: u32 = 0;
-                let mut consecutive_empty_zero_copy: u32 = 0;
                 let mut cur_enc_w = enc_w;
                 let mut cur_enc_h = enc_h;
                 let mut cur_enc_fps = init_fps_eff;
@@ -5276,17 +5881,55 @@ impl VramEncodeWorker {
                 let mut actual_fps_win_frames: u32 = 0;
                 let mut measured_rc_fps: u32 = init_fps_eff;
                 let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
-                let mut last_seen_user_fps_epoch = user_fps_epoch_live.load(Ordering::Acquire);
-                let mut enc_ewma_ms: f64 = 0.0;
-                let mut enc_overload_since: Option<Instant> = None;
-                let mut enc_recovery_since: Option<Instant> = None;
-                let mut guard_saved_fps: Option<u32> = None;
-                let mut last_guard_applied_fps: Option<u32> = None;
-                let mut last_enc_guard_step = Instant::now() - Duration::from_secs(10);
+                let mut async_tag_seq: u64 = 0;
 
                 while !stop_global.load(Ordering::Relaxed)
                     && !stop_local_for_enc.load(Ordering::Relaxed)
                 {
+                    if post_ctx.disable_zero_copy_requested.swap(false, Ordering::AcqRel) {
+                        slot_pool_for_enc.drain_all();
+                        if let Ok(mut enc) = encoder_shared.lock() {
+                            tracing::warn!(
+                                encoder = %enc.name(),
+                                "Zero-copy encode produced 12 consecutive empty outputs; switching to compact NV12 readback"
+                            );
+                            enc.disable_zero_copy();
+                        }
+                    }
+                    if post_ctx.fallback_to_mf_requested.swap(false, Ordering::AcqRel) {
+                        slot_pool_for_enc.drain_all();
+                        let br_now = target_bitrate.load(Ordering::Relaxed);
+                        tracing::warn!(
+                            "Async encoder failed 3x consecutively; falling back to software H.264 MFT"
+                        );
+                        if let Ok(fallback_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
+                            cur_enc_w,
+                            cur_enc_h,
+                            cur_fps,
+                            br_now,
+                            false,
+                        ) {
+                            let fb_fps = fallback_enc.fps.min(cur_fps);
+                            let st = ActiveStreamState {
+                                fps: fb_fps,
+                                bitrate_kbps: br_now,
+                                width: cur_enc_w,
+                                height: cur_enc_h,
+                                encoder_name: fallback_enc.name.clone(),
+                                encoder_hw: fallback_enc.is_hardware,
+                                codec_name: fallback_enc.codec.label().to_string(),
+                            };
+                            if let Ok(mut enc) = encoder_shared.lock() {
+                                *enc = Box::new(fallback_enc);
+                            }
+                            last_bitrate = br_now;
+                            force_idr.store(true, Ordering::Release);
+                            if *stream_state_tx.borrow() != st {
+                                let _ = stream_state_tx.send(st);
+                            }
+                        }
+                    }
+
                     let Some(slot) =
                         ring_for_enc.acquire_latest_for_encode(Duration::from_millis(25))
                     else {
@@ -5299,21 +5942,28 @@ impl VramEncodeWorker {
                         .ok()
                         .and_then(|mut g| g.take())
                     {
+                        // 先排空全部在飞异步槽（未持有 session_lock），再安全热重配分辨率。
+                        slot_pool_for_enc.drain_all();
                         let d3d_dev = encode_gpu.device().clone();
                         let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                         let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
-                        match (
-                            qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-                                src_w,
-                                src_h,
-                                new_w,
-                                new_h,
-                                Some(&d3d_dev),
-                                color_mode,
-                            ),
-                            encoder.reconfigure_resolution(new_w, new_h, new_br, new_min_qp, new_max_qp),
-                        ) {
-                            (Ok(new_gpu), true) => {
+                        let new_gpu_res = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                            src_w,
+                            src_h,
+                            new_w,
+                            new_h,
+                            Some(&d3d_dev),
+                            color_mode,
+                        );
+                        let reconf_res = encoder_shared.lock().ok().and_then(|mut enc| {
+                            if enc.reconfigure_resolution(new_w, new_h, new_br, new_min_qp, new_max_qp) {
+                                Some((enc.name().to_string(), enc.is_hardware(), enc.codec().label().to_string()))
+                            } else {
+                                None
+                            }
+                        });
+                        match (new_gpu_res, reconf_res) {
+                            (Ok(new_gpu), Some((enc_name_raw, enc_hw, codec_lbl))) => {
                                 encode_gpu = new_gpu;
                                 cur_enc_w = new_w;
                                 cur_enc_h = new_h;
@@ -5322,13 +5972,9 @@ impl VramEncodeWorker {
                                 last_min_qp = new_min_qp;
                                 last_max_qp = new_max_qp;
                                 last_enc_fps = new_fps;
-                                // Clear any stale encode-time EWMA / headroom FPS cap from the prior
-                                // resolution (e.g. 4K Super-Res) so native 1440P/1080P starts unthrottled!
-                                enc_ewma_ms = 0.0;
-                                enc_overload_since = None;
-                                enc_recovery_since = None;
-                                guard_saved_fps = None;
-                                last_guard_applied_fps = None;
+                                if let Ok(mut pst) = post_ctx.state.lock() {
+                                    pst.reset_ewma_on_resize(new_fps);
+                                }
                                 headroom_fps_cap_live.store(0, Ordering::Release);
                                 let rep_fps = if instant_bitrate_reconfig {
                                     cur_enc_fps
@@ -5336,8 +5982,8 @@ impl VramEncodeWorker {
                                     applied_fps.min(cur_enc_fps)
                                 };
                                 let enc_label = match encode_gpu.super_res_label() {
-                                    Some(sr) => format!("{} + {}", encoder.name(), sr),
-                                    None => encoder.name().to_string(),
+                                    Some(sr) => format!("{enc_name_raw} + {sr}"),
+                                    None => enc_name_raw,
                                 };
                                 let st = ActiveStreamState {
                                     fps: rep_fps,
@@ -5345,8 +5991,8 @@ impl VramEncodeWorker {
                                     width: cur_enc_w,
                                     height: cur_enc_h,
                                     encoder_name: enc_label,
-                                    encoder_hw: encoder.is_hardware(),
-                                    codec_name: encoder.codec().label().to_string(),
+                                    encoder_hw: enc_hw,
+                                    codec_name: codec_lbl,
                                 };
                                 if *stream_state_tx.borrow() != st {
                                     let _ = stream_state_tx.send(st);
@@ -5367,10 +6013,11 @@ impl VramEncodeWorker {
                     );
                     if live_fps != cur_enc_fps {
                         cur_enc_fps = live_fps;
+                        if let Ok(mut pst) = post_ctx.state.lock() {
+                            pst.cur_enc_fps = cur_enc_fps;
+                        }
                     }
 
-                    // Track real delivered frame rate every 1s so NVENC's per-frame bit budget
-                    // (`avg_bps / frameRateNum`) never starves a 30-144fps stream!
                     let rc_floor = cur_enc_fps.min(24).max(15);
                     actual_fps_win_frames = actual_fps_win_frames.saturating_add(1);
                     let fps_win_ms = actual_fps_win_start.elapsed().as_millis() as u64;
@@ -5379,7 +6026,6 @@ impl VramEncodeWorker {
                         actual_fps_win_start = Instant::now();
                         actual_fps_win_frames = 0;
                         if raw_real_fps >= 12 {
-                            // Quantize to nearest 15fps bucket across [24.min(cur_enc_fps), cur_enc_fps]
                             let bucket = (((raw_real_fps + 7) / 15) * 15)
                                 .clamp(rc_floor, cur_enc_fps.max(rc_floor));
                             measured_rc_fps = bucket;
@@ -5387,40 +6033,58 @@ impl VramEncodeWorker {
                     }
                     let rc_fps = measured_rc_fps.clamp(rc_floor, cur_enc_fps.max(rc_floor));
 
-                    // Live bitrate + QP + FPS + VBV check inside encode worker (Native NVENC applies in <1ms, zero IDR!).
-                    // For non-instant MF MFTs, avoid calling `set_rate_and_qp` solely on 1Hz `rc_fps` bucket jitter.
                     let new_br = target_bitrate.load(Ordering::Relaxed);
                     let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                     let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
                     let new_tight_vbv = tight_vbv_live.load(Ordering::Relaxed);
-                    let instant = encoder.supports_instant_bitrate_reconfigure();
-                    if should_reconf_rate_and_qp(
-                        instant,
-                        new_br,
-                        last_bitrate,
-                        new_min_qp,
-                        last_min_qp,
-                        new_max_qp,
-                        last_max_qp,
-                        cur_enc_fps,
-                        last_enc_fps,
-                        rc_fps,
-                        last_rc_fps,
-                        new_tight_vbv,
-                        last_tight_vbv,
-                    ) {
-                        let br_changed = new_br != last_bitrate;
-                        let accepted = encoder.set_rate_and_qp(
+                    let (instant, slice_needs_sync) = encoder_shared
+                        .lock()
+                        .map(|e| (e.supports_instant_bitrate_reconfigure(), e.needs_slice_reconfigure()))
+                        .unwrap_or((false, false));
+                    if slice_needs_sync
+                        || should_reconf_rate_and_qp(
+                            instant,
                             new_br,
+                            last_bitrate,
                             new_min_qp,
+                            last_min_qp,
                             new_max_qp,
+                            last_max_qp,
+                            cur_enc_fps,
+                            last_enc_fps,
                             rc_fps,
+                            last_rc_fps,
                             new_tight_vbv,
-                        );
+                            last_tight_vbv,
+                        )
+                    {
+                        // 先在 encoder_shared 锁外排空所有 Reaper 在飞帧，再短暂持锁更新码率/QP/切片。
+                        slot_pool_for_enc.drain_all();
+                        let br_changed = new_br != last_bitrate;
+                        let (accepted, enc_info) = {
+                            let Ok(enc) = encoder_shared.lock() else {
+                                break;
+                            };
+                            let ok = enc.set_rate_and_qp(
+                                new_br,
+                                new_min_qp,
+                                new_max_qp,
+                                rc_fps,
+                                new_tight_vbv,
+                            );
+                            let info = (
+                                enc.name().to_string(),
+                                enc.is_hardware(),
+                                if enc.is_chroma_444() {
+                                    "HEVC 4:4:4".to_string()
+                                } else {
+                                    enc.codec().label().to_string()
+                                },
+                            );
+                            (ok, info)
+                        };
                         let delta_ratio = new_br.abs_diff(last_bitrate) as f32
                             / last_bitrate.max(1) as f32;
-                        // Trigger rebuild immediately when `set_rate_and_qp` is rejected (`!accepted`),
-                        // while keeping 1500ms cooldown on MF MFT soft bitrate deltas.
                         let need_mf_rebuild = !accepted
                             || (br_changed
                                 && !instant
@@ -5444,8 +6108,8 @@ impl VramEncodeWorker {
                                 applied_fps.min(cur_enc_fps)
                             };
                             let enc_label = match encode_gpu.super_res_label() {
-                                Some(sr) => format!("{} + {}", encoder.name(), sr),
-                                None => encoder.name().to_string(),
+                                Some(sr) => format!("{} + {}", enc_info.0, sr),
+                                None => enc_info.0,
                             };
                             let st = ActiveStreamState {
                                 fps: rep_fps,
@@ -5453,12 +6117,8 @@ impl VramEncodeWorker {
                                 width: cur_enc_w,
                                 height: cur_enc_h,
                                 encoder_name: enc_label,
-                                encoder_hw: encoder.is_hardware(),
-                                codec_name: if encoder.is_chroma_444() {
-                                    "HEVC 4:4:4".to_string()
-                                } else {
-                                    encoder.codec().label().to_string()
-                                },
+                                encoder_hw: enc_info.1,
+                                codec_name: enc_info.2,
                             };
                             if *stream_state_tx.borrow() != st {
                                 let _ = stream_state_tx.send(st);
@@ -5466,29 +6126,238 @@ impl VramEncodeWorker {
                         }
                     }
 
-                    // Always clear `force_idr` (never short-circuit behind `slot.meta.force_idr`!)
                     let cleared_idr = force_idr.swap(false, Ordering::AcqRel);
-                    let do_idr = slot.meta.force_idr || cleared_idr || wait_idr_after_drop;
+                    let mut ltr_fallback_idr = false;
+                    let pending_bad_ts = pending_ltr_invalidate
+                        .lock()
+                        .ok()
+                        .and_then(|mut q| q.pop_front());
+                    if let Some(bad_ts) = pending_bad_ts {
+                        let single_viewer = post_ctx.capture_reg.total_subscriber_count() <= 1;
+                        if single_viewer && !qlink_win_codec::nvenc::is_ltr_disabled() {
+                            slot_pool_for_enc.drain_all();
+                            let ok = encoder_shared.lock().ok().is_some_and(|mut enc| {
+                                enc.supports_ltr() && enc.invalidate_ref_frame(bad_ts)
+                            });
+                            if !ok {
+                                ltr_fallback_idr = true;
+                            }
+                        } else {
+                            ltr_fallback_idr = true;
+                        }
+                    }
+                    let wait_idr = post_ctx
+                        .state
+                        .lock()
+                        .map(|s| s.wait_idr_after_drop)
+                        .unwrap_or(false);
+                    let do_idr = slot.meta.force_idr || cleared_idr || wait_idr || ltr_fallback_idr;
                     let capture_started = slot.meta.capture_started;
                     let cap_delta_10us = slot.meta.cap_delta_10us;
                     let mut extra_flags = slot.meta.extra_flags;
-                    if encoder.is_chroma_444() {
+                    // 在 encoder_shared 锁外快照本帧 `QLINK_DISABLE_NVENC_ASYNC` 状态，
+                    // 该帧后续不再重复采样引发半途状态翻脸。
+                    let async_disabled_snapshot = qlink_win_codec::nvenc::is_nvenc_async_disabled();
+                    let (enc_async_hw, enc_is_444, enc_is_ir, enc_is_zero_copy, wire_codec, enc_label_err) = {
+                        let Ok(enc) = encoder_shared.lock() else {
+                            break;
+                        };
+                        (
+                            enc.is_async_initialized_hw(),
+                            enc.is_chroma_444(),
+                            enc.is_intra_refresh_active(),
+                            enc.is_zero_copy(),
+                            enc.codec().to_wire_u8(),
+                            enc.codec().label().to_string(),
+                        )
+                    };
+                    let use_async = enc_async_hw && !async_disabled_snapshot;
+                    if enc_is_444 {
                         extra_flags |= qlink_proto::media::FLAG_CHROMA_444;
                     }
-                    if encoder.is_intra_refresh_active() {
+                    if enc_is_ir {
                         extra_flags |= qlink_proto::media::FLAG_INTRA_REFRESH;
                     }
                     let encode_started = Instant::now();
 
-                    let encode_res = if encoder.is_chroma_444() {
-                        // Phase 3B True HEVC 4:4:4 zero-subsampling path: ALWAYS feed BGRA8 VRAM -> NVENC ASIC!
-                        // On Optimus hybrid-GPU hosts, transfer BGRA8 across DXGI CrossAdapterBridge onto dGPU first.
+                    // Node B2：4:4:4 / 跨卡 dgpu_bgra 路径或非异步路径始终先排空并走帧级同步编码（Interface A）。
+                    if use_async && !enc_is_444 && (cross_bridge.is_some() || enc_is_zero_copy) {
+                        // 硬约束：必须在调用 `GpuConverter::render_*` 之前先等待/预占空闲 NVENC 异步槽！
+                        let Some(permit) =
+                            slot_pool_for_enc.reserve_slot(&stop_local_for_enc, &stop_global)
+                        else {
+                            drop(slot);
+                            break;
+                        };
+
+                        // B1: 在同设备或跨卡桥接路径上将 `VramInputRing` 生产者围栏同步至 GPU 端队列。
+                        if let Some((f, v)) = slot.fence_sync() {
+                            encode_gpu.wait_gpu_fence(f, v);
+                        }
+                        if let Some(ref bridge) = cross_bridge {
+                            slot.wait_on_context(bridge.src_context());
+                        }
+
+                        let cursor_opt = if slot.meta.cursor_baked_needed {
+                            slot.meta
+                                .cursor_patch
+                                .as_ref()
+                                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, buf.as_ref()))
+                        } else {
+                            None
+                        };
+
+                        let nv12_res = if let Some(ref bridge) = cross_bridge {
+                            let r = bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
+                                encode_gpu.render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                            });
+                            drop(slot);
+                            if let Err(ref e) = r {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback"
+                                );
+                                cross_bridge = None;
+                                if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                                    src_w,
+                                    src_h,
+                                    cur_enc_w,
+                                    cur_enc_h,
+                                    Some(ring_for_enc.device()),
+                                    color_mode,
+                                ) {
+                                    encode_gpu = igpu_conv;
+                                }
+                            }
+                            r
+                        } else {
+                            let r = encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
+                            drop(slot);
+                            if let Err(ref e) = r {
+                                tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
+                                vram_fatal_for_enc.store(true, Ordering::Release);
+                            }
+                            r
+                        };
+
+                        match nv12_res {
+                            Ok(nv12_tex) => {
+                                async_tag_seq = async_tag_seq.wrapping_add(1);
+                                let submit_res = {
+                                    let Ok(mut enc) = encoder_shared.lock() else {
+                                        break;
+                                    };
+                                    enc.submit_d3d11_async(&nv12_tex, do_idr, async_tag_seq)
+                                };
+                                match submit_res {
+                                    Ok(qlink_win_codec::codec::AsyncSubmitOutcome::Pending {
+                                        slot_idx,
+                                        event_handle,
+                                        reaped,
+                                        ..
+                                    }) => {
+                                        if let Some((_, r_pkts)) = reaped {
+                                            post_ctx.handle_packets(
+                                                r_pkts,
+                                                encode_started,
+                                                capture_started,
+                                                cap_delta_10us,
+                                                extra_flags,
+                                                do_idr,
+                                                wire_codec,
+                                                enc_is_zero_copy,
+                                            );
+                                        }
+                                        let (ref lock, ref cv) = *reap_queue;
+                                        if let Ok(mut q) = lock.lock() {
+                                            permit.disarm();
+                                            q.push_back(ReapJob {
+                                                slot_idx,
+                                                event_handle,
+                                                encode_started,
+                                                capture_started,
+                                                cap_delta_10us,
+                                                extra_flags,
+                                                do_idr,
+                                                wire_codec,
+                                                zero_copy: enc_is_zero_copy,
+                                            });
+                                            cv.notify_one();
+                                        } else {
+                                            drop(permit);
+                                        }
+                                    }
+                                    Ok(qlink_win_codec::codec::AsyncSubmitOutcome::Immediate(packets)) => {
+                                        drop(permit);
+                                        post_ctx.handle_packets(
+                                            packets,
+                                            encode_started,
+                                            capture_started,
+                                            cap_delta_10us,
+                                            extra_flags,
+                                            do_idr,
+                                            wire_codec,
+                                            enc_is_zero_copy,
+                                        );
+                                    }
+                                    Ok(qlink_win_codec::codec::AsyncSubmitOutcome::NeedMoreInput) => {
+                                        drop(permit);
+                                    }
+                                    Err(e) => {
+                                        drop(permit);
+                                        if cross_bridge.is_some() {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "Cross-adapter dGPU zero-copy async encode failed; switching to non-blocking pipelined readback"
+                                            );
+                                            cross_bridge = None;
+                                            if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                                                src_w,
+                                                src_h,
+                                                cur_enc_w,
+                                                cur_enc_h,
+                                                Some(ring_for_enc.device()),
+                                                color_mode,
+                                            ) {
+                                                encode_gpu = igpu_conv;
+                                            }
+                                        }
+                                        post_ctx.handle_error(&enc_label_err, &e);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                drop(permit);
+                                post_ctx.handle_error(&enc_label_err, &e);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 同步安全回退路径（4:4:4 经 CrossAdapterBridge 直送 dgpu_bgra / QLINK_DISABLE_NVENC_ASYNC=1 / MF）：
+                    if slot_pool_for_enc.in_flight_count() > 0 {
+                        slot_pool_for_enc.drain_all();
+                    }
+                    if let Some((f, v)) = slot.fence_sync() {
+                        encode_gpu.wait_gpu_fence(f, v);
+                    }
+                    if let Some(ref bridge) = cross_bridge {
+                        slot.wait_on_context(bridge.src_context());
+                    }
+
+                    let encode_res = if enc_is_444 {
                         let res = if let Some(ref bridge) = cross_bridge {
                             bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
-                                encoder.encode_bgra_d3d11_texture(dgpu_bgra, do_idr)
+                                let mut enc = encoder_shared
+                                    .lock()
+                                    .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))?;
+                                enc.encode_bgra_d3d11_texture(dgpu_bgra, do_idr)
                             })
                         } else {
-                            encoder.encode_bgra_d3d11_texture(slot.texture(), do_idr)
+                            encoder_shared
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
+                                .and_then(|mut enc| enc.encode_bgra_d3d11_texture(slot.texture(), do_idr))
                         };
                         drop(slot);
                         res
@@ -5507,12 +6376,14 @@ impl VramEncodeWorker {
                             });
                             drop(slot);
                             match xfer_res {
-                                Ok(dgpu_nv12) => match encoder.encode_d3d11_texture(&dgpu_nv12, do_idr) {
-                                    Ok(pkts) => Ok(pkts),
-                                    Err(e) => {
+                                Ok(dgpu_nv12) => {
+                                    let enc_res = encoder_shared
+                                        .lock()
+                                        .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
+                                        .and_then(|mut enc| enc.encode_d3d11_texture(&dgpu_nv12, do_idr));
+                                    if let Err(ref e) = enc_res {
                                         tracing::warn!(
                                             error = %e,
-                                            encoder = %encoder.name(),
                                             "Cross-adapter dGPU zero-copy encode failed; switching to non-blocking pipelined readback"
                                         );
                                         cross_bridge = None;
@@ -5526,9 +6397,9 @@ impl VramEncodeWorker {
                                         ) {
                                             encode_gpu = igpu_conv;
                                         }
-                                        Err(e)
                                     }
-                                },
+                                    enc_res
+                                }
                                 Err(e) => {
                                     tracing::warn!(
                                         error = %e,
@@ -5551,28 +6422,34 @@ impl VramEncodeWorker {
                         } else {
                             let nv12_res =
                                 encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
-                            // Release VRAM input slot back to `Free` right after GPU VideoProcessorBlt is
-                            // submitted in-order on the D3D11 command queue!
                             drop(slot);
 
                             match nv12_res {
                                 Ok(nv12_tex) => {
-                                    if encoder.is_zero_copy() {
-                                        match encoder.encode_d3d11_texture(&nv12_tex, do_idr) {
+                                    if enc_is_zero_copy {
+                                        let enc_res = encoder_shared
+                                            .lock()
+                                            .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
+                                            .and_then(|mut enc| enc.encode_d3d11_texture(&nv12_tex, do_idr));
+                                        match enc_res {
                                             Ok(pkts) => Ok(pkts),
                                             Err(e) => {
                                                 tracing::warn!(
                                                     error = %e,
-                                                    encoder = %encoder.name(),
                                                     "Zero-copy D3D11 surface encode failed; falling back to compact NV12 readback"
                                                 );
-                                                encoder.disable_zero_copy();
+                                                if let Ok(mut enc) = encoder_shared.lock() {
+                                                    enc.disable_zero_copy();
+                                                }
                                                 match encode_gpu.readback_nv12_surface_pipelined(
                                                     &nv12_tex,
                                                     &mut gpu_nv12,
                                                     do_idr,
                                                 ) {
-                                                    Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                                    Ok(()) => encoder_shared
+                                                        .lock()
+                                                        .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
+                                                        .and_then(|mut enc| enc.encode_nv12_buffer(&gpu_nv12, do_idr)),
                                                     Err(re) => Err(re),
                                                 }
                                             }
@@ -5584,7 +6461,10 @@ impl VramEncodeWorker {
                                             &mut gpu_nv12,
                                             low_lat_sync,
                                         ) {
-                                            Ok(()) => encoder.encode_nv12_buffer(&gpu_nv12, do_idr),
+                                            Ok(()) => encoder_shared
+                                                .lock()
+                                                .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
+                                                .and_then(|mut enc| enc.encode_nv12_buffer(&gpu_nv12, do_idr)),
                                             Err(e) => Err(e),
                                         }
                                     }
@@ -5600,250 +6480,40 @@ impl VramEncodeWorker {
 
                     match encode_res {
                         Ok(packets) => {
-                            let completed_at = Instant::now();
-                            let enc_us = completed_at
-                                .saturating_duration_since(encode_started)
-                                .as_micros() as u64;
-                            let enc_delta_10us = qlink_proto::media::us_to_10us(enc_us);
-                            // Reversible Host-side encode performance guard:
-                            // - Excludes IDR keyframe spikes from `enc_ewma_ms`.
-                            // - Resets ONLY when `user_fps_epoch` advances (explicit user FPS change).
-                            // - Mutates ONLY `headroom_fps_cap_live` (NEVER `target_fps_live`) so user FPS
-                            //   is never clobbered and MF MFTs never rebuild/black-flash on headroom steps.
-                            let cur_user_fps_epoch = user_fps_epoch_live.load(Ordering::Acquire);
-                            if cur_user_fps_epoch != last_seen_user_fps_epoch {
-                                last_seen_user_fps_epoch = cur_user_fps_epoch;
-                                enc_overload_since = None;
-                                enc_recovery_since = None;
-                                guard_saved_fps = None;
-                                last_guard_applied_fps = None;
-                                enc_ewma_ms = 0.0;
-                                headroom_fps_cap_live.store(0, Ordering::Release);
-                                cur_enc_fps = effective_fps_cap(
-                                    target_fps_live.load(Ordering::Relaxed),
-                                    peer_max_fps_live.load(Ordering::Acquire),
-                                    thermal_fps_cap_live.load(Ordering::Acquire),
-                                );
-                            }
-                            let has_keyframe = do_idr || packets.iter().any(|p| p.keyframe);
-                            if !has_keyframe {
-                                let enc_ms = enc_us as f64 / 1000.0;
-                                enc_ewma_ms = if enc_ewma_ms <= 0.0 {
-                                    enc_ms
-                                } else {
-                                    enc_ewma_ms * 0.80 + enc_ms * 0.20
-                                };
-                            }
-                            let raw_target_live = target_fps_live.load(Ordering::Relaxed);
-                            let peer_cap_live = peer_max_fps_live.load(Ordering::Acquire);
-                            // Check unlimited mode AFTER peer_max_fps clamp so UNLIMITED_FPS + peer_max_fps>=30
-                            // (e.g. 120Hz iPad Pro) has a finite ceiling and participates in headroom guard.
-                            let is_unlimited_live =
-                                raw_target_live >= qlink_proto::quality::UNLIMITED_FPS
-                                    && peer_cap_live < 30;
-                            let frame_budget_ms = 1000.0 / (cur_enc_fps.max(15) as f64);
-                            if !is_unlimited_live
-                                && enc_ewma_ms > 0.0
-                                && enc_ewma_ms > frame_budget_ms * 1.15
-                            {
-                                enc_recovery_since = None;
-                                enc_overload_since.get_or_insert(completed_at);
-                                if enc_overload_since.is_some_and(|t| {
-                                    completed_at.saturating_duration_since(t) >= Duration::from_millis(4000)
-                                }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                    >= Duration::from_secs(4)
-                                {
-                                    let safe_fps = headroom_step_down(cur_enc_fps, enc_ewma_ms);
-                                    if safe_fps < cur_enc_fps {
-                                        let from_fps = cur_enc_fps;
-                                        let unthrottled_fps =
-                                            effective_fps_cap(raw_target_live, peer_cap_live, 0);
-                                        guard_saved_fps.get_or_insert(unthrottled_fps);
-                                        last_guard_applied_fps = Some(safe_fps);
-                                        last_enc_guard_step = completed_at;
-                                        enc_overload_since = None;
-                                        cur_enc_fps = safe_fps;
-                                        headroom_fps_cap_live.store(safe_fps, Ordering::Release);
-                                        let rep_fps = if instant_bitrate_reconfig {
-                                            safe_fps
-                                        } else {
-                                            applied_fps.min(safe_fps)
-                                        };
-                                        stream_state_tx.send_if_modified(|st| {
-                                            if st.fps != rep_fps {
-                                                st.fps = rep_fps;
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        });
-                                        qlink_media::diagnostics::dev_telemetry().emit(
-                                            "WARN",
-                                            "CONNECTED",
-                                            "media.encoder",
-                                            "headroom_fps_guard",
-                                            "ok",
-                                            0,
-                                            "",
-                                            "",
-                                            &serde_json::json!({
-                                                "enc_ewma_ms": (enc_ewma_ms * 10.0).round() / 10.0,
-                                                "budget_ms": (frame_budget_ms * 10.0).round() / 10.0,
-                                                "from_fps": from_fps,
-                                                "to_fps": safe_fps,
-                                                "saved_fps": guard_saved_fps,
-                                                "zero_copy": encoder.is_zero_copy(),
-                                            })
-                                            .to_string(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                if enc_ewma_ms > 0.0 && enc_ewma_ms < frame_budget_ms * 0.70 {
-                                    enc_overload_since = None;
-                                }
-                                if let Some(saved_fps) = guard_saved_fps {
-                                    let peer_cap = peer_max_fps_live.load(Ordering::Acquire);
-                                    let therm_cap = thermal_fps_cap_live.load(Ordering::Acquire);
-                                    if let Some((next_up, max_recoverable)) =
-                                        headroom_step_up(cur_enc_fps, saved_fps, peer_cap, therm_cap)
-                                    {
-                                        let next_budget_ms = 1000.0 / (next_up.max(15) as f64);
-                                        if enc_ewma_ms > 0.0 && enc_ewma_ms < next_budget_ms * 0.78 {
-                                            enc_recovery_since.get_or_insert(completed_at);
-                                            if enc_recovery_since.is_some_and(|t| {
-                                                completed_at.saturating_duration_since(t) >= Duration::from_millis(2500)
-                                            }) && completed_at.saturating_duration_since(last_enc_guard_step)
-                                                >= Duration::from_millis(2500)
-                                            {
-                                                last_enc_guard_step = completed_at;
-                                                enc_recovery_since = None;
-                                                if next_up >= max_recoverable {
-                                                    guard_saved_fps = None;
-                                                    last_guard_applied_fps = None;
-                                                    headroom_fps_cap_live.store(0, Ordering::Release);
-                                                } else {
-                                                    last_guard_applied_fps = Some(next_up);
-                                                    headroom_fps_cap_live.store(next_up, Ordering::Release);
-                                                }
-                                                cur_enc_fps = next_up;
-                                                let rep_fps = if instant_bitrate_reconfig {
-                                                    next_up
-                                                } else {
-                                                    applied_fps.min(next_up)
-                                                };
-                                                stream_state_tx.send_if_modified(|st| {
-                                                    if st.fps != rep_fps {
-                                                        st.fps = rep_fps;
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                });
-                                            }
-                                        } else {
-                                            enc_recovery_since = None;
-                                        }
-                                    } else {
-                                        let max_rec =
-                                            effective_fps_cap(saved_fps, peer_cap, therm_cap);
-                                        if cur_enc_fps >= max_rec {
-                                            guard_saved_fps = None;
-                                            last_guard_applied_fps = None;
-                                            enc_recovery_since = None;
-                                            headroom_fps_cap_live.store(0, Ordering::Release);
-                                        }
-                                    }
-                                    let _ = last_guard_applied_fps;
-                                }
-                            }
-                            let produced = !packets.is_empty();
-                            let wire_codec = encoder.codec().to_wire_u8();
-                            for pkt in packets {
-                                let keyframe = pkt.keyframe;
-                                if wait_idr_after_drop {
-                                    if !keyframe {
-                                        force_idr.store(true, Ordering::Release);
-                                        continue;
-                                    }
-                                    wait_idr_after_drop = false;
-                                }
-                                let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
-                                let shared = Arc::new(capture_registry::SharedEncodedFrame {
-                                    frame_id: fid,
-                                    codec: wire_codec,
-                                    keyframe,
-                                    data: Arc::from(pkt.data),
-                                    encoded_at: completed_at,
-                                    capture_started,
-                                    cap_delta_10us,
-                                    enc_delta_10us,
-                                    extra_flags,
-                                });
-                                let _ = capture_reg.fanout_frame(disp_key, tier, shared);
-                            }
-                            if produced {
-                                consecutive_encode_errors = 0;
-                                consecutive_empty_zero_copy = 0;
-                            } else if encoder.is_zero_copy() {
-                                consecutive_empty_zero_copy =
-                                    consecutive_empty_zero_copy.saturating_add(1);
-                                if consecutive_empty_zero_copy >= 12 {
-                                    tracing::warn!(
-                                        encoder = %encoder.name(),
-                                        "Zero-copy encode produced 12 consecutive empty outputs; switching to compact NV12 readback"
-                                    );
-                                    encoder.disable_zero_copy();
-                                    consecutive_empty_zero_copy = 0;
-                                    force_idr.store(true, Ordering::Release);
-                                }
-                            }
+                            post_ctx.handle_packets(
+                                packets,
+                                encode_started,
+                                capture_started,
+                                cap_delta_10us,
+                                extra_flags,
+                                do_idr,
+                                wire_codec,
+                                enc_is_zero_copy,
+                            );
                         }
                         Err(e) => {
-                            consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
-                            tracing::warn!(
-                                codec = encoder.codec().label(),
-                                error = %e,
-                                consecutive = consecutive_encode_errors,
-                                "Async VRAM encode frame error"
-                            );
-                            if consecutive_encode_errors >= 3 {
-                                let br_now = target_bitrate.load(Ordering::Relaxed);
-                                tracing::warn!(
-                                    "Async encoder failed 3x consecutively; falling back to software H.264 MFT"
-                                );
-                                if let Ok(fallback_enc) =
-                                    qlink_win_codec::mf_h264::MfH264Encoder::new(
-                                        enc_w, enc_h, cur_fps, br_now, false,
-                                    )
-                                {
-                                    let fb_fps = fallback_enc.fps.min(cur_fps);
-                                    let st = ActiveStreamState {
-                                        fps: fb_fps,
-                                        bitrate_kbps: br_now,
-                                        width: enc_w,
-                                        height: enc_h,
-                                        encoder_name: fallback_enc.name.clone(),
-                                        encoder_hw: fallback_enc.is_hardware,
-                                        codec_name: fallback_enc.codec.label().to_string(),
-                                    };
-                                    encoder = Box::new(fallback_enc);
-                                    last_bitrate = br_now;
-                                    consecutive_encode_errors = 0;
-                                    force_idr.store(true, Ordering::Release);
-                                    if *stream_state_tx.borrow() != st {
-                                        let _ = stream_state_tx.send(st);
-                                    }
-                                }
-                            }
+                            post_ctx.handle_error(&enc_label_err, &e);
                         }
                     }
+                }
+
+                // 退出前先安全通知 Reaper 排空并 join，确保 0 线程与句柄残留。
+                {
+                    let (ref lock, ref cv) = *reap_queue;
+                    if let Ok(_q) = lock.lock() {
+                        stop_reaper.store(true, Ordering::Release);
+                        cv.notify_all();
+                    }
+                }
+                if let Some(rh) = reaper_handle.take() {
+                    let _ = rh.join();
                 }
             })?;
 
         Ok(Self {
             ring,
             hdr_converter,
+            slot_pool,
             stop_local,
             needs_rebuild,
             vram_fatal,
@@ -5875,6 +6545,7 @@ impl VramEncodeWorker {
     fn shutdown_and_join(&mut self) {
         self.stop_local.store(true, Ordering::Release);
         self.ring.shutdown();
+        self.slot_pool.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -6033,6 +6704,7 @@ fn run_shared_ring_low_encode_loop(
                 extra_flags: meta.extra_flags,
                 cap_delta_10us: meta.cap_delta_10us,
                 enc_delta_10us: qlink_proto::media::us_to_10us(enc_t0.elapsed().as_micros() as u64),
+                encode_timestamp: pkt.encode_timestamp,
             });
             let _ = capture_reg.fanout_frame(disp_key, capture_registry::RenditionTier::Low, shared);
             last_emit = completed_at;
@@ -6098,6 +6770,7 @@ fn run_win_capture_encode_loop(
 
     let stop = ctrl.stop.clone();
     let force_idr = ctrl.force_idr.clone();
+    let pending_ltr_invalidate = ctrl.pending_ltr_invalidate.clone();
     let target_bitrate = ctrl.target_bitrate.clone();
     let target_fps = ctrl.target_fps.clone();
     let target_display = ctrl.target_display.clone();
@@ -6276,6 +6949,7 @@ fn run_win_capture_encode_loop(
             target_max_qp.clone(),
             tight_vbv.clone(),
             stream_state_tx.clone(),
+            pending_ltr_invalidate.clone(),
         ) {
             Ok(w) => {
                 if tier == capture_registry::RenditionTier::High {
@@ -6452,6 +7126,7 @@ fn run_win_capture_encode_loop(
                     target_max_qp.clone(),
                     tight_vbv.clone(),
                     stream_state_tx.clone(),
+                    pending_ltr_invalidate.clone(),
                 ) {
                     Ok(w) => {
                         *vram_worker = Some(w);
@@ -7137,8 +7812,12 @@ fn run_win_capture_encode_loop(
             let rem_keepalive = keepalive_iv.saturating_sub(last_emit.elapsed());
             // Halve idle capture-thread wakeups on static desktop (>=500ms untouched) while
             // DXGI/WGC AcquireNextFrame still wakes in <0.5ms the instant any pixel changes.
+            let has_pending_ltr_now = pending_ltr_invalidate
+                .lock()
+                .is_ok_and(|q| !q.is_empty());
             let max_wait = if last_damage_at.elapsed() >= Duration::from_millis(500)
                 && !force_idr.load(Ordering::Acquire)
+                && !has_pending_ltr_now
             {
                 16
             } else if enc_fps >= 90 {
@@ -7228,7 +7907,15 @@ fn run_win_capture_encode_loop(
                 }
                 Ok(capture::DxgiAcquireOutcome::PointerOnly) => {
                     let keepalive_due = last_emit.elapsed() >= keepalive_iv;
-                    if (cursor_changed && bake_cursor) || cursor_vis_toggled || want_idr || keepalive_due {
+                    let has_pending_ltr = pending_ltr_invalidate
+                        .lock()
+                        .is_ok_and(|q| !q.is_empty());
+                    if (cursor_changed && bake_cursor)
+                        || cursor_vis_toggled
+                        || want_idr
+                        || has_pending_ltr
+                        || keepalive_due
+                    {
                         let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                             capture_started,
                             cap_delta_10us,
@@ -7416,7 +8103,15 @@ fn run_win_capture_encode_loop(
                         }
                     } else {
                         let keepalive_due = last_emit.elapsed() >= keepalive_iv;
-                        if (cursor_changed && bake_cursor) || cursor_vis_toggled || want_idr || keepalive_due {
+                        let has_pending_ltr = pending_ltr_invalidate
+                            .lock()
+                            .is_ok_and(|q| !q.is_empty());
+                        if (cursor_changed && bake_cursor)
+                            || cursor_vis_toggled
+                            || want_idr
+                            || has_pending_ltr
+                            || keepalive_due
+                        {
                             let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                                 capture_started,
                                 cap_delta_10us,
@@ -7661,8 +8356,16 @@ fn run_win_capture_encode_loop(
             capture_done.saturating_duration_since(capture_started).as_micros() as u64,
         );
         let want_idr = force_idr.load(Ordering::Acquire);
+        let has_pending_ltr = pending_ltr_invalidate
+            .lock()
+            .is_ok_and(|q| !q.is_empty());
         let keepalive_due = last_emit.elapsed() >= keepalive_iv;
-        if !captured && !(cursor_changed && bake_cursor) && !want_idr && !keepalive_due {
+        if !captured
+            && !(cursor_changed && bake_cursor)
+            && !want_idr
+            && !has_pending_ltr
+            && !keepalive_due
+        {
             continue;
         }
         if used_vram_path {
@@ -7676,7 +8379,22 @@ fn run_win_capture_encode_loop(
             continue;
         };
 
-        let do_idr = force_idr.swap(false, Ordering::AcqRel) || wait_idr_after_drop;
+        let mut ltr_fallback_idr = false;
+        let pending_bad_ts = pending_ltr_invalidate
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        if let Some(bad_ts) = pending_bad_ts {
+            let single_viewer = capture_reg.total_subscriber_count() <= 1;
+            if single_viewer && !qlink_win_codec::nvenc::is_ltr_disabled() {
+                if !encoder.supports_ltr() || !encoder.invalidate_ref_frame(bad_ts) {
+                    ltr_fallback_idr = true;
+                }
+            } else {
+                ltr_fallback_idr = true;
+            }
+        }
+        let do_idr = force_idr.swap(false, Ordering::AcqRel) || wait_idr_after_drop || ltr_fallback_idr;
         cadence.started(capture_started, frame_interval);
         let encode_started = Instant::now();
         let encode_res = if used_vram_path {
@@ -7772,6 +8490,7 @@ fn run_win_capture_encode_loop(
                         cap_delta_10us,
                         enc_delta_10us,
                         extra_flags,
+                        encode_timestamp: pkt.encode_timestamp,
                     });
                     let _ = capture_reg.fanout_frame(disp_key, tier, shared);
                 }
@@ -7898,6 +8617,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                     adpcm_fec.reset();
                     if let Some(ref mut enc) = opus { enc.reset(); }
                     opus_fec.reset();
+                    reg.reset_dsp();
                     continue;
                 }
                 Err(_) => break,
@@ -7928,7 +8648,10 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
             }
         }
         while pcm_accum.len() >= frame_i16 {
-            let chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
+            let mut chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
+            // Host 双向全双工 AEC3：仅当远端 Viewer 语音在最近 1500ms 内活跃时按 Mid/Side 保立体声剥离回声；
+            // 远端无人连麦时 100% 旁路直通（0 音色损失、0 CPU 开销）。
+            let _ = reg.process_loopback_stereo_20ms(&mut chunk);
             // Send 15 trailing silence frames (~300ms) before pausing transmission so natural
             // speech/scene gaps never cut out or trigger Opus encoder/decoder MDCT state desync!
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
@@ -8365,5 +9088,558 @@ mod tests {
         assert!(should_reconf_rate_and_qp(
             true, 14_000, 14_000, 4, 4, 18, 18, 60, 60, 45, 60, false, false
         ));
+    }
+
+    #[test]
+    fn b3_host_ltr_routing_multi_viewer_and_kill_switch_fallback() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct Reset(Option<String>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset = Reset(prev);
+
+        let mut ring = std::collections::VecDeque::with_capacity(128);
+        ring.push_back((10, 1001));
+        ring.push_back((11, 1002));
+        let ltr_q = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let arbiter = Arc::new(std::sync::Mutex::new(qlink_media::idr::IdrArbiter::new(
+            qlink_media::idr::IdrRouteClass::LanDirect,
+            Default::default(),
+        )));
+        let force_idr = Arc::new(AtomicBool::new(false));
+
+        // 1. 单 Viewer (total_subs == 1) + 映射命中 -> 走 LTR 局部失效队列，不设 force_idr
+        assert!(route_ltr_invalidate(10, 1, &ring, &ltr_q, &arbiter, &force_idr));
+        assert!(!force_idr.load(Ordering::Acquire));
+        assert_eq!(ltr_q.lock().unwrap().pop_front(), Some(1001));
+
+        // 2. 多 Viewer (total_subs == 2) -> 退回 IdrArbiter 并触发 force_idr
+        assert!(!route_ltr_invalidate(11, 2, &ring, &ltr_q, &arbiter, &force_idr));
+        assert!(force_idr.swap(false, Ordering::AcqRel));
+        assert!(ltr_q.lock().unwrap().is_empty());
+
+        // 3. QLINK_DISABLE_LTR=1 实时开关 -> 单 Viewer 亦立即退回 IdrArbiter
+        let arbiter_ks = Arc::new(std::sync::Mutex::new(qlink_media::idr::IdrArbiter::new(
+            qlink_media::idr::IdrRouteClass::LanDirect,
+            Default::default(),
+        )));
+        std::env::set_var("QLINK_DISABLE_LTR", "1");
+        assert!(!route_ltr_invalidate(11, 1, &ring, &ltr_q, &arbiter_ks, &force_idr));
+        assert!(force_idr.swap(false, Ordering::AcqRel));
+        assert!(ltr_q.lock().unwrap().is_empty());
+
+        // 4. 实时切回 QLINK_DISABLE_LTR=0 -> 恢复 LTR 局部失效路由
+        std::env::set_var("QLINK_DISABLE_LTR", "0");
+        assert!(route_ltr_invalidate(11, 1, &ring, &ltr_q, &arbiter, &force_idr));
+        assert!(!force_idr.load(Ordering::Acquire));
+        assert_eq!(ltr_q.lock().unwrap().pop_front(), Some(1002));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn regression_b2_reaper_slice_and_async_hot_flip_zero_timeout_zero_fallback() {
+        use qlink_win_codec::codec::{VideoCodecKind, VideoEncoder};
+        use qlink_win_codec::gpu_convert::GpuConverter;
+        use qlink_win_codec::nvenc::{
+            create_nvidia_d3d11_device, is_nvenc_async_disabled, probe_nvenc_driver_version,
+            NvencChromaMode, NvencEncoder, NvencEncoderOptions, NVENC_ASYNC_SLOTS,
+        };
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap();
+        struct EnvGuard(Option<String>, Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_NVENC_SLICES", v),
+                    None => std::env::remove_var("QLINK_NVENC_SLICES"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_NVENC_ASYNC", v),
+                    None => std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC"),
+                }
+            }
+        }
+        let _env = EnvGuard(
+            std::env::var("QLINK_NVENC_SLICES").ok(),
+            std::env::var("QLINK_DISABLE_NVENC_ASYNC").ok(),
+        );
+        std::env::remove_var("QLINK_NVENC_SLICES");
+        std::env::remove_var("QLINK_DISABLE_NVENC_ASYNC");
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let gpu = GpuConverter::new_bt709(1920, 1080, 1920, 1080, Some(&dev)).unwrap();
+        let bgra = vec![0x6Au8; 1920 * 1080 * 4];
+        gpu.upload_desktop_bgra(&bgra, 1920 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::Hevc,
+                width: 1920,
+                height: 1080,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 60,
+                bitrate_kbps: 16_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: true,
+                enable_spatial_aq: true,
+            },
+        )
+        .unwrap();
+        enc.set_external_async_reaper(true);
+
+        let capture_reg = Arc::new(capture_registry::CaptureRegistry::new());
+        let (mut sub, _ctrl, _) = capture_reg
+            .subscribe_with_producer(
+                0,
+                capture_registry::RenditionTier::High,
+                qlink_proto::control::VideoCodec::H265,
+                "b2-hotflip-viewer".into(),
+                true,
+                || {
+                    capture_registry::VideoProducerControl::new(
+                        60,
+                        16_000,
+                        1920,
+                        1080,
+                        false,
+                        true,
+                        qlink_proto::control::VideoCodec::H265,
+                    )
+                },
+            )
+            .unwrap();
+        let frame_seq = Arc::new(AtomicU32::new(1));
+        let force_idr = Arc::new(AtomicBool::new(false));
+        let target_fps = Arc::new(AtomicU32::new(60));
+        let peer_max_fps = Arc::new(AtomicU32::new(60));
+        let thermal_fps = Arc::new(AtomicU32::new(0));
+        let user_fps_epoch = Arc::new(AtomicU64::new(0));
+        let headroom_fps = Arc::new(AtomicU32::new(0));
+        let (st_tx, _st_rx) = watch::channel(ActiveStreamState {
+            fps: 60,
+            bitrate_kbps: 16_000,
+            width: 1920,
+            height: 1080,
+            encoder_name: enc.name().to_string(),
+            encoder_hw: true,
+            codec_name: "HEVC".into(),
+        });
+        let slot_pool = AsyncSlotPool::new(NVENC_ASYNC_SLOTS);
+        let encoder_shared: Arc<std::sync::Mutex<Box<dyn VideoEncoder>>> =
+            Arc::new(std::sync::Mutex::new(Box::new(enc)));
+        let post_ctx = Arc::new(PostEncodeFanoutCtx {
+            state: std::sync::Mutex::new(PostEncodeState {
+                wait_idr_after_drop: false,
+                consecutive_encode_errors: 0,
+                consecutive_empty_zero_copy: 0,
+                last_seen_user_fps_epoch: 0,
+                enc_ewma_ms: 0.0,
+                enc_overload_since: None,
+                enc_recovery_since: None,
+                guard_saved_fps: None,
+                last_guard_applied_fps: None,
+                last_enc_guard_step: Instant::now() - Duration::from_secs(10),
+                cur_enc_fps: 60,
+            }),
+            fallback_to_mf_requested: AtomicBool::new(false),
+            disable_zero_copy_requested: AtomicBool::new(false),
+            capture_reg: capture_reg.clone(),
+            disp_key: 0,
+            tier: capture_registry::RenditionTier::High,
+            frame_seq: frame_seq.clone(),
+            force_idr,
+            target_fps_live: target_fps,
+            peer_max_fps_live: peer_max_fps,
+            thermal_fps_cap_live: thermal_fps,
+            user_fps_epoch_live: user_fps_epoch,
+            headroom_fps_cap_live: headroom_fps,
+            stream_state_tx: st_tx,
+            instant_bitrate_reconfig: true,
+            applied_fps: 60,
+        });
+        let reap_queue = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)),
+            std::sync::Condvar::new(),
+        ));
+        let stop_reaper = Arc::new(AtomicBool::new(false));
+        let reaper_handle = spawn_nvenc_bitstream_reaper(
+            encoder_shared.clone(),
+            slot_pool.clone(),
+            post_ctx.clone(),
+            reap_queue.clone(),
+            stop_reaper.clone(),
+        )
+        .unwrap();
+
+        let stop_local = AtomicBool::new(false);
+        let stop_global = AtomicBool::new(false);
+        let rx_stop = Arc::new(AtomicBool::new(false));
+        let rx_stop_c = rx_stop.clone();
+        let rx_thread = std::thread::spawn(move || {
+            let mut ids = Vec::with_capacity(36);
+            while !rx_stop_c.load(Ordering::Acquire) {
+                while let Ok(frame) = sub.rx.try_recv() {
+                    ids.push(frame.frame_id);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while let Ok(frame) = sub.rx.try_recv() {
+                ids.push(frame.frame_id);
+            }
+            ids
+        });
+        let flip_stop = Arc::new(AtomicBool::new(false));
+        let flip_stop_c = flip_stop.clone();
+        // 并发高频翻转 QLINK_NVENC_SLICES (4 <-> 1) 与 QLINK_DISABLE_NVENC_ASYNC (0 <-> 1)
+        let flipper = std::thread::spawn(move || {
+            let mut k = 0u32;
+            while !flip_stop_c.load(Ordering::Relaxed) {
+                if k % 2 == 0 {
+                    std::env::set_var("QLINK_NVENC_SLICES", "1");
+                } else {
+                    std::env::set_var("QLINK_NVENC_SLICES", "0");
+                }
+                if k % 3 == 0 {
+                    std::env::set_var("QLINK_DISABLE_NVENC_ASYNC", "1");
+                } else {
+                    std::env::set_var("QLINK_DISABLE_NVENC_ASYNC", "0");
+                }
+                k = k.wrapping_add(1);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let started = Instant::now();
+        for f in 0..36u64 {
+            let slice_needs_sync = encoder_shared
+                .lock()
+                .map(|e| e.needs_slice_reconfigure())
+                .unwrap_or(false);
+            if slice_needs_sync {
+                slot_pool.drain_all();
+                let enc = encoder_shared.lock().unwrap();
+                assert!(enc.set_rate_and_qp(16_000, 4, 24, 60, false));
+            }
+
+            let async_disabled_snapshot = is_nvenc_async_disabled();
+            let (enc_async_hw, wire_codec) = {
+                let enc = encoder_shared.lock().unwrap();
+                (enc.is_async_initialized_hw(), enc.codec().to_wire_u8())
+            };
+            let use_async = enc_async_hw && !async_disabled_snapshot;
+            let enc_started = Instant::now();
+            if use_async {
+                let permit = slot_pool.reserve_slot(&stop_local, &stop_global).unwrap();
+                let outcome = encoder_shared
+                    .lock()
+                    .unwrap()
+                    .submit_d3d11_async(&nv12, f == 0, f + 1)
+                    .unwrap();
+                match outcome {
+                    qlink_win_codec::codec::AsyncSubmitOutcome::Pending {
+                        slot_idx,
+                        event_handle,
+                        ..
+                    } => {
+                        let (ref lock, ref cv) = *reap_queue;
+                        let mut q = lock.lock().unwrap();
+                        permit.disarm();
+                        q.push_back(ReapJob {
+                            slot_idx,
+                            event_handle,
+                            encode_started: enc_started,
+                            capture_started: enc_started,
+                            cap_delta_10us: 10,
+                            extra_flags: 0,
+                            do_idr: f == 0,
+                            wire_codec,
+                            zero_copy: true,
+                        });
+                        cv.notify_one();
+                    }
+                    qlink_win_codec::codec::AsyncSubmitOutcome::Immediate(pkts) => {
+                        drop(permit);
+                        post_ctx.handle_packets(
+                            pkts,
+                            enc_started,
+                            enc_started,
+                            10,
+                            0,
+                            f == 0,
+                            wire_codec,
+                            true,
+                        );
+                    }
+                    qlink_win_codec::codec::AsyncSubmitOutcome::NeedMoreInput => drop(permit),
+                }
+            } else {
+                if slot_pool.in_flight_count() > 0 {
+                    slot_pool.drain_all();
+                }
+                let pkts = encoder_shared
+                    .lock()
+                    .unwrap()
+                    .encode_d3d11_texture(&nv12, f == 0)
+                    .unwrap();
+                post_ctx.handle_packets(
+                    pkts,
+                    enc_started,
+                    enc_started,
+                    10,
+                    0,
+                    f == 0,
+                    wire_codec,
+                    true,
+                );
+            }
+        }
+        flip_stop.store(true, Ordering::Release);
+        flipper.join().unwrap();
+        slot_pool.drain_all();
+        {
+            let (ref lock, ref cv) = *reap_queue;
+            let _g = lock.lock().unwrap();
+            stop_reaper.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+        reaper_handle.join().unwrap();
+
+        let elapsed = started.elapsed();
+        let mf_fallback = post_ctx.fallback_to_mf_requested.load(Ordering::Acquire);
+        rx_stop.store(true, Ordering::Release);
+        let received_ids = rx_thread.join().unwrap();
+        assert!(
+            !mf_fallback,
+            "must NOT trigger software MFT fallback during concurrent slice/async hot-flip"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "concurrent slice/async hot-flip must not hit 2s WaitForSingleObject timeouts (took {:?})",
+            elapsed
+        );
+        assert_eq!(received_ids.len(), 36, "all 36 frames must be delivered");
+        assert!(
+            received_ids.windows(2).all(|w| w[0] < w[1]),
+            "frame_id must be strictly monotonic: {:?}",
+            received_ids
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn regression_b2_async_to_sync_30_rounds_strictly_monotonic_frame_seq() {
+        use qlink_win_codec::codec::{VideoCodecKind, VideoEncoder};
+        use qlink_win_codec::gpu_convert::GpuConverter;
+        use qlink_win_codec::nvenc::{
+            create_nvidia_d3d11_device, probe_nvenc_driver_version, NvencChromaMode, NvencEncoder,
+            NvencEncoderOptions, NVENC_ASYNC_SLOTS,
+        };
+
+        if probe_nvenc_driver_version().is_none() {
+            return;
+        }
+        let Some(dev) = create_nvidia_d3d11_device() else {
+            return;
+        };
+        let gpu = GpuConverter::new_bt709(1280, 720, 1280, 720, Some(&dev)).unwrap();
+        let bgra = vec![0x55u8; 1280 * 720 * 4];
+        gpu.upload_desktop_bgra(&bgra, 1280 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        let mut enc = NvencEncoder::new_on_d3d11(
+            &dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::H264,
+                width: 1280,
+                height: 720,
+                max_width: 1280,
+                max_height: 720,
+                fps: 60,
+                bitrate_kbps: 10_000,
+                chroma: NvencChromaMode::Yuv420,
+                full_range_bt709: false,
+                enable_intra_refresh: false,
+                enable_spatial_aq: true,
+            },
+        )
+        .unwrap();
+        if !enc.is_async_initialized_hw() {
+            return;
+        }
+        enc.set_external_async_reaper(true);
+
+        let capture_reg = Arc::new(capture_registry::CaptureRegistry::new());
+        let (mut sub, _ctrl, _) = capture_reg
+            .subscribe_with_producer(
+                0,
+                capture_registry::RenditionTier::High,
+                qlink_proto::control::VideoCodec::H264,
+                "b2-monotonic-viewer".into(),
+                true,
+                || {
+                    capture_registry::VideoProducerControl::new(
+                        60,
+                        10_000,
+                        1280,
+                        720,
+                        false,
+                        true,
+                        qlink_proto::control::VideoCodec::H264,
+                    )
+                },
+            )
+            .unwrap();
+        let frame_seq = Arc::new(AtomicU32::new(100));
+        let force_idr = Arc::new(AtomicBool::new(false));
+        let (st_tx, _) = watch::channel(ActiveStreamState {
+            fps: 60,
+            bitrate_kbps: 10_000,
+            width: 1280,
+            height: 720,
+            encoder_name: enc.name().to_string(),
+            encoder_hw: true,
+            codec_name: "H264".into(),
+        });
+        let slot_pool = AsyncSlotPool::new(NVENC_ASYNC_SLOTS);
+        let encoder_shared: Arc<std::sync::Mutex<Box<dyn VideoEncoder>>> =
+            Arc::new(std::sync::Mutex::new(Box::new(enc)));
+        let post_ctx = Arc::new(PostEncodeFanoutCtx {
+            state: std::sync::Mutex::new(PostEncodeState {
+                wait_idr_after_drop: false,
+                consecutive_encode_errors: 0,
+                consecutive_empty_zero_copy: 0,
+                last_seen_user_fps_epoch: 0,
+                enc_ewma_ms: 0.0,
+                enc_overload_since: None,
+                enc_recovery_since: None,
+                guard_saved_fps: None,
+                last_guard_applied_fps: None,
+                last_enc_guard_step: Instant::now() - Duration::from_secs(10),
+                cur_enc_fps: 60,
+            }),
+            fallback_to_mf_requested: AtomicBool::new(false),
+            disable_zero_copy_requested: AtomicBool::new(false),
+            capture_reg: capture_reg.clone(),
+            disp_key: 0,
+            tier: capture_registry::RenditionTier::High,
+            frame_seq,
+            force_idr,
+            target_fps_live: Arc::new(AtomicU32::new(60)),
+            peer_max_fps_live: Arc::new(AtomicU32::new(60)),
+            thermal_fps_cap_live: Arc::new(AtomicU32::new(0)),
+            user_fps_epoch_live: Arc::new(AtomicU64::new(0)),
+            headroom_fps_cap_live: Arc::new(AtomicU32::new(0)),
+            stream_state_tx: st_tx,
+            instant_bitrate_reconfig: true,
+            applied_fps: 60,
+        });
+        let reap_queue = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)),
+            std::sync::Condvar::new(),
+        ));
+        let stop_reaper = Arc::new(AtomicBool::new(false));
+        let reaper_handle = spawn_nvenc_bitstream_reaper(
+            encoder_shared.clone(),
+            slot_pool.clone(),
+            post_ctx.clone(),
+            reap_queue.clone(),
+            stop_reaper.clone(),
+        )
+        .unwrap();
+
+        let stop_local = AtomicBool::new(false);
+        let stop_global = AtomicBool::new(false);
+        let rx_stop = Arc::new(AtomicBool::new(false));
+        let rx_stop_c = rx_stop.clone();
+        let rx_thread = std::thread::spawn(move || {
+            let mut ids = Vec::with_capacity(90);
+            while !rx_stop_c.load(Ordering::Acquire) {
+                while let Ok(frame) = sub.rx.try_recv() {
+                    ids.push(frame.frame_id);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while let Ok(frame) = sub.rx.try_recv() {
+                ids.push(frame.frame_id);
+            }
+            ids
+        });
+        for r in 0..30u64 {
+            // 每轮先提交 2 帧异步帧到 Reaper，再立即 drain_all() + 同步帧编码，复现并校验 F2 修复
+            for sub_i in 0..2u64 {
+                let permit = slot_pool.reserve_slot(&stop_local, &stop_global).unwrap();
+                let outcome = encoder_shared
+                    .lock()
+                    .unwrap()
+                    .submit_d3d11_async(&nv12, r == 0 && sub_i == 0, r * 3 + sub_i)
+                    .unwrap();
+                let qlink_win_codec::codec::AsyncSubmitOutcome::Pending {
+                    slot_idx,
+                    event_handle,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected Pending");
+                };
+                let (ref lock, ref cv) = *reap_queue;
+                let mut q = lock.lock().unwrap();
+                permit.disarm();
+                q.push_back(ReapJob {
+                    slot_idx,
+                    event_handle,
+                    encode_started: Instant::now(),
+                    capture_started: Instant::now(),
+                    cap_delta_10us: 10,
+                    extra_flags: 0,
+                    do_idr: r == 0 && sub_i == 0,
+                    wire_codec: 1,
+                    zero_copy: true,
+                });
+                cv.notify_one();
+            }
+            slot_pool.drain_all();
+            let pkts = encoder_shared
+                .lock()
+                .unwrap()
+                .encode_d3d11_texture(&nv12, false)
+                .unwrap();
+            post_ctx.handle_packets(pkts, Instant::now(), Instant::now(), 10, 0, false, 1, true);
+        }
+
+        {
+            let (ref lock, ref cv) = *reap_queue;
+            let _g = lock.lock().unwrap();
+            stop_reaper.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+        reaper_handle.join().unwrap();
+
+        rx_stop.store(true, Ordering::Release);
+        let ids = rx_thread.join().unwrap();
+        assert_eq!(ids.len(), 90, "expected 30 rounds * 3 frames = 90 frames");
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "30-round async->sync transition must yield 0 frame_id reorders: {:?}",
+            ids
+        );
     }
 }

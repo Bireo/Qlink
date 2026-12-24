@@ -355,6 +355,8 @@ fn activate_mft((act, name): (IMFActivate, String)) -> Option<(IMFTransform, Str
 pub struct EncodedPacket {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// Node B3：编码输入时间戳（NVENC `inputTimeStamp`，非 NVENC 路径为 `0`）。
+    pub encode_timestamp: u64,
 }
 
 /// Low-latency Windows Media Foundation Video Encoder (H.264 / HEVC / AV1: Hardware NVENC/AMF/QSV -> Software fallback).
@@ -1142,7 +1144,11 @@ impl MfH264Encoder {
                             (bytes, kf)
                         }
                     };
-                    return Ok(Some(EncodedPacket { data, keyframe }));
+                    return Ok(Some(EncodedPacket {
+                        data,
+                        keyframe,
+                        encode_timestamp: 0,
+                    }));
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {

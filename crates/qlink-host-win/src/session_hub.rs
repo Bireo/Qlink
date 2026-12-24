@@ -935,10 +935,13 @@ impl MultiVoiceMixer {
                 std::thread::Builder::new()
                     .name("qlink-voice-mixer".into())
                     .spawn(move || {
+                        let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
                         let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
                         // Strict 1-to-1 sequential voice playback: NEVER sum consecutive 20ms frames
                         // from the same speaker on top of each other (which shredded mic audio!).
                         while let Ok(frame) = rx.recv() {
+                            // 单一后台播放线程排他喂入 Host 远端参考（严禁在多线程并发的 submit_pcm 调用）
+                            crate::audio_registry::AudioRegistry::global().feed_far_end_pcm(&frame);
                             if player.is_none() {
                                 player = qlink_win_codec::audio::WasapiPlayer::open().ok();
                             }
