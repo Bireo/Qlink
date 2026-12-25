@@ -456,6 +456,7 @@ fn s1_protobuf_unified_capabilities_wire_compat_with_legacy_win_and_mobile() {
             capabilities: None,
             force_takeover: false,
             cellular_network: false,
+            supports_sliding_rlnc_v1: false,
         })),
     };
     let wire = legacy_win_hello.encode_to_vec();

@@ -85,6 +85,10 @@ pub struct RelayGrant {
     #[prost(string, tag = "6")]
     #[serde(default)]
     pub stun_secondary_addr: String,
+    /// Optional self-hosted RFC 9298 HTTP/3 MASQUE `CONNECT-UDP` endpoint (`host:port` or `ip:port`).
+    #[prost(string, tag = "7")]
+    #[serde(default)]
+    pub relay_masque_addr: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -149,6 +153,9 @@ pub struct ConnectRequest {
     /// v2.0 signaling protocol version (`QLINK_PROTOCOL_VERSION_V2 = 2`); < 2 is rejected by v2 Hub.
     #[prost(uint32, tag = "11")]
     pub protocol_version: u32,
+    /// When true, Viewer requests an isolated bulk/tools QUIC session (`qlink-bulk/2`, LEDBAT++).
+    #[prost(bool, tag = "12")]
+    pub tools_only: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

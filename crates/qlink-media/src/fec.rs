@@ -7,9 +7,14 @@
 //! Receiving ANY `K` shards out of `K + M` reconstructs the full frame in 0 RTT!
 
 use bytes::Bytes;
-pub use qlink_proto::media::is_ltr_disabled;
-use qlink_proto::media::{NackShardsDatagram, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME};
-use std::collections::BTreeMap;
+pub use qlink_proto::media::{is_ltr_disabled, is_rlnc_disabled};
+use qlink_proto::media::{
+    rlnc_shard_slice_len, NackShardsDatagram, RlncFrameBoundary, RlncRepairHeader,
+    RlncSourceHeader, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME, FLAG_RLNC_END_OF_FRAME,
+    FLAG_RLNC_REPAIR, MAX_RLNC_BOUNDARIES, MAX_RLNC_REPAIR_HEADER_LEN, MAX_RLNC_SHARDS,
+    MAX_RLNC_WINDOW, MAX_RLNC_WINDOW_SPAN_MS, MEDIA_VIDEO_RLNC_V1,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Max payload per shard (even number; + 22-byte header = 1122 bytes, safely below 1200-byte QUIC MTU
@@ -254,8 +259,10 @@ struct FrameAssembly {
 /// - A newly completed keyframe immediately supersedes all older incomplete/deferred frames.
 /// - Phase 2.1: Emits strict R9 time-budget gated `0x24` selective shard NACKs for low-RTT P-frames
 ///   (`< 40ms`) and high-value IDR keyframes (`2.5×RTT`), never wasting bandwidth on unrescuable frames.
+/// - Phase C (Node C2): Dual-decodes `0x11` RS-FEC and `0x12` cross-frame sliding-window RLNC seamlessly.
 pub struct FecDecoder {
     pending: BTreeMap<u32, FrameAssembly>,
+    rlnc: SlidingRlncDecoder,
     deferred_p_frames: BTreeMap<u32, (ReconstructedFrame, Instant)>,
     last_completed_frame: Option<u32>,
     /// Strict reference-chain gate: once any reference frame is lost or expired, every subsequent
@@ -291,6 +298,7 @@ impl FecDecoder {
     pub fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
+            rlnc: SlidingRlncDecoder::new(),
             deferred_p_frames: BTreeMap::new(),
             last_completed_frame: None,
             broken_chain: false,
@@ -494,6 +502,7 @@ impl FecDecoder {
         self.deferred_p_frames.clear();
         // Drop all pending non-keyframes; keep any in-flight keyframe so recovery stays instant!
         self.pending.retain(|_, a| a.meta.is_keyframe());
+        self.rlnc.retain_only_keyframes_and_reset_window();
         out.need_idr = true;
     }
 
@@ -521,6 +530,7 @@ impl FecDecoder {
         self.broken_chain = true;
         self.deferred_p_frames.clear();
         self.pending.retain(|_, a| a.meta.is_keyframe());
+        self.rlnc.retain_only_keyframes_and_reset_window();
         self.ltr_sent_at = Some(now);
         self.ltr_last_sent_at = Some(now);
         self.ltr_min_frame_id = self.highest_frame_id_seen;
@@ -528,6 +538,28 @@ impl FecDecoder {
         self.ltr_recovery_until = Some(now + Duration::from_millis(deadline_ms));
         out.nack_requests
             .push(NackShardsDatagram::for_ltr_invalidate(bad_frame_id));
+    }
+
+    fn has_older_pending_than(&self, frame_id: u32) -> bool {
+        self.pending
+            .keys()
+            .any(|&b| b == frame_id || Self::is_frame_id_newer(frame_id, b))
+            || self
+                .rlnc
+                .frames
+                .keys()
+                .any(|&b| b == frame_id || Self::is_frame_id_newer(frame_id, b))
+    }
+
+    fn has_older_pending_keyframe_than(&self, frame_id: u32) -> bool {
+        self.pending
+            .iter()
+            .any(|(&id, a)| Self::is_frame_id_newer(frame_id, id) && a.meta.is_keyframe())
+            || self
+                .rlnc
+                .frames
+                .iter()
+                .any(|(&id, m)| Self::is_frame_id_newer(frame_id, id) && m.is_keyframe())
     }
 
     fn flush_ready_deferred(&mut self, out: &mut FecOutput) {
@@ -539,11 +571,7 @@ impl FecDecoder {
             let Some(next_id) = self.oldest_deferred_id() else {
                 break;
             };
-            if self
-                .pending
-                .keys()
-                .any(|&b| b == next_id || Self::is_frame_id_newer(next_id, b))
-            {
+            if self.has_older_pending_than(next_id) {
                 break;
             }
             if !self.is_contiguous_next(next_id) {
@@ -563,8 +591,11 @@ impl FecDecoder {
         }
     }
 
-    /// Feeds one incoming QUIC video datagram and returns any completed frames.
+    /// Feeds one incoming QUIC video datagram (`0x11` RS-FEC or `0x12` RLNC) and returns any completed frames.
     pub fn push_datagram(&mut self, datagram: Bytes, now: Instant) -> FecOutput {
+        if datagram.first().copied() == Some(MEDIA_VIDEO_RLNC_V1) {
+            return self.push_rlnc_datagram(datagram, now);
+        }
         let mut out = FecOutput::default();
         let Some((hdr, payload)) = VideoShardHeader::decode(datagram) else {
             return out;
@@ -864,8 +895,9 @@ impl FecDecoder {
         // anyway, so their loss budget must NOT collapse to the short reorder grace just because
         // a newer frame already completed -- that premature break would discard all deferred
         // P-frames and turn a slow-but-healthy keyframe into an IDR storm.
-        let keyframe_in_flight = self.pending.values().any(|a| a.meta.is_keyframe());
-        let expired: Vec<(u32, bool)> = self
+        let keyframe_in_flight = self.pending.values().any(|a| a.meta.is_keyframe())
+            || self.rlnc.frames.values().any(|m| m.is_keyframe());
+        let mut expired: Vec<(u32, bool, bool)> = self
             .pending
             .iter()
             .filter_map(|(&id, a)| {
@@ -880,40 +912,64 @@ impl FecDecoder {
                     self.pframe_expire_limit(a)
                 };
                 if now.saturating_duration_since(a.created_at) >= limit {
-                    Some((id, is_kf))
+                    Some((id, is_kf, false))
                 } else {
                     None
                 }
             })
             .collect();
+        for (&id, m) in &self.rlnc.frames {
+            let is_kf = m.is_keyframe();
+            let limit = if is_kf {
+                kf_expire
+            } else if !keyframe_in_flight
+                && newest_deferred.is_some_and(|d| Self::is_frame_id_newer(d, id))
+            {
+                self.rlnc_pframe_effective_grace(m)
+            } else {
+                self.rlnc_pframe_expire_limit(m)
+            };
+            if now.saturating_duration_since(m.created_at) >= limit {
+                expired.push((id, is_kf, true));
+            }
+        }
 
         if !expired.is_empty() {
             let mut max_expired_id: Option<u32> = None;
-            for &(id, _) in &expired {
-                self.pending.remove(&id);
+            for &(id, _, is_rlnc) in &expired {
+                if is_rlnc {
+                    self.rlnc.frames.remove(&id);
+                } else {
+                    self.pending.remove(&id);
+                }
                 out.dropped_frames += 1;
                 if max_expired_id.is_none_or(|prev| Self::is_frame_id_newer(id, prev)) {
                     max_expired_id = Some(id);
                 }
             }
-            // If a newer recovery keyframe is already assembling in `pending`, expiring pre-keyframe
-            // P-frames is harmless — do NOT wipe post-keyframe deferred P-frames or trigger a new IDR!
+            // If a newer recovery keyframe is already assembling in `pending` or `rlnc.frames`, expiring
+            // pre-keyframe P-frames is harmless — do NOT wipe post-keyframe deferred P-frames or trigger a new IDR!
             let newer_kf_in_flight = max_expired_id.is_some_and(|max_id| {
                 self.pending
                     .iter()
                     .any(|(&id, a)| Self::is_frame_id_newer(id, max_id) && a.meta.is_keyframe())
+                    || self
+                        .rlnc
+                        .frames
+                        .iter()
+                        .any(|(&id, m)| Self::is_frame_id_newer(id, max_id) && m.is_keyframe())
             });
             if !newer_kf_in_flight {
-                let any_kf_expired = expired.iter().any(|&(_, is_kf)| is_kf);
+                let any_kf_expired = expired.iter().any(|&(_, is_kf, _)| is_kf);
                 let bad_id = expired
                     .iter()
-                    .filter(|&&(_, is_kf)| !is_kf)
-                    .map(|&(id, _)| id)
+                    .filter(|&&(_, is_kf, _)| !is_kf)
+                    .map(|&(id, _, _)| id)
                     .find(|&id| {
                         !expired
                             .iter()
-                            .filter(|&&(_, is_kf)| !is_kf)
-                            .any(|&(other, _)| Self::is_frame_id_newer(id, other))
+                            .filter(|&&(_, is_kf, _)| !is_kf)
+                            .any(|&(other, _, _)| Self::is_frame_id_newer(id, other))
                     })
                     .unwrap_or(expired[0].0);
                 if any_kf_expired {
@@ -943,17 +999,14 @@ impl FecDecoder {
             }
         }
 
-        // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`):
+        // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`/`rlnc`):
         // if deferred frame N+1 has waited past reorder_grace, declare the gap lost and request an IDR cleanly.
         if !self.broken_chain {
             let stale_id = self.oldest_deferred_id();
             let stale_gap = stale_id.is_some_and(|id| {
                 let arrived_at = self.deferred_p_frames[&id].1;
                 !self.is_contiguous_next(id)
-                    && !self
-                        .pending
-                        .keys()
-                        .any(|&p| Self::is_frame_id_newer(id, p))
+                    && !self.has_older_pending_than(id)
                     && now.saturating_duration_since(arrived_at) >= grace
             });
             if stale_gap {
@@ -1048,6 +1101,1320 @@ impl FecDecoder {
             },
             missing_data,
         ))
+    }
+
+    fn rlnc_pframe_effective_grace(&self, meta: &RlncFrameMeta) -> Duration {
+        if meta.nack_sent_at.is_some()
+            && self.rtt_ms > 0.0
+            && self.rtt_ms < PFRAME_NACK_MAX_RTT_MS
+        {
+            let nack_ms = (self.rtt_ms * 1.45 + 15.0)
+                .clamp(self.reorder_grace.as_millis() as f64, 200.0) as u64;
+            Duration::from_millis(nack_ms)
+        } else {
+            self.reorder_grace + Duration::from_millis(4)
+        }
+    }
+
+    fn rlnc_pframe_expire_limit(&self, meta: &RlncFrameMeta) -> Duration {
+        if meta.nack_sent_at.is_some() && self.rtt_ms > 0.0 {
+            let ms = (self.rtt_ms * 2.2).clamp(FRAME_EXPIRE.as_millis() as f64, 280.0) as u64;
+            Duration::from_millis(ms)
+        } else {
+            FRAME_EXPIRE
+        }
+    }
+
+    fn push_rlnc_datagram(&mut self, datagram: Bytes, now: Instant) -> FecOutput {
+        let mut out = FecOutput::default();
+        if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
+            self.clear_ltr_pending();
+            self.break_chain(&mut out);
+        }
+
+        let is_repair = datagram.len() >= 3 && (datagram[2] & FLAG_RLNC_REPAIR) != 0;
+        if !is_repair {
+            let Some((hdr, payload)) = RlncSourceHeader::decode(datagram) else {
+                return out;
+            };
+            if rlnc_shard_slice_len(hdr.frame_byte_len, hdr.data_shards, hdr.shard_index)
+                != Some(payload.len())
+            {
+                return out;
+            }
+            if self
+                .highest_frame_id_seen
+                .is_none_or(|prev| Self::is_frame_id_newer(hdr.frame_id, prev))
+            {
+                self.highest_frame_id_seen = Some(hdr.frame_id);
+            }
+            // Track late-arriving source shard for reorder-vs-loss confirmation.
+            if let Some((_, missing)) = self.verify_missing.get_mut(&hdr.frame_id) {
+                missing.retain(|&m_idx| m_idx != usize::from(hdr.shard_index));
+                if missing.is_empty() {
+                    self.verify_missing.remove(&hdr.frame_id);
+                }
+            }
+
+            let is_completed_or_deferred = self
+                .last_completed_frame
+                .is_some_and(|last| {
+                    hdr.frame_id == last || !Self::is_frame_id_newer(hdr.frame_id, last)
+                })
+                || self.deferred_p_frames.contains_key(&hdr.frame_id);
+
+            // Always ingest valid source symbols into the RLNC pivot matrix (unless too stale)
+            // so cross-frame repair packets covering recent frames can substitute them.
+            let register_frame = if is_completed_or_deferred {
+                false
+            } else if self.broken_chain && !hdr.is_keyframe() {
+                let has_older_recovery_kf = self.has_older_pending_keyframe_than(hdr.frame_id);
+                if !has_older_recovery_kf {
+                    if self.ltr_recovery_until.is_some() && self.ltr_active() {
+                        let wait_floor =
+                            Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                        let elapsed = self
+                            .ltr_sent_at
+                            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                        let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                        let strictly_after_trigger =
+                            Self::is_frame_id_newer(hdr.frame_id, min_fid);
+                        if !strictly_after_trigger || elapsed < wait_floor {
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        self.clear_ltr_pending();
+                        out.need_idr = true;
+                        return out;
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+
+            if !self
+                .rlnc
+                .ingest_source(hdr, payload, now, register_frame)
+            {
+                return out;
+            }
+        } else {
+            let Some((hdr, coded_payload)) = RlncRepairHeader::decode(datagram) else {
+                return out;
+            };
+            if self
+                .highest_frame_id_seen
+                .is_none_or(|prev| Self::is_frame_id_newer(hdr.head_frame_id, prev))
+            {
+                self.highest_frame_id_seen = Some(hdr.head_frame_id);
+            }
+            for b in &hdr.boundaries {
+                if self
+                    .highest_frame_id_seen
+                    .is_none_or(|prev| Self::is_frame_id_newer(b.frame_id, prev))
+                {
+                    self.highest_frame_id_seen = Some(b.frame_id);
+                }
+            }
+
+            let last_completed = self.last_completed_frame;
+            let deferred = &self.deferred_p_frames;
+            let broken_chain = self.broken_chain;
+            let ltr_active = self.ltr_active();
+            let ltr_until = self.ltr_recovery_until;
+            let ltr_sent_at = self.ltr_sent_at;
+            let ltr_min_fid = self.ltr_min_frame_id;
+            let rtt_ms = self.rtt_ms;
+            let pending_rs = &self.pending;
+
+            let can_register = |b: &RlncFrameBoundary, existing_frames: &BTreeMap<u32, RlncFrameMeta>| {
+                if last_completed.is_some_and(|last| {
+                    b.frame_id == last || !Self::is_frame_id_newer(b.frame_id, last)
+                }) || deferred.contains_key(&b.frame_id)
+                {
+                    return false;
+                }
+                let is_kf = (b.frame_flags & FLAG_KEYFRAME) != 0;
+                if broken_chain && !is_kf {
+                    let has_older_kf = pending_rs.iter().any(|(&id, a)| {
+                        Self::is_frame_id_newer(b.frame_id, id) && a.meta.is_keyframe()
+                    }) || existing_frames.iter().any(|(&id, m)| {
+                        Self::is_frame_id_newer(b.frame_id, id) && m.is_keyframe()
+                    });
+                    if !has_older_kf {
+                        if ltr_until.is_some() && ltr_active {
+                            let wait_floor =
+                                Duration::from_millis((rtt_ms * 0.90).max(12.0) as u64);
+                            let elapsed =
+                                ltr_sent_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                            let min_fid = ltr_min_fid.unwrap_or(0);
+                            return Self::is_frame_id_newer(b.frame_id, min_fid)
+                                && elapsed >= wait_floor;
+                        }
+                        return false;
+                    }
+                }
+                true
+            };
+
+            if !self
+                .rlnc
+                .ingest_repair(&hdr, coded_payload, now, can_register)
+            {
+                return out;
+            }
+        }
+
+        // Collect all newly solved RLNC frames in ascending frame_id order.
+        let completed_list = self.rlnc.take_ready_frames(now);
+        for (frame, missing_data, recovered_shards) in completed_list {
+            out.fec_recovered_shards += recovered_shards;
+            if !missing_data.is_empty() {
+                while self.verify_missing.len() >= 64 {
+                    if let Some((&oldest_id, _)) = self.verify_missing.iter().next() {
+                        if let Some((_, rem)) = self.verify_missing.remove(&oldest_id) {
+                            out.confirmed_lost_shards += rem.len() as u32;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.verify_missing
+                    .insert(frame.frame_id, (now, missing_data));
+            }
+
+            if frame.keyframe {
+                let obsolete_rs: Vec<u32> = self
+                    .pending
+                    .keys()
+                    .copied()
+                    .filter(|&id| Self::is_frame_id_newer(frame.frame_id, id))
+                    .collect();
+                for id in obsolete_rs {
+                    self.pending.remove(&id);
+                }
+                self.rlnc.discard_older_frames(frame.frame_id);
+                self.deferred_p_frames
+                    .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                self.has_seen_keyframe = true;
+                self.clear_ltr_pending();
+                self.broken_chain = false;
+                out.need_idr = false;
+                self.last_completed_frame = Some(frame.frame_id);
+                out.completed.push(frame);
+                self.flush_ready_deferred(&mut out);
+                continue;
+            }
+
+            if self.has_older_pending_keyframe_than(frame.frame_id) {
+                self.push_deferred(frame, now, MAX_DEFERRED_BEHIND_KEYFRAME);
+                continue;
+            }
+
+            let deferred_cap = if self.rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
+                MAX_DEFERRED_P_FRAMES_HIGH_RTT
+            } else {
+                MAX_DEFERRED_P_FRAMES
+            };
+
+            let mut evictable_ids: Vec<(u32, bool)> = self
+                .pending
+                .iter()
+                .filter(|(&id, a)| {
+                    let eff_grace = self.pframe_effective_grace(a);
+                    Self::is_frame_id_newer(frame.frame_id, id)
+                        && !a.meta.is_keyframe()
+                        && (now.saturating_duration_since(a.created_at) >= eff_grace
+                            || self.deferred_p_frames.len() >= deferred_cap)
+                })
+                .map(|(&id, _)| (id, false))
+                .collect();
+            for (&id, m) in &self.rlnc.frames {
+                let eff_grace = self.rlnc_pframe_effective_grace(m);
+                if Self::is_frame_id_newer(frame.frame_id, id)
+                    && !m.is_keyframe()
+                    && (now.saturating_duration_since(m.created_at) >= eff_grace
+                        || self.deferred_p_frames.len() >= deferred_cap)
+                {
+                    evictable_ids.push((id, true));
+                }
+            }
+
+            if !evictable_ids.is_empty() {
+                let bad_id = evictable_ids
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .find(|&id| {
+                        !evictable_ids
+                            .iter()
+                            .any(|&(other, _)| Self::is_frame_id_newer(id, other))
+                    })
+                    .unwrap_or(evictable_ids[0].0);
+                out.dropped_frames += evictable_ids.len() as u32 + 1;
+                for (id, is_rlnc) in evictable_ids {
+                    if is_rlnc {
+                        self.rlnc.frames.remove(&id);
+                    } else {
+                        self.pending.remove(&id);
+                    }
+                }
+                self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
+                return out;
+            }
+
+            let still_older = self
+                .pending
+                .keys()
+                .any(|&id| Self::is_frame_id_newer(frame.frame_id, id))
+                || self
+                    .rlnc
+                    .frames
+                    .keys()
+                    .any(|&id| Self::is_frame_id_newer(frame.frame_id, id));
+
+            if self.ltr_recovery_until.is_some() {
+                if !self.ltr_active() {
+                    self.clear_ltr_pending();
+                    self.break_chain(&mut out);
+                    return out;
+                }
+                if !still_older {
+                    let wait_floor =
+                        Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                    let elapsed = self
+                        .ltr_sent_at
+                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                    let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                    if elapsed >= wait_floor && Self::is_frame_id_newer(frame.frame_id, min_fid) {
+                        self.deferred_p_frames
+                            .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                        let gap_in_deferred = self
+                            .oldest_deferred_id()
+                            .is_some_and(|next_id| next_id != frame.frame_id.wrapping_add(1));
+                        if gap_in_deferred {
+                            self.clear_ltr_pending();
+                            self.break_chain(&mut out);
+                            return out;
+                        }
+                        self.broken_chain = false;
+                        self.clear_ltr_pending();
+                        self.last_completed_frame = Some(frame.frame_id);
+                        out.completed.push(frame);
+                        self.flush_ready_deferred(&mut out);
+                        continue;
+                    } else {
+                        self.clear_ltr_pending();
+                        self.break_chain(&mut out);
+                        return out;
+                    }
+                }
+                self.push_deferred(frame, now, deferred_cap);
+                continue;
+            }
+
+            if still_older || !self.is_contiguous_next(frame.frame_id) {
+                self.push_deferred(frame, now, deferred_cap);
+            } else {
+                self.last_completed_frame = Some(frame.frame_id);
+                out.completed.push(frame);
+                self.flush_ready_deferred(&mut out);
+            }
+        }
+
+        out
+    }
+}
+
+// ============================================================================
+// Phase C (Node C2): Pure Rust GF(2^8) Sliding-Window RLNC Codec (`0x12`)
+// ============================================================================
+
+const GF_PRIM_POLY: u16 = 0x11D;
+const MAX_RLNC_PIVOTS: usize = 64;
+const MAX_RLNC_FRAMES: usize = 32;
+
+const fn build_gf256_tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    let mut i = 0usize;
+    while i < 255 {
+        exp[i] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if (x & 0x100) != 0 {
+            x ^= GF_PRIM_POLY;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 257 {
+        exp[255 + j] = exp[j % 255];
+        j += 1;
+    }
+    (exp, log)
+}
+
+static GF_TABLES: ([u8; 512], [u8; 256]) = build_gf256_tables();
+
+#[inline]
+pub fn gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        let (exp, log) = &GF_TABLES;
+        exp[usize::from(log[usize::from(a)]) + usize::from(log[usize::from(b)])]
+    }
+}
+
+#[inline]
+pub fn gf_inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0, "gf_inv(0) undefined");
+    let (exp, log) = &GF_TABLES;
+    exp[255 - usize::from(log[usize::from(a)])]
+}
+
+#[inline]
+pub fn gf_div(a: u8, b: u8) -> u8 {
+    debug_assert_ne!(b, 0, "gf_div by zero");
+    if a == 0 {
+        0
+    } else {
+        let (exp, log) = &GF_TABLES;
+        exp[usize::from(log[usize::from(a)]) + 255 - usize::from(log[usize::from(b)])]
+    }
+}
+
+/// Computes `dst[i] ^= gf_mul(src[i], coeff)` over `dst.len().min(src.len())`.
+#[inline]
+pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
+    if coeff == 0 {
+        return;
+    }
+    let n = dst.len().min(src.len());
+    if coeff == 1 {
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d ^= s;
+        }
+        return;
+    }
+    let (exp, log) = &GF_TABLES;
+    let log_c = usize::from(log[usize::from(coeff)]);
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        if s != 0 {
+            *d ^= exp[usize::from(log[usize::from(s)]) + log_c];
+        }
+    }
+}
+
+#[inline]
+fn gf_scale_slice(dst: &mut [u8], coeff: u8) {
+    if coeff == 1 {
+        return;
+    }
+    if coeff == 0 {
+        dst.fill(0);
+        return;
+    }
+    let (exp, log) = &GF_TABLES;
+    let log_c = usize::from(log[usize::from(coeff)]);
+    for d in dst.iter_mut() {
+        if *d != 0 {
+            *d = exp[usize::from(log[usize::from(*d)]) + log_c];
+        }
+    }
+}
+
+#[inline]
+fn is_seq_newer(candidate: u32, baseline: u32) -> bool {
+    candidate != baseline && candidate.wrapping_sub(baseline) < 0x8000_0000
+}
+
+#[derive(Clone, Debug)]
+struct EncoderWindowSymbol {
+    symbol_seq: u32,
+    frame_id: u32,
+    rtp_ts_90k: u32,
+    frame_byte_len: u32,
+    data_shards: u16,
+    shard_index: u16,
+    frame_flags: u8,
+    enqueued_at: Instant,
+    payload: Bytes,
+}
+
+/// Bounded cross-frame sliding-window RLNC encoder (`0x12`).
+///
+/// - Enforces hard bounds `W <= 16`, `B <= 4` frames, and window time span `<= 12 ms`.
+/// - Emits zero-overhead 34B `0x12` source packets first, then uses `parity_credit: f32`
+///   to amortize redundancy across consecutive small P-frames (8%-12% at target 0.10).
+/// - Guarantees keyframe tail coverage and strict QUIC datagram MTU safety (`effective_mtu <= quic_max_dgram - 134`).
+pub struct SlidingRlncEncoder {
+    next_symbol_seq: u32,
+    next_repair_seq: u32,
+    parity_credit: f32,
+    covered_through_seq: Option<u32>,
+    window: VecDeque<EncoderWindowSymbol>,
+}
+
+impl Default for SlidingRlncEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlidingRlncEncoder {
+    pub fn new() -> Self {
+        Self {
+            next_symbol_seq: 0,
+            next_repair_seq: 0,
+            parity_credit: 0.0,
+            covered_through_seq: None,
+            window: VecDeque::with_capacity(MAX_RLNC_WINDOW),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.parity_credit = 0.0;
+        self.covered_through_seq = None;
+        self.window.clear();
+    }
+
+    fn distinct_frame_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut prev: Option<u32> = None;
+        for sym in &self.window {
+            if prev != Some(sym.frame_id) {
+                count += 1;
+                prev = Some(sym.frame_id);
+            }
+        }
+        count
+    }
+
+    fn trim_window_for(&mut self, now: Instant, incoming_frame_id: u32) {
+        let max_span = Duration::from_millis(MAX_RLNC_WINDOW_SPAN_MS);
+        while let Some(front) = self.window.front() {
+            if now.saturating_duration_since(front.enqueued_at) > max_span {
+                self.window.pop_front();
+            } else {
+                break;
+            }
+        }
+        while self.window.len() >= MAX_RLNC_WINDOW {
+            self.window.pop_front();
+        }
+        let is_new_frame = self
+            .window
+            .back()
+            .is_some_and(|b| b.frame_id != incoming_frame_id);
+        if is_new_frame {
+            while self.distinct_frame_count() >= MAX_RLNC_BOUNDARIES {
+                let Some(oldest_fid) = self.window.front().map(|s| s.frame_id) else {
+                    break;
+                };
+                while self
+                    .window
+                    .front()
+                    .is_some_and(|s| s.frame_id == oldest_fid)
+                {
+                    self.window.pop_front();
+                }
+            }
+        }
+    }
+
+    fn emit_repair_packet(
+        &mut self,
+        meta: FrameMeta,
+        v2: FrameTelemetryV2,
+        out: &mut Vec<Bytes>,
+    ) -> Result<(), String> {
+        let w = self.window.len();
+        if w == 0 {
+            return Ok(());
+        }
+        let window_base_seq = self.window.front().unwrap().symbol_seq;
+        let head_frame_id = self.window.back().unwrap().frame_id;
+        let head_seq = self.window.back().unwrap().symbol_seq;
+
+        let mut boundaries: Vec<RlncFrameBoundary> = Vec::with_capacity(MAX_RLNC_BOUNDARIES);
+        for (offset, sym) in self.window.iter().enumerate() {
+            if let Some(last) = boundaries.last_mut() {
+                if last.frame_id == sym.frame_id {
+                    last.sym_count = last.sym_count.saturating_add(1);
+                    continue;
+                }
+            }
+            boundaries.push(RlncFrameBoundary {
+                frame_id: sym.frame_id,
+                rtp_ts_90k: sym.rtp_ts_90k,
+                frame_byte_len: sym.frame_byte_len,
+                data_shards: sym.data_shards,
+                first_shard_idx: sym.shard_index,
+                first_sym_offset: offset as u8,
+                sym_count: 1,
+                frame_flags: sym.frame_flags,
+                reserved: 0,
+            });
+        }
+
+        let repair_shard_len = self
+            .window
+            .iter()
+            .map(|s| s.payload.len())
+            .max()
+            .unwrap_or(1);
+
+        let repair_seq = self.next_repair_seq;
+        self.next_repair_seq = self.next_repair_seq.wrapping_add(1);
+
+        // Deterministic Cauchy matrix coefficients over GF(2^8): guarantees 100% full-rank
+        // invertibility for any submatrix within 128 repair steps without `rand` dependency.
+        let x_r = 0x80u8 | ((repair_seq & 0x7F) as u8);
+        let mut coeffs = Vec::with_capacity(w);
+        let mut coded_payload = vec![0u8; repair_shard_len];
+        for sym in &self.window {
+            let y_j = (sym.symbol_seq & 0x7F) as u8;
+            let c = gf_inv(x_r ^ y_j);
+            coeffs.push(c);
+            gf_mul_add_slice(&mut coded_payload[..sym.payload.len()], &sym.payload, c);
+        }
+
+        let hdr = RlncRepairHeader {
+            codec: meta.codec,
+            flags: FLAG_RLNC_REPAIR | (self.window.back().unwrap().frame_flags & FLAG_KEYFRAME),
+            display_index: meta.display_index,
+            head_frame_id,
+            repair_seq,
+            window_base_seq,
+            repair_shard_len: repair_shard_len as u16,
+            send_ts_ms_low: v2.send_ts_ms_low,
+            session_clock_us: v2.session_clock_us,
+            coeffs,
+            boundaries,
+        };
+        let encoded = hdr
+            .encode(&coded_payload)
+            .map_err(|e| format!("RLNC repair encode failed: {e}"))?;
+        out.push(encoded);
+        self.covered_through_seq = Some(head_seq);
+        Ok(())
+    }
+
+    pub fn encode_frame(
+        &mut self,
+        frame: &[u8],
+        meta: FrameMeta,
+        v2: FrameTelemetryV2,
+        parity_ratio: f32,
+        quic_max_dgram: usize,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, String> {
+        self.encode_frame_with_mtu(
+            frame,
+            meta,
+            v2,
+            parity_ratio,
+            MAX_SHARD_PAYLOAD,
+            quic_max_dgram,
+            now,
+        )
+    }
+
+    pub fn encode_frame_with_mtu(
+        &mut self,
+        frame: &[u8],
+        meta: FrameMeta,
+        v2: FrameTelemetryV2,
+        parity_ratio: f32,
+        target_shard_payload: usize,
+        quic_max_dgram: usize,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, String> {
+        if frame.is_empty() {
+            return Err("cannot RLNC-encode an empty frame".into());
+        }
+        let dgram_cap = quic_max_dgram.saturating_sub(MAX_RLNC_REPAIR_HEADER_LEN + 12);
+        let effective_mtu = target_shard_payload.min(dgram_cap).clamp(256, MAX_RLNC_SHARDS);
+        let data_shards = frame.len().div_ceil(effective_mtu).max(1);
+        if data_shards > MAX_RLNC_SHARDS {
+            return Err(format!("frame too large for RLNC ({data_shards} shards)"));
+        }
+        let shard_len = frame.len().div_ceil(data_shards).max(1);
+        let base_flags = ((if meta.keyframe { FLAG_KEYFRAME } else { 0 })
+            | (if meta.new_frame { FLAG_NEW_FRAME } else { 0 })
+            | (if v2.protocol_v2 { v2.extra_flags } else { 0 }))
+            & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME);
+
+        let ratio = parity_ratio.clamp(0.0, 0.5);
+        let mut out = Vec::with_capacity(data_shards + (data_shards as f32 * ratio).ceil() as usize + 1);
+        let mut last_frame_sym_seq = 0u32;
+
+        // An IDR keyframe is a fresh recovery point: never mix pre-keyframe P-frame symbols
+        // into the keyframe's repair window, because a decoder recovering from a broken chain
+        // has reset its pre-keyframe pivots and would otherwise suffer unrecoverable unknowns.
+        if meta.keyframe && !self.window.is_empty() {
+            if ratio > 0.001 && self.parity_credit >= 1.0 - 1e-5 {
+                while self.parity_credit >= 1.0 - 1e-5 {
+                    self.emit_repair_packet(meta, v2, &mut out)?;
+                    self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+                }
+            }
+            self.window.clear();
+            self.covered_through_seq = None;
+        }
+
+        for idx in 0..data_shards {
+            let start = idx * shard_len;
+            let end = (start + shard_len).min(frame.len());
+            let shard_bytes = Bytes::copy_from_slice(&frame[start..end]);
+
+            // Before `trim_window_for` evicts an older symbol due to window/boundary limits,
+            // flush any earned repair packets so those symbols receive their protection first.
+            if ratio > 0.001 {
+                let will_evict_full = self.window.len() >= MAX_RLNC_WINDOW;
+                let is_new_frame = self
+                    .window
+                    .back()
+                    .is_some_and(|b| b.frame_id != meta.frame_id);
+                let will_evict_boundary =
+                    is_new_frame && self.distinct_frame_count() >= MAX_RLNC_BOUNDARIES;
+                if will_evict_full || will_evict_boundary {
+                    while self.parity_credit >= 1.0 - 1e-5 {
+                        self.emit_repair_packet(meta, v2, &mut out)?;
+                        self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+                    }
+                }
+            }
+
+            self.trim_window_for(now, meta.frame_id);
+            let symbol_seq = self.next_symbol_seq;
+            self.next_symbol_seq = self.next_symbol_seq.wrapping_add(1);
+            last_frame_sym_seq = symbol_seq;
+
+            let src_flags = if idx + 1 == data_shards {
+                base_flags | FLAG_RLNC_END_OF_FRAME
+            } else {
+                base_flags
+            };
+            let hdr = RlncSourceHeader {
+                codec: meta.codec,
+                flags: src_flags,
+                display_index: meta.display_index,
+                frame_id: meta.frame_id,
+                rtp_ts_90k: meta.rtp_ts_90k,
+                symbol_seq,
+                shard_index: idx as u16,
+                data_shards: data_shards as u16,
+                frame_byte_len: frame.len() as u32,
+                cap_delta_10us: v2.cap_delta_10us,
+                enc_delta_10us: v2.enc_delta_10us,
+                send_ts_ms_low: v2.send_ts_ms_low,
+                session_clock_us: v2.session_clock_us,
+            };
+            out.push(hdr.encode(&shard_bytes));
+
+            self.window.push_back(EncoderWindowSymbol {
+                symbol_seq,
+                frame_id: meta.frame_id,
+                rtp_ts_90k: meta.rtp_ts_90k,
+                frame_byte_len: frame.len() as u32,
+                data_shards: data_shards as u16,
+                shard_index: idx as u16,
+                frame_flags: base_flags,
+                enqueued_at: now,
+                payload: shard_bytes,
+            });
+
+            if ratio > 0.001 {
+                self.parity_credit += ratio;
+            }
+        }
+
+        if ratio > 0.001 {
+            while self.parity_credit >= 1.0 - 1e-5 {
+                self.emit_repair_packet(meta, v2, &mut out)?;
+                self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+            }
+            // Keyframe tail/ceil protection: guarantee full-frame parity coverage on IDR keyframes.
+            if meta.keyframe {
+                let covered = self.covered_through_seq.is_some_and(|cov| {
+                    cov == last_frame_sym_seq || is_seq_newer(cov, last_frame_sym_seq)
+                });
+                if !covered || self.parity_credit >= 0.25 {
+                    self.emit_repair_packet(meta, v2, &mut out)?;
+                    self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PivotRow {
+    pub pivot_seq: u32,
+    pub base_seq: u32,
+    pub coeffs: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+impl PivotRow {
+    #[inline]
+    fn coeff_at(&self, seq: u32) -> u8 {
+        let off = seq.wrapping_sub(self.base_seq) as usize;
+        self.coeffs.get(off).copied().unwrap_or(0)
+    }
+
+    fn trim_zeros(&mut self) {
+        let lead = self.coeffs.iter().position(|&c| c != 0);
+        let Some(first) = lead else {
+            self.coeffs.clear();
+            return;
+        };
+        let last = self.coeffs.iter().rposition(|&c| c != 0).unwrap();
+        if first > 0 || last + 1 < self.coeffs.len() {
+            self.base_seq = self.base_seq.wrapping_add(first as u32);
+            self.coeffs = self.coeffs[first..=last].to_vec();
+        }
+    }
+
+    #[inline]
+    fn is_unit(&self) -> bool {
+        self.coeffs.len() == 1 && self.coeffs[0] == 1 && self.pivot_seq == self.base_seq
+    }
+
+    fn add_scaled(&mut self, other: &PivotRow, factor: u8) {
+        if factor == 0 || other.coeffs.is_empty() {
+            return;
+        }
+        if self.coeffs.is_empty() {
+            self.base_seq = other.base_seq;
+            self.coeffs = other.coeffs.iter().map(|&c| gf_mul(c, factor)).collect();
+            self.data = vec![0u8; other.data.len()];
+            gf_mul_add_slice(&mut self.data, &other.data, factor);
+            self.trim_zeros();
+            return;
+        }
+        let min_base = if is_seq_newer(self.base_seq, other.base_seq) {
+            other.base_seq
+        } else {
+            self.base_seq
+        };
+        let self_end = self.base_seq.wrapping_add(self.coeffs.len() as u32);
+        let other_end = other.base_seq.wrapping_add(other.coeffs.len() as u32);
+        let max_end = if is_seq_newer(other_end, self_end) {
+            other_end
+        } else {
+            self_end
+        };
+        let new_len = max_end.wrapping_sub(min_base) as usize;
+        if new_len > 256 {
+            return;
+        }
+        let self_shift = self.base_seq.wrapping_sub(min_base) as usize;
+        let other_shift = other.base_seq.wrapping_sub(min_base) as usize;
+        let mut combined = vec![0u8; new_len];
+        combined[self_shift..self_shift + self.coeffs.len()].copy_from_slice(&self.coeffs);
+        if factor == 1 {
+            for (dst, &src) in combined[other_shift..other_shift + other.coeffs.len()]
+                .iter_mut()
+                .zip(&other.coeffs)
+            {
+                *dst ^= src;
+            }
+        } else {
+            for (dst, &src) in combined[other_shift..other_shift + other.coeffs.len()]
+                .iter_mut()
+                .zip(&other.coeffs)
+            {
+                *dst ^= gf_mul(src, factor);
+            }
+        }
+        self.base_seq = min_base;
+        self.coeffs = combined;
+        self.trim_zeros();
+
+        if self.data.len() < other.data.len() {
+            self.data.resize(other.data.len(), 0);
+        }
+        gf_mul_add_slice(&mut self.data[..other.data.len()], &other.data, factor);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RlncFrameMeta {
+    pub frame_id: u32,
+    pub codec: u8,
+    pub flags: u8,
+    pub display_index: u8,
+    pub rtp_ts_90k: u32,
+    pub frame_byte_len: u32,
+    pub data_shards: u16,
+    pub base_symbol_seq: u32,
+    pub cap_delta_10us: u16,
+    pub enc_delta_10us: u16,
+    pub send_ts_ms_low: u16,
+    pub session_clock_us: u32,
+    pub created_at: Instant,
+    pub last_packet_at: Instant,
+    pub highest_shard_seen: usize,
+    pub received_source_shards: BTreeSet<u16>,
+    pub nack_sent_at: Option<Instant>,
+    pub nack_rounds: u8,
+}
+
+impl RlncFrameMeta {
+    #[inline]
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & FLAG_KEYFRAME) != 0
+    }
+}
+
+/// Online incremental GF(2^8) Gaussian elimination RLNC decoder (`0x12`).
+///
+/// Maintains bounded `pivots` (max 64) and `frames` (max 32) in Reduced Row Echelon Form (RREF).
+/// As soon as all `data_shards` symbols of any frame become solved unit pivots, strips per-shard
+/// zero padding using `rlnc_shard_slice_len` and outputs `ReconstructedFrame` immediately.
+pub struct SlidingRlncDecoder {
+    pivots: BTreeMap<u32, PivotRow>,
+    frames: BTreeMap<u32, RlncFrameMeta>,
+    highest_symbol_seq_seen: Option<u32>,
+}
+
+impl Default for SlidingRlncDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlidingRlncDecoder {
+    pub fn new() -> Self {
+        Self {
+            pivots: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            highest_symbol_seq_seen: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pivots.clear();
+        self.frames.clear();
+        self.highest_symbol_seq_seen = None;
+    }
+
+    pub fn pivot_count(&self) -> usize {
+        self.pivots.len()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn oldest_pivot_key(&self) -> Option<u32> {
+        self.pivots
+            .keys()
+            .copied()
+            .find(|&k| !self.pivots.keys().any(|&other| is_seq_newer(k, other)))
+    }
+
+    fn oldest_frame_key(&self) -> Option<u32> {
+        self.frames
+            .keys()
+            .copied()
+            .find(|&k| !self.frames.keys().any(|&other| is_seq_newer(k, other)))
+    }
+
+    fn evict_pivots_if_full(&mut self) {
+        while self.pivots.len() >= MAX_RLNC_PIVOTS {
+            let Some(oldest) = self.oldest_pivot_key() else {
+                break;
+            };
+            self.pivots.remove(&oldest);
+        }
+    }
+
+    fn evict_frames_if_full(&mut self) {
+        while self.frames.len() >= MAX_RLNC_FRAMES {
+            let Some(oldest) = self.oldest_frame_key() else {
+                break;
+            };
+            self.frames.remove(&oldest);
+        }
+    }
+
+    pub fn retain_only_keyframes_and_reset_window(&mut self) {
+        self.frames.retain(|_, m| m.is_keyframe());
+        if self.frames.is_empty() {
+            self.pivots.clear();
+            return;
+        }
+        // Keep only unit pivots belonging to surviving in-flight keyframes.
+        let kf_ranges: Vec<(u32, u32)> = self
+            .frames
+            .values()
+            .map(|m| (m.base_symbol_seq, m.base_symbol_seq.wrapping_add(u32::from(m.data_shards))))
+            .collect();
+        self.pivots.retain(|&seq, row| {
+            row.is_unit()
+                && kf_ranges.iter().any(|&(base, end)| {
+                    (seq == base || is_seq_newer(seq, base)) && is_seq_newer(end, seq)
+                })
+        });
+    }
+
+    pub fn discard_older_frames(&mut self, keyframe_id: u32) {
+        self.frames
+            .retain(|&id, _| id == keyframe_id || is_seq_newer(id, keyframe_id));
+    }
+
+    fn insert_equation(&mut self, mut eq: PivotRow) {
+        eq.trim_zeros();
+        if eq.coeffs.is_empty() {
+            return;
+        }
+
+        // Step 1: Eliminate all existing RREF pivots from `eq`.
+        loop {
+            let mut match_pivot: Option<(u32, u8)> = None;
+            for (i, &c) in eq.coeffs.iter().enumerate() {
+                if c != 0 {
+                    let seq = eq.base_seq.wrapping_add(i as u32);
+                    if self.pivots.contains_key(&seq) {
+                        match_pivot = Some((seq, c));
+                        break;
+                    }
+                }
+            }
+            let Some((p, factor)) = match_pivot else {
+                break;
+            };
+            let prow = &self.pivots[&p];
+            let prev_len = eq.coeffs.len();
+            let prev_base = eq.base_seq;
+            eq.add_scaled(prow, factor);
+            if eq.coeffs.is_empty() {
+                return;
+            }
+            if eq.base_seq == prev_base && eq.coeffs.len() == prev_len && eq.coeff_at(p) != 0 {
+                return;
+            }
+        }
+
+        eq.trim_zeros();
+        if eq.coeffs.is_empty() {
+            return;
+        }
+
+        // Step 2: Normalize leading nonzero variable to 1.
+        let new_pivot = eq.base_seq;
+        let lead = eq.coeffs[0];
+        if lead != 1 {
+            let inv = gf_inv(lead);
+            for c in &mut eq.coeffs {
+                if *c != 0 {
+                    *c = gf_mul(*c, inv);
+                }
+            }
+            gf_scale_slice(&mut eq.data, inv);
+        }
+        eq.pivot_seq = new_pivot;
+
+        // Step 3: Back-substitute `new_pivot` into all existing rows to preserve RREF.
+        for prow in self.pivots.values_mut() {
+            let factor = prow.coeff_at(new_pivot);
+            if factor != 0 {
+                prow.add_scaled(&eq, factor);
+            }
+        }
+
+        // Step 4: Bounded insertion.
+        self.evict_pivots_if_full();
+        self.pivots.insert(new_pivot, eq);
+    }
+
+    fn ingest_source(
+        &mut self,
+        hdr: RlncSourceHeader,
+        payload: Bytes,
+        now: Instant,
+        register_frame: bool,
+    ) -> bool {
+        if self.highest_symbol_seq_seen.is_some_and(|h| {
+            is_seq_newer(h, hdr.symbol_seq)
+                && h.wrapping_sub(hdr.symbol_seq) >= MAX_RLNC_PIVOTS as u32
+        }) {
+            return false;
+        }
+        let base_symbol_seq = hdr.symbol_seq.wrapping_sub(u32::from(hdr.shard_index));
+        if let Some(existing) = self.frames.get(&hdr.frame_id) {
+            if existing.frame_byte_len != hdr.frame_byte_len
+                || existing.data_shards != hdr.data_shards
+                || existing.base_symbol_seq != base_symbol_seq
+            {
+                return false;
+            }
+        }
+
+        if self
+            .highest_symbol_seq_seen
+            .is_none_or(|h| is_seq_newer(hdr.symbol_seq, h))
+        {
+            self.highest_symbol_seq_seen = Some(hdr.symbol_seq);
+        }
+
+        if register_frame {
+            if !self.frames.contains_key(&hdr.frame_id) {
+                self.evict_frames_if_full();
+            }
+            let entry = self.frames.entry(hdr.frame_id).or_insert_with(|| RlncFrameMeta {
+                frame_id: hdr.frame_id,
+                codec: hdr.codec,
+                flags: hdr.flags & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME),
+                display_index: hdr.display_index,
+                rtp_ts_90k: hdr.rtp_ts_90k,
+                frame_byte_len: hdr.frame_byte_len,
+                data_shards: hdr.data_shards,
+                base_symbol_seq,
+                cap_delta_10us: hdr.cap_delta_10us,
+                enc_delta_10us: hdr.enc_delta_10us,
+                send_ts_ms_low: hdr.send_ts_ms_low,
+                session_clock_us: hdr.session_clock_us,
+                created_at: now,
+                last_packet_at: now,
+                highest_shard_seen: usize::from(hdr.shard_index),
+                received_source_shards: BTreeSet::new(),
+                nack_sent_at: None,
+                nack_rounds: 0,
+            });
+            entry.flags |= hdr.flags & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME);
+            entry.cap_delta_10us = hdr.cap_delta_10us;
+            entry.enc_delta_10us = hdr.enc_delta_10us;
+            entry.send_ts_ms_low = hdr.send_ts_ms_low;
+            entry.session_clock_us = hdr.session_clock_us;
+            entry.last_packet_at = now;
+            if usize::from(hdr.shard_index) > entry.highest_shard_seen {
+                entry.highest_shard_seen = usize::from(hdr.shard_index);
+            }
+            entry.received_source_shards.insert(hdr.shard_index);
+        }
+
+        self.insert_equation(PivotRow {
+            pivot_seq: hdr.symbol_seq,
+            base_seq: hdr.symbol_seq,
+            coeffs: vec![1],
+            data: payload.to_vec(),
+        });
+        true
+    }
+
+    fn ingest_repair<F>(
+        &mut self,
+        hdr: &RlncRepairHeader,
+        coded_payload: Bytes,
+        now: Instant,
+        mut can_register: F,
+    ) -> bool
+    where
+        F: FnMut(&RlncFrameBoundary, &BTreeMap<u32, RlncFrameMeta>) -> bool,
+    {
+        let w = hdr.coeffs.len();
+        let win_end = hdr.window_base_seq.wrapping_add(w as u32 - 1);
+        if self.highest_symbol_seq_seen.is_some_and(|h| {
+            is_seq_newer(h, win_end) && h.wrapping_sub(win_end) >= MAX_RLNC_PIVOTS as u32
+        }) {
+            return false;
+        }
+
+        // Validate consistency against already-known frames BEFORE mutating any state.
+        for b in &hdr.boundaries {
+            let base_symbol_seq = hdr
+                .window_base_seq
+                .wrapping_add(u32::from(b.first_sym_offset))
+                .wrapping_sub(u32::from(b.first_shard_idx));
+            if let Some(existing) = self.frames.get(&b.frame_id) {
+                if existing.frame_byte_len != b.frame_byte_len
+                    || existing.data_shards != b.data_shards
+                    || existing.base_symbol_seq != base_symbol_seq
+                {
+                    return false;
+                }
+            }
+        }
+
+        if self
+            .highest_symbol_seq_seen
+            .is_none_or(|h| is_seq_newer(win_end, h))
+        {
+            self.highest_symbol_seq_seen = Some(win_end);
+        }
+
+        for b in &hdr.boundaries {
+            if !can_register(b, &self.frames) {
+                continue;
+            }
+            let base_symbol_seq = hdr
+                .window_base_seq
+                .wrapping_add(u32::from(b.first_sym_offset))
+                .wrapping_sub(u32::from(b.first_shard_idx));
+            if !self.frames.contains_key(&b.frame_id) {
+                self.evict_frames_if_full();
+            }
+            let entry = self.frames.entry(b.frame_id).or_insert_with(|| RlncFrameMeta {
+                frame_id: b.frame_id,
+                codec: hdr.codec,
+                flags: b.frame_flags & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME),
+                display_index: hdr.display_index,
+                rtp_ts_90k: b.rtp_ts_90k,
+                frame_byte_len: b.frame_byte_len,
+                data_shards: b.data_shards,
+                base_symbol_seq,
+                cap_delta_10us: 0,
+                enc_delta_10us: 0,
+                send_ts_ms_low: hdr.send_ts_ms_low,
+                session_clock_us: hdr.session_clock_us,
+                created_at: now,
+                last_packet_at: now,
+                highest_shard_seen: usize::from(b.first_shard_idx + u16::from(b.sym_count) - 1),
+                received_source_shards: BTreeSet::new(),
+                nack_sent_at: None,
+                nack_rounds: 0,
+            });
+            entry.last_packet_at = now;
+        }
+
+        self.insert_equation(PivotRow {
+            pivot_seq: hdr.window_base_seq,
+            base_seq: hdr.window_base_seq,
+            coeffs: hdr.coeffs.clone(),
+            data: coded_payload.to_vec(),
+        });
+        true
+    }
+
+    fn take_ready_frames(&mut self, now: Instant) -> Vec<(ReconstructedFrame, Vec<usize>, u32)> {
+        let mut ready_ids: Vec<u32> = self
+            .frames
+            .iter()
+            .filter_map(|(&fid, meta)| {
+                let k = usize::from(meta.data_shards);
+                let all_solved = (0..k).all(|i| {
+                    let sym = meta.base_symbol_seq.wrapping_add(i as u32);
+                    self.pivots.get(&sym).is_some_and(PivotRow::is_unit)
+                });
+                if all_solved {
+                    Some(fid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Sort wrap-safely in ascending chronological frame_id order.
+        ready_ids.sort_by(|&a, &b| {
+            if a == b {
+                std::cmp::Ordering::Equal
+            } else if is_seq_newer(b, a) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        });
+
+        let mut out = Vec::with_capacity(ready_ids.len());
+        for fid in ready_ids {
+            let Some(meta) = self.frames.remove(&fid) else {
+                continue;
+            };
+            let k = usize::from(meta.data_shards);
+            let mut full = Vec::with_capacity(meta.frame_byte_len as usize);
+            let mut ok = true;
+            for i in 0..k {
+                let sym = meta.base_symbol_seq.wrapping_add(i as u32);
+                let Some(row) = self.pivots.get(&sym) else {
+                    ok = false;
+                    break;
+                };
+                let Some(true_len) =
+                    rlnc_shard_slice_len(meta.frame_byte_len, meta.data_shards, i as u16)
+                else {
+                    ok = false;
+                    break;
+                };
+                if row.data.len() < true_len {
+                    ok = false;
+                    break;
+                }
+                full.extend_from_slice(&row.data[..true_len]);
+            }
+            if !ok || full.len() != meta.frame_byte_len as usize {
+                continue;
+            }
+            let missing_data: Vec<usize> = (0..k)
+                .filter(|i| !meta.received_source_shards.contains(&(*i as u16)))
+                .collect();
+            let recovered_shards = missing_data.len() as u32;
+            let fec_span_ms = now
+                .saturating_duration_since(meta.created_at)
+                .as_secs_f32()
+                * 1000.0;
+            out.push((
+                ReconstructedFrame {
+                    frame_id: meta.frame_id,
+                    codec: meta.codec,
+                    display_index: meta.display_index,
+                    rtp_ts_90k: meta.rtp_ts_90k,
+                    keyframe: meta.is_keyframe(),
+                    recovered_by_fec: recovered_shards > 0,
+                    data: Bytes::from(full),
+                    flags: meta.flags,
+                    protocol_v2: true,
+                    cap_delta_10us: meta.cap_delta_10us,
+                    enc_delta_10us: meta.enc_delta_10us,
+                    send_ts_ms_low: meta.send_ts_ms_low,
+                    session_clock_us: meta.session_clock_us,
+                    fec_span_ms,
+                },
+                missing_data,
+                recovered_shards,
+            ));
+        }
+        out
+    }
+
+    /// Standalone raw RLNC push (decodes any `0x12` frame as soon as full rank is reached, without
+    /// reference-chain gating; for full reference-chain + LTR protection, use `FecDecoder`).
+    pub fn push_datagram(&mut self, datagram: Bytes, now: Instant) -> Vec<ReconstructedFrame> {
+        let is_repair = datagram.len() >= 3 && (datagram[2] & FLAG_RLNC_REPAIR) != 0;
+        let ok = if !is_repair {
+            let Some((hdr, payload)) = RlncSourceHeader::decode(datagram) else {
+                return Vec::new();
+            };
+            if rlnc_shard_slice_len(hdr.frame_byte_len, hdr.data_shards, hdr.shard_index)
+                != Some(payload.len())
+            {
+                return Vec::new();
+            }
+            self.ingest_source(hdr, payload, now, true)
+        } else {
+            let Some((hdr, coded)) = RlncRepairHeader::decode(datagram) else {
+                return Vec::new();
+            };
+            self.ingest_repair(&hdr, coded, now, |_, _| true)
+        };
+        if !ok {
+            return Vec::new();
+        }
+        self.take_ready_frames(now)
+            .into_iter()
+            .map(|(f, _, _)| f)
+            .collect()
     }
 }
 
@@ -1868,4 +3235,508 @@ mod tests {
     }
 
     static B3_FEC_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn c2_gf256_arithmetic_and_cauchy_invertibility() {
+        // Basic GF(2^8) field axioms under 0x11D
+        assert_eq!(gf_mul(0, 123), 0);
+        assert_eq!(gf_mul(1, 211), 211);
+        for a in 1u8..=255 {
+            let inv = gf_inv(a);
+            assert_eq!(gf_mul(a, inv), 1, "a={a} inverse failed");
+            assert_eq!(gf_div(a, a), 1);
+            assert_eq!(gf_div(gf_mul(a, 73), 73), a);
+        }
+        // Slice multiply-add roundtrip
+        let src = [17u8, 0, 255, 128, 42];
+        let mut dst = [9u8, 88, 12, 33, 200];
+        let orig = dst;
+        gf_mul_add_slice(&mut dst, &src, 137);
+        assert_ne!(dst, orig);
+        gf_mul_add_slice(&mut dst, &src, 137);
+        assert_eq!(dst, orig);
+    }
+
+    #[test]
+    fn c2_rlnc_small_pframes_100_redundancy_converges_8_to_12_pct() {
+        let mut enc = SlidingRlncEncoder::new();
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        let mut source_pkts = 0usize;
+        let mut repair_pkts = 0usize;
+        let mut decoded_count = 0usize;
+
+        for fid in 1..=100u32 {
+            // k in 1..=4 small P-frames (~900B..4000B under 1066B effective MTU)
+            let frame_len = match fid % 4 {
+                1 => 900,
+                2 => 1900,
+                3 => 2900,
+                _ => 3900,
+            };
+            let payload: Vec<u8> = (0..frame_len)
+                .map(|i| ((i * 31 + fid as usize) & 0xFF) as u8)
+                .collect();
+            let ts = t0 + Duration::from_millis((fid as u64) * 8);
+            let pkts = enc
+                .encode_frame(
+                    &payload,
+                    FrameMeta {
+                        codec: 2,
+                        display_index: 0,
+                        frame_id: fid,
+                        rtp_ts_90k: fid * 750,
+                        keyframe: false,
+                        new_frame: true,
+                    },
+                    FrameTelemetryV2 {
+                        protocol_v2: true,
+                        ..Default::default()
+                    },
+                    0.10,
+                    1200,
+                    ts,
+                )
+                .unwrap();
+
+            for p in pkts {
+                assert!(p.len() <= 1200);
+                if (p[2] & FLAG_RLNC_REPAIR) != 0 {
+                    repair_pkts += 1;
+                    // Verify bounded window & boundaries on wire
+                    let (rh, _) = RlncRepairHeader::decode(p.clone()).unwrap();
+                    assert!(rh.coeffs.len() <= MAX_RLNC_WINDOW);
+                    assert!(rh.boundaries.len() <= MAX_RLNC_BOUNDARIES);
+                } else {
+                    source_pkts += 1;
+                }
+                let out = dec.push_datagram(p, ts);
+                for f in out.completed {
+                    decoded_count += 1;
+                    assert_eq!(f.frame_id, fid);
+                    assert_eq!(f.data.len(), frame_len);
+                }
+            }
+        }
+        let redundancy = (repair_pkts as f64) / (source_pkts as f64);
+        assert!(
+            (0.08..=0.12).contains(&redundancy),
+            "100 small P-frames redundancy must converge in 8.0%-12.0%, got {:.2}% ({repair_pkts}/{source_pkts})",
+            redundancy * 100.0
+        );
+        assert_eq!(decoded_count, 100);
+    }
+
+    #[test]
+    fn c2_rlnc_5pct_loss_plus_markov_burst_recovers_99pct_and_low_broken_chain() {
+        let mut enc = SlidingRlncEncoder::new();
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(20.0);
+        let t0 = Instant::now();
+
+        let mut seed: u64 = 0x51A7_C0DE_9001_CAFE;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        let mut in_bad_state = false;
+        let mut sent_pkts = 0usize;
+        let mut dropped_pkts = 0usize;
+        let mut completed_frames = 0usize;
+        let mut broken_chains = 0usize;
+        let mut force_next_kf = false;
+        let total_frames = 400u32;
+
+        for fid in 1..=total_frames {
+            let keyframe = fid % 25 == 1 || force_next_kf;
+            force_next_kf = false;
+            let frame_len = if keyframe {
+                16_000
+            } else {
+                4_000
+            };
+            let frame_data: Vec<u8> = (0..frame_len)
+                .map(|i| ((i * 19 + fid as usize * 7) & 0xFF) as u8)
+                .collect();
+            let now = t0 + Duration::from_millis((fid as u64) * 8);
+            let pkts = enc
+                .encode_frame(
+                    &frame_data,
+                    FrameMeta {
+                        codec: 2,
+                        display_index: 0,
+                        frame_id: fid,
+                        rtp_ts_90k: fid * 750,
+                        keyframe,
+                        new_frame: true,
+                    },
+                    FrameTelemetryV2 {
+                        protocol_v2: true,
+                        ..Default::default()
+                    },
+                    0.35,
+                    1200,
+                    now,
+                )
+                .unwrap();
+
+            for pkt in pkts {
+                sent_pkts += 1;
+                // Gilbert-Elliott 2-state Markov burst channel (~4.5%-5.5% loss with 2-pkt bursts)
+                let r = (next_u64() >> 32) % 1000;
+                if in_bad_state {
+                    in_bad_state = (next_u64() >> 32) % 1000 >= 780;
+                    if r < 850 {
+                        dropped_pkts += 1;
+                        continue;
+                    }
+                } else {
+                    in_bad_state = (next_u64() >> 32) % 1000 < 22;
+                    if r < 20 {
+                        dropped_pkts += 1;
+                        continue;
+                    }
+                }
+                let out = dec.push_datagram(pkt, now);
+                if out.need_idr {
+                    broken_chains += 1;
+                    force_next_kf = true;
+                }
+                for f in out.completed {
+                    completed_frames += 1;
+                    assert!(!f.data.is_empty());
+                }
+            }
+        }
+        let exp = dec.expire(t0 + Duration::from_millis((total_frames as u64) * 8 + 150));
+        if exp.need_idr {
+            broken_chains += 1;
+        }
+        completed_frames += exp.completed.len();
+
+        let loss_rate = dropped_pkts as f64 / sent_pkts as f64;
+        let recovery_rate = completed_frames as f64 / total_frames as f64;
+        assert!(
+            (0.03..=0.08).contains(&loss_rate),
+            "simulated loss sanity check: {loss_rate:.3}"
+        );
+        assert!(
+            recovery_rate >= 0.99,
+            "RLNC 5%+Markov burst recovery must be >= 99.0%, got {:.2}% ({completed_frames}/{total_frames})",
+            recovery_rate * 100.0
+        );
+        assert!(
+            broken_chains <= 1,
+            "broken_chains must be <= 1, got {broken_chains}"
+        );
+    }
+
+    #[test]
+    fn c2_rlnc_10pct_loss_15pct_reorder_recovery_and_0x24_ltr_nack() {
+        // Part A: 10% loss + 15% reorder simulation comparing 0x12 RLNC against 0x11 RS-FEC
+        let mut seed: u64 = 0xDEAD_BEEF_4242_1234;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+
+        let mut enc_rlnc = SlidingRlncEncoder::new();
+        let mut dec_rlnc = FecDecoder::new();
+        dec_rlnc.set_rtt_ms(30.0);
+        let mut dec_rs = FecDecoder::new();
+        dec_rs.set_rtt_ms(30.0);
+
+        let t0 = Instant::now();
+        let total_frames = 300u32;
+        let mut rlnc_ok = 0usize;
+        let mut rs_ok = 0usize;
+        let mut rlnc_force_kf = false;
+        let mut rs_force_kf = false;
+
+        for fid in 1..=total_frames {
+            let kf_rlnc = fid % 25 == 1 || rlnc_force_kf;
+            let kf_rs = fid % 25 == 1 || rs_force_kf;
+            rlnc_force_kf = false;
+            rs_force_kf = false;
+
+            let frame_len_rlnc = if kf_rlnc { 14_000 } else { 4_000 };
+            let frame_len_rs = if kf_rs { 14_000 } else { 4_000 };
+            let data_rlnc: Vec<u8> = (0..frame_len_rlnc)
+                .map(|i| ((i + fid as usize * 13) & 0xFF) as u8)
+                .collect();
+            let data_rs: Vec<u8> = (0..frame_len_rs)
+                .map(|i| ((i + fid as usize * 13) & 0xFF) as u8)
+                .collect();
+            let now = t0 + Duration::from_millis((fid as u64) * 8);
+            let v2 = FrameTelemetryV2 {
+                protocol_v2: true,
+                ..Default::default()
+            };
+
+            let rlnc_pkts = enc_rlnc
+                .encode_frame(
+                    &data_rlnc,
+                    FrameMeta {
+                        codec: 2,
+                        display_index: 0,
+                        frame_id: fid,
+                        rtp_ts_90k: fid * 750,
+                        keyframe: kf_rlnc,
+                        new_frame: true,
+                    },
+                    v2,
+                    0.25,
+                    1200,
+                    now,
+                )
+                .unwrap();
+            let rs_pkts = encode_frame_v2(
+                &data_rs,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 750,
+                    keyframe: kf_rs,
+                    new_frame: true,
+                },
+                v2,
+                0.25,
+            )
+            .unwrap();
+
+            // Shared deterministic channel decisions per packet index
+            let apply_channel = |pkts: Vec<Bytes>, rng: &mut dyn FnMut() -> u64| -> Vec<Bytes> {
+                let mut kept: Vec<Bytes> = pkts
+                    .into_iter()
+                    .filter(|_| (rng() >> 32) % 100 >= 10)
+                    .collect();
+                if kept.len() >= 2 && (rng() >> 32) % 100 < 15 {
+                    let n = kept.len();
+                    kept.swap(0, n - 1);
+                }
+                kept
+            };
+
+            for p in apply_channel(rlnc_pkts, &mut next_u64) {
+                let out = dec_rlnc.push_datagram(p, now);
+                if out.need_idr {
+                    rlnc_force_kf = true;
+                }
+                rlnc_ok += out.completed.len();
+            }
+            for p in apply_channel(rs_pkts, &mut next_u64) {
+                let out = dec_rs.push_datagram(p, now);
+                if out.need_idr {
+                    rs_force_kf = true;
+                }
+                rs_ok += out.completed.len();
+            }
+        }
+        rlnc_ok += dec_rlnc
+            .expire(t0 + Duration::from_millis((total_frames as u64) * 8 + 150))
+            .completed
+            .len();
+        rs_ok += dec_rs
+            .expire(t0 + Duration::from_millis((total_frames as u64) * 8 + 150))
+            .completed
+            .len();
+
+        assert!(
+            rlnc_ok > rs_ok && rlnc_ok * 100 >= total_frames as usize * 90,
+            "0x12 RLNC ({rlnc_ok}/{total_frames}) must substantially outperform 0x11 RS ({rs_ok}/{total_frames}) under 10% loss + 15% reorder"
+        );
+
+        // Part B: Rank deficiency past grace triggers 0x24 NACK_FLAG_INVALIDATE_LTR and resets RLNC window
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev_ltr = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct ResetLtr(Option<String>);
+        impl Drop for ResetLtr {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset_ltr = ResetLtr(prev_ltr);
+
+        let mut enc2 = SlidingRlncEncoder::new();
+        let mut dec2 = FecDecoder::new();
+        dec2.set_ltr_enabled(true);
+        dec2.set_rtt_ms(95.0);
+
+        let kf = enc2
+            .encode_frame(
+                &vec![0xAA; 3_000],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 1000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2::default(),
+                0.20,
+                1200,
+                t0,
+            )
+            .unwrap();
+        for p in kf {
+            dec2.push_datagram(p, t0);
+        }
+
+        // Frame #2 loses tail shard (rank deficient) -> Frame #3 arrives past reorder_grace -> 0x24 LTR-NACK!
+        let p2 = enc2
+            .encode_frame(
+                &vec![0x22; 2_500],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 2,
+                    rtp_ts_90k: 2000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                FrameTelemetryV2::default(),
+                0.0,
+                1200,
+                t0 + Duration::from_millis(8),
+            )
+            .unwrap();
+        dec2.push_datagram(p2[0].clone(), t0 + Duration::from_millis(8));
+        assert!(dec2.rlnc.pivot_count() > 0);
+
+        let p3 = enc2
+            .encode_frame(
+                &vec![0x33; 1_200],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 3,
+                    rtp_ts_90k: 3000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                FrameTelemetryV2::default(),
+                0.0,
+                1200,
+                t0 + Duration::from_millis(55),
+            )
+            .unwrap();
+        let mut ltr_nacks = Vec::new();
+        for p in p3 {
+            let out = dec2.push_datagram(p, t0 + Duration::from_millis(55));
+            assert!(!out.need_idr, "LTR path must emit 0x24 LTR-NACK instead of IDR");
+            ltr_nacks.extend(out.nack_requests);
+        }
+        assert_eq!(ltr_nacks.len(), 1);
+        assert!(ltr_nacks[0].is_ltr_invalidate());
+        assert_eq!(ltr_nacks[0].frame_id, 2);
+        assert_eq!(
+            dec2.rlnc.pivot_count(),
+            0,
+            "RLNC sliding window pivots must reset on LTR/chain break"
+        );
+    }
+
+    #[test]
+    fn c2_rlnc_malformed_0x12_dropped_and_kill_switch_realtime() {
+        let mut dec = FecDecoder::new();
+        let now = Instant::now();
+
+        // Fuzz / malformed 0x12 packets must never panic or pollute state
+        let malformed = [
+            Bytes::from_static(&[MEDIA_VIDEO_RLNC_V1]),
+            Bytes::from_static(&[MEDIA_VIDEO_RLNC_V1; 34]),
+            Bytes::from_static(&[MEDIA_VIDEO_RLNC_V1, 2, FLAG_RLNC_REPAIR, 0, 0, 0]),
+            Bytes::from(vec![MEDIA_VIDEO_RLNC_V1; 200]),
+        ];
+        for bad in malformed {
+            let out = dec.push_datagram(bad, now);
+            assert!(out.completed.is_empty());
+        }
+        assert_eq!(dec.rlnc.pivot_count(), 0);
+        assert_eq!(dec.rlnc.frame_count(), 0);
+
+        // Coexistence: 0x11 and 0x12 both decode cleanly on the same FecDecoder instance
+        let rs_frame = vec![0x11u8; 2_500];
+        let rs_pkts = encode_frame(
+            &rs_frame,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 1000,
+                keyframe: true,
+                new_frame: true,
+            },
+            0.10,
+        )
+        .unwrap();
+        let mut got_rs = None;
+        for p in rs_pkts {
+            if let Some(f) = dec.push_datagram(p, now).completed.into_iter().next() {
+                got_rs = Some(f);
+            }
+        }
+        assert_eq!(got_rs.unwrap().data.as_ref(), rs_frame.as_slice());
+
+        let mut enc = SlidingRlncEncoder::new();
+        let rlnc_frame = vec![0x22u8; 2_500];
+        let rlnc_pkts = enc
+            .encode_frame(
+                &rlnc_frame,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 2,
+                    rtp_ts_90k: 2000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                FrameTelemetryV2::default(),
+                0.20,
+                1200,
+                now + Duration::from_millis(8),
+            )
+            .unwrap();
+        let mut got_rlnc = None;
+        for p in rlnc_pkts {
+            if let Some(f) = dec
+                .push_datagram(p, now + Duration::from_millis(8))
+                .completed
+                .into_iter()
+                .next()
+            {
+                got_rlnc = Some(f);
+            }
+        }
+        assert_eq!(got_rlnc.unwrap().data.as_ref(), rlnc_frame.as_slice());
+
+        // Real-time QLINK_FEC_MODE=rs_block Kill-Switch verification (zero OnceLock)
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_FEC_MODE").ok();
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_FEC_MODE", v),
+                    None => std::env::remove_var("QLINK_FEC_MODE"),
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        std::env::remove_var("QLINK_FEC_MODE");
+        assert!(!is_rlnc_disabled());
+        std::env::set_var("QLINK_FEC_MODE", "rs_block");
+        assert!(is_rlnc_disabled());
+        std::env::set_var("QLINK_FEC_MODE", "RS_BLOCK");
+        assert!(is_rlnc_disabled());
+        std::env::set_var("QLINK_FEC_MODE", "rlnc");
+        assert!(!is_rlnc_disabled());
+    }
 }

@@ -10,6 +10,7 @@
 use bytes::Bytes;
 use qlink_proto::media::NackShardsDatagram;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -202,6 +203,7 @@ pub struct MicroPacer {
     shared: Arc<(Mutex<PacerShared>, Condvar)>,
     sink: DatagramSink,
     worker: Option<JoinHandle<()>>,
+    external_budget_kbps: AtomicU32,
 }
 
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
@@ -249,6 +251,29 @@ impl MicroPacer {
             shared,
             sink,
             worker: Some(worker),
+            external_budget_kbps: AtomicU32::new(0),
+        }
+    }
+
+    /// Synchronizes single-loop pacing ceiling (`kbps`, `0` = unthrottled) shared with `MediaFriendlyCc`
+    /// so application-layer `MicroPacer` and QUIC-layer CC never fight over competing rate targets.
+    #[inline]
+    pub fn sync_single_loop_budget_kbps(&self, wire_kbps: u32) {
+        self.external_budget_kbps.store(wire_kbps, Ordering::Release);
+    }
+
+    /// Returns the active single-loop budget ceiling (`kbps`, `0` if unset).
+    #[inline]
+    pub fn single_loop_budget_kbps(&self) -> u32 {
+        self.external_budget_kbps.load(Ordering::Acquire)
+    }
+
+    /// Resets the pacing timeline anchor (`last_release_at`) on path transitions so stale
+    /// slow-path dispersion never delays packets on a newly promoted LAN/Direct path.
+    pub fn reset_pacing_timeline(&self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.last_release_at = None;
         }
     }
 
@@ -461,9 +486,15 @@ impl MicroPacer {
                 } else if is_lan {
                     Self::compute_lan_light_spread_window_for_fps_kind(shards.len(), fps, is_keyframe)
                 } else {
+                    let ext_kbps = self.external_budget_kbps.load(Ordering::Acquire);
+                    let eff_wire_kbps = if ext_kbps > 0 {
+                        wire_kbps.min(ext_kbps)
+                    } else {
+                        wire_kbps
+                    };
                     let route_spread = Self::compute_spread_window_for_route(
                         total_bytes,
-                        wire_kbps,
+                        eff_wire_kbps,
                         is_keyframe,
                         is_relay,
                     );

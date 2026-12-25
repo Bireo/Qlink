@@ -73,6 +73,9 @@ pub struct Hello {
     /// True when the viewer's active transport is 4G/5G cellular (Android TRANSPORT_CELLULAR / iOS NWPath cellular).
     #[prost(bool, tag = "18")]
     pub cellular_network: bool,
+    /// Phase C (Node C2): Viewer supports `0x12` (`MEDIA_VIDEO_RLNC_V1`) cross-frame sliding-window RLNC.
+    #[prost(bool, tag = "19")]
+    pub supports_sliding_rlnc_v1: bool,
 }
 
 /// Reserved. Every field of a capture reconfiguration currently travels as an
@@ -309,6 +312,21 @@ pub struct TelemetryFeedback {
     /// v2.0 telemetry schema version (`TELEMETRY_SCHEMA_V2 = 2`).
     #[prost(uint32, tag = "26")]
     pub telemetry_schema_ver: u32,
+    /// v2.3 C1: One-way delay gradient slope (ms/s, Kalman/asymmetric EWMA trend).
+    #[prost(float, tag = "27")]
+    pub one_way_delay_gradient_ms: f32,
+    /// v2.3 C1: Filtered one-way queue delay above path baseline (ms).
+    #[prost(float, tag = "28")]
+    pub filtered_queue_delay_ms: f32,
+    /// v2.3 C1: Actual telemetry feedback interval for this sample (ms).
+    #[prost(uint32, tag = "29")]
+    pub feedback_interval_ms: u32,
+    /// v2.3 C1: Packets received during this feedback interval.
+    #[prost(uint32, tag = "30")]
+    pub rx_packets_delta: u32,
+    /// v2.3 C1: Bytes received during this feedback interval.
+    #[prost(uint64, tag = "31")]
+    pub rx_bytes_delta: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]

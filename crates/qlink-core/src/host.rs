@@ -10,26 +10,29 @@ use crate::assist::{
 use crate::input_order::{DiscreteInputSequencer, STREAM_INPUT_V2};
 use crate::stream_io::{read_control, write_control};
 use anyhow::{anyhow, Result};
-use qlink_media::fec::{encode_frame_v2_with_mtu, FrameMeta, FrameTelemetryV2, MAX_SHARD_PAYLOAD};
+use qlink_media::fec::{
+    encode_frame_v2_with_mtu, FrameMeta, FrameTelemetryV2, SlidingRlncEncoder, MAX_SHARD_PAYLOAD,
+};
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_media::pacer::{MicroPacer, PacerStats};
 use qlink_net::birthday::{
     run_bg_birthday_hard_opener, BgBirthdayConfig, BgBirthdayPermit, BirthdayRole,
 };
-use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
+use qlink_net::cf_relay::CfRelayHandle;
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
-    gather_instant_candidates, race_free_first_with_trickle, spawn_trickle_gatherer, RouteKind,
-    TrickleUpdate, WonPath,
+    gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
+    spawn_trickle_gatherer, CfWsBackgroundDial, RouteKind, TrickleUpdate, WonPath,
 };
 use qlink_net::identity::{
     infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
     QUIC_DGRAM_SEND_BUF_BYTES,
 };
 use qlink_net::lan_discovery::LanBeaconAdvertiser;
+use qlink_net::masque_relay::{relay_mode_from_env, MasqueRelayHandle};
 use qlink_net::mux::{
-    bind_mux_socket, normalize_target, unwrap_v4_mapped, MuxHandle, PhysicalTarget, WsRelayRoute,
-    RELAY_VIRTUAL_PEER_V4,
+    bind_mux_socket, normalize_target, unwrap_v4_mapped, MuxHandle, PhysicalTarget,
+    RELAY_RX_MASQUE, RELAY_RX_UDP, RELAY_RX_WS, RELAY_VIRTUAL_PEER_V4,
 };
 use qlink_net::qlog::{spawn_qlog_sampler, QlogSamplerHandle};
 use qlink_net::signaling::{connect_signaling, SignalClientEvent};
@@ -46,7 +49,7 @@ use qlink_proto::signaling::{
 use rand::RngCore;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -107,7 +110,11 @@ pub struct HostPeer {
     _endpoint: quinn::Endpoint,
     _mux: MuxHandle,
     _ws_relay_guard: Option<SessionRouteGuard>,
-    _cf_relay: Option<CfRelayHandle>,
+    _cf_relay: Arc<Mutex<Option<CfRelayHandle>>>,
+    _cf_ws_bg: Arc<Mutex<Option<CfWsBackgroundDial>>>,
+    _masque_relay: Arc<Mutex<Option<MasqueRelayHandle>>>,
+    _relay_race_disarmed: Option<Arc<AtomicBool>>,
+    _bg_relay_abort: Option<tokio::task::AbortHandle>,
     control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     mic_rx: mpsc::Receiver<crate::viewer::AudioDatagram>,
@@ -142,16 +149,44 @@ pub struct HostPeer {
     _qlog: Option<QlogSamplerHandle>,
     /// Node B3：接收 Viewer `0x24` (`NACK_FLAG_INVALIDATE_LTR`) 局部参考帧失效请求的 `frame_id`。
     ltr_invalidate_rx: mpsc::UnboundedReceiver<u32>,
+    /// C1：每会话独立隔离的 QUIC 单环拥塞控制桥（多连接严禁共享）。
+    cc_bridge: Option<Arc<qlink_net::congestion_cc::MediaCcBridge>>,
+    /// Phase C (Node C2): 对端 `Hello.supports_sliding_rlnc_v1` 协商标志与独立滑窗编码器。
+    supports_sliding_rlnc: Arc<AtomicBool>,
+    rlnc_encoder: Arc<Mutex<SlidingRlncEncoder>>,
 }
 
 impl Drop for HostPeer {
     fn drop(&mut self) {
+        if let Some(ref disarmed) = self._relay_race_disarmed {
+            disarmed.store(true, AtomicOrdering::Release);
+        }
+        if let Some(h) = self._bg_relay_abort.take() {
+            h.abort();
+        }
+        if let Ok(mut g) = self._cf_ws_bg.lock() {
+            if let Some(bg) = g.take() {
+                bg.disarm(Some(&self._mux));
+            }
+        }
         if let Some(h) = self._probe_responder.take() {
             h.abort();
         }
         if let Some(h) = self._assist_pump.take() {
             h.abort();
         }
+    }
+}
+
+/// Clamps the inner QUIC `max_datagram_size` to the outer MASQUE HTTP/3 DATAGRAM budget
+/// minus ~40B inner QUIC 1-RTT/DATAGRAM/AEAD overhead so outer MTU fallback to 1200 never
+/// causes `SendDatagramError::TooLarge` on `0x12` RLNC or `0x11` RS-FEC shards.
+#[inline]
+fn clamp_quic_max_dgram_for_masque(raw_quic_max_dgram: usize, mux: &MuxHandle) -> usize {
+    if let Some(masque_outer_budget) = mux.effective_masque_max_datagram_size() {
+        raw_quic_max_dgram.min(masque_outer_budget.saturating_sub(40).max(560))
+    } else {
+        raw_quic_max_dgram
     }
 }
 
@@ -259,6 +294,7 @@ impl HostAudioSender {
 #[derive(Clone)]
 pub struct HostVideoSender {
     conn: quinn::Connection,
+    mux_handle: MuxHandle,
     fec_ratio: Arc<Mutex<f32>>,
     live_route: Arc<std::sync::atomic::AtomicU8>,
     hotspot_link: bool,
@@ -268,9 +304,30 @@ pub struct HostVideoSender {
     session_started: Instant,
     pacer: Arc<MicroPacer>,
     max_shard_payload: Arc<AtomicUsize>,
+    cc_bridge: Option<Arc<qlink_net::congestion_cc::MediaCcBridge>>,
+    supports_sliding_rlnc: Arc<AtomicBool>,
+    rlnc_encoder: Arc<Mutex<SlidingRlncEncoder>>,
 }
 
 impl HostVideoSender {
+    /// Phase C (Node C2): Configures peer `Hello.supports_sliding_rlnc_v1` capability.
+    pub fn set_sliding_rlnc_enabled(&self, enabled: bool) {
+        let prev = self
+            .supports_sliding_rlnc
+            .swap(enabled, AtomicOrdering::AcqRel);
+        if !enabled && prev {
+            if let Ok(mut enc) = self.rlnc_encoder.lock() {
+                enc.reset();
+            }
+        }
+    }
+
+    /// Real-time check combining peer negotiation and `QLINK_FEC_MODE=rs_block` Kill-Switch.
+    #[inline]
+    pub fn is_sliding_rlnc_enabled(&self) -> bool {
+        self.supports_sliding_rlnc.load(AtomicOrdering::Acquire)
+            && !qlink_proto::media::is_rlnc_disabled()
+    }
     /// Updates live rate hints so non-LAN pacing & backlog ceiling adapt immediately to bitrate/FPS changes.
     pub fn set_rate_hints(&self, bitrate_kbps: u32, fps: u32) {
         self.pacing_bitrate_kbps
@@ -278,6 +335,14 @@ impl HostVideoSender {
         let eff_fps = if fps >= qlink_proto::quality::UNLIMITED_FPS { 240 } else { fps.clamp(5, 240) };
         self.pacing_fps
             .store(eff_fps, AtomicOrdering::Relaxed);
+    }
+
+    /// C1: Synchronizes single-loop wire rate budget (`kbps`) across `MediaFriendlyCc` and `MicroPacer`.
+    pub fn sync_single_loop_cc_budget(&self, wire_kbps: u32) {
+        if let Some(ref bridge) = self.cc_bridge {
+            bridge.set_target_bitrate_kbps(wire_kbps);
+        }
+        self.pacer.sync_single_loop_budget_kbps(wire_kbps);
     }
 
     pub fn pacer_stats(&self) -> PacerStats {
@@ -399,17 +464,33 @@ impl HostVideoSender {
             base_ratio
         };
 
+        let use_rlnc = self.is_sliding_rlnc_enabled();
         let target_mtu = self.max_shard_payload.load(AtomicOrdering::Relaxed);
-        // Reserve 28B v2 shard header + 12B QUIC RFC 9000 packet-number growth headroom (1B -> 4B PN)
-        let quic_cap = self
-            .conn
-            .max_datagram_size()
-            .map(|m| m.saturating_sub(40) & !1)
-            .unwrap_or(MAX_SHARD_PAYLOAD);
-        let effective_mtu = target_mtu.min(quic_cap).max(512);
-
-        let shards = encode_frame_v2_with_mtu(frame, meta, v2, ratio, effective_mtu)
-            .map_err(|e| anyhow!(e))?;
+        let raw_quic_max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+        let effective_quic_max_dgram =
+            clamp_quic_max_dgram_for_masque(raw_quic_max_dgram, &self.mux_handle);
+        let shards = if use_rlnc {
+            let mut enc = self.rlnc_encoder.lock().unwrap_or_else(|e| e.into_inner());
+            enc.encode_frame_with_mtu(
+                frame,
+                meta,
+                v2,
+                ratio,
+                target_mtu,
+                effective_quic_max_dgram,
+                Instant::now(),
+            )
+            .map_err(|e| anyhow!(e))?
+        } else {
+            if let Ok(mut enc) = self.rlnc_encoder.try_lock() {
+                enc.reset();
+            }
+            // Reserve 28B v2 shard header + 12B QUIC RFC 9000 packet-number growth headroom (1B -> 4B PN)
+            let quic_cap = effective_quic_max_dgram.saturating_sub(40) & !1;
+            let effective_mtu = target_mtu.min(quic_cap).max(512);
+            encode_frame_v2_with_mtu(frame, meta, v2, ratio, effective_mtu)
+                .map_err(|e| anyhow!(e))?
+        };
         let count = shards.len();
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
@@ -457,7 +538,14 @@ impl HostVideoSender {
             for (idx, shard) in shards.into_iter().enumerate() {
                 match self.conn.send_datagram(shard) {
                     Ok(()) => {}
-                    Err(quinn::SendDatagramError::TooLarge) => return Ok(0),
+                    Err(quinn::SendDatagramError::TooLarge) => {
+                        if use_rlnc {
+                            if let Ok(mut enc) = self.rlnc_encoder.lock() {
+                                enc.reset();
+                            }
+                        }
+                        return Ok(0);
+                    }
                     Err(e) => return Err(anyhow!(e)),
                 }
                 if count > burst && (idx + 1) % burst == 0 && idx + 1 < count {
@@ -484,6 +572,11 @@ impl HostVideoSender {
                 self.pacing_fps.load(AtomicOrdering::Relaxed),
             ) == qlink_media::pacer::EnqueueOutcome::DroppedOverflow
             {
+                if use_rlnc {
+                    if let Ok(mut enc) = self.rlnc_encoder.lock() {
+                        enc.reset();
+                    }
+                }
                 return Ok(0);
             }
         }
@@ -511,9 +604,27 @@ impl HostVideoSender {
 }
 
 impl HostPeer {
+    pub fn set_sliding_rlnc_enabled(&self, enabled: bool) {
+        let prev = self
+            .supports_sliding_rlnc
+            .swap(enabled, AtomicOrdering::AcqRel);
+        if !enabled && prev {
+            if let Ok(mut enc) = self.rlnc_encoder.lock() {
+                enc.reset();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_sliding_rlnc_enabled(&self) -> bool {
+        self.supports_sliding_rlnc.load(AtomicOrdering::Acquire)
+            && !qlink_proto::media::is_rlnc_disabled()
+    }
+
     pub fn video_sender(&self) -> HostVideoSender {
         HostVideoSender {
             conn: self.conn.clone(),
+            mux_handle: self._mux.clone(),
             fec_ratio: self.fec_ratio.clone(),
             live_route: self.live_route.clone(),
             hotspot_link: self.path.hotspot_link,
@@ -523,6 +634,9 @@ impl HostPeer {
             session_started: self.session_started,
             pacer: self.pacer.clone(),
             max_shard_payload: self.max_shard_payload.clone(),
+            cc_bridge: self.cc_bridge.clone(),
+            supports_sliding_rlnc: self.supports_sliding_rlnc.clone(),
+            rlnc_encoder: self.rlnc_encoder.clone(),
         }
     }
 
@@ -561,6 +675,36 @@ impl HostPeer {
         self.capability_mask.clone()
     }
 
+    /// C1: Synchronizes single-loop wire rate budget (`kbps`) across `MediaFriendlyCc` and `MicroPacer`.
+    pub fn sync_single_loop_cc_budget(&self, wire_kbps: u32) {
+        if let Some(ref bridge) = self.cc_bridge {
+            bridge.set_target_bitrate_kbps(wire_kbps);
+        }
+        self.pacer.sync_single_loop_budget_kbps(wire_kbps);
+    }
+
+    /// C1: Returns current monotonic path transition epoch from `MuxHandle`.
+    pub fn path_epoch(&self) -> u64 {
+        self._mux.path_epoch()
+    }
+
+    /// C1: Bumps CC bridge epoch, refreshes GSO `max_transmit_segments`, and resets pacing timeline.
+    pub fn reset_path_cc_and_gso(&self) -> u64 {
+        let ep = if let Some(ref bridge) = self.cc_bridge {
+            bridge.bump_epoch()
+        } else {
+            self._mux.path_epoch()
+        };
+        let _ = self._mux.refresh_transmit_segments();
+        self.pacer.reset_pacing_timeline();
+        ep
+    }
+
+    /// C1: Accessor to this peer's isolated `MediaCcBridge` (for tests/diagnostics).
+    pub fn cc_bridge(&self) -> Option<&Arc<qlink_net::congestion_cc::MediaCcBridge>> {
+        self.cc_bridge.as_ref()
+    }
+
     /// Resets Governor stale path memory after a Relay <-> P2P path promotion/failback.
     pub fn on_path_switched(&self, is_lan: bool, is_direct: bool) {
         if let Ok(mut g) = self.governor.lock() {
@@ -568,6 +712,7 @@ impl HostPeer {
             // Keep aggressive +50%/1.5s fast ramp strictly LAN-only so WAN/IPv6 promotion avoids sawtooths.
             g.set_fast_ramp(is_lan);
         }
+        let _ = self.reset_path_cc_and_gso();
         qlink_media::metrics::emit_decision_trace(
             qlink_media::metrics::ControllerSource::PathMigration,
             qlink_media::metrics::DecisionParam::PathSwitched,
@@ -735,15 +880,31 @@ impl HostPeer {
             base_ratio
         };
         let target_mtu = self.max_shard_payload.load(AtomicOrdering::Relaxed);
-        // Reserve 28B v2 shard header + 12B QUIC RFC 9000 packet-number growth headroom (1B -> 4B PN)
-        let quic_cap = self
-            .conn
-            .max_datagram_size()
-            .map(|m| m.saturating_sub(40) & !1)
-            .unwrap_or(MAX_SHARD_PAYLOAD);
-        let effective_mtu = target_mtu.min(quic_cap).max(512);
-        let shards = encode_frame_v2_with_mtu(frame, meta, v2, ratio, effective_mtu)
-            .map_err(|e| anyhow!(e))?;
+        let raw_quic_max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+        let effective_quic_max_dgram =
+            clamp_quic_max_dgram_for_masque(raw_quic_max_dgram, &self._mux);
+        let shards = if self.is_sliding_rlnc_enabled() {
+            let mut enc = self.rlnc_encoder.lock().unwrap_or_else(|e| e.into_inner());
+            enc.encode_frame_with_mtu(
+                frame,
+                meta,
+                v2,
+                ratio,
+                target_mtu,
+                effective_quic_max_dgram,
+                Instant::now(),
+            )
+            .map_err(|e| anyhow!(e))?
+        } else {
+            if let Ok(mut enc) = self.rlnc_encoder.try_lock() {
+                enc.reset();
+            }
+            // Reserve 28B v2 shard header + 12B QUIC RFC 9000 packet-number growth headroom (1B -> 4B PN)
+            let quic_cap = effective_quic_max_dgram.saturating_sub(40) & !1;
+            let effective_mtu = target_mtu.min(quic_cap).max(512);
+            encode_frame_v2_with_mtu(frame, meta, v2, ratio, effective_mtu)
+                .map_err(|e| anyhow!(e))?
+        };
         let count = shards.len();
         let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
         let wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
@@ -1265,7 +1426,7 @@ async fn accept_peer_session(
     if req.session_id.len() == 16 {
         let mut sid16 = [0u8; 16];
         sid16.copy_from_slice(req.session_id.as_bytes());
-        mux_handle.set_ws_relay(Some(WsRelayRoute {
+        mux_handle.set_ws_relay(Some(qlink_net::mux::WsRelayRoute {
             sig_tx: sig_tx.clone(),
             session_id_16: sid16,
             virtual_peer: RELAY_VIRTUAL_PEER_V4,
@@ -1276,17 +1437,29 @@ async fn accept_peer_session(
             .insert(req.session_id.clone(), mux_handle.ws_inbound_sender());
     }
 
+    let cc_bridge = Arc::new(qlink_net::congestion_cc::MediaCcBridge::new());
     let local_wireless = qlink_net::nic::is_primary_interface_wireless_or_cellular();
     let initial_ack_profile = if local_wireless {
         AckPathProfile::HalfDuplexWirelessOrCellular
     } else {
         AckPathProfile::DirectLowLatency
     };
-    let server_cfg =
-        identity.quic_server_config_for_profile(Some(viewer_pubkey), initial_ack_profile)?;
+    let server_cfg = if req.tools_only {
+        identity.quic_bulk_server_config_with_mtu_and_profile_and_cc(
+            Some(viewer_pubkey),
+            1200,
+            Some(cc_bridge.clone()),
+        )?
+    } else {
+        identity.quic_server_config_for_profile_with_cc(
+            Some(viewer_pubkey),
+            initial_ack_profile,
+            Some(cc_bridge.clone()),
+        )?
+    };
     let runtime = Arc::new(quinn::TokioRuntime);
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        qlink_net::mux::mux_endpoint_config(),
         Some(server_cfg),
         Arc::new(mux_sock),
         runtime,
@@ -1295,6 +1468,13 @@ async fn accept_peer_session(
     // Send instant physical NIC candidates (LAN + Public IPv6) immediately with 0ms STUN/UPnP wait;
     // stream STUN + UPnP candidates asynchronously via bidirectional CandidateTrickle.
     let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
+    let has_lan_candidates = req.candidates.iter().chain(instant_candidates.iter()).any(|c| {
+        matches!(
+            c.kind_enum(),
+            qlink_proto::signaling::CandidateKind::LanV4
+                | qlink_proto::signaling::CandidateKind::LanV6
+        )
+    });
 
     // Reply to Viewer with our instant candidates & public key.
     sig_tx
@@ -1344,41 +1524,145 @@ async fn accept_peer_session(
     // can strand the Viewer on UDP when the grant echo arrives after 40ms.
     let relay_grant = await_relay_grant(grant_rx).await?;
 
-    // P1: Pre-dial independent CF WS relay (role = 'h') whenever Aliyun Hub signed `relay_tls_addr`,
-    // so CF-First fast-connect converges immediately without touching Aliyun data bandwidth.
-    let mut cf_relay_handle: Option<CfRelayHandle> = None;
-    if let Some(ref grant) = relay_grant {
-        if !grant.relay_tls_addr.trim().is_empty() && req.session_id.len() == 16 {
-            match connect_cf_ws_relay(
-                &grant.relay_tls_addr,
-                'h',
-                Duration::from_millis(900),
-                mux_handle.ws_inbound_sender(),
-            )
-            .await
+    // C3: 500ms parallel race between self-hosted HTTP/3 MASQUE CONNECT-UDP and CF WS relay
+    // (governed in real time by `QLINK_RELAY_MODE`: auto / ws_only / udp_legacy).
+    let sid16: Option<[u8; 16]> = (req.session_id.len() == 16).then(|| {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(req.session_id.as_bytes());
+        arr
+    });
+    struct BgRelayCleanupGuard {
+        disarmed: Arc<AtomicBool>,
+        abort_handle: Option<tokio::task::AbortHandle>,
+        mux_handle: MuxHandle,
+        cf_ws_bg_slot: Arc<Mutex<Option<CfWsBackgroundDial>>>,
+        cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>>,
+        masque_relay_slot: Arc<Mutex<Option<MasqueRelayHandle>>>,
+        active: bool,
+    }
+    impl BgRelayCleanupGuard {
+        fn disarm_cf_ws(&self) {
+            if let Some(bg) = self
+                .cf_ws_bg_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
             {
-                Ok(cf_handle) => {
-                    let mut sid16 = [0u8; 16];
-                    sid16.copy_from_slice(req.session_id.as_bytes());
-                    mux_handle.set_ws_relay(Some(WsRelayRoute {
-                        sig_tx: cf_handle.sender.clone(),
-                        session_id_16: sid16,
-                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                    }));
-                    cf_relay_handle = Some(cf_handle);
-                    tracing::info!(session_id = %req.session_id, "Host armed CF-First independent WS relay");
-                }
-                Err(e) => {
-                    tracing::warn!(session_id = %req.session_id, error = %e, "Host CF WS relay pre-dial failed; Aliyun UDP relay remains ready");
-                }
+                bg.disarm(Some(&self.mux_handle));
+            }
+            self.mux_handle.set_ws_relay(None);
+            *self.cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        fn disarm_cf_ws_and_task(&mut self) {
+            self.disarmed.store(true, AtomicOrdering::Release);
+            if let Some(h) = self.abort_handle.take() {
+                h.abort();
+            }
+            self.disarm_cf_ws();
+        }
+        fn disarm_all(&mut self) {
+            self.disarm_cf_ws_and_task();
+            self.mux_handle.set_masque_relay(None);
+            *self
+                .masque_relay_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        fn into_peer_parts(mut self) -> (Option<Arc<AtomicBool>>, Option<tokio::task::AbortHandle>) {
+            self.active = false;
+            (Some(self.disarmed.clone()), self.abort_handle.take())
+        }
+    }
+    impl Drop for BgRelayCleanupGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.disarm_all();
             }
         }
     }
 
+    let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
+    let masque_relay_slot: Arc<Mutex<Option<MasqueRelayHandle>>> = Arc::new(Mutex::new(None));
+    let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
+    let cf_ws_bg_slot: Arc<Mutex<Option<CfWsBackgroundDial>>> = Arc::new(Mutex::new(None));
+    let relay_race_disarmed = Arc::new(AtomicBool::new(false));
+    let relay_mode_now;
+    let bg_relay_abort = if req.force_relay || !has_lan_candidates {
+        let prepared_relay = prepare_relay_race(
+            &mux_handle,
+            relay_grant.as_ref(),
+            sid16,
+            'h',
+            host_allow_pure_relay,
+        )
+        .await;
+        relay_mode_now = prepared_relay.mode;
+        *masque_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.masque;
+        *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws;
+        *cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws_bg;
+        None
+    } else {
+        relay_mode_now = relay_mode_from_env();
+        let bg_mux = mux_handle.clone();
+        let bg_grant = relay_grant.clone();
+        let bg_disarmed = relay_race_disarmed.clone();
+        let bg_masque_slot = masque_relay_slot.clone();
+        let bg_cf_slot = cf_relay_slot.clone();
+        let bg_cf_ws_bg_slot = cf_ws_bg_slot.clone();
+        Some(
+            tokio::spawn(async move {
+                let prepared = prepare_relay_race(
+                    &bg_mux,
+                    bg_grant.as_ref(),
+                    sid16,
+                    'h',
+                    host_allow_pure_relay,
+                )
+                .await;
+                if bg_disarmed.load(AtomicOrdering::Acquire) {
+                    if let Some(bg) = prepared.cf_ws_bg {
+                        bg.disarm(Some(&bg_mux));
+                    }
+                    bg_mux.set_masque_relay(None);
+                    bg_mux.set_ws_relay(None);
+                    return;
+                }
+                *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.masque;
+                *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws;
+                *bg_cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws_bg;
+                if bg_disarmed.load(AtomicOrdering::Acquire) {
+                    if let Some(bg) = bg_cf_ws_bg_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        bg.disarm(Some(&bg_mux));
+                    }
+                    bg_mux.set_masque_relay(None);
+                    bg_mux.set_ws_relay(None);
+                    *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            })
+            .abort_handle(),
+        )
+    };
+    let mut bg_relay_guard = BgRelayCleanupGuard {
+        disarmed: relay_race_disarmed,
+        abort_handle: bg_relay_abort,
+        mux_handle: mux_handle.clone(),
+        cf_ws_bg_slot: cf_ws_bg_slot.clone(),
+        cf_relay_slot: cf_relay_slot.clone(),
+        masque_relay_slot: masque_relay_slot.clone(),
+        active: true,
+    };
+
     // Pre-register UDP Relay immediately in background (zero blocking!) when a valid non-Fake-IP
-    // UDP Relay exists, so if Viewer wins a stale PONG and hot-falls back to UDP Relay at 3.2s
-    // while Host is still inside its 4.5s race, Host is ALREADY registered and accepts in 1 RTT!
-    let pre_reg_handle = if !req.force_relay {
+    // UDP Relay exists (skipped under QLINK_RELAY_MODE=ws_only when pure relay is allowed),
+    // so if Viewer wins a stale PONG and hot-falls back to UDP Relay at 3.2s while Host is still
+    // inside its 4.5s race, Host is ALREADY registered and accepts in 1 RTT!
+    let pre_reg_handle = if !req.force_relay && !(host_allow_pure_relay && relay_mode_now.is_ws_only())
+    {
         relay_grant.as_ref().map(|grant| {
             let reg_mux = mux_handle.clone();
             let reg_addr_spec = grant.relay_udp_addr.clone();
@@ -1503,9 +1787,26 @@ async fn accept_peer_session(
                     }
                 };
                 if route != RouteKind::RelayBackup {
-                    mux_handle.set_ws_relay(None);
+                    bg_relay_guard.disarm_all();
                     mux_handle.set_relay_route(None);
                     ws_relay_guard.take();
+                } else {
+                    match mux_handle.last_relay_rx_kind() {
+                        RELAY_RX_MASQUE => {
+                            bg_relay_guard.disarm_cf_ws_and_task();
+                            ws_relay_guard.take();
+                        }
+                        RELAY_RX_WS => {
+                            mux_handle.set_masque_relay(None);
+                            *masque_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            mux_handle.set_relay_route(None);
+                        }
+                        RELAY_RX_UDP => {
+                            bg_relay_guard.disarm_all();
+                            ws_relay_guard.take();
+                        }
+                        _ => {}
+                    }
                 }
                 tracing::info!(
                     session_id = %req.session_id,
@@ -1541,33 +1842,49 @@ async fn accept_peer_session(
                     local_wireless,
                 );
                 if won_ack_profile != initial_ack_profile {
-                    if let Ok(updated_cfg) =
-                        identity.quic_server_config_for_profile(Some(viewer_pubkey), won_ack_profile)
-                    {
+                    let updated_res = if req.tools_only {
+                        identity.quic_bulk_server_config_with_mtu_and_profile_and_cc(
+                            Some(viewer_pubkey),
+                            1200,
+                            Some(cc_bridge.clone()),
+                        )
+                    } else {
+                        identity.quic_server_config_for_profile_with_cc(
+                            Some(viewer_pubkey),
+                            won_ack_profile,
+                            Some(cc_bridge.clone()),
+                        )
+                    };
+                    if let Ok(updated_cfg) = updated_res {
                         endpoint.set_server_config(Some(updated_cfg));
                     }
                 }
                 // Pre-arm UDP Relay registration (when a UDP RelayGrant exists) even if P2P won,
                 // so if Viewer's direct QUIC stalls and hot-falls back to UDP Relay at 3.2s, Host
                 // is already registered and accepts the fallback handshake in 1 RTT!
-                if let Some(ref grant) = relay_grant {
-                    if !grant.assist_only || req.relay_assist {
-                        if let (Some(server_addr), Ok(token)) = (
-                            qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
-                            <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                        ) {
-                            if mux_handle.relay_route().is_none() {
-                                mux_handle.set_relay_route(Some(qlink_net::mux::RelayRoute {
-                                    server_addr,
-                                    session_token: token,
-                                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
-                                }));
+                if !(host_allow_pure_relay && relay_mode_now.is_ws_only()) {
+                    if let Some(ref grant) = relay_grant {
+                        if !grant.assist_only || req.relay_assist {
+                            if let (Some(server_addr), Ok(token)) = (
+                                qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr)
+                                    .await,
+                                <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                            ) {
+                                if mux_handle.relay_route().is_none() {
+                                    mux_handle.set_relay_route(Some(
+                                        qlink_net::mux::RelayRoute {
+                                            server_addr,
+                                            session_token: token,
+                                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                        },
+                                    ));
+                                }
+                                let _ = mux_handle.register_with_relay(server_addr, token).await;
                             }
-                            let _ = mux_handle.register_with_relay(server_addr, token).await;
                         }
                     }
                 }
-                // Wait for Viewer QUIC handshake while keeping ws_relay / relay_route armed so asymmetric fallback converges!
+                // Wait for Viewer QUIC handshake while keeping masque_relay / ws_relay / relay_route armed so asymmetric fallback converges!
                 let incoming = tokio::time::timeout(Duration::from_secs(10), endpoint.accept())
                     .await
                     .map_err(|_| anyhow!("timed out waiting for Viewer QUIC handshake"))?
@@ -1577,14 +1894,34 @@ async fn accept_peer_session(
                 let effective_ack_profile = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
                     won_path.route = RouteKind::RelayBackup;
                     won_path.peer_addr = RELAY_VIRTUAL_PEER_V4;
-                    if mux_handle.relay_route().is_some() {
-                        // Using UDP Relay; drop WS relay registration
-                        mux_handle.set_ws_relay(None);
-                        ws_relay_guard.take();
+                    match mux_handle.last_relay_rx_kind() {
+                        RELAY_RX_MASQUE => {
+                            bg_relay_guard.disarm_cf_ws_and_task();
+                            ws_relay_guard.take();
+                        }
+                        RELAY_RX_WS => {
+                            mux_handle.set_masque_relay(None);
+                            *masque_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            mux_handle.set_relay_route(None);
+                        }
+                        RELAY_RX_UDP => {
+                            bg_relay_guard.disarm_all();
+                            ws_relay_guard.take();
+                        }
+                        _ => {
+                            if mux_handle.has_masque_relay() {
+                                bg_relay_guard.disarm_cf_ws_and_task();
+                                ws_relay_guard.take();
+                            } else if mux_handle.relay_route().is_some() {
+                                // Using UDP Relay; drop WS relay registration
+                                bg_relay_guard.disarm_cf_ws_and_task();
+                                ws_relay_guard.take();
+                            }
+                        }
                     }
                     AckPathProfile::HalfDuplexWirelessOrCellular
                 } else {
-                    mux_handle.set_ws_relay(None);
+                    bg_relay_guard.disarm_all();
                     mux_handle.set_relay_route(None);
                     ws_relay_guard.take();
                     won_ack_profile
@@ -1650,14 +1987,19 @@ async fn accept_peer_session(
     };
     let actual_remote = unwrap_v4_mapped(conn.remote_address());
     let initial_physical = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
-        if let Some(r) = mux_handle.relay_route() {
-            PhysicalTarget::UdpRelay(r)
-        } else if mux_handle.has_ws_relay() {
-            PhysicalTarget::WsRelay
-        } else if let Some(ref r) = armed_relay {
-            PhysicalTarget::UdpRelay(r.clone())
-        } else {
-            PhysicalTarget::WsRelay
+        match mux_handle.last_relay_rx_kind() {
+            RELAY_RX_MASQUE if mux_handle.has_masque_relay() => PhysicalTarget::MasqueRelay,
+            RELAY_RX_WS if mux_handle.has_ws_relay() => PhysicalTarget::WsRelay,
+            RELAY_RX_UDP if mux_handle.relay_route().is_some() => {
+                PhysicalTarget::UdpRelay(mux_handle.relay_route().unwrap())
+            }
+            _ if mux_handle.has_masque_relay() => PhysicalTarget::MasqueRelay,
+            _ if mux_handle.relay_route().is_some() => {
+                PhysicalTarget::UdpRelay(mux_handle.relay_route().unwrap())
+            }
+            _ if mux_handle.has_ws_relay() => PhysicalTarget::WsRelay,
+            _ if armed_relay.is_some() => PhysicalTarget::UdpRelay(armed_relay.clone().unwrap()),
+            _ => PhysicalTarget::WsRelay,
         }
     } else {
         PhysicalTarget::Direct(actual_remote)
@@ -1780,7 +2122,10 @@ async fn accept_peer_session(
     let last_mouse_seq = Arc::new(AtomicU32::new(0));
     let last_rel_seq = Arc::new(AtomicU32::new(0));
     let last_wheel_seq = Arc::new(AtomicU32::new(0));
+    let last_ltr_dedup: Arc<Mutex<Option<(u32, Instant)>>> = Arc::new(Mutex::new(None));
     let (ltr_invalidate_tx, ltr_invalidate_rx) = mpsc::unbounded_channel::<u32>();
+    let supports_sliding_rlnc = Arc::new(AtomicBool::new(false));
+    let rlnc_encoder = Arc::new(Mutex::new(SlidingRlncEncoder::new()));
 
     // P4: Inbound `0x06` E2EE BGP Assist pump (handles mirrored 0x24 NACK, 0x23..0x27 Input, IDR, and Hints).
     let assist_pump_handle = match (bgp_assist.clone(), mux_handle.take_assist_rx()) {
@@ -1792,6 +2137,7 @@ async fn accept_peer_session(
             let a_discrete_seq = discrete_seq.clone();
             let a_idr = idr_requested.clone();
             let a_ltr_tx = ltr_invalidate_tx.clone();
+            let a_ltr_dedup = last_ltr_dedup.clone();
             let a_mouse_seq = last_mouse_seq.clone();
             let a_rel_seq = last_rel_seq.clone();
             let a_wheel_seq = last_wheel_seq.clone();
@@ -1843,7 +2189,24 @@ async fn accept_peer_session(
                                     ) {
                                         if nack.is_ltr_invalidate() {
                                             if !qlink_proto::media::is_ltr_disabled() {
-                                                let _ = a_ltr_tx.send(nack.frame_id);
+                                                let should_send = a_ltr_dedup
+                                                    .lock()
+                                                    .ok()
+                                                    .is_none_or(|mut g| {
+                                                        let now = Instant::now();
+                                                        let dup = g.is_some_and(|(f, t)| {
+                                                            f == nack.frame_id
+                                                                && now.saturating_duration_since(t)
+                                                                    < Duration::from_millis(80)
+                                                        });
+                                                        if !dup {
+                                                            *g = Some((nack.frame_id, now));
+                                                        }
+                                                        !dup
+                                                    });
+                                                if should_send {
+                                                    let _ = a_ltr_tx.send(nack.frame_id);
+                                                }
                                             } else {
                                                 a_idr.store(true, AtomicOrdering::Release);
                                             }
@@ -1920,6 +2283,7 @@ async fn accept_peer_session(
     let dg_rel_seq = last_rel_seq.clone();
     let dg_wheel_seq = last_wheel_seq.clone();
     let dg_ltr_tx = ltr_invalidate_tx.clone();
+    let dg_ltr_dedup = last_ltr_dedup.clone();
     let dg_idr = idr_requested.clone();
     tokio::spawn(async move {
         let accept_newer = |atom: &AtomicU32, seq: u32| -> bool {
@@ -1947,7 +2311,24 @@ async fn accept_peer_session(
                 if qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_VIEW) {
                     if nack.is_ltr_invalidate() {
                         if !qlink_proto::media::is_ltr_disabled() {
-                            let _ = dg_ltr_tx.send(nack.frame_id);
+                            let should_send = dg_ltr_dedup
+                                .lock()
+                                .ok()
+                                .is_none_or(|mut g| {
+                                    let now = Instant::now();
+                                    let dup = g.is_some_and(|(f, t)| {
+                                        f == nack.frame_id
+                                            && now.saturating_duration_since(t)
+                                                < Duration::from_millis(80)
+                                    });
+                                    if !dup {
+                                        *g = Some((nack.frame_id, now));
+                                    }
+                                    !dup
+                                });
+                            if should_send {
+                                let _ = dg_ltr_tx.send(nack.frame_id);
+                            }
                         } else {
                             dg_idr.store(true, AtomicOrdering::Release);
                         }
@@ -2043,10 +2424,25 @@ async fn accept_peer_session(
     let ctrl_discrete_seq = discrete_seq.clone();
     let ctrl_mux = mux_handle.clone();
     let ctrl_gov = governor.clone();
+    let ctrl_cc_bridge = cc_bridge.clone();
+    let ctrl_pacer = pacer.clone();
     let live_route = Arc::new(std::sync::atomic::AtomicU8::new(route_to_u8(won.route)));
     let ctrl_live_route = live_route.clone();
+    let ctrl_rlnc_flag = supports_sliding_rlnc.clone();
+    let ctrl_rlnc_enc = rlnc_encoder.clone();
+    let ctrl_masque_slot = masque_relay_slot.clone();
+    let ctrl_cf_slot = cf_relay_slot.clone();
+    let ctrl_cf_ws_bg_slot = cf_ws_bg_slot.clone();
     tokio::spawn(async move {
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
+            if let Some(ControlPayload::Hello(ref h)) = msg.payload {
+                let prev = ctrl_rlnc_flag.swap(h.supports_sliding_rlnc_v1, AtomicOrdering::AcqRel);
+                if !h.supports_sliding_rlnc_v1 && prev {
+                    if let Ok(mut enc) = ctrl_rlnc_enc.lock() {
+                        enc.reset();
+                    }
+                }
+            }
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
                 idr_flag.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -2129,6 +2525,41 @@ async fn accept_peer_session(
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);
                     let _ = ctrl_mux
                         .switch_alias_with_dual_send(PhysicalTarget::Direct(peer_addr), overlap);
+                    ctrl_cc_bridge.bump_epoch();
+                    let _ = ctrl_mux.refresh_transmit_segments();
+                    ctrl_pacer.reset_pacing_timeline();
+                    if let Ok(mut enc) = ctrl_rlnc_enc.lock() {
+                        enc.reset();
+                    }
+                    // Release MASQUE/WS relay tunnels cleanly once the dual-send overlap window
+                    // completes so GSO (`max_transmit_segments() > 1`) unlocks on Direct P2P.
+                    if ctrl_mux.has_masque_relay()
+                        || ctrl_mux.has_ws_relay()
+                        || ctrl_cf_ws_bg_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                    {
+                        let clean_mux = ctrl_mux.clone();
+                        let clean_masque = ctrl_masque_slot.clone();
+                        let clean_cf = ctrl_cf_slot.clone();
+                        let clean_cf_ws_bg = ctrl_cf_ws_bg_slot.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(overlap + Duration::from_millis(500)).await;
+                            if let Some(bg) = clean_cf_ws_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                bg.disarm(Some(&clean_mux));
+                            }
+                            clean_mux.set_ws_relay(None);
+                            clean_mux.set_masque_relay(None);
+                            *clean_cf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *clean_masque.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            let _ = clean_mux.refresh_transmit_segments();
+                        });
+                    }
                     // Atomically update live RouteKind so HostVideoSender, Governor, NetSqc,
                     // IdrArbiter & LinkCoordinator immediately unlock P2P/LAN ceilings on promotion!
                     let promoted_route = match sw.route_kind {
@@ -2199,6 +2630,7 @@ async fn accept_peer_session(
     } else {
         0.06
     };
+    let (bg_disarmed_opt, bg_abort_opt) = bg_relay_guard.into_peer_parts();
     let peer = HostPeer {
         session_id: req.session_id,
         viewer_device_id: req.viewer_device_id,
@@ -2209,7 +2641,11 @@ async fn accept_peer_session(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: ws_relay_guard,
-        _cf_relay: cf_relay_handle,
+        _cf_relay: cf_relay_slot,
+        _cf_ws_bg: cf_ws_bg_slot,
+        _masque_relay: masque_relay_slot,
+        _relay_race_disarmed: bg_disarmed_opt,
+        _bg_relay_abort: bg_abort_opt,
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,
@@ -2234,6 +2670,9 @@ async fn accept_peer_session(
         _portmap_lease: host_portmap_lease,
         _qlog: qlog_handle,
         ltr_invalidate_rx,
+        cc_bridge: Some(cc_bridge),
+        supports_sliding_rlnc,
+        rlnc_encoder,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -2272,7 +2711,7 @@ impl HostDirectLanListener {
         let server_cfg =
             identity.quic_server_config_with_mtu_and_profile(None, 1472, lan_ack_profile)?;
         let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;
-        let mut ep_cfg = quinn::EndpointConfig::default();
+        let mut ep_cfg = qlink_net::mux::mux_endpoint_config();
         ep_cfg.max_udp_payload_size(1472)?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             ep_cfg,
@@ -2448,6 +2887,8 @@ async fn accept_direct_lan_connection(
 
     let capability_mask = Arc::new(AtomicU32::new(qlink_proto::capability::CAP_ALL_KNOWN));
     let (ltr_invalidate_tx, ltr_invalidate_rx) = mpsc::unbounded_channel::<u32>();
+    let supports_sliding_rlnc = Arc::new(AtomicBool::new(false));
+    let rlnc_encoder = Arc::new(Mutex::new(SlidingRlncEncoder::new()));
     let dg_conn = conn.clone();
     let dg_input_tx = fast_input_tx.clone();
     let dg_discrete_seq = discrete_seq.clone();
@@ -2567,8 +3008,18 @@ async fn accept_direct_lan_connection(
 
     let idr_flag = idr_requested.clone();
     let ctrl_discrete_seq = discrete_seq.clone();
+    let ctrl_rlnc_flag = supports_sliding_rlnc.clone();
+    let ctrl_rlnc_enc = rlnc_encoder.clone();
     tokio::spawn(async move {
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
+            if let Some(ControlPayload::Hello(ref h)) = msg.payload {
+                let prev = ctrl_rlnc_flag.swap(h.supports_sliding_rlnc_v1, AtomicOrdering::AcqRel);
+                if !h.supports_sliding_rlnc_v1 && prev {
+                    if let Ok(mut enc) = ctrl_rlnc_enc.lock() {
+                        enc.reset();
+                    }
+                }
+            }
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
                 idr_flag.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -2615,7 +3066,11 @@ async fn accept_direct_lan_connection(
         _endpoint: endpoint,
         _mux: mux_handle,
         _ws_relay_guard: None,
-        _cf_relay: None,
+        _cf_relay: Arc::new(Mutex::new(None)),
+        _cf_ws_bg: Arc::new(Mutex::new(None)),
+        _masque_relay: Arc::new(Mutex::new(None)),
+        _relay_race_disarmed: None,
+        _bg_relay_abort: None,
         control_tx: out_tx,
         control_rx: in_rx,
         mic_rx,
@@ -2640,6 +3095,9 @@ async fn accept_direct_lan_connection(
         _portmap_lease: Arc::new(Mutex::new(None)),
         _qlog: qlog_handle,
         ltr_invalidate_rx,
+        cc_bridge: None,
+        supports_sliding_rlnc,
+        rlnc_encoder,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())

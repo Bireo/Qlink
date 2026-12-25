@@ -391,6 +391,7 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
             same_account: false,
             relay_assist: false,
             protocol_version: 2,
+            tools_only: false,
         })))
         .await
         .unwrap();
@@ -456,6 +457,7 @@ async fn hub_routes_candidate_trickle_bidirectionally_after_connect_response() {
             same_account: false,
             relay_assist: false,
             protocol_version: QLINK_PROTOCOL_VERSION_V3,
+            tools_only: false,
         })))
         .await
         .unwrap();

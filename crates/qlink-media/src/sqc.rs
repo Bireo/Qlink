@@ -16,6 +16,17 @@ use crate::metrics::{emit_decision_trace, ControllerSource, DecisionContext, Dec
 use crate::tuning::TuningProfile;
 use std::time::{Duration, Instant};
 
+/// Real-time kill-switch check for `QLINK_DISABLE_SINGLE_LOOP_CC` (no `OnceLock` cache).
+#[inline]
+pub fn is_single_loop_cc_disabled() -> bool {
+    let Some(raw) = std::env::var_os("QLINK_DISABLE_SINGLE_LOOP_CC") else {
+        return false;
+    };
+    let v = raw.to_string_lossy();
+    let t = v.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqcRouteKind {
     LanDirect,
@@ -29,6 +40,19 @@ pub struct TelemetrySampleV2 {
     pub fec_unrec_frames: u32,
     pub local_drop_frames: u32,
     pub rtt_ms: f64,
+    pub actual_bitrate_kbps: u32,
+    pub bitrate_ceiling_kbps: u32,
+}
+
+/// High-frequency (25–50 ms) delay-gradient feedback sample for single-loop GCC/SCReAM `NetSqc`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DelayGradientSample {
+    pub gradient_ms_per_s: f32,
+    pub queue_delay_ms: f64,
+    pub rtt_ms: f64,
+    pub transport_loss_pct: f32,
+    pub fec_unrec_frames: u32,
+    pub local_drop_frames: u32,
     pub actual_bitrate_kbps: u32,
     pub bitrate_ceiling_kbps: u32,
 }
@@ -55,6 +79,9 @@ pub struct NetSqc {
     clean_windows: u32,
     last_backoff_at: Option<Instant>,
     last_ramp_at: Option<Instant>,
+    clean_since: Option<Instant>,
+    last_gradient_backoff_at: Option<Instant>,
+    last_gradient_ramp_at: Option<Instant>,
 }
 
 impl NetSqc {
@@ -71,18 +98,32 @@ impl NetSqc {
             clean_windows: 0,
             last_backoff_at: None,
             last_ramp_at: None,
+            clean_since: None,
+            last_gradient_backoff_at: None,
+            last_gradient_ramp_at: None,
         }
     }
 
     pub fn set_route(&mut self, route: SqcRouteKind) {
         self.route = route;
-        self.lan_loss_streak = 0;
-        self.lan_rtt_streak = 0;
-        self.wan_jitter_streak = 0;
-        self.baseline_rtt_ms = 0.0;
+        self.reset_path_baseline();
         if route == SqcRouteKind::LanDirect {
             self.fec_ratio = 0.0;
         }
+    }
+
+    /// Resets path RTT baseline, streak counters, and backoff cooldowns on `Relay <-> Direct` transitions.
+    pub fn reset_path_baseline(&mut self) {
+        self.lan_loss_streak = 0;
+        self.lan_rtt_streak = 0;
+        self.wan_jitter_streak = 0;
+        self.clean_windows = 0;
+        self.baseline_rtt_ms = 0.0;
+        self.last_backoff_at = None;
+        self.last_ramp_at = None;
+        self.clean_since = None;
+        self.last_gradient_backoff_at = None;
+        self.last_gradient_ramp_at = None;
     }
 
     pub fn sync_manual_bitrate(&mut self, kbps: u32) {
@@ -391,6 +432,172 @@ impl NetSqc {
             reason: "sqc_clean_hold_or_ramp",
         }
     }
+
+    /// Evaluates high-frequency (25–50 ms) delay-gradient feedback using asymmetric GCC/SCReAM
+    /// congestion response (no 1500 ms cooling stall). Honors real-time `QLINK_DISABLE_SINGLE_LOOP_CC`.
+    pub fn on_delay_gradient(&mut self, s: DelayGradientSample, now: Instant) -> SqcDecision {
+        if is_single_loop_cc_disabled() {
+            return self.on_telemetry(
+                TelemetrySampleV2 {
+                    transport_loss_pct: s.transport_loss_pct,
+                    fec_unrec_frames: s.fec_unrec_frames,
+                    local_drop_frames: s.local_drop_frames,
+                    rtt_ms: s.rtt_ms,
+                    actual_bitrate_kbps: s.actual_bitrate_kbps,
+                    bitrate_ceiling_kbps: s.bitrate_ceiling_kbps,
+                },
+                now,
+            );
+        }
+
+        let ceiling = s.bitrate_ceiling_kbps.max(1_000);
+        if s.rtt_ms > 0.0 && s.rtt_ms.is_finite() {
+            if self.baseline_rtt_ms <= 0.0 {
+                self.baseline_rtt_ms = s.rtt_ms;
+            } else if s.rtt_ms < self.baseline_rtt_ms {
+                self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + s.rtt_ms * 0.2;
+            } else if s.rtt_ms < self.baseline_rtt_ms * 1.5 && self.baseline_rtt_ms < 600.0 {
+                self.baseline_rtt_ms = (self.baseline_rtt_ms * 0.995 + s.rtt_ms * 0.005).min(600.0);
+            }
+        }
+
+        // Preserve 3-domain local decode bottleneck isolation.
+        if s.local_drop_frames > 0 && s.transport_loss_pct < 0.5 && s.fec_unrec_frames == 0 {
+            let capped = self.total_budget_kbps.min(ceiling);
+            return SqcDecision {
+                total_budget_kbps: capped,
+                video_bitrate_kbps: Self::video_bitrate_for_budget(capped, self.fec_ratio),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: true,
+                reason: "local_decode_bottleneck_step_down",
+            };
+        }
+
+        let (q_th, g_th, floor_kbps, fec_floor) = match self.route {
+            SqcRouteKind::LanDirect => (4.0_f64, 12.0_f32, 6_000.0_f64, 0.0_f32),
+            SqcRouteKind::DirectP2p => (8.0_f64, 12.0_f32, 1_450.0_f64, 0.08_f32),
+            SqcRouteKind::RelayBackup => (12.0_f64, 12.0_f32, 1_450.0_f64, 0.08_f32),
+        };
+        let q_est = if s.queue_delay_ms.is_finite() {
+            s.queue_delay_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let severe_loss = s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4;
+        let queue_over = q_est > q_th;
+        let gradient_rising = s.gradient_ms_per_s > g_th && q_est > 0.5 * q_th;
+
+        if queue_over || gradient_rising || s.transport_loss_pct >= 6.0 || s.fec_unrec_frames >= 3 {
+            self.clean_since = None;
+            let micro_cooled = self
+                .last_gradient_backoff_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(40));
+            if !micro_cooled {
+                let capped = self.total_budget_kbps.min(ceiling);
+                return SqcDecision {
+                    total_budget_kbps: capped,
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(capped, self.fec_ratio),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "sqc_gradient_micro_cooldown_hold",
+                };
+            }
+            let prev = self.total_budget_kbps;
+            let excess_ratio = ((q_est - q_th) / q_th).max(0.0);
+            let mut beta = (1.0 - 0.18 * excess_ratio).clamp(0.72, 0.96);
+            if severe_loss {
+                beta = beta.min(0.78);
+            }
+            self.total_budget_kbps = ((f64::from(self.total_budget_kbps) * beta).round())
+                .clamp(floor_kbps.min(f64::from(ceiling)), f64::from(ceiling))
+                as u32;
+            if self.route != SqcRouteKind::LanDirect || s.transport_loss_pct >= 2.0 {
+                let raw_fec = ((s.transport_loss_pct / 100.0) * 1.6).clamp(fec_floor, 0.28);
+                self.fec_ratio = if s.transport_loss_pct >= 18.0 || q_est >= 80.0 {
+                    raw_fec.min(0.16)
+                } else {
+                    raw_fec
+                };
+            }
+            self.last_gradient_backoff_at = Some(now);
+            let step_down_op = self.total_budget_kbps <= 2_500
+                && (s.transport_loss_pct >= 4.0 || q_est >= 40.0);
+            emit_decision_trace(
+                ControllerSource::Governor,
+                DecisionParam::BitrateKbps,
+                f64::from(prev),
+                f64::from(self.total_budget_kbps),
+                "sqc_gradient_asymmetric_backoff",
+                DecisionContext {
+                    rtt_ms: s.rtt_ms,
+                    loss_percent: s.transport_loss_pct,
+                    ..Default::default()
+                },
+            );
+            return SqcDecision {
+                total_budget_kbps: self.total_budget_kbps,
+                video_bitrate_kbps: Self::video_bitrate_for_budget(
+                    self.total_budget_kbps,
+                    self.fec_ratio,
+                ),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: step_down_op,
+                reason: "sqc_gradient_asymmetric_backoff",
+            };
+        }
+
+        // Steady/clean recovery: requires >= 200 ms clean queue <= 0.5*q_th and gradient <= 2.0 ms/s.
+        if q_est <= 0.5 * q_th
+            && s.gradient_ms_per_s <= 2.0
+            && s.transport_loss_pct < 1.0
+            && s.fec_unrec_frames == 0
+        {
+            self.fec_ratio = (self.fec_ratio * 0.90).max(fec_floor);
+            if self.fec_ratio < 0.01 && self.route == SqcRouteKind::LanDirect {
+                self.fec_ratio = 0.0;
+            }
+            let clean_start = *self.clean_since.get_or_insert(now);
+            let sustained_clean =
+                now.saturating_duration_since(clean_start) >= Duration::from_millis(200);
+            let ramp_cooled = self
+                .last_gradient_ramp_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+            if sustained_clean && ramp_cooled && self.total_budget_kbps < ceiling {
+                let prev = self.total_budget_kbps;
+                let (pct, min_step) = match self.route {
+                    SqcRouteKind::LanDirect => (0.18_f32, 800.0_f32),
+                    SqcRouteKind::DirectP2p => (0.10_f32, 400.0_f32),
+                    SqcRouteKind::RelayBackup => (0.06_f32, 250.0_f32),
+                };
+                let step = ((self.total_budget_kbps as f32) * pct).max(min_step) as u32;
+                self.total_budget_kbps = (self.total_budget_kbps + step).min(ceiling);
+                self.last_gradient_ramp_at = Some(now);
+                emit_decision_trace(
+                    ControllerSource::Governor,
+                    DecisionParam::BitrateKbps,
+                    f64::from(prev),
+                    f64::from(self.total_budget_kbps),
+                    "sqc_gradient_clean_ramp",
+                    DecisionContext {
+                        rtt_ms: s.rtt_ms,
+                        loss_percent: s.transport_loss_pct,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else {
+            self.clean_since = None;
+        }
+
+        let capped = self.total_budget_kbps.min(ceiling);
+        SqcDecision {
+            total_budget_kbps: capped,
+            video_bitrate_kbps: Self::video_bitrate_for_budget(capped, self.fec_ratio),
+            fec_ratio: self.fec_ratio,
+            step_down_operating_point: false,
+            reason: "sqc_gradient_hold_or_ramp",
+        }
+    }
 }
 
 /// Sole control-variable owners per Blueprint Invariant I4 ("one variable, one writer").
@@ -612,5 +819,111 @@ mod tests {
             last = d.total_budget_kbps;
         }
         assert!(last >= 6_000, "static desktop must recover out of low-bitrate dip, stuck at {last}");
+    }
+
+    static SQC_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct SingleLoopEnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl SingleLoopEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("QLINK_DISABLE_SINGLE_LOOP_CC");
+            match val {
+                Some(v) => unsafe { std::env::set_var("QLINK_DISABLE_SINGLE_LOOP_CC", v) },
+                None => unsafe { std::env::remove_var("QLINK_DISABLE_SINGLE_LOOP_CC") },
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for SingleLoopEnvGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var("QLINK_DISABLE_SINGLE_LOOP_CC", v) },
+                None => unsafe { std::env::remove_var("QLINK_DISABLE_SINGLE_LOOP_CC") },
+            }
+        }
+    }
+
+    #[test]
+    fn delay_gradient_responds_within_50ms_and_kill_switch_toggles_live() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 20_000, TuningProfile::default());
+
+        // Fast asymmetric backoff at t=0 and again at t=45ms (no 1500ms cooldown!)
+        let d1 = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 35.0,
+                queue_delay_ms: 14.0,
+                rtt_ms: 48.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 18_000,
+                bitrate_ceiling_kbps: 30_000,
+            },
+            t0,
+        );
+        assert_eq!(d1.reason, "sqc_gradient_asymmetric_backoff");
+        assert!(d1.total_budget_kbps < 20_000);
+
+        let d2 = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 40.0,
+                queue_delay_ms: 16.0,
+                rtt_ms: 50.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: d1.total_budget_kbps,
+                bitrate_ceiling_kbps: 30_000,
+            },
+            t0 + Duration::from_millis(45),
+        );
+        assert_eq!(d2.reason, "sqc_gradient_asymmetric_backoff");
+        assert!(d2.total_budget_kbps < d1.total_budget_kbps);
+
+        // Path reset clears cooldowns & baseline immediately
+        sqc.reset_path_baseline();
+        let d3 = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 1.0,
+                rtt_ms: 15.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: d2.total_budget_kbps,
+                bitrate_ceiling_kbps: 30_000,
+            },
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(d3.reason, "sqc_gradient_hold_or_ramp");
+
+        // Live Kill-Switch toggle (no OnceLock): routes to legacy 1500ms-cooldown on_telemetry
+        {
+            let _off = SingleLoopEnvGuard::set(Some("1"));
+            assert!(is_single_loop_cc_disabled());
+            let legacy = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 120.0,
+                    queue_delay_ms: 160.0,
+                    rtt_ms: 210.0,
+                    transport_loss_pct: 5.0,
+                    fec_unrec_frames: 2,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 15_000,
+                    bitrate_ceiling_kbps: 30_000,
+                },
+                t0 + Duration::from_millis(60),
+            );
+            assert_eq!(legacy.reason, "wan_sqc_backoff");
+        }
+        // Removing env var restores single-loop gradient response immediately
+        assert!(!is_single_loop_cc_disabled());
     }
 }

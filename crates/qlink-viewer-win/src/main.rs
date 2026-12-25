@@ -1353,6 +1353,7 @@ async fn main() -> Result<()> {
             }),
             force_takeover: args.force_takeover && reconnect_attempts == 0,
             cellular_network: false,
+            supports_sliding_rlnc_v1: !qlink_proto::media::is_rlnc_disabled(),
         }))
         .await;
     println!("============================================================");

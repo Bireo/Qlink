@@ -311,6 +311,12 @@ impl BgpAssistChannel {
         self.send_frame(ASSIST_TYPE_IDR, &last_frame_id.to_be_bytes())
     }
 
+    /// Phase C (Node C2): Mirrors a 14B `0x24` `NACK_FLAG_INVALIDATE_LTR` over `0x06` if active.
+    pub fn mirror_ltr_invalidate_if_active(&self, frame_id: u32) -> bool {
+        let encoded = qlink_proto::media::NackShardsDatagram::for_ltr_invalidate(frame_id).encode();
+        self.mirror_datagram_if_active(&encoded)
+    }
+
     fn send_state_hint(&self, active: bool) -> bool {
         if !self.enabled || self.is_lan {
             return false;
@@ -453,5 +459,23 @@ mod tests {
         ch.force_activate_for(Duration::from_secs(5));
         ch.apply_peer_state_hint(true);
         assert!(!ch.is_active(), "BGP Assist MUST stay inactive when user did not opt in");
+    }
+
+    #[tokio::test]
+    async fn ltr_invalidate_nack_mirrors_and_roundtrips_over_assist() {
+        let (_ms1, mux1, _ch1) = bind_mux_socket(0).unwrap();
+        let (_ms2, mux2, _ch2) = bind_mux_socket(0).unwrap();
+        let master = [0x77u8; 32];
+        let viewer = BgpAssistChannel::from_master_key(master, true, mux1, false, true);
+        let host = BgpAssistChannel::from_master_key(master, false, mux2, false, true);
+
+        let nack_wire =
+            qlink_proto::media::NackShardsDatagram::for_ltr_invalidate(515).encode();
+        let sealed = viewer.seal(ASSIST_TYPE_DATAGRAM, &nack_wire).unwrap();
+        let (kind, pt) = host.open(&sealed).unwrap();
+        assert_eq!(kind, ASSIST_TYPE_DATAGRAM);
+        let dec = qlink_proto::media::NackShardsDatagram::decode(bytes::Bytes::from(pt)).unwrap();
+        assert!(dec.is_ltr_invalidate());
+        assert_eq!(dec.frame_id, 515);
     }
 }

@@ -5,6 +5,10 @@
 //! Even if a session falls back to the Relay server, both peers verify each other's exact
 //! Ed25519 public key inside the QUIC TLS 1.3 handshake, making MITM impossible.
 
+use crate::congestion_cc::{
+    is_bulk_ledbat_disabled, is_single_loop_cc_disabled, LedbatPlusPlusConfig, MediaCcBridge,
+    MediaFriendlyCcConfig,
+};
 use anyhow::{anyhow, Context, Result};
 use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -274,7 +278,27 @@ impl DeviceIdentity {
         allowed_viewer_pubkey: Option<[u8; 32]>,
         profile: AckPathProfile,
     ) -> Result<quinn::ServerConfig> {
-        self.quic_server_config_with_mtu_and_profile(allowed_viewer_pubkey, 1200, profile)
+        self.quic_server_config_with_mtu_and_profile_and_cc(
+            allowed_viewer_pubkey,
+            1200,
+            profile,
+            None,
+        )
+    }
+
+    /// Builds a QUIC `ServerConfig` with an isolated per-peer `MediaCcBridge` (for single-loop CC).
+    pub fn quic_server_config_for_profile_with_cc(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        profile: AckPathProfile,
+        cc_bridge: Option<Arc<MediaCcBridge>>,
+    ) -> Result<quinn::ServerConfig> {
+        self.quic_server_config_with_mtu_and_profile_and_cc(
+            allowed_viewer_pubkey,
+            1200,
+            profile,
+            cc_bridge,
+        )
     }
 
     /// Builds a QUIC `ServerConfig` with explicit initial MTU and `AckPathProfile`.
@@ -283,6 +307,22 @@ impl DeviceIdentity {
         allowed_viewer_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
         profile: AckPathProfile,
+    ) -> Result<quinn::ServerConfig> {
+        self.quic_server_config_with_mtu_and_profile_and_cc(
+            allowed_viewer_pubkey,
+            initial_mtu,
+            profile,
+            None,
+        )
+    }
+
+    /// Builds a QUIC `ServerConfig` with explicit initial MTU, `AckPathProfile`, and optional `MediaCcBridge`.
+    pub fn quic_server_config_with_mtu_and_profile_and_cc(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        profile: AckPathProfile,
+        cc_bridge: Option<Arc<MediaCcBridge>>,
     ) -> Result<quinn::ServerConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -314,12 +354,43 @@ impl DeviceIdentity {
         } else {
             MEDIA_INITIAL_WINDOW
         };
-        server_cfg.transport_config(Arc::new(low_latency_transport_with_profile(
+        server_cfg.transport_config(Arc::new(low_latency_transport_with_profile_and_bridge(
             initial_mtu,
             mtu_upper,
             init_rtt_ms,
             init_win,
             profile,
+            cc_bridge,
+        )?));
+        Ok(server_cfg)
+    }
+
+    /// Builds a QUIC `ServerConfig` for the v2.0 isolated bulk congestion domain (`qlink-bulk/2` / `qlink-file/1`).
+    /// Uses LEDBAT++ low-queuing congestion control (with real-time `QLINK_DISABLE_BULK_LEDBAT`
+    /// fallback to BBRv1) and `PinnedEd25519Verifier`.
+    pub fn quic_bulk_server_config_with_mtu_and_profile_and_cc(
+        &self,
+        allowed_viewer_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        cc_bridge: Option<Arc<MediaCcBridge>>,
+    ) -> Result<quinn::ServerConfig> {
+        let (cert, key) = self.build_tls_cert_and_key()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier: Arc<dyn ClientCertVerifier> = Arc::new(PinnedEd25519Verifier {
+            expected_pubkey: allowed_viewer_pubkey,
+            provider: provider.clone(),
+        });
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![cert], key)?;
+        tls.alpn_protocols = vec![ALPN_QLINK_BULK_V2.to_vec(), ALPN_QLINK_FILE.to_vec()];
+
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(Arc::new(bulk_transport_with_mtu_and_bridge(
+            initial_mtu,
+            cc_bridge,
         )?));
         Ok(server_cfg)
     }
@@ -360,12 +431,32 @@ impl DeviceIdentity {
         is_hotspot: bool,
         profile: AckPathProfile,
     ) -> Result<quinn::ClientConfig> {
+        self.quic_client_config_for_path_with_cc(
+            expected_host_pubkey,
+            is_lan,
+            is_ipv6,
+            is_hotspot,
+            profile,
+            None,
+        )
+    }
+
+    /// Route-aware QUIC `ClientConfig` with explicit `AckPathProfile` and optional `MediaCcBridge`.
+    pub fn quic_client_config_for_path_with_cc(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        is_lan: bool,
+        is_ipv6: bool,
+        is_hotspot: bool,
+        profile: AckPathProfile,
+        cc_bridge: Option<Arc<MediaCcBridge>>,
+    ) -> Result<quinn::ClientConfig> {
         let (mtu_upper, init_rtt_ms, init_win) = if is_lan && !is_ipv6 && !is_hotspot {
             (1452u16, 10u64, 1024 * 1024)
         } else if is_lan && !is_ipv6 && is_hotspot {
             (1352u16, 15u64, 512 * 1024)
         } else {
-            // 512 KiB initial BBR window so PC-to-PC Direct P2P links ramp immediately to 40-60 Mbps
+            // 512 KiB initial window so PC-to-PC Direct P2P links ramp immediately to 40-60 Mbps
             // without choking startup throughput while MicroPacer prevents router bufferbloat.
             (1352u16, 55u64, MEDIA_INITIAL_WINDOW)
         };
@@ -387,12 +478,13 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(Arc::new(low_latency_transport_with_profile(
+        client_cfg.transport_config(Arc::new(low_latency_transport_with_profile_and_bridge(
             1200,
             mtu_upper,
             init_rtt_ms,
             init_win,
             profile,
+            cc_bridge,
         )?));
         Ok(client_cfg)
     }
@@ -429,12 +521,22 @@ impl DeviceIdentity {
     }
 
     /// Builds a QUIC `ClientConfig` for the v2.0 isolated bulk congestion domain (`qlink-bulk/2`).
-    /// Uses Cubic congestion control so bulk file/terminal/port-forward traffic yields cleanly
-    /// to BBR interactive video/input on `qlink/2` without head-of-line or cwnd pollution.
+    /// Uses LEDBAT++ low-queuing congestion control (with real-time `QLINK_DISABLE_BULK_LEDBAT`
+    /// fallback to BBRv1) so bulk file/terminal/port-forward traffic yields cleanly (< 10ms)
+    /// to interactive video/input on `qlink/2`.
     pub fn quic_bulk_client_config_with_mtu(
         &self,
         expected_host_pubkey: Option<[u8; 32]>,
         initial_mtu: u16,
+    ) -> Result<quinn::ClientConfig> {
+        self.quic_bulk_client_config_with_mtu_and_cc(expected_host_pubkey, initial_mtu, None)
+    }
+
+    pub fn quic_bulk_client_config_with_mtu_and_cc(
+        &self,
+        expected_host_pubkey: Option<[u8; 32]>,
+        initial_mtu: u16,
+        cc_bridge: Option<Arc<MediaCcBridge>>,
     ) -> Result<quinn::ClientConfig> {
         let (cert, key) = self.build_tls_cert_and_key()?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -451,7 +553,10 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-        client_cfg.transport_config(Arc::new(bulk_transport_with_mtu(initial_mtu)?));
+        client_cfg.transport_config(Arc::new(bulk_transport_with_mtu_and_bridge(
+            initial_mtu,
+            cc_bridge,
+        )?));
         Ok(client_cfg)
     }
 
@@ -541,6 +646,24 @@ fn low_latency_transport_with_profile(
     initial_window: u64,
     profile: AckPathProfile,
 ) -> Result<quinn::TransportConfig> {
+    low_latency_transport_with_profile_and_bridge(
+        initial_mtu,
+        mtu_upper_bound,
+        init_rtt_ms,
+        initial_window,
+        profile,
+        None,
+    )
+}
+
+pub fn low_latency_transport_with_profile_and_bridge(
+    initial_mtu: u16,
+    mtu_upper_bound: u16,
+    init_rtt_ms: u64,
+    initial_window: u64,
+    profile: AckPathProfile,
+    cc_bridge: Option<Arc<MediaCcBridge>>,
+) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // 30s idle timeout + 2.5s keepalive prevents spurious disconnects across aggressive
     // carrier CGNAT / Wi-Fi roaming / brief Windows sleep-resume jitter.
@@ -570,17 +693,31 @@ fn low_latency_transport_with_profile(
     }
     transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
     transport.datagram_send_buffer_size(QUIC_DGRAM_SEND_BUF_BYTES);
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(initial_window);
-    transport.congestion_controller_factory(Arc::new(bbr));
+    if is_single_loop_cc_disabled() {
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(initial_window);
+        transport.congestion_controller_factory(Arc::new(bbr));
+    } else {
+        transport.congestion_controller_factory(Arc::new(MediaFriendlyCcConfig {
+            initial_window,
+            bridge: cc_bridge,
+        }));
+    }
     Ok(transport)
 }
 
-/// Separate BBR congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
-/// Uses BBR (with conservative 128 KiB initial window and bounded 4 MiB send / 8 MiB stream /
-/// 16 MiB connection windows) so 5G random micro-loss (2-3%) never collapses throughput like Cubic,
-/// while `LinkCoordinator` handles LEDBAT delta-RTT yielding to protect concurrent interactive video.
+/// Separate LEDBAT++ congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
+/// Targets < 10ms queuing delay with real-time `QLINK_DISABLE_BULK_LEDBAT` fallback to BBRv1,
+/// while `LinkCoordinator` enforces 10/20ms preemption and residual bandwidth budgeting.
+#[allow(dead_code)]
 fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
+    bulk_transport_with_mtu_and_bridge(initial_mtu, None)
+}
+
+pub fn bulk_transport_with_mtu_and_bridge(
+    initial_mtu: u16,
+    cc_bridge: Option<Arc<MediaCcBridge>>,
+) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_millis(5000)));
@@ -592,9 +729,16 @@ fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
     transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     transport.send_window(4 * 1024 * 1024);
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(128 * 1024);
-    transport.congestion_controller_factory(Arc::new(bbr));
+    if is_bulk_ledbat_disabled() {
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(128 * 1024);
+        transport.congestion_controller_factory(Arc::new(bbr));
+    } else {
+        transport.congestion_controller_factory(Arc::new(LedbatPlusPlusConfig {
+            initial_window: 128 * 1024,
+            bridge: cc_bridge,
+        }));
+    }
     Ok(transport)
 }
 

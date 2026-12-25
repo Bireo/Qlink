@@ -233,6 +233,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         capabilities: None,
         force_takeover: false,
         cellular_network: false,
+        supports_sliding_rlnc_v1: false,
     }))
     .await
     .unwrap();
@@ -391,6 +392,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             capabilities: None,
             force_takeover: false,
             cellular_network: false,
+            supports_sliding_rlnc_v1: false,
         }))
         .await
         .ok(); // Host may already have closed an over-cap (v2: max 1 Controller + 3 Viewers) session

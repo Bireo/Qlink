@@ -236,6 +236,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         capabilities: None,
         force_takeover: false,
         cellular_network: false,
+        supports_sliding_rlnc_v1: false,
     }))
     .await
     .unwrap();
@@ -310,6 +311,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             capabilities: None,
             force_takeover: false,
             cellular_network: false,
+            supports_sliding_rlnc_v1: false,
         }))
         .await
         .unwrap();

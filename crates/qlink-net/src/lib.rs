@@ -8,11 +8,13 @@
 
 pub mod birthday;
 pub mod cf_relay;
+pub mod congestion_cc;
 pub mod connector;
 pub mod diag;
 pub mod disco;
 pub mod identity;
 pub mod lan_discovery;
+pub mod masque_relay;
 pub mod migration;
 pub mod mux;
 pub mod netcheck;
@@ -24,6 +26,9 @@ pub mod qlog;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+
+pub use bytes;
+pub use quinn;
 
 #[cfg(test)]
 pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -1,9 +1,25 @@
 //! Qlink Hub Library: Signaling WebSocket + Account & Device Directory + Embedded STUN + Embedded Backup UDP Relay.
 
 pub mod accounts;
+pub mod masque;
 pub mod mobile_files;
 pub mod otp;
+mod relay_batch;
 pub mod security;
+
+use relay_batch::{write_relay_qad_echo, AtomicPeerPair, RecvBatch, SendBatch, UdpBatchSocket};
+
+/// Real-time kill-switch for `QLINK_HUB_RELAY_LEGACY_LOOP` (uncached; no `OnceLock`/`LazyLock`).
+/// When enabled (`"1"` / `"true"` / `"on"`), `qlink-hub` falls back to the single-packet
+/// `recv_from`/`send_to` relay loop.
+pub fn is_hub_relay_legacy_loop() -> bool {
+    let Some(raw) = std::env::var_os("QLINK_HUB_RELAY_LEGACY_LOOP") else {
+        return false;
+    };
+    let v = raw.to_string_lossy();
+    let t = v.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
 
 use accounts::{AccountPublic, AccountStore};
 use anyhow::Result;
@@ -61,6 +77,7 @@ pub struct BoundHub {
     pub ws_addr: SocketAddr,
     pub stun_addr: SocketAddr,
     pub relay_addr: SocketAddr,
+    pub masque_addr: Option<SocketAddr>,
 }
 
 #[derive(Clone)]
@@ -84,11 +101,11 @@ fn relay_mono_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// Stage 6 (QLK-047) + P4: Lock-free hot-path stats (`AtomicU64`) + smooth 200ms token buckets
-/// separated for full Relay (`0x03`) vs low-bandwidth BGP Assist (`0x06`), supporting live roaming rebind.
+/// Stage 6 (QLK-047) + P4 + C4: Lock-free `AtomicPeerPair` SeqLock hot path + `AtomicU64` stats
+/// + smooth 200ms token buckets separated for full Relay (`0x03`) vs low-bandwidth BGP Assist
+/// (`0x06`), supporting live roaming rebind with strict one-way lock ordering.
 struct RelaySession {
-    peers: std::sync::Mutex<[(Option<SocketAddr>, u64); 2]>,
-    peers_pair: std::sync::RwLock<Option<[SocketAddr; 2]>>,
+    peers_pair: AtomicPeerPair,
     created_at_ms: u64,
     last_active_ms: AtomicU64,
     window_bucket_200ms: AtomicU64,
@@ -101,8 +118,7 @@ impl RelaySession {
     fn new(now_ms: u64) -> Self {
         let bucket = now_ms / 200;
         Self {
-            peers: std::sync::Mutex::new([(None, 0), (None, 0)]),
-            peers_pair: std::sync::RwLock::new(None),
+            peers_pair: AtomicPeerPair::new(),
             created_at_ms: now_ms,
             last_active_ms: AtomicU64::new(now_ms),
             window_bucket_200ms: AtomicU64::new(bucket),
@@ -112,64 +128,14 @@ impl RelaySession {
         }
     }
 
-    fn resolve_peer(&self, from_raw: SocketAddr, now_ms: u64, is_reg: bool) -> Option<Option<SocketAddr>> {
-        if let Ok(guard) = self.peers_pair.read() {
-            if let Some([p0, p1]) = *guard {
-                if p0 == from_raw {
-                    return Some(Some(p1));
-                } else if p1 == from_raw {
-                    return Some(Some(p0));
-                } else if !is_reg {
-                    return None;
-                }
-            }
-        }
-        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers[0].0 == Some(from_raw) {
-            peers[0].1 = now_ms;
-            Some(peers[1].0)
-        } else if peers[1].0 == Some(from_raw) {
-            peers[1].1 = now_ms;
-            Some(peers[0].0)
-        } else if peers[0].0.is_none() {
-            peers[0] = (Some(from_raw), now_ms);
-            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
-                if let Ok(mut w) = self.peers_pair.write() {
-                    *w = Some([p0, p1]);
-                }
-            }
-            Some(peers[1].0)
-        } else if peers[1].0.is_none() {
-            peers[1] = (Some(from_raw), now_ms);
-            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
-                if let Ok(mut w) = self.peers_pair.write() {
-                    *w = Some([p0, p1]);
-                }
-            }
-            Some(peers[0].0)
-        } else if is_reg {
-            // Stage 5.4 socket rebind / Wi-Fi <-> 5G roam with valid 128-bit session token:
-            // match same IP first (NAT port rebind), else replace the quieter slot so the active
-            // remote peer is never evicted.
-            let replace_idx = if peers[0].0.is_some_and(|a| a.ip() == from_raw.ip()) {
-                0
-            } else if peers[1].0.is_some_and(|a| a.ip() == from_raw.ip()) {
-                1
-            } else if peers[0].1 <= peers[1].1 {
-                0
-            } else {
-                1
-            };
-            peers[replace_idx] = (Some(from_raw), now_ms);
-            if let (Some(p0), Some(p1)) = (peers[0].0, peers[1].0) {
-                if let Ok(mut w) = self.peers_pair.write() {
-                    *w = Some([p0, p1]);
-                }
-            }
-            Some(peers[1 - replace_idx].0)
-        } else {
-            None
-        }
+    #[inline]
+    fn resolve_peer_fast(
+        &self,
+        from_raw: SocketAddr,
+        now_ms: u64,
+        is_reg: bool,
+    ) -> Option<Option<SocketAddr>> {
+        self.peers_pair.resolve_peer(from_raw, now_ms, is_reg)
     }
 
     /// Smooth 200ms-bucket rate check (avoids 990ms blackout stalls from 1s hard cliff windows).
@@ -264,6 +230,8 @@ impl ShardedRelayMap {
         }
     }
 
+    /// Strict one-way lock ordering: while holding shard write locks, only atomic `last_active_ms`
+    /// and immutable `created_at_ms` are inspected — never `RelaySession` mutexes or other Hub locks.
     fn retain_live(&self, now_ms: u64, max_idle_ms: u64, max_life_ms: u64) {
         let mut total_removed = 0usize;
         for shard in &self.shards {
@@ -558,6 +526,7 @@ pub struct HubState {
     public_stun_addr: String,
     public_stun_secondary_addr: String,
     public_relay_udp_addr: String,
+    public_masque_addr: String,
     cf_relay_ws_url: String,
     cf_relay_hmac_secret: String,
     telemetry: ConnectTelemetryStore,
@@ -622,29 +591,37 @@ pub async fn start_hub_with_store(
 
 fn bind_tuned_udp_sockets(bind_addr: SocketAddr, workers: usize, buf_bytes: usize) -> Result<Vec<UdpSocket>> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let count = if cfg!(unix) && bind_addr.port() != 0 {
-        workers.clamp(1, 8)
+    #[cfg(unix)]
+    let count = workers.clamp(1, 16);
+    #[cfg(not(unix))]
+    let count = {
+        let _ = workers;
+        1usize
+    };
+    let domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
     } else {
-        1
+        Domain::IPV4
     };
     let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let domain = if bind_addr.is_ipv6() {
-            Domain::IPV6
-        } else {
-            Domain::IPV4
-        };
+    let mut actual_bind_addr = bind_addr;
+    for idx in 0..count {
         let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
         let _ = sock.set_reuse_address(true);
         #[cfg(unix)]
         if count > 1 {
-            let _ = sock.set_reuse_port(true);
+            // Must set SO_REUSEPORT on socket 0 BEFORE bind() so `:0` ephemeral port siblings
+            // can also bind to the resolved port without EADDRINUSE.
+            sock.set_reuse_port(true)?;
         }
         let _ = sock.set_recv_buffer_size(buf_bytes);
         let _ = sock.set_send_buffer_size(buf_bytes);
         sock.set_nonblocking(true)?;
-        sock.bind(&bind_addr.into())?;
+        sock.bind(&actual_bind_addr.into())?;
         let std_sock: std::net::UdpSocket = sock.into();
+        if idx == 0 {
+            actual_bind_addr = std_sock.local_addr()?;
+        }
         out.push(UdpSocket::from_std(std_sock)?);
     }
     Ok(out)
@@ -657,11 +634,21 @@ pub async fn start_hub_with_security(
     security_cfg: SecurityConfig,
 ) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
     let stun_sock = UdpSocket::bind(args.stun_bind).await?;
+    let default_relay_workers: usize = if cfg!(unix) {
+        std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 16))
+    } else {
+        1
+    };
     let relay_workers: usize = std::env::var("QLINK_RELAY_WORKERS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
-    let relay_socks = bind_tuned_udp_sockets(args.relay_bind, relay_workers, 8 * 1024 * 1024)?;
+        .unwrap_or(default_relay_workers);
+    let effective_relay_workers = if is_hub_relay_legacy_loop() {
+        1
+    } else {
+        relay_workers
+    };
+    let relay_socks = bind_tuned_udp_sockets(args.relay_bind, effective_relay_workers, 8 * 1024 * 1024)?;
     let stun_addr = stun_sock.local_addr()?;
     let relay_addr = relay_socks[0].local_addr()?;
 
@@ -741,6 +728,25 @@ pub async fn start_hub_with_security(
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
         .unwrap_or(true);
+    let masque_explicit = std::env::var_os("QLINK_HUB_MASQUE_BIND").is_some();
+    let masque_bound = match masque::masque_bind_from_env(args.relay_bind) {
+        Some(bind_addr) => match masque::bind_masque_udp_socket(bind_addr) {
+            Ok((sock, local_addr)) => Some((sock, local_addr)),
+            Err(e) if !masque_explicit && bind_addr.port() == 443 => {
+                tracing::warn!(
+                    bind = %bind_addr,
+                    error = %e,
+                    "Default MASQUE :443 UDP bind unavailable; continuing without MASQUE listener"
+                );
+                None
+            }
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    let masque_addr = masque_bound.as_ref().map(|(_, addr)| *addr);
+    let public_masque_addr =
+        masque::resolve_public_masque_addr(&sanitized_public_host, masque_addr);
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
         mobile_presence: RwLock::new(HashMap::new()),
@@ -760,6 +766,7 @@ pub async fn start_hub_with_security(
         public_stun_addr: format_host_port(&sanitized_public_host, stun_addr.port()),
         public_stun_secondary_addr,
         public_relay_udp_addr: format_host_port(&sanitized_public_host, relay_addr.port()),
+        public_masque_addr,
         cf_relay_ws_url: std::env::var("QLINK_CF_RELAY_WS_URL")
             .unwrap_or_default()
             .trim()
@@ -785,12 +792,19 @@ pub async fn start_hub_with_security(
     }
     let relay_worker_count = relay_socks.len();
     for sock in relay_socks {
-        tokio::spawn(run_relay_server(sock, state.clone()));
+        tokio::spawn(run_relay_server(Arc::new(sock), state.clone()));
     }
+    let masque_handle = match masque_bound {
+        Some((udp_sock, local_addr)) => {
+            Some(masque::start_masque_server_on_socket(udp_sock, local_addr, state.clone())?)
+        }
+        None => None,
+    };
     tracing::info!(
         stun = %state.public_stun_addr,
         stun2 = %state.public_stun_secondary_addr,
         relay = %state.public_relay_udp_addr,
+        masque = %state.public_masque_addr,
         relay_workers = relay_worker_count,
         assist_kbps = assist_max_kbps,
         global_max_mbps,
@@ -983,7 +997,8 @@ pub async fn start_hub_with_security(
         "Qlink Hub started (Hardened Signaling + Accounts + STUN + Backup Relay)"
     );
     let handle = tokio::spawn(async move {
-        axum::serve(
+        let _masque_guard = masque_handle;
+        let res = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
@@ -991,7 +1006,11 @@ pub async fn start_hub_with_security(
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("Qlink Hub received shutdown signal; draining connections");
         })
-        .await?;
+        .await;
+        if let Some(h) = _masque_guard {
+            h.shutdown();
+        }
+        res?;
         Ok(())
     });
     Ok((
@@ -999,6 +1018,7 @@ pub async fn start_hub_with_security(
             ws_addr,
             stun_addr,
             relay_addr,
+            masque_addr,
         },
         handle,
     ))
@@ -4003,6 +4023,11 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         expires_at_unix: expires,
                         assist_only: !allow_pure_relay,
                         stun_secondary_addr: state.public_stun_secondary_addr.clone(),
+                        relay_masque_addr: if allow_pure_relay {
+                            state.public_masque_addr.clone()
+                        } else {
+                            String::new()
+                        },
                     }
                 } else {
                     RelayGrant::default()
@@ -4163,67 +4188,183 @@ async fn run_stun_server(sock: UdpSocket) {
     }
 }
 
-async fn run_relay_server(sock: UdpSocket, state: Arc<HubState>) {
-    let mut buf = [0u8; 2048];
+async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
+    let Ok(local_addr) = sock.local_addr() else {
+        tracing::error!("UDP relay socket missing local_addr");
+        return;
+    };
+    let batch_sock = UdpBatchSocket::new(sock.clone());
+    let mut recv_buf = RecvBatch::new();
+    let mut send_buf = SendBatch::new();
+    let mut legacy_buf = [0u8; 2048];
     loop {
-        let Ok((n, from_raw)) = sock.recv_from(&mut buf).await else {
-            continue;
-        };
-        let from_unwrapped = unwrap_v4_mapped(from_raw);
-        if state.security.check_banned(from_unwrapped.ip()).is_some() {
+        if is_hub_relay_legacy_loop() {
+            let Ok((n, from_raw)) = sock.recv_from(&mut legacy_buf).await else {
+                continue;
+            };
+            let from_unwrapped = unwrap_v4_mapped(from_raw);
+            if state.security.check_banned(from_unwrapped.ip()).is_some() {
+                continue;
+            }
+            if n < RELAY_HEADER_LEN {
+                continue;
+            }
+            let magic = legacy_buf[0];
+            if magic != MAGIC_RELAY && magic != MAGIC_ASSIST {
+                continue;
+            }
+            let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
+            if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+                continue;
+            }
+            if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
+                continue;
+            }
+            let Ok(token): Result<[u8; 16], _> = legacy_buf[1..RELAY_HEADER_LEN].try_into() else {
+                continue;
+            };
+            let Some(sess) = state.relay_sessions.get(&token) else {
+                continue;
+            };
+            let now_ms = relay_mono_ms();
+            let Some(target) = sess.resolve_peer_fast(from_raw, now_ms, is_reg) else {
+                continue;
+            };
+            if is_reg {
+                sess.last_active_ms.store(now_ms, Ordering::Relaxed);
+                let qad = build_relay_qad_echo(&token, from_unwrapped);
+                let dst = relay_batch::normalize_udp_target(local_addr, from_raw);
+                let _ = sock.send_to(&qad, dst).await;
+            } else if magic == MAGIC_ASSIST {
+                if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                        let dst = relay_batch::normalize_udp_target(local_addr, peer);
+                        let _ = sock.send_to(&legacy_buf[..n], dst).await;
+                    }
+                }
+            } else {
+                let global_ok = RelaySession::check_bucket_200ms(
+                    &state.global_bucket_200ms,
+                    &state.global_bucket_bytes,
+                    now_ms,
+                    n,
+                    state.global_relay_max_bytes_per_sec,
+                );
+                if global_ok && sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        state.relay_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                        let dst = relay_batch::normalize_udp_target(local_addr, peer);
+                        let _ = sock.send_to(&legacy_buf[..n], dst).await;
+                    }
+                }
+            }
             continue;
         }
-        if n < RELAY_HEADER_LEN {
-            continue;
-        }
-        let magic = buf[0];
-        if magic != MAGIC_RELAY && magic != MAGIC_ASSIST {
-            continue;
-        }
-        let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
-        if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
-            continue;
-        }
-        if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
-            continue;
-        }
-        let Ok(token): Result<[u8; 16], _> = buf[1..RELAY_HEADER_LEN].try_into() else {
-            continue;
-        };
-        // Stage 6 (QLK-047) + P4: Sharded read-lock lookup + smooth 200ms token buckets
-        // separated between full Relay (`0x03`) and <=512kbps BGP Assist (`0x06`).
-        let Some(sess) = state.relay_sessions.get(&token) else {
+
+        let Ok(batch_count) = batch_sock.recv_batch(&mut recv_buf).await else {
             continue;
         };
         let now_ms = relay_mono_ms();
-        let Some(target) = sess.resolve_peer(from_raw, now_ms, is_reg) else {
-            continue;
-        };
-        if is_reg {
-            sess.last_active_ms.store(now_ms, Ordering::Relaxed);
-            let qad = build_relay_qad_echo(&token, from_unwrapped);
-            let _ = sock.send_to(&qad, from_raw).await;
-        } else if magic == MAGIC_ASSIST {
-            if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
-                if let Some(peer) = target {
-                    state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
-                    let _ = sock.send_to(&buf[..n], peer).await;
+        send_buf.clear();
+        let mut relay_bytes_batch = 0u64;
+        let mut assist_bytes_batch = 0u64;
+        let mut ok_ip_cache: [Option<std::net::IpAddr>; 2] = [None, None];
+        let mut ok_ip_cursor = 0usize;
+
+        for idx in 0..batch_count {
+            let n = recv_buf.packet_len(idx);
+            if n < RELAY_HEADER_LEN {
+                continue;
+            }
+            let from_raw = recv_buf.packet_addr(idx);
+            let from_unwrapped = unwrap_v4_mapped(from_raw);
+            let ip = from_unwrapped.ip();
+            if ok_ip_cache[0] != Some(ip) && ok_ip_cache[1] != Some(ip) {
+                if state.security.check_banned(ip).is_some() {
+                    continue;
+                }
+                ok_ip_cache[ok_ip_cursor & 1] = Some(ip);
+                ok_ip_cursor = ok_ip_cursor.wrapping_add(1);
+            }
+
+            let pkt = recv_buf.packet_slice(idx);
+            let magic = pkt[0];
+            if magic != MAGIC_RELAY && magic != MAGIC_ASSIST {
+                continue;
+            }
+            let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
+            if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+                continue;
+            }
+            if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
+                continue;
+            }
+            let Ok(token): Result<[u8; 16], _> = pkt[1..RELAY_HEADER_LEN].try_into() else {
+                continue;
+            };
+            // Strict one-way lock order: clone Arc<RelaySession> and release shard read lock
+            // immediately before `resolve_peer_fast`.
+            let Some(sess) = state.relay_sessions.get(&token) else {
+                continue;
+            };
+            let Some(target) = sess.resolve_peer_fast(from_raw, now_ms, is_reg) else {
+                continue;
+            };
+            if is_reg {
+                sess.last_active_ms.store(now_ms, Ordering::Relaxed);
+                let qad_len =
+                    write_relay_qad_echo(&token, from_unwrapped, recv_buf.packet_mut(idx));
+                if qad_len > 0 {
+                    send_buf.push(
+                        relay_batch::normalize_udp_target(local_addr, from_raw),
+                        idx,
+                        qad_len,
+                    );
+                }
+            } else if magic == MAGIC_ASSIST {
+                if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        assist_bytes_batch += n as u64;
+                        send_buf.push(
+                            relay_batch::normalize_udp_target(local_addr, peer),
+                            idx,
+                            n,
+                        );
+                    }
+                }
+            } else {
+                let global_ok = RelaySession::check_bucket_200ms(
+                    &state.global_bucket_200ms,
+                    &state.global_bucket_bytes,
+                    now_ms,
+                    n,
+                    state.global_relay_max_bytes_per_sec,
+                );
+                if global_ok && sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        relay_bytes_batch += n as u64;
+                        send_buf.push(
+                            relay_batch::normalize_udp_target(local_addr, peer),
+                            idx,
+                            n,
+                        );
+                    }
                 }
             }
-        } else {
-            let global_ok = RelaySession::check_bucket_200ms(
-                &state.global_bucket_200ms,
-                &state.global_bucket_bytes,
-                now_ms,
-                n,
-                state.global_relay_max_bytes_per_sec,
-            );
-            if global_ok && sess.record_and_check_rate(now_ms, n, state.relay_max_bytes_per_sec) {
-                if let Some(peer) = target {
-                    state.relay_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
-                    let _ = sock.send_to(&buf[..n], peer).await;
-                }
-            }
+        }
+        if relay_bytes_batch > 0 {
+            state
+                .relay_bytes_total
+                .fetch_add(relay_bytes_batch, Ordering::Relaxed);
+        }
+        if assist_bytes_batch > 0 {
+            state
+                .assist_bytes_total
+                .fetch_add(assist_bytes_batch, Ordering::Relaxed);
+        }
+        if !send_buf.is_empty() {
+            let _ = batch_sock.send_batch(&recv_buf, &mut send_buf).await;
         }
     }
 }
@@ -4394,5 +4535,98 @@ mod update_tests {
         assert_eq!(assets.assets_hash, hash1);
         assert_eq!(assets.wallpaper_b64, wp);
         assert_eq!(assets.installed_apps[0].icon, "data:image/png;base64,iVBORw0KGgo=");
+    }
+}
+
+#[cfg(test)]
+mod relay_c4_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn sharded_relay_map_concurrent_resolve_and_cleanup_zero_deadlock() {
+        let map = Arc::new(ShardedRelayMap::new());
+        let mut tokens = Vec::with_capacity(64);
+        for i in 0u8..64 {
+            let mut tok = [i; 16];
+            tok[0] = i;
+            map.insert(tok, RelaySession::new(100));
+            tokens.push(tok);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        // Forwarder & roaming threads: get Arc<RelaySession> (releasing shard lock), then resolve_peer_fast.
+        for tid in 0..4u16 {
+            let m = map.clone();
+            let toks = tokens.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let p_a: SocketAddr = format!("198.51.100.{}:{}", tid + 1, 30000 + tid)
+                    .parse()
+                    .unwrap();
+                let p_b: SocketAddr = format!("[2001:db8::{}]:{}", tid + 1, 40000 + tid)
+                    .parse()
+                    .unwrap();
+                for iter in 0u64..1500 {
+                    if s.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let tok = &toks[(iter as usize) % toks.len()];
+                    if let Some(sess) = m.get(tok) {
+                        let now = 200 + iter;
+                        let is_reg = iter % 17 == 0;
+                        let _ = sess.resolve_peer_fast(p_a, now, is_reg);
+                        let _ = sess.resolve_peer_fast(p_b, now, is_reg);
+                        let _ = sess.record_and_check_rate(now, 128, 1_000_000);
+                    }
+                }
+            }));
+        }
+
+        // Cleanup & churn thread: holds shard write locks while iterating retain_live.
+        {
+            let m = map.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0u64..200 {
+                    if s.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut dyn_tok = [0xAAu8; 16];
+                    dyn_tok[0] = (iter % 64) as u8;
+                    dyn_tok[1] = (iter >> 6) as u8;
+                    m.insert(dyn_tok, RelaySession::new(200 + iter));
+                    m.retain_live(200 + iter, 50, 100);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread must complete without deadlock or panic");
+        }
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn bind_tuned_udp_sockets_supports_ephemeral_port_zero_for_multi_workers() {
+        let socks = bind_tuned_udp_sockets("127.0.0.1:0".parse().unwrap(), 4, 1024 * 1024)
+            .expect("binding ephemeral :0 sockets must succeed without EADDRINUSE");
+        #[cfg(unix)]
+        {
+            assert_eq!(socks.len(), 4);
+            let port0 = socks[0].local_addr().unwrap().port();
+            assert_ne!(port0, 0);
+            for s in &socks[1..] {
+                assert_eq!(s.local_addr().unwrap().port(), port0);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(socks.len(), 1);
+            assert_ne!(socks[0].local_addr().unwrap().port(), 0);
+        }
     }
 }

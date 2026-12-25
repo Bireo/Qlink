@@ -2036,6 +2036,7 @@ async fn serve_peer(
     let mut host_dl_win_min_rtt_ms: f64 = f64::MAX;
     let mut host_dl_win_start_rtt = Instant::now();
     let mut last_synced_route = peer.current_route();
+    let mut last_synced_path_epoch = peer.path_epoch();
     let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
         std::collections::VecDeque::with_capacity(8);
     let mut fec_boost_until: Option<Instant> = None;
@@ -2827,6 +2828,7 @@ async fn serve_peer(
         match msg.payload {
                     Some(ControlPayload::Hello(h)) => {
                         let v2 = true;
+                        peer.set_sliding_rlnc_enabled(h.supports_sliding_rlnc_v1);
                         let cap_reg = capture_registry::CaptureRegistry::global();
                         let can_mutate_producer = session_perms.is_controller()
                             || cap_reg.subscriber_count(0, active_tier) <= 1;
@@ -4297,7 +4299,8 @@ async fn serve_peer(
                     }
                     Some(ControlPayload::Telemetry(t)) => {
                         let live_route = peer.current_route();
-                        if live_route != last_synced_route {
+                        let cur_path_epoch = peer.path_epoch();
+                        if live_route != last_synced_route || cur_path_epoch != last_synced_path_epoch {
                             last_synced_route = live_route;
                             let (idr_cls, sqc_cls, coord_cls) = if live_route.is_lan() {
                                 (
@@ -4323,10 +4326,14 @@ async fn serve_peer(
                             }
                             if let Ok(mut sqc) = net_sqc.lock() {
                                 sqc.set_route(sqc_cls);
+                                sqc.reset_path_baseline();
                             }
                             if let Ok(mut coord) = viewer_link_coord.lock() {
                                 coord.set_route(coord_cls);
+                                coord.reset_baseline();
                             }
+                            let _ = peer.reset_path_cc_and_gso();
+                            last_synced_path_epoch = peer.path_epoch();
                             host_dl_base_rtt_ms = 0.0;
                             host_dl_base_rtt_at = Instant::now();
                             host_dl_win_min_rtt_ms = f64::MAX;
@@ -4530,23 +4537,51 @@ async fn serve_peer(
                         } else {
                             0
                         };
+                        let sqc_fec_unrec = if fec_unrec_1s <= 3 && base_dl_loss < 5.0 && rtt_queue_ms < 40.0 {
+                            0
+                        } else {
+                            t.fec_unrecoverable_frames
+                        };
                         let sqc_dec = net_sqc.lock().ok().map(|mut sqc| {
-                            sqc.on_telemetry(
-                                qlink_media::sqc::TelemetrySampleV2 {
-                                    transport_loss_pct: v2_transport_loss,
-                                    fec_unrec_frames: if fec_unrec_1s <= 3 && base_dl_loss < 5.0 && rtt_queue_ms < 40.0 {
-                                        0
-                                    } else {
-                                        t.fec_unrecoverable_frames
+                            if !qlink_media::sqc::is_single_loop_cc_disabled()
+                                && t.telemetry_schema_ver >= 2
+                                && t.feedback_interval_ms > 0
+                            {
+                                sqc.on_delay_gradient(
+                                    qlink_media::sqc::DelayGradientSample {
+                                        gradient_ms_per_s: t.one_way_delay_gradient_ms,
+                                        queue_delay_ms: f64::from(t.filtered_queue_delay_ms)
+                                            .max(rtt_queue_ms),
+                                        rtt_ms: effective_rtt_ms,
+                                        transport_loss_pct: v2_transport_loss,
+                                        fec_unrec_frames: sqc_fec_unrec,
+                                        local_drop_frames: genuine_local_decode_drops,
+                                        actual_bitrate_kbps: cur_br,
+                                        bitrate_ceiling_kbps: br_cap,
                                     },
-                                    local_drop_frames: genuine_local_decode_drops,
-                                    rtt_ms: effective_rtt_ms,
-                                    actual_bitrate_kbps: cur_br,
-                                    bitrate_ceiling_kbps: br_cap,
-                                },
-                                now_telem,
-                            )
+                                    now_telem,
+                                )
+                            } else {
+                                sqc.on_telemetry(
+                                    qlink_media::sqc::TelemetrySampleV2 {
+                                        transport_loss_pct: v2_transport_loss,
+                                        fec_unrec_frames: sqc_fec_unrec,
+                                        local_drop_frames: genuine_local_decode_drops,
+                                        rtt_ms: effective_rtt_ms,
+                                        actual_bitrate_kbps: cur_br,
+                                        bitrate_ceiling_kbps: br_cap,
+                                    },
+                                    now_telem,
+                                )
+                            }
                         });
+                        if let Some(dec) = sqc_dec {
+                            if qlink_media::sqc::is_single_loop_cc_disabled() {
+                                peer.sync_single_loop_cc_budget(0);
+                            } else {
+                                peer.sync_single_loop_cc_budget(dec.total_budget_kbps);
+                            }
+                        }
                         if !session_perms.is_controller()
                             && capture_registry::CaptureRegistry::global().subscriber_count(0, active_tier) > 1
                         {

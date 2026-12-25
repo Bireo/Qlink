@@ -6,8 +6,10 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// Media datagram kind tag (first byte inside a QUIC Datagram).
 pub const MEDIA_VIDEO_SHARD: u8 = 0x10;
-/// v2.2 Video FEC shard datagram with 10us segmented telemetry & extended capability flags (28B header).
+/// v2.2 Video FEC shard datagram with 10us segmented telemetry & extended capability flags (32B header).
 pub const MEDIA_VIDEO_SHARD_V2: u8 = 0x11;
+/// Phase C (Node C2): Cross-frame sliding-window RLNC v1 video datagram (`0x12`).
+pub const MEDIA_VIDEO_RLNC_V1: u8 = 0x12;
 /// 48kHz stereo Opus audio (~96 kbps, ~240B per 20ms frame with in-band FEC; negotiated via `Hello.supports_opus_audio`).
 pub const MEDIA_AUDIO_OPUS: u8 = 0x20;
 /// 48kHz stereo IMA-ADPCM (4:1 compression, self-contained 20ms frame = 968B < 1200B MTU; legacy fallback).
@@ -599,6 +601,396 @@ impl NackShardsDatagram {
     }
 }
 
+/// Phase C (Node C2): `0x12` RLNC bit6 = repair packet (`1`) vs source packet (`0`).
+pub const FLAG_RLNC_REPAIR: u8 = 0x40;
+/// Phase C (Node C2): `0x12` RLNC bit7 = last source shard of the frame (`end_of_frame`).
+pub const FLAG_RLNC_END_OF_FRAME: u8 = 0x80;
+/// Maximum number of consecutive source symbols covered by a single RLNC repair window (`W <= 16`).
+pub const MAX_RLNC_WINDOW: usize = 16;
+/// Maximum number of frame boundary descriptors carried in a single RLNC repair header (`B <= 4`).
+pub const MAX_RLNC_BOUNDARIES: usize = 4;
+/// Maximum sliding-window time span in milliseconds (`28 ms`, matching `REORDER_GRACE`).
+pub const MAX_RLNC_WINDOW_SPAN_MS: u64 = 28;
+/// Fixed 34-byte header size for `0x12` RLNC source packets.
+pub const RLNC_SOURCE_HEADER_LEN: usize = 34;
+/// Fixed 26-byte prefix size for `0x12` RLNC repair packets (before `coeffs` and `boundaries`).
+pub const RLNC_REPAIR_PREFIX_LEN: usize = 26;
+/// Fixed 20-byte size of each `RlncFrameBoundary` entry in a `0x12` RLNC repair header.
+pub const RLNC_BOUNDARY_LEN: usize = 20;
+/// Worst-case `0x12` RLNC repair header length (`26 + 16 + 4 * 20 = 122` bytes).
+pub const MAX_RLNC_REPAIR_HEADER_LEN: usize =
+    RLNC_REPAIR_PREFIX_LEN + MAX_RLNC_WINDOW + MAX_RLNC_BOUNDARIES * RLNC_BOUNDARY_LEN;
+/// Maximum shards per frame / max RLNC shard payload bound (anti-OOM).
+pub const MAX_RLNC_SHARDS: usize = 2048;
+
+/// Phase C (Node C2): Real-time Kill-Switch reading `QLINK_FEC_MODE` (NEVER uses `OnceLock`/`LazyLock`).
+///
+/// Returns `true` when `QLINK_FEC_MODE` trimmed equals `"rs_block"` (ASCII case-insensitive),
+/// disabling `0x12` RLNC and falling back to `0x11` block Reed-Solomon.
+#[inline]
+pub fn is_rlnc_disabled() -> bool {
+    std::env::var("QLINK_FEC_MODE")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("rs_block"))
+}
+
+/// Deterministic shard payload slice length for shard `shard_index` under `(frame_byte_len, data_shards)`.
+///
+/// Uses `shard_len = frame_byte_len.div_ceil(data_shards).max(1)` with shard `i` occupying
+/// `[i * shard_len .. min((i + 1) * shard_len, frame_byte_len)]`.
+#[inline]
+pub fn rlnc_shard_slice_len(
+    frame_byte_len: u32,
+    data_shards: u16,
+    shard_index: u16,
+) -> Option<usize> {
+    if frame_byte_len == 0 || data_shards == 0 || usize::from(data_shards) > MAX_RLNC_SHARDS {
+        return None;
+    }
+    if shard_index >= data_shards {
+        return None;
+    }
+    let total = frame_byte_len as usize;
+    let k = usize::from(data_shards);
+    let shard_len = total.div_ceil(k).max(1);
+    let start = usize::from(shard_index).checked_mul(shard_len)?;
+    if start >= total {
+        return None;
+    }
+    let end = start.saturating_add(shard_len).min(total);
+    Some(end - start)
+}
+
+/// Fixed 34-byte big-endian header for `0x12` RLNC source packets (`flags & FLAG_RLNC_REPAIR == 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RlncSourceHeader {
+    pub codec: u8,
+    pub flags: u8,
+    pub display_index: u8,
+    pub frame_id: u32,
+    pub rtp_ts_90k: u32,
+    pub symbol_seq: u32,
+    pub shard_index: u16,
+    pub data_shards: u16,
+    pub frame_byte_len: u32,
+    pub cap_delta_10us: u16,
+    pub enc_delta_10us: u16,
+    pub send_ts_ms_low: u16,
+    pub session_clock_us: u32,
+}
+
+impl RlncSourceHeader {
+    /// Encodes the 34-byte big-endian source header and `payload` into `buf`.
+    pub fn encode_into(&self, buf: &mut BytesMut, payload: &[u8]) {
+        buf.reserve(RLNC_SOURCE_HEADER_LEN + payload.len());
+        buf.put_u8(MEDIA_VIDEO_RLNC_V1);
+        buf.put_u8(self.codec);
+        buf.put_u8(self.flags & !FLAG_RLNC_REPAIR);
+        buf.put_u8(self.display_index);
+        buf.put_u32(self.frame_id);
+        buf.put_u32(self.rtp_ts_90k);
+        buf.put_u32(self.symbol_seq);
+        buf.put_u16(self.shard_index);
+        buf.put_u16(self.data_shards);
+        buf.put_u32(self.frame_byte_len);
+        buf.put_u16(self.cap_delta_10us);
+        buf.put_u16(self.enc_delta_10us);
+        buf.put_u16(self.send_ts_ms_low);
+        buf.put_u32(self.session_clock_us);
+        buf.put_slice(payload);
+    }
+
+    /// Convenience encoder allocating a new `Bytes` buffer.
+    pub fn encode(&self, payload: &[u8]) -> Bytes {
+        let mut buf = BytesMut::with_capacity(RLNC_SOURCE_HEADER_LEN + payload.len());
+        self.encode_into(&mut buf, payload);
+        buf.freeze()
+    }
+
+    /// Decodes and validates a `0x12` RLNC source datagram.
+    pub fn decode(mut data: Bytes) -> Option<(Self, Bytes)> {
+        if data.len() < RLNC_SOURCE_HEADER_LEN || data[0] != MEDIA_VIDEO_RLNC_V1 {
+            return None;
+        }
+        if (data[2] & FLAG_RLNC_REPAIR) != 0 {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let codec = data.get_u8();
+        let flags = data.get_u8();
+        let display_index = data.get_u8();
+        let frame_id = data.get_u32();
+        let rtp_ts_90k = data.get_u32();
+        let symbol_seq = data.get_u32();
+        let shard_index = data.get_u16();
+        let data_shards = data.get_u16();
+        let frame_byte_len = data.get_u32();
+        let cap_delta_10us = data.get_u16();
+        let enc_delta_10us = data.get_u16();
+        let send_ts_ms_low = data.get_u16();
+        let session_clock_us = data.get_u32();
+
+        let expected_len = rlnc_shard_slice_len(frame_byte_len, data_shards, shard_index)?;
+        if data.is_empty() || data.len() > MAX_RLNC_SHARDS || data.len() != expected_len {
+            return None;
+        }
+
+        Some((
+            Self {
+                codec,
+                flags,
+                display_index,
+                frame_id,
+                rtp_ts_90k,
+                symbol_seq,
+                shard_index,
+                data_shards,
+                frame_byte_len,
+                cap_delta_10us,
+                enc_delta_10us,
+                send_ts_ms_low,
+                session_clock_us,
+            },
+            data,
+        ))
+    }
+
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & FLAG_KEYFRAME) != 0
+    }
+
+    pub fn is_end_of_frame(&self) -> bool {
+        (self.flags & FLAG_RLNC_END_OF_FRAME) != 0
+    }
+}
+
+/// Fixed 20-byte big-endian per-frame descriptor inside `RlncRepairHeader`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RlncFrameBoundary {
+    pub frame_id: u32,
+    pub rtp_ts_90k: u32,
+    pub frame_byte_len: u32,
+    pub data_shards: u16,
+    pub first_shard_idx: u16,
+    pub first_sym_offset: u8,
+    pub sym_count: u8,
+    pub frame_flags: u8,
+    pub reserved: u8,
+}
+
+impl RlncFrameBoundary {
+    pub fn encode_into(&self, buf: &mut BytesMut) {
+        buf.put_u32(self.frame_id);
+        buf.put_u32(self.rtp_ts_90k);
+        buf.put_u32(self.frame_byte_len);
+        buf.put_u16(self.data_shards);
+        buf.put_u16(self.first_shard_idx);
+        buf.put_u8(self.first_sym_offset);
+        buf.put_u8(self.sym_count);
+        buf.put_u8(self.frame_flags);
+        buf.put_u8(self.reserved);
+    }
+
+    pub fn decode(mut slice: &[u8]) -> Option<Self> {
+        if slice.len() < RLNC_BOUNDARY_LEN {
+            return None;
+        }
+        let frame_id = slice.get_u32();
+        let rtp_ts_90k = slice.get_u32();
+        let frame_byte_len = slice.get_u32();
+        let data_shards = slice.get_u16();
+        let first_shard_idx = slice.get_u16();
+        let first_sym_offset = slice.get_u8();
+        let sym_count = slice.get_u8();
+        let frame_flags = slice.get_u8();
+        let reserved = slice.get_u8();
+        Some(Self {
+            frame_id,
+            rtp_ts_90k,
+            frame_byte_len,
+            data_shards,
+            first_shard_idx,
+            first_sym_offset,
+            sym_count,
+            frame_flags,
+            reserved,
+        })
+    }
+}
+
+/// Variable-size `0x12` RLNC repair header: `26B` prefix + `W` bytes `coeffs` + `B * 20` bytes `boundaries`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RlncRepairHeader {
+    pub codec: u8,
+    pub flags: u8,
+    pub display_index: u8,
+    pub head_frame_id: u32,
+    pub repair_seq: u32,
+    pub window_base_seq: u32,
+    pub repair_shard_len: u16,
+    pub send_ts_ms_low: u16,
+    pub session_clock_us: u32,
+    pub coeffs: Vec<u8>,
+    pub boundaries: Vec<RlncFrameBoundary>,
+}
+
+impl RlncRepairHeader {
+    pub fn header_len(&self) -> usize {
+        RLNC_REPAIR_PREFIX_LEN + self.coeffs.len() + self.boundaries.len() * RLNC_BOUNDARY_LEN
+    }
+
+    fn validate_fields(&self) -> Result<(), &'static str> {
+        let w = self.coeffs.len();
+        let b = self.boundaries.len();
+        if !(1..=MAX_RLNC_WINDOW).contains(&w) {
+            return Err("RLNC window_span out of 1..=16");
+        }
+        if !(1..=MAX_RLNC_BOUNDARIES).contains(&b) {
+            return Err("RLNC boundary_count out of 1..=4");
+        }
+        let rlen = usize::from(self.repair_shard_len);
+        if !(1..=MAX_RLNC_SHARDS).contains(&rlen) {
+            return Err("RLNC repair_shard_len out of 1..=2048");
+        }
+        if self.coeffs.iter().all(|&c| c == 0) {
+            return Err("RLNC repair coeffs all zero");
+        }
+        let mut covered_mask: u16 = 0;
+        for entry in &self.boundaries {
+            if entry.frame_byte_len == 0
+                || !(1..=MAX_RLNC_SHARDS).contains(&usize::from(entry.data_shards))
+                || entry.sym_count == 0
+            {
+                return Err("RLNC boundary invalid frame metadata");
+            }
+            let sym_end = usize::from(entry.first_sym_offset) + usize::from(entry.sym_count);
+            let shard_end = usize::from(entry.first_shard_idx) + usize::from(entry.sym_count);
+            if sym_end > w || shard_end > usize::from(entry.data_shards) {
+                return Err("RLNC boundary exceeds window or data_shards");
+            }
+            for off in usize::from(entry.first_sym_offset)..sym_end {
+                let bit = 1u16 << off;
+                if (covered_mask & bit) != 0 {
+                    return Err("RLNC boundary symbol overlap");
+                }
+                covered_mask |= bit;
+            }
+            let last_idx = (shard_end - 1) as u16;
+            let first_len = rlnc_shard_slice_len(
+                entry.frame_byte_len,
+                entry.data_shards,
+                entry.first_shard_idx,
+            )
+            .ok_or("RLNC boundary first shard out of range")?;
+            let last_len = rlnc_shard_slice_len(
+                entry.frame_byte_len,
+                entry.data_shards,
+                last_idx,
+            )
+            .ok_or("RLNC boundary last shard out of range")?;
+            if first_len > rlen || last_len > rlen {
+                return Err("RLNC boundary shard exceeds repair_shard_len");
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes the repair header and `coded_payload` into `buf`.
+    pub fn encode_into(
+        &self,
+        buf: &mut BytesMut,
+        coded_payload: &[u8],
+    ) -> Result<(), &'static str> {
+        self.validate_fields()?;
+        if coded_payload.len() != usize::from(self.repair_shard_len) {
+            return Err("RLNC coded_payload length mismatch");
+        }
+        buf.reserve(self.header_len() + coded_payload.len());
+        buf.put_u8(MEDIA_VIDEO_RLNC_V1);
+        buf.put_u8(self.codec);
+        buf.put_u8(self.flags | FLAG_RLNC_REPAIR);
+        buf.put_u8(self.display_index);
+        buf.put_u32(self.head_frame_id);
+        buf.put_u32(self.repair_seq);
+        buf.put_u32(self.window_base_seq);
+        buf.put_u8(self.coeffs.len() as u8);
+        buf.put_u8(self.boundaries.len() as u8);
+        buf.put_u16(self.repair_shard_len);
+        buf.put_u16(self.send_ts_ms_low);
+        buf.put_u32(self.session_clock_us);
+        buf.put_slice(&self.coeffs);
+        for entry in &self.boundaries {
+            entry.encode_into(buf);
+        }
+        buf.put_slice(coded_payload);
+        Ok(())
+    }
+
+    /// Convenience encoder allocating a new `Bytes` buffer.
+    pub fn encode(&self, coded_payload: &[u8]) -> Result<Bytes, &'static str> {
+        let mut buf = BytesMut::with_capacity(self.header_len() + coded_payload.len());
+        self.encode_into(&mut buf, coded_payload)?;
+        Ok(buf.freeze())
+    }
+
+    /// Decodes and strictly validates a `0x12` RLNC repair datagram.
+    pub fn decode(mut data: Bytes) -> Option<(Self, Bytes)> {
+        if data.len() < RLNC_REPAIR_PREFIX_LEN || data[0] != MEDIA_VIDEO_RLNC_V1 {
+            return None;
+        }
+        if (data[2] & FLAG_RLNC_REPAIR) == 0 {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let codec = data.get_u8();
+        let flags = data.get_u8();
+        let display_index = data.get_u8();
+        let head_frame_id = data.get_u32();
+        let repair_seq = data.get_u32();
+        let window_base_seq = data.get_u32();
+        let window_span = usize::from(data.get_u8());
+        let boundary_count = usize::from(data.get_u8());
+        let repair_shard_len = data.get_u16();
+        let send_ts_ms_low = data.get_u16();
+        let session_clock_us = data.get_u32();
+
+        if !(1..=MAX_RLNC_WINDOW).contains(&window_span)
+            || !(1..=MAX_RLNC_BOUNDARIES).contains(&boundary_count)
+            || !(1..=MAX_RLNC_SHARDS).contains(&usize::from(repair_shard_len))
+        {
+            return None;
+        }
+
+        let needed = window_span + boundary_count * RLNC_BOUNDARY_LEN + usize::from(repair_shard_len);
+        if data.len() != needed {
+            return None;
+        }
+
+        let coeffs = data.split_to(window_span).to_vec();
+        let mut boundaries = Vec::with_capacity(boundary_count);
+        for _ in 0..boundary_count {
+            let chunk = data.split_to(RLNC_BOUNDARY_LEN);
+            boundaries.push(RlncFrameBoundary::decode(&chunk)?);
+        }
+
+        let hdr = Self {
+            codec,
+            flags,
+            display_index,
+            head_frame_id,
+            repair_seq,
+            window_base_seq,
+            repair_shard_len,
+            send_ts_ms_low,
+            session_clock_us,
+            coeffs,
+            boundaries,
+        };
+        hdr.validate_fields().ok()?;
+        Some((hdr, data))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,5 +1124,144 @@ mod tests {
         assert!(!ltr_dec.is_keyframe());
         assert_eq!(ltr_dec.frame_id, 4242);
         assert!(ltr_dec.missing_indices().is_empty());
+    }
+
+    #[test]
+    fn rlnc_source_and_repair_header_roundtrip_and_bounds_rejection() {
+        let src = RlncSourceHeader {
+            codec: 2,
+            flags: FLAG_KEYFRAME | FLAG_NEW_FRAME | FLAG_RLNC_END_OF_FRAME | FLAG_RLNC_REPAIR,
+            display_index: 1,
+            frame_id: 42,
+            rtp_ts_90k: 90_000,
+            symbol_seq: 1005,
+            shard_index: 1,
+            data_shards: 3,
+            frame_byte_len: 2500,
+            cap_delta_10us: 120,
+            enc_delta_10us: 340,
+            send_ts_ms_low: 0x1234,
+            session_clock_us: 987_654,
+        };
+        let payload = vec![0xABu8; 834];
+        let wire = src.encode(&payload);
+        assert_eq!(wire[0], MEDIA_VIDEO_RLNC_V1);
+        assert_eq!(wire.len(), RLNC_SOURCE_HEADER_LEN + payload.len());
+        let (dec_src, dec_pl) = RlncSourceHeader::decode(wire).unwrap();
+        assert_eq!(dec_src.flags & FLAG_RLNC_REPAIR, 0);
+        assert_eq!(dec_src.symbol_seq, 1005);
+        assert_eq!(dec_src.shard_index, 1);
+        assert_eq!(dec_src.data_shards, 3);
+        assert!(dec_src.is_keyframe());
+        assert!(dec_src.is_end_of_frame());
+        assert_eq!(&dec_pl[..], payload.as_slice());
+
+        // Reject invalid source shard_index >= data_shards or data_shards > 2048
+        let bad_idx = RlncSourceHeader {
+            shard_index: 3,
+            ..src
+        };
+        assert!(RlncSourceHeader::decode(bad_idx.encode(&payload)).is_none());
+        let bad_k = RlncSourceHeader {
+            data_shards: 2049,
+            ..src
+        };
+        assert!(RlncSourceHeader::decode(bad_k.encode(&payload)).is_none());
+        // Reject truncated or oversized 0x12 source payload that does not match rlnc_shard_slice_len
+        assert!(RlncSourceHeader::decode(src.encode(&payload[..payload.len() - 1])).is_none());
+        let mut oversized = payload.clone();
+        oversized.push(0xCD);
+        assert!(RlncSourceHeader::decode(src.encode(&oversized)).is_none());
+
+        // Repair header roundtrip (W = 4, B = 2)
+        let rep = RlncRepairHeader {
+            codec: 2,
+            flags: FLAG_RLNC_REPAIR,
+            display_index: 0,
+            head_frame_id: 43,
+            repair_seq: 7,
+            window_base_seq: 1000,
+            repair_shard_len: 900,
+            send_ts_ms_low: 0x5678,
+            session_clock_us: 1_111_222,
+            coeffs: vec![3, 19, 77, 255],
+            boundaries: vec![
+                RlncFrameBoundary {
+                    frame_id: 42,
+                    rtp_ts_90k: 90_000,
+                    frame_byte_len: 1800,
+                    data_shards: 2,
+                    first_shard_idx: 0,
+                    first_sym_offset: 0,
+                    sym_count: 2,
+                    frame_flags: FLAG_KEYFRAME,
+                    reserved: 0,
+                },
+                RlncFrameBoundary {
+                    frame_id: 43,
+                    rtp_ts_90k: 91_500,
+                    frame_byte_len: 1600,
+                    data_shards: 2,
+                    first_shard_idx: 0,
+                    first_sym_offset: 2,
+                    sym_count: 2,
+                    frame_flags: FLAG_NEW_FRAME,
+                    reserved: 0,
+                },
+            ],
+        };
+        let coded = vec![0x55u8; 900];
+        let rep_wire = rep.encode(&coded).unwrap();
+        assert_eq!(rep_wire.len(), RLNC_REPAIR_PREFIX_LEN + 4 + 2 * RLNC_BOUNDARY_LEN + 900);
+        let (dec_rep, dec_coded) = RlncRepairHeader::decode(rep_wire.clone()).unwrap();
+        assert_eq!(dec_rep, rep);
+        assert_eq!(&dec_coded[..], coded.as_slice());
+
+        // Worst-case repair header size <= 122B
+        assert_eq!(MAX_RLNC_REPAIR_HEADER_LEN, 122);
+
+        // Reject truncated repair packet
+        assert!(RlncRepairHeader::decode(rep_wire.slice(..rep_wire.len() - 1)).is_none());
+
+        // Reject W > 16 or B > 4 or out-of-range boundary offset on wire
+        let mut bad_w = rep_wire.to_vec();
+        bad_w[16] = 17;
+        assert!(RlncRepairHeader::decode(Bytes::from(bad_w)).is_none());
+
+        let mut bad_b = rep_wire.to_vec();
+        bad_b[17] = 5;
+        assert!(RlncRepairHeader::decode(Bytes::from(bad_b)).is_none());
+
+        // Reject boundary exceeding W or data_shards
+        let mut bad_off = rep.clone();
+        bad_off.boundaries[1].first_sym_offset = 3; // 3 + 2 = 5 > W(4)
+        assert!(bad_off.encode(&coded).is_err());
+        let mut bad_shard = rep;
+        bad_shard.boundaries[1].first_shard_idx = 1; // 1 + 2 = 3 > data_shards(2)
+        assert!(bad_shard.encode(&coded).is_err());
+    }
+
+    #[test]
+    fn rlnc_kill_switch_reads_env_realtime() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_FEC_MODE").ok();
+        struct Restore(Option<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_FEC_MODE", v),
+                    None => std::env::remove_var("QLINK_FEC_MODE"),
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        std::env::remove_var("QLINK_FEC_MODE");
+        assert!(!is_rlnc_disabled());
+        std::env::set_var("QLINK_FEC_MODE", "  Rs_Block ");
+        assert!(is_rlnc_disabled());
+        std::env::set_var("QLINK_FEC_MODE", "rlnc");
+        assert!(!is_rlnc_disabled());
     }
 }

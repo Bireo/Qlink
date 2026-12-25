@@ -1039,6 +1039,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }),
                             force_takeover: takeover_now,
                             cellular_network: cellular_now,
+                            supports_sliding_rlnc_v1: false,
                         }))
                         .await;
                 });

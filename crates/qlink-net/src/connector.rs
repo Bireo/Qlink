@@ -6,9 +6,11 @@
 //!   Tier 2.5 (opt-in): Overlay/Mesh NIC fallback via `QLINK_ALLOW_OVERLAY_NICS` (e.g. EasyTier)
 //!   Tier 3: Backup Relay (qlink-hub UDP Relay -> Cloudflare Hub WS Relay, ONLY if Tier 0..2 fail)
 
+use crate::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
+use crate::masque_relay::{relay_mode_from_env, MasqueRelayHandle, RelayMode};
 use crate::mux::{
-    bind_aux_udp_socket_on, normalize_target, unwrap_v4_mapped, DemuxPacket, MuxHandle, RelayRoute,
-    MAGIC_PROBE, RELAY_VIRTUAL_PEER_V4,
+    bind_aux_udp_socket_on, normalize_target, unwrap_v4_mapped, DemuxPacket, MasqueRelayRoute,
+    MuxHandle, RelayRoute, WsRelayRoute, MAGIC_PROBE, RELAY_VIRTUAL_PEER_V4,
 };
 use crate::{nic, portmap, stun, upnp};
 use anyhow::{anyhow, Result};
@@ -16,7 +18,7 @@ use qlink_proto::signaling::{Candidate, CandidateKind, RelayGrant};
 use rand::{Rng, RngCore};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -1310,6 +1312,364 @@ impl Drop for AuxTaskGuard {
     }
 }
 
+/// C3: Strict 500ms budget for RFC 9298 MASQUE `CONNECT-UDP` parallel race against `cf-hub wss://`.
+pub const MASQUE_RACE_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CF_WS_RACE_TIMEOUT: Duration = Duration::from_millis(900);
+
+struct CfWsBgState {
+    disarmed: bool,
+    handle: Option<CfRelayHandle>,
+}
+
+/// Background handle keeping an in-flight `cf-hub wss://` dial alive after MASQUE wins
+/// the 500ms race so asymmetric peers (e.g. Viewer with 443/UDP blocked) can still converge.
+pub struct CfWsBackgroundDial {
+    state: Arc<Mutex<CfWsBgState>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl CfWsBackgroundDial {
+    pub fn is_connected(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).handle.is_some()
+    }
+
+    pub fn is_pending_or_connected(&self) -> bool {
+        !self.state.lock().unwrap_or_else(|e| e.into_inner()).disarmed
+    }
+
+    pub fn disarm(&self, mux: Option<&MuxHandle>) {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.disarmed = true;
+            g.handle = None;
+        }
+        self.abort.abort();
+        if let Some(m) = mux {
+            m.set_ws_relay(None);
+        }
+    }
+}
+
+impl Drop for CfWsBackgroundDial {
+    fn drop(&mut self) {
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.disarmed = true;
+            g.handle = None;
+        }
+        self.abort.abort();
+    }
+}
+
+/// Holds the active relay transport handles dialed by [`prepare_relay_race`].
+pub struct PreparedRelayRace {
+    pub mode: RelayMode,
+    pub masque: Option<MasqueRelayHandle>,
+    pub cf_ws: Option<CfRelayHandle>,
+    pub cf_ws_bg: Option<CfWsBackgroundDial>,
+}
+
+impl PreparedRelayRace {
+    pub fn has_cf_ws_or_pending(&self) -> bool {
+        self.cf_ws.is_some() || self.cf_ws_bg.is_some()
+    }
+}
+
+/// C3: Executes the `500 ms` parallel relay race between self-hosted HTTP/3 MASQUE
+/// (`RelayGrant.relay_masque_addr`) and independent CF WebSocket relay (`RelayGrant.relay_tls_addr`),
+/// respecting the real-time `QLINK_RELAY_MODE` kill-switch (`auto` / `ws_only` / `udp_legacy`).
+pub async fn prepare_relay_race(
+    mux: &MuxHandle,
+    relay_grant: Option<&RelayGrant>,
+    session_id_16: Option<[u8; 16]>,
+    role: char,
+    allow_pure_relay: bool,
+) -> PreparedRelayRace {
+    let mode = relay_mode_from_env();
+    let Some(grant) = relay_grant.filter(|g| allow_pure_relay && !g.assist_only) else {
+        return PreparedRelayRace {
+            mode,
+            masque: None,
+            cf_ws: None,
+            cf_ws_bg: None,
+        };
+    };
+
+    let cf_url = grant.relay_tls_addr.trim().to_string();
+    let want_ws = !cf_url.is_empty() && session_id_16.is_some();
+
+    if mode.is_ws_only() {
+        mux.set_masque_relay(None);
+        mux.set_relay_route(None);
+        let cf_ws = if want_ws {
+            let sid16 = session_id_16.unwrap();
+            match connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, mux.ws_inbound_sender())
+                .await
+            {
+                Ok(cf_handle) => {
+                    mux.set_ws_relay(Some(WsRelayRoute {
+                        sig_tx: cf_handle.sender.clone(),
+                        session_id_16: sid16,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    Some(cf_handle)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "CF WS relay dial failed under QLINK_RELAY_MODE=ws_only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        return PreparedRelayRace {
+            mode,
+            masque: None,
+            cf_ws,
+            cf_ws_bg: None,
+        };
+    }
+
+    if !mode.allows_masque() {
+        // RelayMode::UdpLegacy: skip MASQUE, keep CF WS dialed as backup alongside 0x03 UDP.
+        mux.set_masque_relay(None);
+        let cf_ws = if want_ws {
+            let sid16 = session_id_16.unwrap();
+            match connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, mux.ws_inbound_sender())
+                .await
+            {
+                Ok(cf_handle) => {
+                    mux.set_ws_relay(Some(WsRelayRoute {
+                        sig_tx: cf_handle.sender.clone(),
+                        session_id_16: sid16,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    Some(cf_handle)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "CF WS relay backup dial failed under QLINK_RELAY_MODE=udp_legacy");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        return PreparedRelayRace {
+            mode,
+            masque: None,
+            cf_ws,
+            cf_ws_bg: None,
+        };
+    }
+
+    // RelayMode::Auto: parallel race between MASQUE (500ms budget) and CF WS (900ms budget).
+    let masque_spec = grant.relay_masque_addr.trim().to_string();
+    let token_opt = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok();
+    let want_masque = !masque_spec.is_empty() && token_opt.is_some();
+
+    let masque_in_tx = mux.masque_inbound_sender();
+    let masque_fut = async move {
+        let token = token_opt?;
+        let auth = masque_spec.clone();
+        let res = tokio::time::timeout(MASQUE_RACE_TIMEOUT, async {
+            let server_addr = resolve_relay_addr(&masque_spec)
+                .await
+                .ok_or_else(|| anyhow!("unresolvable relay_masque_addr: {masque_spec}"))?;
+            MasqueRelayHandle::connect(
+                server_addr,
+                &auth,
+                token,
+                role,
+                MASQUE_RACE_TIMEOUT,
+                Some(masque_in_tx),
+            )
+            .await
+        })
+        .await;
+        match res {
+            Ok(Ok(h)) => Some(h),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "MASQUE CONNECT-UDP race failed within 500ms");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("MASQUE CONNECT-UDP race timed out at 500ms");
+                None
+            }
+        }
+    };
+
+    match (want_masque, want_ws) {
+        (true, true) => {
+            let sid16 = session_id_16.unwrap();
+            let ws_in_tx = mux.ws_inbound_sender();
+            let mut ws_task = tokio::spawn(async move {
+                connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, ws_in_tx).await
+            });
+            let mut pinned_masque = std::pin::pin!(masque_fut);
+            let mut ws_finished: Option<Option<CfRelayHandle>> = None;
+            let masque_handle = loop {
+                tokio::select! {
+                    m_res = &mut pinned_masque => {
+                        break m_res;
+                    }
+                    ws_join = &mut ws_task, if ws_finished.is_none() => {
+                        let opt_ws = match ws_join {
+                            Ok(Ok(cf_handle)) => {
+                                mux.set_ws_relay(Some(WsRelayRoute {
+                                    sig_tx: cf_handle.sender.clone(),
+                                    session_id_16: sid16,
+                                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                }));
+                                Some(cf_handle)
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(error = %e, "CF WS relay dial failed during MASQUE race");
+                                None
+                            }
+                            Err(_) => None,
+                        };
+                        ws_finished = Some(opt_ws);
+                    }
+                }
+            };
+            if let Some(mh) = masque_handle {
+                mux.set_masque_relay(Some(MasqueRelayRoute {
+                    handle: mh.clone(),
+                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                }));
+                let (cf_ws, cf_ws_bg) = match ws_finished {
+                    Some(opt) => (opt, None),
+                    None => {
+                        let bg_state = Arc::new(Mutex::new(CfWsBgState {
+                            disarmed: false,
+                            handle: None,
+                        }));
+                        let bg_state_task = bg_state.clone();
+                        let mux_bg = mux.clone();
+                        let watcher = tokio::spawn(async move {
+                            match ws_task.await {
+                                Ok(Ok(cf_handle)) => {
+                                    let mut g = bg_state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !g.disarmed {
+                                        mux_bg.set_ws_relay(Some(WsRelayRoute {
+                                            sig_tx: cf_handle.sender.clone(),
+                                            session_id_16: sid16,
+                                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                        }));
+                                        g.handle = Some(cf_handle);
+                                    } else {
+                                        drop(cf_handle);
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(error = %e, "CF WS background relay dial failed after MASQUE win");
+                                }
+                                Err(_) => {}
+                            }
+                        });
+                        (
+                            None,
+                            Some(CfWsBackgroundDial {
+                                state: bg_state,
+                                abort: watcher.abort_handle(),
+                            }),
+                        )
+                    }
+                };
+                tracing::info!(
+                    server = %mh.server_addr(),
+                    has_ws_backup = cf_ws.is_some(),
+                    has_ws_bg = cf_ws_bg.is_some(),
+                    "MASQUE CONNECT-UDP won 500ms parallel relay race"
+                );
+                return PreparedRelayRace {
+                    mode,
+                    masque: Some(mh),
+                    cf_ws,
+                    cf_ws_bg,
+                };
+            }
+            let cf_ws = match ws_finished {
+                Some(opt) => opt,
+                None => match ws_task.await {
+                    Ok(Ok(cf_handle)) => {
+                        mux.set_ws_relay(Some(WsRelayRoute {
+                            sig_tx: cf_handle.sender.clone(),
+                            session_id_16: sid16,
+                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                        }));
+                        Some(cf_handle)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "CF WS relay dial failed after MASQUE timeout");
+                        None
+                    }
+                    Err(_) => None,
+                },
+            };
+            PreparedRelayRace {
+                mode,
+                masque: None,
+                cf_ws,
+                cf_ws_bg: None,
+            }
+        }
+        (true, false) => {
+            let masque = masque_fut.await;
+            if let Some(ref mh) = masque {
+                mux.set_masque_relay(Some(MasqueRelayRoute {
+                    handle: mh.clone(),
+                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                }));
+                tracing::info!(server = %mh.server_addr(), "MASQUE CONNECT-UDP relay armed");
+            }
+            PreparedRelayRace {
+                mode,
+                masque,
+                cf_ws: None,
+                cf_ws_bg: None,
+            }
+        }
+        (false, true) => {
+            let sid16 = session_id_16.unwrap();
+            let cf_ws = match connect_cf_ws_relay(
+                &cf_url,
+                role,
+                CF_WS_RACE_TIMEOUT,
+                mux.ws_inbound_sender(),
+            )
+            .await
+            {
+                Ok(cf_handle) => {
+                    mux.set_ws_relay(Some(WsRelayRoute {
+                        sig_tx: cf_handle.sender.clone(),
+                        session_id_16: sid16,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    Some(cf_handle)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "CF WS relay pre-dial failed; UDP relay remains ready");
+                    None
+                }
+            };
+            PreparedRelayRace {
+                mode,
+                masque: None,
+                cf_ws,
+                cf_ws_bg: None,
+            }
+        }
+        (false, false) => PreparedRelayRace {
+            mode,
+            masque: None,
+            cf_ws: None,
+            cf_ws_bg: None,
+        },
+    }
+}
+
 /// Runs the 4-tier Free-First race (backward-compatible wrapper defaulting `local_nat` to `NatType::Unknown`).
 pub async fn race_free_first(
     mux: &MuxHandle,
@@ -1476,7 +1836,9 @@ pub async fn race_free_first_with_trickle(
         // Pre-warm Hub UDP relay registration (QAD `0x05` + `0x06` BGP Assist readiness) even if
         // `assist_only = true` or `!allow_pure_relay`, because 17-byte registration is free and
         // wakes observed-address QAD for Symmetric NAT / 5G CGNAT fast punching.
-        if relay_assist || !allow_pure_relay {
+        let relay_mode_pre = relay_mode_from_env();
+        if (relay_assist || !allow_pure_relay) && !(allow_pure_relay && relay_mode_pre.is_ws_only())
+        {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
                     resolve_relay_addr(&grant.relay_udp_addr).await,
@@ -2062,9 +2424,44 @@ pub async fn race_free_first_with_trickle(
         return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
     }
 
+    let relay_mode = relay_mode_from_env();
+    if relay_mode.is_ws_only() {
+        mux.set_masque_relay(None);
+        mux.set_relay_route(None);
+        if mux.has_ws_relay() {
+            tracing::info!(
+                "QLINK_RELAY_MODE=ws_only active; bypassing MASQUE & 0x03 UDP and activating WebSocket Relay"
+            );
+            return Ok(WonPath {
+                route: RouteKind::RelayBackup,
+                peer_addr: RELAY_VIRTUAL_PEER_V4,
+                rtt_ms: 0.0,
+                hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
+            });
+        }
+        return Err(anyhow!("直连与中转通道均不可用，请检查网络后重试"));
+    }
+
+    if !relay_mode.allows_masque() {
+        mux.set_masque_relay(None);
+    } else if mux.has_masque_relay() {
+        mux.set_relay_route(None);
+        tracing::info!(
+            "Direct/P2P did not finish within window; activating RFC 9298 HTTP/3 MASQUE Relay (zero TCP HoL)"
+        );
+        return Ok(WonPath {
+            route: RouteKind::RelayBackup,
+            peer_addr: RELAY_VIRTUAL_PEER_V4,
+            rtt_ms: 0.0,
+            hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
+        });
+    }
+
     // Tier 3A (CF-First cost optimization): when Aliyun Hub signed an independent CF WS Relay URL
-    // (`relay_tls_addr`) and the caller connected it onto `mux`, prefer CF WS Relay BEFORE Aliyun UDP!
-    let prefer_cf_ws = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty())
+    // (`relay_tls_addr`) and the caller connected it onto `mux`, prefer CF WS Relay BEFORE Aliyun UDP
+    // (skipped when `QLINK_RELAY_MODE=udp_legacy` forces 0x03 UDP first).
+    let prefer_cf_ws = !matches!(relay_mode, RelayMode::UdpLegacy)
+        && relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty())
         && mux.has_ws_relay();
     if prefer_cf_ws {
         mux.set_relay_route(None);
@@ -2837,5 +3234,276 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    struct ConnectorEnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ConnectorEnvGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for ConnectorEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn spawn_loopback_masque_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use crate::masque_relay::{
+            decode_connect_udp_request_headers, decode_qpack_headers,
+            encode_connect_udp_response_frame, encode_h3_control_stream_init, masque_endpoint_config,
+            masque_server_config_self_signed, process_peer_uni_stream, read_h3_frame,
+            H3_FRAME_HEADERS,
+        };
+        let server_cfg = masque_server_config_self_signed().unwrap();
+        let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_srv.set_nonblocking(true).unwrap();
+        let addr = std_srv.local_addr().unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let ep = quinn::Endpoint::new(
+            masque_endpoint_config(),
+            Some(server_cfg),
+            std_srv,
+            runtime,
+        )
+        .unwrap();
+        let task = tokio::spawn(async move {
+            while let Some(inc) = ep.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = inc.await else { return };
+                    let Ok(mut srv_ctrl) = conn.open_uni().await else { return };
+                    let _ = srv_ctrl.write_all(&encode_h3_control_stream_init()).await;
+                    if let Ok(cli_uni) = conn.accept_uni().await {
+                        let (tx, _rx) = tokio::sync::oneshot::channel();
+                        let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
+                        tokio::spawn(process_peer_uni_stream(cli_uni, Some(slot)));
+                    }
+                    let Ok((mut req_send, mut req_recv)) = conn.accept_bi().await else { return };
+                    if let Ok(Some(frame)) = read_h3_frame(&mut req_recv, 64 * 1024).await {
+                        if frame.frame_type == H3_FRAME_HEADERS {
+                            if let Ok(hdrs) = decode_qpack_headers(&frame.payload) {
+                                let _ = decode_connect_udp_request_headers(&hdrs);
+                            }
+                        }
+                    }
+                    let _ = req_send
+                        .write_all(&encode_connect_udp_response_frame(200).unwrap())
+                        .await;
+                    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    drop((srv_ctrl, req_send, req_recv));
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    async fn spawn_loopback_ws_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(_ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                });
+            }
+        });
+        (format!("ws://{addr}/ws-relay?sid=0123456789abcdef&exp=9999999999&sig=00"), task)
+    }
+
+    #[tokio::test]
+    async fn connector_500ms_race_masque_wins_and_falls_back_to_ws_and_honors_kill_switches() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConnectorEnvGuard::set("QLINK_RELAY_MODE", None);
+
+        use crate::mux::bind_mux_socket;
+
+        let (masque_addr, masque_srv) = spawn_loopback_masque_server();
+        let (ws_url, ws_srv) = spawn_loopback_ws_server().await;
+        let dead_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sid16 = [0x42u8; 16];
+
+        // 1) Auto mode: live MASQUE + live CF WS -> MASQUE wins <= 500ms and clears relay_route
+        {
+            let (mux_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+            let _ep = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(mux_sock),
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: dead_udp.local_addr().unwrap().to_string(),
+                relay_tls_addr: ws_url.clone(),
+                relay_masque_addr: masque_addr.to_string(),
+                session_token: vec![0x55; 16],
+                ..Default::default()
+            };
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            assert_eq!(prep.mode, RelayMode::Auto);
+            assert!(prep.masque.is_some());
+            assert!(mux.has_masque_relay());
+            let won = race_free_first_with_assist(
+                &mux,
+                &mut ch.probe_rx,
+                [0x11; 32],
+                &[],
+                Some(&grant),
+                true,
+                false,
+                Duration::from_millis(50),
+                NatType::Unknown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(won.route, RouteKind::RelayBackup);
+            assert!(mux.has_masque_relay());
+            assert!(mux.relay_route().is_none());
+        }
+
+        // 2) Auto mode with blocked MASQUE port (silent UDP socket): 500ms timeout falls back seamlessly to WS
+        {
+            let blocked_masque = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (mux_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+            let _ep = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(mux_sock),
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: dead_udp.local_addr().unwrap().to_string(),
+                relay_tls_addr: ws_url.clone(),
+                relay_masque_addr: blocked_masque.local_addr().unwrap().to_string(),
+                session_token: vec![0x66; 16],
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1200),
+                "expected ~500ms MASQUE timeout + parallel WS finish, got {elapsed:?}"
+            );
+            assert!(prep.masque.is_none());
+            assert!(prep.cf_ws.is_some());
+            assert!(!mux.has_masque_relay());
+            assert!(mux.has_ws_relay());
+            let won = race_free_first_with_assist(
+                &mux,
+                &mut ch.probe_rx,
+                [0x11; 32],
+                &[],
+                Some(&grant),
+                true,
+                false,
+                Duration::from_millis(50),
+                NatType::Unknown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(won.route, RouteKind::RelayBackup);
+            assert!(mux.has_ws_relay());
+            assert!(mux.relay_route().is_none());
+        }
+
+        // 3) Real-time Kill-Switch: QLINK_RELAY_MODE=ws_only skips MASQUE & 0x03 UDP
+        {
+            let _g = ConnectorEnvGuard::set("QLINK_RELAY_MODE", Some("ws_only"));
+            let (mux_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+            let _ep = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(mux_sock),
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: dead_udp.local_addr().unwrap().to_string(),
+                relay_tls_addr: ws_url.clone(),
+                relay_masque_addr: masque_addr.to_string(),
+                session_token: vec![0x77; 16],
+                ..Default::default()
+            };
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            assert_eq!(prep.mode, RelayMode::WsOnly);
+            assert!(prep.masque.is_none());
+            assert!(prep.cf_ws.is_some());
+            assert!(!mux.has_masque_relay());
+            let won = race_free_first_with_assist(
+                &mux,
+                &mut ch.probe_rx,
+                [0x11; 32],
+                &[],
+                Some(&grant),
+                true,
+                false,
+                Duration::from_millis(50),
+                NatType::Unknown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(won.route, RouteKind::RelayBackup);
+            assert!(mux.has_ws_relay());
+            assert!(mux.relay_route().is_none());
+        }
+
+        // 4) Real-time Kill-Switch: QLINK_RELAY_MODE=udp_legacy skips MASQUE & prefer_cf_ws, picks 0x03 UDP
+        {
+            let _g = ConnectorEnvGuard::set("QLINK_RELAY_MODE", Some("udp_legacy"));
+            let (mux_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+            let _ep = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                Arc::new(mux_sock),
+                Arc::new(quinn::TokioRuntime),
+            )
+            .unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: dead_udp.local_addr().unwrap().to_string(),
+                relay_tls_addr: ws_url,
+                relay_masque_addr: masque_addr.to_string(),
+                session_token: vec![0x88; 16],
+                ..Default::default()
+            };
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            assert_eq!(prep.mode, RelayMode::UdpLegacy);
+            assert!(prep.masque.is_none());
+            assert!(!mux.has_masque_relay());
+            let won = race_free_first_with_assist(
+                &mux,
+                &mut ch.probe_rx,
+                [0x11; 32],
+                &[],
+                Some(&grant),
+                true,
+                false,
+                Duration::from_millis(50),
+                NatType::Unknown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(won.route, RouteKind::RelayBackup);
+            assert!(mux.relay_route().is_some());
+            assert!(!mux.has_masque_relay());
+        }
+
+        masque_srv.abort();
+        ws_srv.abort();
     }
 }

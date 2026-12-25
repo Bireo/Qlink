@@ -23,10 +23,17 @@ pub struct CfRelayHandle {
     reader_abort: tokio::task::AbortHandle,
 }
 
-impl Drop for CfRelayHandle {
-    fn drop(&mut self) {
+impl CfRelayHandle {
+    /// Immediately aborts the background WebSocket reader/writer tasks.
+    pub fn close(&self) {
         self.writer_abort.abort();
         self.reader_abort.abort();
+    }
+}
+
+impl Drop for CfRelayHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

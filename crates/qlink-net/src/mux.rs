@@ -27,7 +27,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -52,6 +52,10 @@ pub const PMTU_ACK_LEN: usize = 12; // [0x04 | 0x02 | 8B nonce | u16 BE recv_len
 pub const RELAY_HEADER_LEN: usize = 1 + 16;
 const STACK_RELAY_BUF_LEN: usize = 1536;
 const MAX_QLINK_GSO_SEGMENTS: usize = 16;
+pub const RELAY_RX_NONE: u8 = 0;
+pub const RELAY_RX_UDP: u8 = 1;
+pub const RELAY_RX_WS: u8 = 2;
+pub const RELAY_RX_MASQUE: u8 = 3;
 
 /// Real-time kill-switch check for `QLINK_DISABLE_GSO` (strictly uncached; no `OnceLock`).
 pub fn gso_disabled_by_env() -> bool {
@@ -111,17 +115,26 @@ pub fn parse_relay_qad_echo(data: &[u8]) -> Option<([u8; 16], SocketAddr)> {
         return None;
     }
     match ver {
-        4 if data.len() >= 24 => {
+        4 if data.len() == 24 => {
             let ip = Ipv4Addr::new(data[20], data[21], data[22], data[23]);
             Some((token, SocketAddr::new(IpAddr::V4(ip), port)))
         }
-        6 if data.len() >= 36 => {
+        6 if data.len() == 36 => {
             let octets: [u8; 16] = data[20..36].try_into().ok()?;
             let ip = Ipv6Addr::from(octets);
             Some((token, SocketAddr::new(IpAddr::V6(ip), port)))
         }
         _ => None,
     }
+}
+
+/// Builds a `quinn::EndpointConfig` with RFC 9287 Fixed-Bit greasing disabled so QUIC
+/// packets preserve the `0x40` Fixed Bit (or `0x80` Long Header) and stay strictly disjoint
+/// from Qlink `0x00..=0x3F` demultiplex headers.
+pub fn mux_endpoint_config() -> quinn::EndpointConfig {
+    let mut ep_cfg = quinn::EndpointConfig::default();
+    ep_cfg.grease_quic_bit(false);
+    ep_cfg
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +194,7 @@ pub enum PhysicalTarget {
     Direct(SocketAddr),
     UdpRelay(RelayRoute),
     WsRelay,
+    MasqueRelay,
 }
 
 /// Phase 2.2: Logical Peer Alias state allowing seamless Relay <-> P2P hot switching
@@ -212,6 +226,12 @@ pub struct WsRelayRoute {
     pub virtual_peer: SocketAddr,
 }
 
+#[derive(Clone, Debug)]
+pub struct MasqueRelayRoute {
+    pub handle: crate::masque_relay::MasqueRelayHandle,
+    pub virtual_peer: SocketAddr,
+}
+
 #[derive(Debug)]
 pub struct DemuxPacket {
     pub from: SocketAddr,
@@ -228,13 +248,17 @@ pub struct MuxHandle {
     direct_slot: Arc<RwLock<Option<SocketSlot>>>,
     relay: Arc<RwLock<Option<RelayRoute>>>,
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
+    masque_relay: Arc<RwLock<Option<MasqueRelayRoute>>>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
     mux_origin: Instant,
     last_quic_rx_ms: Arc<AtomicU64>,
     /// `0` when no outbound traffic is currently unanswered; otherwise `ms + 1` since `mux_origin`
     /// of the first outbound QUIC packet sent since the last received QUIC packet.
     unanswered_since_ms_plus1: Arc<AtomicU64>,
+    /// Last relay channel that delivered a valid inbound QUIC packet (`0=None, 1=Udp, 2=Ws, 3=Masque`).
+    last_relay_rx_kind: Arc<AtomicU8>,
     ws_inbound_tx: mpsc::Sender<Vec<u8>>,
+    masque_inbound_tx: mpsc::Sender<Vec<u8>>,
     direct_inbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     socket_swap_tx: mpsc::Sender<()>,
     bypass_if_index: Arc<RwLock<Option<u32>>>,
@@ -245,6 +269,12 @@ pub struct MuxHandle {
     /// P4: Client-side 200ms smooth rate bucket (`<=512 kbps`) for outbound `0x06` BGP Assist packets.
     assist_bucket_200ms: Arc<AtomicU64>,
     assist_bucket_bytes: Arc<AtomicU64>,
+    /// C1: Monotonic path epoch bumped on Relay <-> Direct transitions for baseline/GSO reset.
+    path_epoch: Arc<AtomicU64>,
+    /// C1: Cached refreshed `max_transmit_segments` value across path transitions.
+    cached_transmit_segments: Arc<AtomicUsize>,
+    ws_was_armed: Arc<AtomicBool>,
+    masque_was_armed: Arc<AtomicBool>,
 }
 
 impl MuxHandle {
@@ -447,7 +477,12 @@ impl MuxHandle {
     }
 
     pub fn set_ws_relay(&self, route: Option<WsRelayRoute>) {
+        let armed = route.is_some();
         *self.ws_relay.write().unwrap() = route;
+        if armed {
+            self.ws_was_armed.store(true, Ordering::Release);
+            let _ = self.socket_swap_tx.try_send(());
+        }
     }
 
     pub fn has_ws_relay(&self) -> bool {
@@ -461,6 +496,48 @@ impl MuxHandle {
 
     pub fn ws_inbound_sender(&self) -> mpsc::Sender<Vec<u8>> {
         self.ws_inbound_tx.clone()
+    }
+
+    pub fn set_masque_relay(&self, route: Option<MasqueRelayRoute>) {
+        let armed = route.is_some();
+        *self.masque_relay.write().unwrap() = route;
+        if armed {
+            self.masque_was_armed.store(true, Ordering::Release);
+            let _ = self.socket_swap_tx.try_send(());
+        }
+        let _ = self.refresh_transmit_segments();
+    }
+
+    pub fn has_masque_relay(&self) -> bool {
+        self.masque_relay.read().unwrap().is_some()
+    }
+
+    pub fn masque_inbound_sender(&self) -> mpsc::Sender<Vec<u8>> {
+        self.masque_inbound_tx.clone()
+    }
+
+    /// Feeds an incoming E2EE QUIC datagram unwrapped from an HTTP/3 MASQUE tunnel into `quinn`.
+    pub fn inject_masque_relay_datagram(&self, data: Vec<u8>) {
+        let _ = self.masque_inbound_tx.try_send(data);
+    }
+
+    /// Returns the strict inner datagram size cap imposed by an active MASQUE tunnel, if any.
+    pub fn effective_masque_max_datagram_size(&self) -> Option<usize> {
+        self.masque_relay
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.handle.effective_inner_max_datagram_size())
+    }
+
+    #[inline]
+    pub fn last_relay_rx_kind(&self) -> u8 {
+        self.last_relay_rx_kind.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn reset_last_relay_rx_kind(&self) {
+        self.last_relay_rx_kind.store(RELAY_RX_NONE, Ordering::Release);
     }
 
     /// Sends a 17-byte `[0x03 | token]` registration datagram on the relay-anchored socket so the
@@ -558,6 +635,7 @@ impl MuxHandle {
                 PhysicalTarget::UdpRelay(route)
             }
             PhysicalTarget::WsRelay => PhysicalTarget::WsRelay,
+            PhysicalTarget::MasqueRelay => PhysicalTarget::MasqueRelay,
         };
         if alias.active == normalized {
             return alias.switch_count;
@@ -574,7 +652,11 @@ impl MuxHandle {
         }
         alias.rescued_to_relay = false;
         alias.switch_count = alias.switch_count.saturating_add(1);
-        alias.switch_count
+        let count = alias.switch_count;
+        drop(guard);
+        self.path_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.refresh_transmit_segments();
+        count
     }
 
     /// Phase 2.2: Unilateral blackhole self-rescue!
@@ -595,7 +677,44 @@ impl MuxHandle {
         };
         alias.rescued_to_relay = true;
         alias.switch_count = alias.switch_count.saturating_add(1);
+        drop(guard);
+        self.path_epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = self.refresh_transmit_segments();
         Some(relay)
+    }
+
+    /// C1: Returns the current monotonic path migration epoch (`0` at session start).
+    #[inline]
+    pub fn path_epoch(&self) -> u64 {
+        self.path_epoch.load(Ordering::Acquire)
+    }
+
+    /// C1: Increments and returns the path migration epoch.
+    #[inline]
+    pub fn bump_path_epoch(&self) -> u64 {
+        self.path_epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    /// C1: Recomputes and caches the active GSO `max_transmit_segments` after a path transition,
+    /// returning `1` under `UdpRelay` / `WsRelay` / active `dual_send` or `QLINK_DISABLE_GSO`.
+    pub fn refresh_transmit_segments(&self) -> usize {
+        let segs = compute_transmit_segments(
+            &self.relay_slot,
+            &self.direct_slot,
+            &self.peer_alias,
+            &self.relay,
+            &self.ws_relay,
+            &self.masque_relay,
+        );
+        self.cached_transmit_segments.store(segs, Ordering::Release);
+        let _ = self.socket_swap_tx.try_send(());
+        segs
+    }
+
+    /// Returns the most recently refreshed transmit segment count.
+    #[inline]
+    pub fn cached_transmit_segments(&self) -> usize {
+        self.cached_transmit_segments.load(Ordering::Acquire)
     }
 
     pub fn alias_snapshot(&self) -> Option<PeerAliasState> {
@@ -673,28 +792,36 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let direct_slot = Arc::new(RwLock::new(None));
     let relay = Arc::new(RwLock::new(None));
     let ws_relay = Arc::new(RwLock::new(None));
+    let masque_relay = Arc::new(RwLock::new(None));
     let peer_alias = Arc::new(RwLock::new(None));
     let mux_origin = Instant::now();
     let last_quic_rx_ms = Arc::new(AtomicU64::new(0));
     let unanswered_since_ms_plus1 = Arc::new(AtomicU64::new(0));
+    let last_relay_rx_kind = Arc::new(AtomicU8::new(RELAY_RX_NONE));
     let relay_qad_addr = Arc::new(RwLock::new(None));
     let (stun_tx, stun_rx) = mpsc::channel(64);
     let (probe_tx, probe_rx) = mpsc::channel(1024);
     let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
+    let (masque_inbound_tx, masque_inbound_rx) = mpsc::channel(512);
     let (direct_inbound_tx, direct_inbound_rx) = mpsc::channel(64);
     let (socket_swap_tx, socket_swap_rx) = mpsc::channel(8);
     let (assist_tx, assist_rx) = mpsc::channel(256);
+    let ws_was_armed = Arc::new(AtomicBool::new(false));
+    let masque_was_armed = Arc::new(AtomicBool::new(false));
 
     let handle = MuxHandle {
         relay_slot: relay_slot.clone(),
         direct_slot: direct_slot.clone(),
         relay: relay.clone(),
         ws_relay: ws_relay.clone(),
+        masque_relay: masque_relay.clone(),
         peer_alias: peer_alias.clone(),
         mux_origin,
         last_quic_rx_ms: last_quic_rx_ms.clone(),
         unanswered_since_ms_plus1: unanswered_since_ms_plus1.clone(),
+        last_relay_rx_kind: last_relay_rx_kind.clone(),
         ws_inbound_tx,
+        masque_inbound_tx,
         direct_inbound_tx,
         socket_swap_tx,
         bypass_if_index: Arc::new(RwLock::new(None)),
@@ -702,23 +829,32 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
         assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
         assist_bucket_bytes: Arc::new(AtomicU64::new(0)),
+        path_epoch: Arc::new(AtomicU64::new(0)),
+        cached_transmit_segments: Arc::new(AtomicUsize::new(1)),
+        ws_was_armed: ws_was_armed.clone(),
+        masque_was_armed: masque_was_armed.clone(),
     };
     let mux = MuxUdpSocket {
         relay_slot,
         direct_slot,
         relay,
         ws_relay,
+        masque_relay,
         peer_alias,
         mux_origin,
         last_quic_rx_ms,
         unanswered_since_ms_plus1,
+        last_relay_rx_kind,
         ws_inbound_rx: Mutex::new(ws_inbound_rx),
+        masque_inbound_rx: Mutex::new(masque_inbound_rx),
         direct_inbound_rx: Mutex::new(direct_inbound_rx),
         socket_swap_rx: Mutex::new(socket_swap_rx),
         stun_tx,
         probe_tx,
         relay_qad_addr,
         assist_tx,
+        ws_was_armed,
+        masque_was_armed,
     };
     Ok((mux, handle, MuxChannels { stun_rx, probe_rx }))
 }
@@ -900,17 +1036,22 @@ pub struct MuxUdpSocket {
     direct_slot: Arc<RwLock<Option<SocketSlot>>>,
     relay: Arc<RwLock<Option<RelayRoute>>>,
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
+    masque_relay: Arc<RwLock<Option<MasqueRelayRoute>>>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
     mux_origin: Instant,
     last_quic_rx_ms: Arc<AtomicU64>,
     unanswered_since_ms_plus1: Arc<AtomicU64>,
+    last_relay_rx_kind: Arc<AtomicU8>,
     ws_inbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    masque_inbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     direct_inbound_rx: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     socket_swap_rx: Mutex<mpsc::Receiver<()>>,
     stun_tx: mpsc::Sender<DemuxPacket>,
     probe_tx: mpsc::Sender<DemuxPacket>,
     relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
     assist_tx: mpsc::Sender<Vec<u8>>,
+    ws_was_armed: Arc<AtomicBool>,
+    masque_was_armed: Arc<AtomicBool>,
 }
 
 fn sanitize_direct_src_ip(
@@ -1024,6 +1165,25 @@ impl MuxUdpSocket {
             }
             return Ok(());
         }
+        if let Some(ref state) = slot.udp_state {
+            let direct_transmit = Transmit {
+                destination: dst,
+                ecn: transmit.ecn,
+                contents: transmit.contents,
+                segment_size: None,
+                src_ip: sanitize_direct_src_ip(raw_peer, dst, transmit.src_ip),
+            };
+            match slot.sock.try_io(tokio::io::Interest::WRITABLE, || {
+                state.try_send((&*slot.sock).into(), &direct_transmit)
+            }) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                Err(e) => {
+                    tracing::debug!(error = %e, %dst, "Absorbing transient UDP send error");
+                    return Ok(());
+                }
+            }
+        }
         Self::try_send_datagram(&slot.sock, transmit.contents, dst)
     }
 
@@ -1091,6 +1251,28 @@ impl MuxUdpSocket {
                 }
                 Ok(())
             }
+            PhysicalTarget::MasqueRelay => {
+                if let Some(mr) = self.masque_relay.read().unwrap().as_ref() {
+                    if let Some(seg_size) = transmit.segment_size.filter(|&s| s > 0) {
+                        for chunk in transmit.contents.chunks(seg_size) {
+                            if let Err(e) = mr.handle.try_send_inner_datagram(chunk) {
+                                tracing::debug!(
+                                    error = %e,
+                                    len = chunk.len(),
+                                    "MASQUE relay inner datagram send error"
+                                );
+                            }
+                        }
+                    } else if let Err(e) = mr.handle.try_send_inner_datagram(transmit.contents) {
+                        tracing::debug!(
+                            error = %e,
+                            len = transmit.contents.len(),
+                            "MASQUE relay inner datagram send error"
+                        );
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1121,8 +1303,8 @@ impl MuxUdpSocket {
             return false;
         }
 
-        // 2) Qlink P2P / Disco Probe packet -> demux to Probe channel
-        if first == MAGIC_PROBE {
+        // 2) Qlink P2P / Disco Probe packet (strictly 26B PING/PONG) -> demux to Probe channel
+        if first == MAGIC_PROBE && len == 26 && matches!(filled[1], 0x01 | 0x02) {
             let _ = self.probe_tx.try_send(DemuxPacket {
                 from,
                 data: filled.to_vec(),
@@ -1131,33 +1313,34 @@ impl MuxUdpSocket {
         }
 
         // 2.5) Phase 2.3 DF-PMTU probe request -> non-amplifying 12B ACK echo
-        if first == MAGIC_PMTU {
-            if (1200..=1500).contains(&len) && filled[1] == PMTU_KIND_REQ {
-                let mut ack = [0u8; PMTU_ACK_LEN];
-                ack[0] = MAGIC_PMTU;
-                ack[1] = PMTU_KIND_ACK;
-                ack[2..10].copy_from_slice(&filled[2..10]);
-                ack[10..12].copy_from_slice(&(len as u16).to_be_bytes());
-                let _ = slot.sock.try_send_to(&ack, from_raw);
-            }
+        if first == MAGIC_PMTU
+            && (1200..=1500).contains(&len)
+            && filled[1] == PMTU_KIND_REQ
+            && filled[10..18] == [0xA5; 8]
+        {
+            let mut ack = [0u8; PMTU_ACK_LEN];
+            ack[0] = MAGIC_PMTU;
+            ack[1] = PMTU_KIND_ACK;
+            ack[2..10].copy_from_slice(&filled[2..10]);
+            ack[10..12].copy_from_slice(&(len as u16).to_be_bytes());
+            let _ = slot.sock.try_send_to(&ack, from_raw);
             return false;
         }
 
-        // 2.8) M4 Relay QAD observed-address echo (`0x05`)
+        // 2.8) M4 Relay QAD observed-address echo (`0x05`, exact 24B v4 / 36B v6)
         if first == MAGIC_RELAY_QAD {
             if let Some((_tok, observed)) = parse_relay_qad_echo(filled) {
                 *self.relay_qad_addr.write().unwrap() = Some(observed);
+                return false;
             }
-            return false;
         }
 
         // 2.9) P4 Decoupled E2EE BGP Assist side-channel (`0x06`):
         // Validates 16-byte session token against `armed_relay` or `relay`, strips header,
         // and forwards directly to `assist_tx` WITHOUT touching `quinn` or triggering relay flip-back!
-        if first == MAGIC_ASSIST {
-            if len <= RELAY_HEADER_LEN {
-                return false;
-            }
+        // Only consumes packets whose 16B session token matches; unrecognized packets fall through so
+        // RFC 9287 QUIC Fixed-Bit-greased peers can never lose QUIC packets on `0x06`.
+        if first == MAGIC_ASSIST && len > RELAY_HEADER_LEN {
             let token_slice = &filled[1..RELAY_HEADER_LEN];
             let token_ok = self
                 .peer_alias
@@ -1174,15 +1357,13 @@ impl MuxUdpSocket {
                     .is_some_and(|r| r.session_token.as_slice() == token_slice);
             if token_ok {
                 let _ = self.assist_tx.try_send(filled[RELAY_HEADER_LEN..].to_vec());
+                return false;
             }
-            return false;
         }
 
         // 3) Qlink Relay Envelope -> unwrap 17B header & map to logical/virtual peer addr for quinn.
-        if first == MAGIC_RELAY {
-            if len <= RELAY_HEADER_LEN {
-                return false;
-            }
+        // Only consumes packets whose 16B session token matches an active/armed relay route.
+        if first == MAGIC_RELAY && len > RELAY_HEADER_LEN {
             let token_slice = &filled[1..RELAY_HEADER_LEN];
             let mut matched_peer: Option<SocketAddr> = None;
             let mut need_rescue_flip = false;
@@ -1245,20 +1426,20 @@ impl MuxUdpSocket {
                 });
             }
 
-            let Some(virtual_peer) = matched_peer else {
-                return false;
-            };
-            let payload_len = len - RELAY_HEADER_LEN;
-            buf_out.copy_within(RELAY_HEADER_LEN..len, 0);
-            let addr = normalize_target(slot.local_addr, virtual_peer);
-            *meta_out = RecvMeta {
-                addr,
-                len: payload_len,
-                stride: payload_len,
-                ecn: None,
-                dst_ip: None,
-            };
-            return true;
+            if let Some(virtual_peer) = matched_peer {
+                self.last_relay_rx_kind.store(RELAY_RX_UDP, Ordering::Release);
+                let payload_len = len - RELAY_HEADER_LEN;
+                buf_out.copy_within(RELAY_HEADER_LEN..len, 0);
+                let addr = normalize_target(slot.local_addr, virtual_peer);
+                *meta_out = RecvMeta {
+                    addr,
+                    len: payload_len,
+                    stride: payload_len,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                return true;
+            }
         }
 
         // 4) Standard QUIC packet -> lock-light read + atomic rx timestamp
@@ -1305,17 +1486,17 @@ impl MuxUdpSocket {
         *meta_out = RecvMeta {
             addr: effective_addr,
             len,
-            stride: len,
-            ecn: None,
-            dst_ip: None,
+            stride: meta_out.stride.max(1).min(len),
+            ecn: meta_out.ecn,
+            dst_ip: meta_out.dst_ip,
         };
         true
     }
 
     /// Drains ready UDP packets from `slot` into `bufs[count..cap]`.
-    /// Uses `poll_recv_from(cx)` only when `*count == 0` (to register readiness waker cleanly),
-    /// and lock-free non-blocking `try_recv_from` for subsequent packets in the same batch so
-    /// we never exhaust Tokio's coop budget or spuriously clear Windows AFD readiness mid-batch!
+    /// Prefers `quinn::udp::UdpSocketState::recv` (`poll_recv_ready` + `try_io(READABLE)`) so
+    /// Windows AFD readiness, `ECN`, and `PKTINFO` match `quinn`'s native Tokio driver cleanly;
+    /// falls back to `poll_recv_from`/`try_recv_from` if `udp_state` is unavailable.
     fn drain_socket_batch(
         &self,
         cx: &mut Context<'_>,
@@ -1327,16 +1508,46 @@ impl MuxUdpSocket {
     ) -> io::Result<()> {
         while *count < cap {
             let idx = *count;
-            let recv_res = if *count == 0 {
+            let recv_res = if let Some(ref state) = slot.udp_state {
+                match slot.sock.poll_recv_ready(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(e)) => Err(e),
+                    Poll::Ready(Ok(())) => {
+                        match slot.sock.try_io(tokio::io::Interest::READABLE, || {
+                            state.recv(
+                                (&*slot.sock).into(),
+                                &mut bufs[idx..idx + 1],
+                                &mut meta[idx..idx + 1],
+                            )
+                        }) {
+                            Ok(0) => continue,
+                            Ok(_) => Ok((meta[idx].len, meta[idx].addr)),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            } else if *count == 0 {
                 let mut read_buf = tokio::io::ReadBuf::new(&mut bufs[idx]);
                 match slot.sock.poll_recv_from(cx, &mut read_buf) {
                     Poll::Pending => break,
-                    Poll::Ready(Ok(from_raw)) => Ok((read_buf.filled().len(), from_raw)),
+                    Poll::Ready(Ok(from_raw)) => {
+                        let len = read_buf.filled().len();
+                        meta[idx].stride = len;
+                        meta[idx].ecn = None;
+                        meta[idx].dst_ip = None;
+                        Ok((len, from_raw))
+                    }
                     Poll::Ready(Err(e)) => Err(e),
                 }
             } else {
                 match slot.sock.try_recv_from(&mut bufs[idx]) {
-                    Ok((len, from_raw)) => Ok((len, from_raw)),
+                    Ok((len, from_raw)) => {
+                        meta[idx].stride = len;
+                        meta[idx].ecn = None;
+                        meta[idx].dst_ip = None;
+                        Ok((len, from_raw))
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => Err(e),
                 }
@@ -1457,7 +1668,61 @@ impl AsyncUdpSocket for MuxUdpSocket {
             return res;
         }
 
-        // 1. UDP Backup Relay route (legacy / pre-alias)
+        // 1. Pre-alias Relay routing: honor the relay channel that last delivered inbound QUIC
+        // when multiple relay channels are armed simultaneously (zero asymmetric channel split!).
+        let rx_kind = self.last_relay_rx_kind.load(Ordering::Acquire);
+        if rx_kind == RELAY_RX_MASQUE {
+            if let Some(mr) = self.masque_relay.read().unwrap().as_ref() {
+                if dest == unwrap_v4_mapped(mr.virtual_peer) {
+                    return self.send_via_target(
+                        &relay_slot,
+                        direct_slot.as_ref(),
+                        &PhysicalTarget::MasqueRelay,
+                        transmit,
+                        false,
+                    );
+                }
+            }
+        } else if rx_kind == RELAY_RX_WS {
+            if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
+                if dest == unwrap_v4_mapped(ws.virtual_peer) {
+                    return self.send_via_target(
+                        &relay_slot,
+                        direct_slot.as_ref(),
+                        &PhysicalTarget::WsRelay,
+                        transmit,
+                        false,
+                    );
+                }
+            }
+        } else if rx_kind == RELAY_RX_UDP {
+            if let Some(route) = self.relay.read().unwrap().as_ref() {
+                if dest == unwrap_v4_mapped(route.virtual_peer) {
+                    return self.send_via_target(
+                        &relay_slot,
+                        direct_slot.as_ref(),
+                        &PhysicalTarget::UdpRelay(route.clone()),
+                        transmit,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // Default pre-alias priority when no inbound relay packet has been seen yet:
+        // MASQUE (zero TCP HoL) -> 0x03 UDP Relay -> WS Relay.
+        if let Some(mr) = self.masque_relay.read().unwrap().as_ref() {
+            if dest == unwrap_v4_mapped(mr.virtual_peer) {
+                return self.send_via_target(
+                    &relay_slot,
+                    direct_slot.as_ref(),
+                    &PhysicalTarget::MasqueRelay,
+                    transmit,
+                    false,
+                );
+            }
+        }
+        // 2. UDP Backup Relay route (legacy / pre-alias)
         if let Some(route) = self.relay.read().unwrap().as_ref() {
             if dest == unwrap_v4_mapped(route.virtual_peer) {
                 return self.send_via_target(
@@ -1469,7 +1734,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
                 );
             }
         }
-        // 2. WebSocket Relay Tunnel route
+        // 3. WebSocket Relay Tunnel route
         if let Some(ws) = self.ws_relay.read().unwrap().as_ref() {
             if dest == unwrap_v4_mapped(ws.virtual_peer) {
                 return self.send_via_target(
@@ -1482,8 +1747,9 @@ impl AsyncUdpSocket for MuxUdpSocket {
             }
         }
         let slot = direct_slot.as_ref().unwrap_or(&relay_slot);
-        let pre_alias_gso_allowed =
-            self.relay.read().unwrap().is_none() && self.ws_relay.read().unwrap().is_none();
+        let pre_alias_gso_allowed = self.relay.read().unwrap().is_none()
+            && self.ws_relay.read().unwrap().is_none()
+            && self.masque_relay.read().unwrap().is_none();
         Self::send_direct_transmit(slot, dest, transmit, pre_alias_gso_allowed)
     }
 
@@ -1535,31 +1801,95 @@ impl AsyncUdpSocket for MuxUdpSocket {
 
         // 1) Poll incoming E2EE QUIC datagrams arriving via WebSocket Relay Tunnel
         let ws_active = self.ws_relay.read().unwrap().is_some();
-        if let Ok(mut rx) = self.ws_inbound_rx.lock() {
-            while count < cap {
-                match rx.poll_recv(cx) {
-                    Poll::Ready(Some(data)) => {
-                        if !ws_active {
-                            continue;
+        if ws_active || self.ws_was_armed.load(Ordering::Acquire) {
+            if let Ok(mut rx) = self.ws_inbound_rx.lock() {
+                while count < cap {
+                    match rx.poll_recv(cx) {
+                        Poll::Ready(Some(data)) => {
+                            if !ws_active {
+                                continue;
+                            }
+                            if self.peer_alias.read().unwrap().is_none()
+                                && self.relay.read().unwrap().is_some()
+                            {
+                                *self.relay.write().unwrap() = None;
+                            }
+                            self.last_quic_rx_ms.store(
+                                self.mux_origin.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+                            self.last_relay_rx_kind.store(RELAY_RX_WS, Ordering::Release);
+                            let peer_target = self
+                                .peer_alias
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .map(|a| a.logical_peer)
+                                .unwrap_or(RELAY_VIRTUAL_PEER_V4);
+                            let n = data.len().min(bufs[count].len());
+                            bufs[count][..n].copy_from_slice(&data[..n]);
+                            let addr = normalize_target(relay_slot.local_addr, peer_target);
+                            meta[count] = RecvMeta {
+                                addr,
+                                len: n,
+                                stride: n,
+                                ecn: None,
+                                dst_ip: None,
+                            };
+                            count += 1;
                         }
-                        if self.peer_alias.read().unwrap().is_none()
-                            && self.relay.read().unwrap().is_some()
-                        {
-                            *self.relay.write().unwrap() = None;
-                        }
-                        let n = data.len().min(bufs[count].len());
-                        bufs[count][..n].copy_from_slice(&data[..n]);
-                        let addr = normalize_target(relay_slot.local_addr, RELAY_VIRTUAL_PEER_V4);
-                        meta[count] = RecvMeta {
-                            addr,
-                            len: n,
-                            stride: n,
-                            ecn: None,
-                            dst_ip: None,
-                        };
-                        count += 1;
+                        _ => break,
                     }
-                    _ => break,
+                }
+            }
+        }
+
+        // 1.5) Poll incoming E2EE QUIC datagrams arriving via HTTP/3 MASQUE Relay Tunnel
+        let masque_active = self.masque_relay.read().unwrap().is_some();
+        if masque_active || self.masque_was_armed.load(Ordering::Acquire) {
+            if let Ok(mut rx) = self.masque_inbound_rx.lock() {
+                while count < cap {
+                    match rx.poll_recv(cx) {
+                        Poll::Ready(Some(data)) => {
+                            if !masque_active {
+                                continue;
+                            }
+                            self.last_quic_rx_ms.store(
+                                self.mux_origin.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
+                            self.last_relay_rx_kind
+                                .store(RELAY_RX_MASQUE, Ordering::Release);
+                            let peer_target = self
+                                .peer_alias
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .map(|a| a.logical_peer)
+                                .unwrap_or_else(|| {
+                                    self.masque_relay
+                                        .read()
+                                        .unwrap()
+                                        .as_ref()
+                                        .map(|r| r.virtual_peer)
+                                        .unwrap_or(RELAY_VIRTUAL_PEER_V4)
+                                });
+                            let n = data.len().min(bufs[count].len());
+                            bufs[count][..n].copy_from_slice(&data[..n]);
+                            let addr = normalize_target(relay_slot.local_addr, peer_target);
+                            meta[count] = RecvMeta {
+                                addr,
+                                len: n,
+                                stride: n,
+                                ecn: None,
+                                dst_ip: None,
+                            };
+                            count += 1;
+                        }
+                        _ => break,
+                    }
                 }
             }
         }
@@ -1591,29 +1921,14 @@ impl AsyncUdpSocket for MuxUdpSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        if gso_disabled_by_env() {
-            return 1;
-        }
-        let direct_slot = self.direct_slot.read().unwrap().clone();
-        let relay_slot = self.relay_slot.read().unwrap().clone();
-        let active_slot = direct_slot.as_ref().unwrap_or(&relay_slot);
-
-        if let Some(ref alias) = *self.peer_alias.read().unwrap() {
-            let now = Instant::now();
-            let in_dual_send = alias
-                .dual_send
-                .as_ref()
-                .is_some_and(|(_, until)| now < *until);
-            if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_dual_send {
-                return active_slot.max_gso_segments();
-            }
-            return 1;
-        }
-
-        if self.relay.read().unwrap().is_some() || self.ws_relay.read().unwrap().is_some() {
-            return 1;
-        }
-        active_slot.max_gso_segments()
+        compute_transmit_segments(
+            &self.relay_slot,
+            &self.direct_slot,
+            &self.peer_alias,
+            &self.relay,
+            &self.ws_relay,
+            &self.masque_relay,
+        )
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -1623,6 +1938,39 @@ impl AsyncUdpSocket for MuxUdpSocket {
     fn may_fragment(&self) -> bool {
         false
     }
+}
+
+fn compute_transmit_segments(
+    relay_slot: &RwLock<SocketSlot>,
+    direct_slot: &RwLock<Option<SocketSlot>>,
+    peer_alias: &RwLock<Option<PeerAliasState>>,
+    relay: &RwLock<Option<RelayRoute>>,
+    ws_relay: &RwLock<Option<WsRelayRoute>>,
+    masque_relay: &RwLock<Option<MasqueRelayRoute>>,
+) -> usize {
+    if gso_disabled_by_env() || masque_relay.read().unwrap().is_some() {
+        return 1;
+    }
+    let direct_slot = direct_slot.read().unwrap().clone();
+    let relay_slot = relay_slot.read().unwrap().clone();
+    let active_slot = direct_slot.as_ref().unwrap_or(&relay_slot);
+
+    if let Some(ref alias) = *peer_alias.read().unwrap() {
+        let now = Instant::now();
+        let in_dual_send = alias
+            .dual_send
+            .as_ref()
+            .is_some_and(|(_, until)| now < *until);
+        if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_dual_send {
+            return active_slot.max_gso_segments();
+        }
+        return 1;
+    }
+
+    if relay.read().unwrap().is_some() || ws_relay.read().unwrap().is_some() {
+        return 1;
+    }
+    active_slot.max_gso_segments()
 }
 
 #[cfg(test)]
@@ -2083,5 +2431,277 @@ mod tests {
             cli_mux.active_direct_slot().gso_disabled.load(Ordering::Acquire),
             srv_mux.active_direct_slot().gso_disabled.load(Ordering::Acquire),
         );
+    }
+
+    #[tokio::test]
+    async fn masque_relay_disables_gso_splits_segments_and_maps_rx_source() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
+
+        use crate::masque_relay::{
+            decode_connect_udp_request_headers, decode_qpack_headers,
+            encode_connect_udp_response_frame, encode_h3_control_stream_init, masque_endpoint_config,
+            masque_server_config_self_signed, process_peer_uni_stream, read_h3_frame,
+            unwrap_masque_udp_datagram, wrap_masque_udp_datagram, MasqueRelayHandle,
+            H3_FRAME_HEADERS,
+        };
+        use futures_util::future::poll_fn;
+
+        let server_cfg = masque_server_config_self_signed().unwrap();
+        let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_srv.set_nonblocking(true).unwrap();
+        let server_addr = std_srv.local_addr().unwrap();
+        let runtime = quinn::default_runtime().unwrap();
+        let server_ep = quinn::Endpoint::new(
+            masque_endpoint_config(),
+            Some(server_cfg),
+            std_srv,
+            runtime,
+        )
+        .unwrap();
+
+        let (srv_rx_tx, mut srv_rx_rx) = mpsc::channel::<Vec<u8>>(8);
+        let srv_task = tokio::spawn(async move {
+            let incoming = server_ep.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let mut srv_ctrl = conn.open_uni().await.unwrap();
+            srv_ctrl
+                .write_all(&encode_h3_control_stream_init())
+                .await
+                .unwrap();
+
+            let cli_uni = conn.accept_uni().await.unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let slot = Arc::new(Mutex::new(Some(tx)));
+            tokio::spawn(process_peer_uni_stream(cli_uni, Some(slot)));
+            let _ = rx.await.unwrap().unwrap();
+
+            let (mut req_send, mut req_recv) = conn.accept_bi().await.unwrap();
+            let qsid = req_recv.id().index();
+            let req_frame = read_h3_frame(&mut req_recv, 64 * 1024).await.unwrap().unwrap();
+            assert_eq!(req_frame.frame_type, H3_FRAME_HEADERS);
+            let hdrs = decode_qpack_headers(&req_frame.payload).unwrap();
+            let _ = decode_connect_udp_request_headers(&hdrs).unwrap();
+            req_send
+                .write_all(&encode_connect_udp_response_frame(200).unwrap())
+                .await
+                .unwrap();
+
+            for _ in 0..2 {
+                let dgram = conn.read_datagram().await.unwrap();
+                let (rx_qsid, inner) = unwrap_masque_udp_datagram(&dgram).unwrap();
+                assert_eq!(rx_qsid, qsid);
+                srv_rx_tx.send(inner.to_vec()).await.unwrap();
+            }
+            // Echo one packet back through MASQUE tunnel
+            let mut reply = vec![0x40u8; 64];
+            reply[1..6].copy_from_slice(b"M_ACK");
+            conn.send_datagram(wrap_masque_udp_datagram(qsid, &reply))
+                .unwrap();
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            drop((srv_ctrl, req_send, req_recv));
+            server_ep.close(0u32.into(), b"done");
+        });
+
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let baseline = mux_sock.max_transmit_segments();
+        let handle = MasqueRelayHandle::connect(
+            server_addr,
+            &server_addr.to_string(),
+            [0x33; 16],
+            'v',
+            Duration::from_secs(3),
+            Some(mux.masque_inbound_sender()),
+        )
+        .await
+        .unwrap();
+
+        mux.set_masque_relay(Some(MasqueRelayRoute {
+            handle: handle.clone(),
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+        assert!(mux.has_masque_relay());
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+        assert!(mux.effective_masque_max_datagram_size().is_some());
+
+        // Even if PhysicalTarget::Direct is temporarily set while masque_relay is armed, GSO stays 1.
+        let direct_peer: SocketAddr = "127.0.0.1:45120".parse().unwrap();
+        mux.set_logical_peer_alias(
+            direct_peer,
+            PhysicalTarget::Direct(direct_peer),
+            None,
+        );
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+
+        // Switch alias to PhysicalTarget::MasqueRelay (verifies Clone+Debug+PartialEq+Eq too).
+        let target_a = PhysicalTarget::MasqueRelay;
+        let target_b = target_a.clone();
+        assert_eq!(target_a, target_b);
+        assert!(!format!("{target_a:?}").is_empty());
+        mux.switch_alias_with_dual_send(PhysicalTarget::MasqueRelay, Duration::ZERO);
+        assert_eq!(mux_sock.max_transmit_segments(), 1);
+
+        // Send segmented 2400B transmit (segment_size = 1200) -> must split into 2 MASQUE inner dgrams
+        let mut payload = vec![0x40u8; 2400];
+        payload[..1200].fill(0xC1);
+        payload[1200..].fill(0xD2);
+        let tx = Transmit {
+            destination: direct_peer,
+            ecn: None,
+            contents: &payload,
+            segment_size: Some(1200),
+            src_ip: None,
+        };
+        mux_sock.try_send(&tx).unwrap();
+
+        let p1 = tokio::time::timeout(Duration::from_secs(2), srv_rx_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let p2 = tokio::time::timeout(Duration::from_secs(2), srv_rx_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.len(), 1200);
+        assert_eq!(p2.len(), 1200);
+        assert!(p1.iter().all(|&b| b == 0xC1));
+        assert!(p2.iter().all(|&b| b == 0xD2));
+
+        // Receive echoed packet through poll_recv and verify source address rewrite + last_relay_rx_kind
+        let mut rx_buf = [0u8; 2048];
+        let mut metas = [RecvMeta::default()];
+        let n_recvd = tokio::time::timeout(Duration::from_secs(2), async {
+            poll_fn(|cx| {
+                let mut iov = [IoSliceMut::new(&mut rx_buf)];
+                mux_sock.poll_recv(cx, &mut iov, &mut metas)
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n_recvd, 1);
+        assert_eq!(metas[0].len, 64);
+        assert_eq!(&rx_buf[1..6], b"M_ACK");
+        assert_eq!(
+            unwrap_v4_mapped(metas[0].addr),
+            direct_peer,
+            "MASQUE inbound must rewrite source addr to peer_alias.logical_peer"
+        );
+        assert_eq!(mux.last_relay_rx_kind(), RELAY_RX_MASQUE);
+
+        // Verify pre-alias multi-relay disambiguation via last_relay_rx_kind:
+        // When both masque_relay and ws_relay are armed in pre-alias, inbound WS RX switches
+        // subsequent pre-alias replies to WsRelay instead of misrouting onto MasqueRelay.
+        *mux.peer_alias.write().unwrap() = None;
+        let (ws_tx, mut ws_rx) = mpsc::channel::<Bytes>(8);
+        mux.set_ws_relay(Some(WsRelayRoute {
+            sig_tx: SignalSender::from_bytes_channel(ws_tx),
+            session_id_16: [0x99; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+        mux.inject_ws_relay_datagram(vec![0x40; 32]);
+        let n_ws = tokio::time::timeout(Duration::from_secs(1), async {
+            poll_fn(|cx| {
+                let mut iov = [IoSliceMut::new(&mut rx_buf)];
+                mux_sock.poll_recv(cx, &mut iov, &mut metas)
+            })
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n_ws, 1);
+        assert_eq!(
+            unwrap_v4_mapped(metas[0].addr),
+            RELAY_VIRTUAL_PEER_V4,
+            "pre-alias WS inbound must map source addr to RELAY_VIRTUAL_PEER_V4"
+        );
+        assert_eq!(mux.last_relay_rx_kind(), RELAY_RX_WS);
+
+        let reply_tx = Transmit {
+            destination: RELAY_VIRTUAL_PEER_V4,
+            ecn: None,
+            contents: b"\x40ws_reply",
+            segment_size: None,
+            src_ip: None,
+        };
+        mux_sock.try_send(&reply_tx).unwrap();
+        let ws_frame = ws_rx.try_recv().expect("pre-alias reply must follow last_relay_rx_kind == WS");
+        assert!(ws_frame.ends_with(b"\x40ws_reply"));
+
+        mux.set_ws_relay(None);
+        mux.set_masque_relay(None);
+        mux.reset_last_relay_rx_kind();
+        assert_eq!(mux.last_relay_rx_kind(), RELAY_RX_NONE);
+        assert_eq!(mux_sock.max_transmit_segments(), baseline);
+
+        handle.close();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn early_ws_and_masque_packets_preserved_until_armed_then_drained_after_disarm() {
+        use std::future::poll_fn;
+        let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+
+        // Inject early packets BEFORE either tunnel is armed.
+        mux.inject_ws_relay_datagram(b"\x40early_ws".to_vec());
+        mux.inject_masque_relay_datagram(b"\x40early_mq".to_vec());
+
+        let mut rx_buf = [0u8; 256];
+        let mut metas = [RecvMeta::default()];
+
+        let mut polled = false;
+        let early_res = poll_fn(|cx| {
+            if polled {
+                return Poll::Ready(None);
+            }
+            polled = true;
+            let mut iov = [IoSliceMut::new(&mut rx_buf)];
+            match mux_sock.poll_recv(cx, &mut iov, &mut metas) {
+                Poll::Ready(Ok(n)) => Poll::Ready(Some(n)),
+                Poll::Ready(Err(e)) => panic!("unexpected err: {e}"),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+        assert_eq!(early_res, None, "unarmed tunnels must not consume or drop early packets");
+
+        // Now arm WS relay; early WS packet must still be delivered!
+        let (ws_tx, _ws_rx) = mpsc::channel::<Bytes>(8);
+        mux.set_ws_relay(Some(WsRelayRoute {
+            sig_tx: SignalSender::from_bytes_channel(ws_tx),
+            session_id_16: [0x12; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        }));
+        let n_ws = poll_fn(|cx| {
+            let mut iov = [IoSliceMut::new(&mut rx_buf)];
+            mux_sock.poll_recv(cx, &mut iov, &mut metas)
+        })
+        .await
+        .unwrap();
+        assert_eq!(n_ws, 1);
+        assert_eq!(&rx_buf[..metas[0].len], b"\x40early_ws");
+
+        // Disarm WS relay; any stale packet arriving afterwards must be drained and discarded.
+        mux.set_ws_relay(None);
+        mux.inject_ws_relay_datagram(b"\x40stale_ws".to_vec());
+        let mut polled2 = false;
+        let stale_res = poll_fn(|cx| {
+            if polled2 {
+                return Poll::Ready(None);
+            }
+            polled2 = true;
+            let mut iov = [IoSliceMut::new(&mut rx_buf)];
+            match mux_sock.poll_recv(cx, &mut iov, &mut metas) {
+                Poll::Ready(Ok(n)) => Poll::Ready(Some(n)),
+                Poll::Ready(Err(e)) => panic!("unexpected err: {e}"),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+        assert_eq!(stale_res, None, "disarmed WS tunnel must drain stale packets");
     }
 }

@@ -149,6 +149,126 @@ impl SkewSafeTransitFilter {
     }
 }
 
+/// Output of `DelayGradientEstimator` for 25–50ms single-loop GCC/SCReAM feedback.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DelayGradientEstimate {
+    pub gradient_ms_per_s: f32,
+    pub filtered_queue_delay_ms: f32,
+}
+
+/// Packet-level one-way delay gradient & asymmetric trend filter (GCC/SCReAM style).
+///
+/// Cancels arbitrary cross-machine monotonic clock offsets via `u16` wrap-safe anchor differences,
+/// tracks queuing build-up rapidly (`alpha_up = 0.35`) while decaying gently (`alpha_down = 0.12`)
+/// to resist wireless micro-jitter, and supports explicit `reset()` on path transitions.
+#[derive(Clone, Debug, Default)]
+pub struct DelayGradientEstimator {
+    anchor_recv_low: Option<u16>,
+    anchor_send_low: Option<u16>,
+    base_rel_offset_ms: f64,
+    has_base: bool,
+    filtered_queue_delay_ms: f64,
+    gradient_ms_per_s: f64,
+    last_group_at: Option<std::time::Instant>,
+    last_group_filtered_ms: f64,
+}
+
+impl DelayGradientEstimator {
+    /// Clears path baseline & trend state on `Relay <-> Direct` path migration.
+    pub fn reset(&mut self) {
+        self.anchor_recv_low = None;
+        self.anchor_send_low = None;
+        self.base_rel_offset_ms = 0.0;
+        self.has_base = false;
+        self.filtered_queue_delay_ms = 0.0;
+        self.gradient_ms_per_s = 0.0;
+        self.last_group_at = None;
+        self.last_group_filtered_ms = 0.0;
+    }
+
+    /// Observes an incoming media packet `(send_ts_ms_low, recv_mono_ms_low)` and updates the
+    /// filtered one-way queue delay & delay gradient slope (`ms/s`).
+    pub fn observe_packet(
+        &mut self,
+        send_ts_ms_low: u16,
+        recv_mono_ms_low: u16,
+        now: std::time::Instant,
+    ) -> DelayGradientEstimate {
+        let (a_recv, a_send) = match (self.anchor_recv_low, self.anchor_send_low) {
+            (Some(r), Some(s)) => (r, s),
+            _ => {
+                self.anchor_recv_low = Some(recv_mono_ms_low);
+                self.anchor_send_low = Some(send_ts_ms_low);
+                self.base_rel_offset_ms = 0.0;
+                self.has_base = true;
+                self.last_group_at = Some(now);
+                self.last_group_filtered_ms = 0.0;
+                return DelayGradientEstimate::default();
+            }
+        };
+
+        let d_recv = SkewSafeTransitFilter::diff_u16(recv_mono_ms_low, a_recv);
+        let d_send = SkewSafeTransitFilter::diff_u16(send_ts_ms_low, a_send);
+        // Re-anchor cleanly before i16 wrap (> 20s) while preserving current filtered state.
+        if d_recv.abs() > 20_000 || d_send.abs() > 20_000 {
+            let cur_q = self.filtered_queue_delay_ms;
+            self.anchor_recv_low = Some(recv_mono_ms_low);
+            self.anchor_send_low = Some(send_ts_ms_low);
+            self.base_rel_offset_ms = -cur_q;
+            self.has_base = true;
+            self.last_group_at = Some(now);
+            self.last_group_filtered_ms = cur_q;
+            return self.snapshot();
+        }
+
+        let rel_offset = f64::from(d_recv - d_send);
+        if !self.has_base || rel_offset < self.base_rel_offset_ms {
+            self.base_rel_offset_ms = rel_offset;
+            self.has_base = true;
+        } else {
+            // Very slow upward drift (+0.002 * queue_delay) avoids permanent route-drift lock-in.
+            let q_cur = (rel_offset - self.base_rel_offset_ms).max(0.0);
+            self.base_rel_offset_ms += 0.002 * q_cur;
+        }
+
+        let raw_q = (rel_offset - self.base_rel_offset_ms).clamp(0.0, 1000.0);
+        // Asymmetric EWMA: rise fast on queue growth (0.35), decay conservatively (0.12).
+        let alpha = if raw_q > self.filtered_queue_delay_ms {
+            0.35
+        } else {
+            0.12
+        };
+        self.filtered_queue_delay_ms =
+            self.filtered_queue_delay_ms * (1.0 - alpha) + raw_q * alpha;
+
+        // Compute inter-group trend slope over intervals >= 2 ms (ignoring intra-burst same-ms arrivals).
+        if let Some(prev_at) = self.last_group_at {
+            let dt_s = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt_s >= 0.002 {
+                let inst_slope =
+                    (self.filtered_queue_delay_ms - self.last_group_filtered_ms) / dt_s;
+                self.gradient_ms_per_s =
+                    (self.gradient_ms_per_s * 0.65 + inst_slope * 0.35).clamp(-5000.0, 5000.0);
+                self.last_group_at = Some(now);
+                self.last_group_filtered_ms = self.filtered_queue_delay_ms;
+            }
+        } else {
+            self.last_group_at = Some(now);
+            self.last_group_filtered_ms = self.filtered_queue_delay_ms;
+        }
+
+        self.snapshot()
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> DelayGradientEstimate {
+        DelayGradientEstimate {
+            gradient_ms_per_s: self.gradient_ms_per_s as f32,
+            filtered_queue_delay_ms: self.filtered_queue_delay_ms as f32,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SegmentedLatencyTracker {
     cap: SampleRing,
@@ -292,5 +412,39 @@ mod tests {
         assert!((snap.cap_p50_ms - 3.5).abs() < 0.05);
         assert!((snap.enc_p50_ms - 2.1).abs() < 0.05);
         assert!(snap.net_fec_p99_ms >= 25.0);
+    }
+
+    #[test]
+    fn delay_gradient_estimator_tracks_queue_buildup_and_resets_cleanly() {
+        let mut est = DelayGradientEstimator::default();
+        let t0 = std::time::Instant::now();
+        let offset: u16 = 50_000;
+        // Steady 16ms frame cadence with zero queue growth -> ~0 queue delay & ~0 gradient
+        for i in 0u16..10 {
+            let s = offset.wrapping_add(i * 16);
+            let r = i * 16 + 2;
+            let e = est.observe_packet(s, r, t0 + std::time::Duration::from_millis(u64::from(i) * 16));
+            assert!(e.filtered_queue_delay_ms < 0.5, "steady queue should stay ~0: {e:?}");
+        }
+        // Inject +18ms queuing ramp over 30ms (two 15ms steps)
+        let e1 = est.observe_packet(
+            offset.wrapping_add(10 * 16),
+            10 * 16 + 2 + 10,
+            t0 + std::time::Duration::from_millis(160),
+        );
+        let e2 = est.observe_packet(
+            offset.wrapping_add(11 * 16),
+            11 * 16 + 2 + 18,
+            t0 + std::time::Duration::from_millis(176),
+        );
+        assert!(
+            e2.filtered_queue_delay_ms > e1.filtered_queue_delay_ms && e2.gradient_ms_per_s > 20.0,
+            "queue buildup must produce positive gradient & filtered queue delay: e1={e1:?}, e2={e2:?}"
+        );
+        // Reset on path migration clears baseline & gradient immediately
+        est.reset();
+        let after = est.snapshot();
+        assert_eq!(after.filtered_queue_delay_ms, 0.0);
+        assert_eq!(after.gradient_ms_per_s, 0.0);
     }
 }

@@ -13,6 +13,7 @@
 //!    (e.g. dual-network teardown or dead relay), signals the session to dial a fresh replacement
 //!    QUIC connection BEFORE closing the stalled one.
 
+use crate::congestion_cc::MediaCcBridge;
 use crate::connector::{
     build_probe, build_symmetric_prediction_ports, is_sane_probe_target, verify_probe,
 };
@@ -253,13 +254,38 @@ impl PathMigrationController {
     /// Uses `unanswered_tx_ms` (continuous outbound QUIC traffic with zero inbound response) so idle static
     /// desktops NEVER falsely trigger blackhole failover onto Relay!
     pub fn evaluate_health(&mut self, mux: &MuxHandle) -> MigrationAction {
-        self.evaluate_health_with_rtt(mux, 0.0)
+        self.evaluate_health_with_rtt_and_bridge(mux, 0.0, None)
     }
 
     /// RTT-aware health evaluation: keeps `cfg.blackhole_rescue_after` (400ms) on low-RTT LAN links,
     /// while extending the rescue threshold to `max(cfg, 1400ms)` on WAN/IPv6/5G links (`rtt_ms >= 25ms`)
     /// so normal cellular/wireless jitter spikes never falsely trip unilateral Relay failover.
     pub fn evaluate_health_with_rtt(&mut self, mux: &MuxHandle, rtt_ms: f64) -> MigrationAction {
+        self.evaluate_health_with_rtt_and_bridge(mux, rtt_ms, None)
+    }
+
+    /// C1: Explicit path-transition reset hook invoked on `Relay <-> Direct` switches.
+    /// Bumps `MediaCcBridge::epoch` (flushing stale RTT / LEDBAT `base_delay`), refreshes GSO
+    /// `max_transmit_segments` on `MuxHandle`, and returns the updated path epoch.
+    pub fn on_path_transition_reset(
+        &self,
+        mux: &MuxHandle,
+        cc_bridge: Option<&MediaCcBridge>,
+    ) -> u64 {
+        if let Some(bridge) = cc_bridge {
+            bridge.bump_epoch();
+        }
+        let _ = mux.refresh_transmit_segments();
+        mux.bump_path_epoch()
+    }
+
+    /// RTT-aware health evaluation with optional `MediaCcBridge` reset on unilateral failover.
+    pub fn evaluate_health_with_rtt_and_bridge(
+        &mut self,
+        mux: &MuxHandle,
+        rtt_ms: f64,
+        cc_bridge: Option<&MediaCcBridge>,
+    ) -> MigrationAction {
         let Some(alias) = mux.alias_snapshot() else {
             return MigrationAction::None;
         };
@@ -291,6 +317,7 @@ impl PathMigrationController {
         // Tier 1 Rescue: Active Direct P2P silent >= rescue_after_ms with armed Relay -> unilateral Token flip!
         if matches!(alias.active, PhysicalTarget::Direct(_)) && silent_ms >= rescue_after_ms {
             if let Some(relay) = mux.trigger_unilateral_relay_rescue() {
+                let _ = self.on_path_transition_reset(mux, cc_bridge);
                 let epoch = mux.alias_snapshot().map(|a| a.switch_count).unwrap_or(1);
                 return MigrationAction::UnilateralRelayRescue { relay, epoch };
             }
@@ -380,6 +407,7 @@ pub async fn run_p2p_promotion_probe_burst_ex(
                 let overlap = ctrl.config().dual_send_overlap;
                 let epoch =
                     mux.switch_alias_with_dual_send(PhysicalTarget::Direct(promoted_addr), overlap);
+                let _ = ctrl.on_path_transition_reset(mux, None);
                 return Some((promoted_addr, epoch));
             }
         } else {
@@ -569,5 +597,36 @@ mod tests {
         assert!(g.record_instability_at("QL-PEER-1", t0 + Duration::from_secs(10)));
         assert!(g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(11)));
         assert!(!g.is_safe_mode_at("QL-PEER-1", t0 + Duration::from_secs(620)));
+    }
+
+    #[tokio::test]
+    async fn path_transition_reset_bumps_cc_bridge_and_refreshes_gso_segments() {
+        let (_mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let bridge = MediaCcBridge::new();
+        let relay = RelayRoute {
+            server_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44399),
+            session_token: [0xCD; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        let p2p_addr: SocketAddr = "127.0.0.1:44402".parse().unwrap();
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(relay.clone()),
+            Some(relay),
+        );
+
+        let ctrl = PathMigrationController::new(PathMigrationConfig::default());
+        assert_eq!(bridge.epoch(), 0);
+        let ep1 = ctrl.on_path_transition_reset(&mux, Some(&bridge));
+        assert_eq!(bridge.epoch(), 1);
+        assert!(ep1 >= 1);
+        assert_eq!(mux.cached_transmit_segments(), 1, "Relay path must force GSO=1");
+
+        // Promote to Direct (zero dual-send overlap -> GSO refreshed immediately)
+        mux.switch_alias_with_dual_send(PhysicalTarget::Direct(p2p_addr), Duration::ZERO);
+        let ep2 = ctrl.on_path_transition_reset(&mux, Some(&bridge));
+        assert_eq!(bridge.epoch(), 2);
+        assert!(ep2 > ep1);
+        assert!(mux.cached_transmit_segments() >= 1);
     }
 }
