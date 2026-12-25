@@ -1101,12 +1101,19 @@ async fn main() -> Result<()> {
                         } else {
                             match dec.decode_annex_b_with_recycle(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
                                 Ok(pics) => {
-                                    let ms_tenths = (dec_t0.elapsed().as_secs_f64() * 10_000.0)
-                                        .round()
-                                        .clamp(1.0, 5000.0) as u32;
+                                    let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
+                                    let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
                                     let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
                                     let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
                                     dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
+                                    // 软解回退路径同步写入分段延迟遥测，保证 HUD 与分段统计真实准确
+                                    if let Ok(slot) = latency_slot_for_dec.lock() {
+                                        if let Some(ref lt) = *slot {
+                                            if let Ok(mut g) = lt.lock() {
+                                                g.record_decode_ms(dec_ms);
+                                            }
+                                        }
+                                    }
                                     pics.into_iter().last().map(qlink_win_codec::mf_h264::DecodedOutput::Cpu)
                                 }
                                 Err(e) => {

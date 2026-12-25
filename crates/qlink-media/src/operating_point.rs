@@ -41,7 +41,11 @@ impl ContentProbe {
     }
 
     pub fn observe(&mut self, damage_ratio: f32, frame_bytes: usize, now: Instant) -> ContentClass {
-        let dmg = damage_ratio.clamp(0.0, 1.0);
+        let dmg = if damage_ratio.is_finite() {
+            damage_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if dmg > 0.0005 {
             self.last_damage_at = Some(now);
         }
@@ -452,5 +456,44 @@ mod tests {
             VideoCodec::H265, QualityIntentMode::PowerSave, ContentClass::Motion, true, t0,
         );
         assert_eq!(ps.fps, 120, "legacy PowerSave must no longer force a 30fps cap");
+    }
+
+    #[test]
+    fn content_probe_ignores_non_finite_damage_and_recovers() {
+        let mut probe = ContentProbe::new();
+        let t0 = Instant::now();
+
+        let c0 = probe.observe(0.20, 4 * 1024, t0);
+        assert_eq!(c0, ContentClass::OfficeText);
+        assert!(probe.ema_damage.is_finite());
+
+        // 注入 NaN 与 Infinity，确保 ema_damage 不被污染
+        let _ = probe.observe(f32::NAN, 4 * 1024, t0 + Duration::from_millis(16));
+        assert!(probe.ema_damage.is_finite(), "f32::NAN 不得污染 ema_damage");
+
+        let _ = probe.observe(f32::INFINITY, 4 * 1024, t0 + Duration::from_millis(32));
+        assert!(
+            probe.ema_damage.is_finite(),
+            "f32::INFINITY 不得污染 ema_damage"
+        );
+
+        let _ = probe.observe(f32::NEG_INFINITY, 4 * 1024, t0 + Duration::from_millis(48));
+        assert!(
+            probe.ema_damage.is_finite(),
+            "f32::NEG_INFINITY 不得污染 ema_damage"
+        );
+
+        // 后续正常帧输入应恢复平滑收敛并正确分类
+        let mut cls = ContentClass::OfficeText;
+        for i in 1..=8 {
+            cls = probe.observe(0.80, 16 * 1024, t0 + Duration::from_millis(48 + i * 16));
+        }
+        assert!(probe.ema_damage.is_finite());
+        assert!(
+            probe.ema_damage > 0.35,
+            "后续正常帧应恢复平滑收敛，当前 ema_damage={}",
+            probe.ema_damage
+        );
+        assert_eq!(cls, ContentClass::Motion);
     }
 }

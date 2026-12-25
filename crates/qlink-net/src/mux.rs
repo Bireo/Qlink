@@ -143,16 +143,27 @@ struct SocketSlot {
     local_addr: SocketAddr,
     udp_state: Option<Arc<quinn::udp::UdpSocketState>>,
     gso_disabled: Arc<AtomicBool>,
+    rio: Arc<crate::win_rio::SlotRioState>,
 }
 
 impl SocketSlot {
     fn new(sock: Arc<UdpSocket>, local_addr: SocketAddr) -> Self {
+        Self::new_with_rio(sock, local_addr, false)
+    }
+
+    fn new_with_rio(
+        sock: Arc<UdpSocket>,
+        local_addr: SocketAddr,
+        rio_socket_flagged: bool,
+    ) -> Self {
+        let rio = Arc::new(crate::win_rio::SlotRioState::new(rio_socket_flagged));
         match quinn::udp::UdpSocketState::new((&*sock).into()) {
             Ok(state) => Self {
                 sock,
                 local_addr,
                 udp_state: Some(Arc::new(state)),
                 gso_disabled: Arc::new(AtomicBool::new(false)),
+                rio,
             },
             Err(e) => {
                 tracing::debug!(
@@ -165,6 +176,7 @@ impl SocketSlot {
                     local_addr,
                     udp_state: None,
                     gso_disabled: Arc::new(AtomicBool::new(true)),
+                    rio,
                 }
             }
         }
@@ -294,6 +306,76 @@ impl MuxHandle {
     /// Returns true if a dedicated Direct P2P socket has been installed alongside the Relay socket.
     pub fn has_dedicated_direct_socket(&self) -> bool {
         self.direct_slot.read().unwrap().is_some()
+    }
+
+    /// Returns true if Windows RIO receive isolation is currently active on the active slot.
+    pub fn rio_active(&self) -> bool {
+        self.active_direct_slot().rio.is_active()
+    }
+
+    /// Returns true if Windows RIO encountered an error or kill-switch and permanently fell back.
+    pub fn rio_latched_fallback(&self) -> bool {
+        self.active_direct_slot().rio.is_latched_fallback()
+    }
+
+    /// Returns the observed packet rate (PPS) tracked by the active socket slot's RIO detector.
+    pub fn rio_pps(&self) -> u64 {
+        self.active_direct_slot().rio.current_pps()
+    }
+
+    /// Returns true if the active socket was created with `WSA_FLAG_REGISTERED_IO`.
+    pub fn rio_socket_flagged(&self) -> bool {
+        self.active_direct_slot().rio.is_rio_socket_flagged()
+    }
+
+    /// 返回当前活动槽位是否已成功初始化 `quinn::udp::UdpSocketState`（具备 GSO 探测/分段能力）。
+    pub fn active_slot_has_udp_state(&self) -> bool {
+        self.active_direct_slot().udp_state.is_some()
+    }
+
+    /// 返回当前活动槽位允许的最大 GSO 分段数（无 `UdpSocketState` 或关闭 GSO 时为 `1`）。
+    pub fn active_slot_max_gso_segments(&self) -> usize {
+        self.active_direct_slot().max_gso_segments()
+    }
+
+    /// 当 `direct_slot` 或 `relay_slot` 处于 `WSA_FLAG_REGISTERED_IO` 且已触发 `latch_fallback()` 时，
+    /// 原地释放原 `WSA_FLAG_REGISTERED_IO` 句柄并用纯 `socket2` 非阻塞套接字重绑相同端口，
+    /// 恢复 `UdpSocketState`（GSO 能力）并保留 `latched_fallback` 标志，确保后续 `drain_socket_batch` 正常收包。
+    pub fn try_rebind_plain_slot_on_rio_fallback(&self) -> io::Result<bool> {
+        let bypass = *self.bypass_if_index.read().unwrap();
+        let direct_rebound = rebind_plain_fallback_direct_slot(&self.direct_slot, bypass)?;
+        let relay_rebound = rebind_plain_fallback_relay_slot(&self.relay_slot, bypass)?;
+        let rebound = direct_rebound || relay_rebound;
+        if rebound {
+            let _ = self.socket_swap_tx.try_send(());
+        }
+        Ok(rebound)
+    }
+
+    #[doc(hidden)]
+    /// 门禁测试辅助：将外部构造的 `WSA_FLAG_REGISTERED_IO` 套接字安装到 `relay_slot` 并按指定 PPS 激活 RIO。
+    /// 通过值传递 `Arc<UdpSocket>` 并在安装后丢弃形参引用，确保 `relay_slot` 独占该句柄生命周期。
+    pub fn install_rio_relay_slot_for_test(
+        &self,
+        sock: Arc<UdpSocket>,
+        activate_pps: u64,
+    ) -> io::Result<bool> {
+        let local_addr = sock.local_addr()?;
+        let slot = SocketSlot::new_with_rio(sock.clone(), local_addr, true);
+        let activated = slot.rio.try_activate(&sock, activate_pps);
+        drop(sock);
+        *self.relay_slot.write().unwrap() = slot;
+        let _ = self.socket_swap_tx.try_send(());
+        Ok(activated)
+    }
+
+    #[doc(hidden)]
+    /// 门禁测试辅助：在活动槽位上触发 RIO 永久回落闩锁（销毁 `RioRecvEngine`）。
+    pub fn trigger_rio_latch_fallback_for_test(&self) {
+        if let Some(ref direct) = *self.direct_slot.read().unwrap() {
+            direct.rio.latch_fallback();
+        }
+        self.relay_slot.read().unwrap().rio.latch_fallback();
     }
 
     /// Returns the latest public address observed by the UDP Relay server (QAD `0x05`), if any.
@@ -784,11 +866,14 @@ pub struct MuxChannels {
 /// Binds a dual-stack UDP socket (falls back to IPv4 `0.0.0.0:0` if IPv6 is unavailable)
 /// and returns `(MuxUdpSocket_for_quinn, MuxHandle, MuxChannels)`.
 pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxChannels)> {
-    let std_sock = bind_dual_stack_std(bind_port, 4 * 1024 * 1024)?;
-    std_sock.set_nonblocking(true)?;
-    let socket = Arc::new(UdpSocket::from_std(std_sock)?);
+    let (socket, rio_flagged) = bind_dual_stack_tokio(bind_port, 4 * 1024 * 1024)?;
+    let socket = Arc::new(socket);
     let local_addr = socket.local_addr()?;
-    let relay_slot = Arc::new(RwLock::new(SocketSlot::new(socket, local_addr)));
+    let relay_slot = Arc::new(RwLock::new(SocketSlot::new_with_rio(
+        socket,
+        local_addr,
+        rio_flagged,
+    )));
     let direct_slot = Arc::new(RwLock::new(None));
     let relay = Arc::new(RwLock::new(None));
     let ws_relay = Arc::new(RwLock::new(None));
@@ -809,6 +894,8 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let ws_was_armed = Arc::new(AtomicBool::new(false));
     let masque_was_armed = Arc::new(AtomicBool::new(false));
 
+    let bypass_if_index = Arc::new(RwLock::new(None));
+
     let handle = MuxHandle {
         relay_slot: relay_slot.clone(),
         direct_slot: direct_slot.clone(),
@@ -824,7 +911,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         masque_inbound_tx,
         direct_inbound_tx,
         socket_swap_tx,
-        bypass_if_index: Arc::new(RwLock::new(None)),
+        bypass_if_index: bypass_if_index.clone(),
         relay_qad_addr: relay_qad_addr.clone(),
         assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
         assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
@@ -855,6 +942,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         assist_tx,
         ws_was_armed,
         masque_was_armed,
+        bypass_if_index,
     };
     Ok((mux, handle, MuxChannels { stun_rx, probe_rx }))
 }
@@ -867,9 +955,7 @@ pub fn bind_aux_udp_socket() -> io::Result<UdpSocket> {
 
 /// Binds an auxiliary Birthday-Attack UDP socket, optionally pinned to a physical NIC (TUN bypass).
 pub fn bind_aux_udp_socket_on(bypass_if_index: Option<u32>) -> io::Result<UdpSocket> {
-    let std_sock = bind_dual_stack_std(0, 32 * 1024)?;
-    std_sock.set_nonblocking(true)?;
-    let sock = UdpSocket::from_std(std_sock)?;
+    let (sock, _rio_flagged) = bind_dual_stack_tokio(0, 32 * 1024)?;
     if let Some(if_idx) = bypass_if_index {
         let _ = pin_udp_to_interface(&sock, if_idx);
     }
@@ -1009,7 +1095,7 @@ fn set_udp_sockref_buffers_best_effort(sock: &socket2::SockRef<'_>, target_bytes
     }
 }
 
-fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
+fn bind_dual_stack_std_plain(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     // Try dual-stack IPv6 first so one single UDP port speaks BOTH IPv4 and Public IPv6!
     if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
@@ -1029,6 +1115,229 @@ fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpS
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     sock.bind(&addr.into())?;
     Ok(sock.into())
+}
+
+/// Windows Winsock2 内核边界说明：
+/// 在 Windows 11 Winsock2 上，使用 `WSA_FLAG_REGISTERED_IO` 创建的 UDP 套接字存在以下内核限制：
+/// 1. 调用 `set_nonblocking(true)`（底层 `ioctlsocket(FIONBIO)`）会返回 `WSAEOPNOTSUPP (10045)`；
+/// 2. 调用 `quinn::udp::UdpSocketState::new`（底层设置 `UDP_SEND_MSG_SIZE` GSO 等选项）也会返回 `WSAEOPNOTSUPP (10045)`；
+/// 3. 若绕过非阻塞检查手工构造 `WSA_FLAG_REGISTERED_IO` 槽位并在运行期触发 `latch_fallback()` 释放 `RioRecvEngine`，
+///    同一 `WSA_FLAG_REGISTERED_IO` 句柄上再调用标准 `try_recv_from` / `recv_from`（`drain_socket_batch`）仍收不到任何包（返回 `WouldBlock`）。
+/// 因此 `bind_dual_stack_tokio` 在 `try_bind_rio_dual_stack_std` 拒绝 `FIONBIO` 时会自动保持纯 `socket2` + GSO；
+/// 对于运行期已存在的 `WSA_FLAG_REGISTERED_IO` 槽位，一旦发生 `latch_fallback()`，必须由 `rebind_plain_fallback_*_slot`
+/// 先释放旧 `WSA_FLAG_REGISTERED_IO` 句柄并在同端口原地重绑纯 `socket2` 非阻塞套接字，以恢复 `drain_socket_batch` 与 GSO。
+#[cfg(windows)]
+fn try_bind_rio_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
+    if let Ok(raw_v6) = crate::win_rio::create_rio_raw_udp_socket(true) {
+        let sock = socket2::Socket::from(raw_v6);
+        if sock.set_only_v6(false).is_ok() {
+            set_udp_buffers_best_effort(&sock, buf_bytes);
+            apply_low_latency_dscp(&sock, true);
+            let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+            if sock.bind(&addr.into()).is_ok() {
+                let std_sock: std::net::UdpSocket = sock.into();
+                if std_sock.set_nonblocking(true).is_ok() {
+                    return Ok(std_sock);
+                }
+            }
+        }
+    }
+    let raw_v4 = crate::win_rio::create_rio_raw_udp_socket(false)?;
+    let sock = socket2::Socket::from(raw_v4);
+    set_udp_buffers_best_effort(&sock, buf_bytes);
+    apply_low_latency_dscp(&sock, false);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    std_sock.set_nonblocking(true)?;
+    Ok(std_sock)
+}
+
+/// 在原地址与端口上构造全新的纯 `socket2` 非阻塞 UDP 套接字（带 `SO_REUSEADDR`、`4 MiB` 缓冲、DSCP 与可选物理网卡绑定），
+/// 用于在 RIO 永久闩锁回落时替换原 `WSA_FLAG_REGISTERED_IO` 句柄并同步恢复 `UdpSocketState` GSO 能力。
+fn bind_plain_fallback_socket(
+    old_addr: SocketAddr,
+    buf_bytes: usize,
+    bypass_if_index: Option<u32>,
+) -> io::Result<(Arc<UdpSocket>, SocketAddr)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let std_sock: std::net::UdpSocket = if old_addr.is_ipv6() && old_addr.ip().is_unspecified() {
+        let mut bound = None;
+        if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            let _ = sock.set_reuse_address(true);
+            if sock.set_only_v6(false).is_ok() {
+                set_udp_buffers_best_effort(&sock, buf_bytes);
+                apply_low_latency_dscp(&sock, true);
+                if sock.bind(&old_addr.into()).is_ok() {
+                    bound = Some(sock.into());
+                }
+            }
+        }
+        match bound {
+            Some(s) => s,
+            None => {
+                let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                let _ = sock.set_reuse_address(true);
+                set_udp_buffers_best_effort(&sock, buf_bytes);
+                apply_low_latency_dscp(&sock, false);
+                let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), old_addr.port());
+                sock.bind(&v4_addr.into())?;
+                sock.into()
+            }
+        }
+    } else {
+        let domain = Domain::for_address(old_addr);
+        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        let _ = sock.set_reuse_address(true);
+        set_udp_buffers_best_effort(&sock, buf_bytes);
+        apply_low_latency_dscp(&sock, old_addr.is_ipv6());
+        sock.bind(&old_addr.into())?;
+        sock.into()
+    };
+
+    std_sock.set_nonblocking(true)?;
+    let tokio_sock = UdpSocket::from_std(std_sock)?;
+    if let Some(if_idx) = bypass_if_index {
+        let _ = pin_udp_to_interface(&tokio_sock, if_idx);
+    }
+    let new_addr = tokio_sock.local_addr()?;
+    Ok((Arc::new(tokio_sock), new_addr))
+}
+
+/// 当 `relay_slot` 为 `WSA_FLAG_REGISTERED_IO` 且已触发 `latch_fallback()` 时，
+/// 先以轻量占位槽位换出并 `drop` 旧句柄（彻底关闭原 OS socket），再在原端口原地重绑纯 `socket2` 非阻塞套接字。
+fn rebind_plain_fallback_relay_slot(
+    relay_slot: &RwLock<SocketSlot>,
+    bypass_if_index: Option<u32>,
+) -> io::Result<bool> {
+    {
+        let guard = relay_slot.read().unwrap();
+        if !(guard.rio.is_rio_socket_flagged() && guard.rio.is_latched_fallback()) {
+            return Ok(false);
+        }
+    }
+
+    let placeholder_std = bind_dual_stack_std_plain(0, 4096)?;
+    placeholder_std.set_nonblocking(true)?;
+    let placeholder_addr = placeholder_std.local_addr()?;
+    let placeholder_sock = Arc::new(UdpSocket::from_std(placeholder_std)?);
+    let placeholder_slot = SocketSlot::new(placeholder_sock, placeholder_addr);
+    placeholder_slot.rio.latch_fallback();
+
+    let mut guard = relay_slot.write().unwrap();
+    if !(guard.rio.is_rio_socket_flagged() && guard.rio.is_latched_fallback()) {
+        return Ok(false);
+    }
+
+    let old_addr = guard.local_addr;
+    let old_slot = std::mem::replace(&mut *guard, placeholder_slot);
+    // 必须先 drop 旧 `SocketSlot` 关闭 `WSA_FLAG_REGISTERED_IO` 句柄，防止 Windows 将包继续投递给旧句柄
+    drop(old_slot);
+
+    match bind_plain_fallback_socket(old_addr, 4 * 1024 * 1024, bypass_if_index) {
+        Ok((plain_sock, new_addr)) => {
+            let new_slot = SocketSlot::new(plain_sock, new_addr);
+            new_slot.rio.latch_fallback();
+            *guard = new_slot;
+            tracing::info!(
+                %old_addr,
+                %new_addr,
+                "Rebound RIO-latched relay_slot onto plain socket2 with GSO restored"
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                %old_addr,
+                "Failed to rebind RIO-latched relay_slot to original port"
+            );
+            Err(e)
+        }
+    }
+}
+
+/// 当 `direct_slot` 为 `WSA_FLAG_REGISTERED_IO` 且已触发 `latch_fallback()` 时，
+/// 先释放原 `WSA_FLAG_REGISTERED_IO` 句柄，再在原端口原地重绑纯 `socket2` 非阻塞套接字。
+fn rebind_plain_fallback_direct_slot(
+    direct_slot: &RwLock<Option<SocketSlot>>,
+    bypass_if_index: Option<u32>,
+) -> io::Result<bool> {
+    {
+        let guard = direct_slot.read().unwrap();
+        let needs = guard
+            .as_ref()
+            .is_some_and(|s| s.rio.is_rio_socket_flagged() && s.rio.is_latched_fallback());
+        if !needs {
+            return Ok(false);
+        }
+    }
+
+    let mut guard = direct_slot.write().unwrap();
+    let needs = guard
+        .as_ref()
+        .is_some_and(|s| s.rio.is_rio_socket_flagged() && s.rio.is_latched_fallback());
+    if !needs {
+        return Ok(false);
+    }
+
+    let old_slot = guard.take().expect("checked above");
+    let old_addr = old_slot.local_addr;
+    drop(old_slot);
+
+    match bind_plain_fallback_socket(old_addr, 4 * 1024 * 1024, bypass_if_index) {
+        Ok((plain_sock, new_addr)) => {
+            let new_slot = SocketSlot::new(plain_sock, new_addr);
+            new_slot.rio.latch_fallback();
+            *guard = Some(new_slot);
+            tracing::info!(
+                %old_addr,
+                %new_addr,
+                "Rebound RIO-latched direct_slot onto plain socket2 with GSO restored"
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                %old_addr,
+                "Failed to rebind RIO-latched direct_slot to original port"
+            );
+            Err(e)
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
+    #[cfg(windows)]
+    if !crate::win_rio::is_win_rio_disabled() {
+        if let Ok(std_sock) = try_bind_rio_dual_stack_std(port, buf_bytes) {
+            return Ok(std_sock);
+        }
+    }
+    bind_dual_stack_std_plain(port, buf_bytes)
+}
+
+fn bind_dual_stack_tokio(port: u16, buf_bytes: usize) -> io::Result<(UdpSocket, bool)> {
+    #[cfg(windows)]
+    if !crate::win_rio::is_win_rio_disabled() {
+        match try_bind_rio_dual_stack_std(port, buf_bytes).and_then(UdpSocket::from_std) {
+            Ok(sock) => return Ok((sock, true)),
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    port,
+                    "WSA_FLAG_REGISTERED_IO socket creation/conversion unsupported on host; falling back to socket2"
+                );
+            }
+        }
+    }
+    let std_sock = bind_dual_stack_std_plain(port, buf_bytes)?;
+    std_sock.set_nonblocking(true)?;
+    let sock = UdpSocket::from_std(std_sock)?;
+    Ok((sock, false))
 }
 
 pub struct MuxUdpSocket {
@@ -1052,6 +1361,7 @@ pub struct MuxUdpSocket {
     assist_tx: mpsc::Sender<Vec<u8>>,
     ws_was_armed: Arc<AtomicBool>,
     masque_was_armed: Arc<AtomicBool>,
+    bypass_if_index: Arc<RwLock<Option<u32>>>,
 }
 
 fn sanitize_direct_src_ip(
@@ -1573,10 +1883,62 @@ impl MuxUdpSocket {
                     ) {
                         *count += 1;
                     }
+                    if slot.rio.observe_rx_packets(&slot.sock, 1) {
+                        break;
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn poll_slot_rio(
+        &self,
+        cx: &mut Context<'_>,
+        slot: &SocketSlot,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        count: &mut usize,
+        rio_cap: usize,
+    ) -> Poll<()> {
+        let remaining = rio_cap.saturating_sub(*count);
+        if remaining == 0 {
+            return Poll::Ready(());
+        }
+        match slot.rio.poll_recv_rio(cx, remaining, |from_raw, payload, _| {
+            let idx = *count;
+            if idx >= rio_cap {
+                return crate::win_rio::RioPacketOutcome::Consumed;
+            }
+            let copy_len = payload.len().min(bufs[idx].len());
+            bufs[idx][..copy_len].copy_from_slice(&payload[..copy_len]);
+            meta[idx] = RecvMeta {
+                addr: from_raw,
+                len: copy_len,
+                stride: copy_len,
+                ecn: None,
+                dst_ip: None,
+            };
+            if self.process_udp_packet(slot, from_raw, &mut bufs[idx], copy_len, &mut meta[idx]) {
+                *count += 1;
+                crate::win_rio::RioPacketOutcome::Delivered(copy_len)
+            } else {
+                crate::win_rio::RioPacketOutcome::Consumed
+            }
+        }) {
+            Some(Poll::Ready(_)) => Poll::Ready(()),
+            Some(Poll::Pending) => Poll::Pending,
+            None => Poll::Pending,
+        }
+    }
+
+    /// 当 `relay_slot` 或 `direct_slot` 发生 RIO 永久回落闩锁且仍持有 `WSA_FLAG_REGISTERED_IO` 句柄时，
+    /// 原地释放旧句柄并重绑为纯 `socket2` 非阻塞套接字（恢复 GSO 与标准 `drain_socket_batch` 收包）。
+    pub fn try_rebind_plain_slot_on_rio_fallback(&self) -> io::Result<bool> {
+        let bypass = *self.bypass_if_index.read().unwrap();
+        let direct_rebound = rebind_plain_fallback_direct_slot(&self.direct_slot, bypass)?;
+        let relay_rebound = rebind_plain_fallback_relay_slot(&self.relay_slot, bypass)?;
+        Ok(direct_rebound || relay_rebound)
     }
 }
 
@@ -1770,11 +2132,12 @@ impl AsyncUdpSocket for MuxUdpSocket {
         }
 
         let relay_slot = self.relay_slot.read().unwrap().clone();
-        let direct_slot = self.direct_slot.read().unwrap().clone();
+        let mut direct_slot = self.direct_slot.read().unwrap().clone();
+        let relay_local_addr = relay_slot.local_addr;
         let norm_local = direct_slot
             .as_ref()
             .map(|d| d.local_addr)
-            .unwrap_or(relay_slot.local_addr);
+            .unwrap_or(relay_local_addr);
         let mut count = 0usize;
 
         // 0) Deliver any early direct QUIC datagrams captured on a promoted Birthday-Attack socket
@@ -1829,7 +2192,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
                                 .unwrap_or(RELAY_VIRTUAL_PEER_V4);
                             let n = data.len().min(bufs[count].len());
                             bufs[count][..n].copy_from_slice(&data[..n]);
-                            let addr = normalize_target(relay_slot.local_addr, peer_target);
+                            let addr = normalize_target(relay_local_addr, peer_target);
                             meta[count] = RecvMeta {
                                 addr,
                                 len: n,
@@ -1878,7 +2241,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
                                 });
                             let n = data.len().min(bufs[count].len());
                             bufs[count][..n].copy_from_slice(&data[..n]);
-                            let addr = normalize_target(relay_slot.local_addr, peer_target);
+                            let addr = normalize_target(relay_local_addr, peer_target);
                             meta[count] = RecvMeta {
                                 addr,
                                 len: n,
@@ -1895,15 +2258,70 @@ impl AsyncUdpSocket for MuxUdpSocket {
         }
 
         // 2) Drain dedicated Direct P2P socket (if promoted during live Relay session)
+        let rio_cap = bufs.len().min(meta.len()).min(crate::win_rio::RIO_MAX_BATCH_RECV);
+        let mut direct_needs_drain = false;
         if let Some(ref d_slot) = direct_slot {
-            if count < cap {
+            if d_slot.rio.is_active() {
+                if count < rio_cap {
+                    if let Poll::Pending =
+                        self.poll_slot_rio(cx, d_slot, bufs, meta, &mut count, rio_cap)
+                    {
+                        if !d_slot.rio.is_active() && count < cap {
+                            direct_needs_drain = true;
+                        }
+                    }
+                }
+            } else if count < cap {
+                direct_needs_drain = true;
+            }
+        }
+        if direct_needs_drain {
+            let needs_rebind = direct_slot
+                .as_ref()
+                .is_some_and(|s| s.rio.is_rio_socket_flagged() && s.rio.is_latched_fallback());
+            if needs_rebind {
+                // 务必先 drop 局部 direct_slot 克隆，避免占用旧 fd 导致同端口重绑失败
+                drop(direct_slot.take());
+                let bypass = *self.bypass_if_index.read().unwrap();
+                if let Err(e) = rebind_plain_fallback_direct_slot(&self.direct_slot, bypass) {
+                    tracing::warn!(error = %e, "Failed to rebind RIO-latched direct_slot in poll_recv");
+                }
+                direct_slot = self.direct_slot.read().unwrap().clone();
+            }
+            if let Some(ref d_slot) = direct_slot {
                 self.drain_socket_batch(cx, d_slot, bufs, meta, &mut count, cap)?;
             }
         }
+        drop(direct_slot);
 
         // 3) Drain primary / Relay-anchored UDP socket
-        if count < cap {
-            self.drain_socket_batch(cx, &relay_slot, bufs, meta, &mut count, cap)?;
+        let mut relay_needs_drain = false;
+        if relay_slot.rio.is_active() {
+            if count < rio_cap {
+                if let Poll::Pending =
+                    self.poll_slot_rio(cx, &relay_slot, bufs, meta, &mut count, rio_cap)
+                {
+                    if !relay_slot.rio.is_active() && count < cap {
+                        relay_needs_drain = true;
+                    }
+                }
+            }
+        } else if count < cap {
+            relay_needs_drain = true;
+        }
+        if relay_needs_drain {
+            if relay_slot.rio.is_rio_socket_flagged() && relay_slot.rio.is_latched_fallback() {
+                // 务必先 drop 局部 relay_slot 克隆以释放旧 WSA_FLAG_REGISTERED_IO 句柄，再原地重绑纯 socket2
+                drop(relay_slot);
+                let bypass = *self.bypass_if_index.read().unwrap();
+                if let Err(e) = rebind_plain_fallback_relay_slot(&self.relay_slot, bypass) {
+                    tracing::warn!(error = %e, "Failed to rebind RIO-latched relay_slot in poll_recv");
+                }
+                let rebound_slot = self.relay_slot.read().unwrap().clone();
+                self.drain_socket_batch(cx, &rebound_slot, bufs, meta, &mut count, cap)?;
+            } else {
+                self.drain_socket_batch(cx, &relay_slot, bufs, meta, &mut count, cap)?;
+            }
         }
 
         if count > 0 {
@@ -2703,5 +3121,132 @@ mod tests {
         })
         .await;
         assert_eq!(stale_res, None, "disarmed WS tunnel must drain stale packets");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn mux_poll_recv_rio_exclusive_batch16_demux_and_fault_latch() {
+        use std::future::poll_fn;
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set("QLINK_WIN_RIO", None);
+
+        let (mux_sock, mux, mut ch) = bind_mux_socket(0).unwrap();
+        let std_rio = crate::win_rio::create_rio_raw_udp_socket(false).unwrap();
+        let s2 = socket2::Socket::from(std_rio);
+        s2.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let std_rio: std::net::UdpSocket = s2.into();
+        let rio_sock = Arc::new(UdpSocket::from_std(std_rio).unwrap());
+        let rio_addr = rio_sock.local_addr().unwrap();
+
+        let rio_slot = SocketSlot::new_with_rio(rio_sock.clone(), rio_addr, true);
+        assert!(rio_slot.rio.try_activate(&rio_sock, 2000));
+        *mux.relay_slot.write().unwrap() = rio_slot.clone();
+        assert!(mux.rio_active());
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        // Send 1x 0x02 probe + 18x QUIC packets -> RIO demuxes probe & delivers 16 QUIC in 1 poll_recv!
+        let mut probe = vec![MAGIC_PROBE, 0x01];
+        probe.resize(26, 0x5A);
+        peer.send_to(&probe, rio_addr).await.unwrap();
+        for seq in 0u8..18 {
+            peer.send_to(&[0x40, seq, 0xAA, 0xBB], rio_addr)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut bufs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 2048]).collect();
+        let mut metas = [RecvMeta::default(); 16];
+        let n1 = tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| {
+                let mut iovs: Vec<IoSliceMut<'_>> =
+                    bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                mux_sock.poll_recv(cx, &mut iovs, &mut metas)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n1, 16, "RIO mode in MuxUdpSocket must batch up to 16 QUIC datagrams");
+        for i in 0..n1 {
+            assert_eq!(unwrap_v4_mapped(metas[i].addr), peer_addr);
+            assert_eq!(bufs[i][0], 0x40);
+        }
+        let demuxed_probe = ch.probe_rx.try_recv().expect("0x02 probe must be demuxed via RIO");
+        assert_eq!(demuxed_probe.from, peer_addr);
+        assert_eq!(demuxed_probe.data.len(), 26);
+
+        // Drain remaining 2 QUIC packets
+        let n2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| {
+                let mut iovs: Vec<IoSliceMut<'_>> =
+                    bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                mux_sock.poll_recv(cx, &mut iovs, &mut metas)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n2, 2);
+
+        // Verify Poll::Pending -> RIONotify waker wakeup through MuxUdpSocket::poll_recv
+        let peer_bg = peer;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = peer_bg.send_to(b"\x40RIO_WAKE", rio_addr).await;
+        });
+        let n3 = tokio::time::timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| {
+                let mut iovs: Vec<IoSliceMut<'_>> =
+                    bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+                mux_sock.poll_recv(cx, &mut iovs, &mut metas)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n3, 1);
+        assert_eq!(&bufs[0][..metas[0].len], b"\x40RIO_WAKE");
+
+        // Fault injection -> single error latches permanent fallback and drops RIO handles
+        let std_rio2 = crate::win_rio::create_rio_raw_udp_socket(false).unwrap();
+        let s2_2 = socket2::Socket::from(std_rio2);
+        s2_2.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let std_rio2: std::net::UdpSocket = s2_2.into();
+        let rio_sock2 = Arc::new(UdpSocket::from_std(std_rio2).unwrap());
+        let rio_addr2 = rio_sock2.local_addr().unwrap();
+        let fault_slot = SocketSlot::new_with_rio(rio_sock2.clone(), rio_addr2, true);
+        fault_slot.rio.inject_fault_after(Some(0));
+        assert!(fault_slot.rio.try_activate(&rio_sock2, 2000));
+        drop(rio_sock2);
+        *mux.relay_slot.write().unwrap() = fault_slot;
+        assert!(mux.rio_active());
+
+        let mut polled_once = false;
+        let _ = poll_fn(|cx| {
+            if polled_once {
+                return Poll::Ready(Ok(0));
+            }
+            polled_once = true;
+            let mut iovs: Vec<IoSliceMut<'_>> =
+                bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+            match mux_sock.poll_recv(cx, &mut iovs, &mut metas) {
+                Poll::Ready(r) => Poll::Ready(r),
+                Poll::Pending => Poll::Ready(Ok(0)),
+            }
+        })
+        .await;
+        assert!(mux.rio_latched_fallback());
+        assert!(!mux.rio_active());
+        assert!(!mux.rio_socket_flagged());
+        assert!(mux.active_slot_has_udp_state());
+        assert!(!mux_sock.try_rebind_plain_slot_on_rio_fallback().unwrap());
     }
 }

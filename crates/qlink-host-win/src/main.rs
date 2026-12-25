@@ -247,6 +247,141 @@ fn compute_scaled_dimensions(
     qlink_win_codec::color::align_even(scaled_w, scaled_h)
 }
 
+/// 融合采集器上报的 `damage_ratio` 与虚拟屏驱动 IOCTL `0x805` DirtyRects 快照。
+/// 返回 `(fused_damage_ratio, vdd_static_or_pointer_only)`：
+/// - 对 `capturer_ratio` 与 `snap.damage_ratio()` 均执行 `is_finite()` + `[0.0, 1.0]` 限幅，防止 `NaN`/`Inf` 污染上层探测；
+/// - 驱动确认 `STATIC_FRAME` 或 `POINTER_ONLY` 时返回 `(0.0, true)`；
+/// - 存在有效脏矩形（`dirty_count > 0` 且帧尺寸有效）时采用精确的 `snap.damage_ratio()`；
+/// - 无虚拟屏或旧驱动不支持 `0x805`（`None`）时 100% 保持已清洗的 `safe_cap`。
+#[inline]
+fn fuse_vdd_dirty_damage_ratio(
+    capturer_ratio: f32,
+    vdd_dirty: Option<&qlink_vdd::VddDirtyRectsSnapshot>,
+) -> (f32, bool) {
+    let safe_cap = if capturer_ratio.is_finite() {
+        capturer_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    match vdd_dirty {
+        Some(snap) if snap.is_static_or_pointer_only() => (0.0, true),
+        Some(snap) if snap.dirty_count > 0 => {
+            let fused = if snap.frame_width > 0 && snap.frame_height > 0 {
+                let dr = snap.damage_ratio();
+                if dr.is_finite() {
+                    dr.clamp(0.0, 1.0)
+                } else {
+                    safe_cap
+                }
+            } else {
+                safe_cap
+            };
+            (fused, false)
+        }
+        Some(_) | None => (safe_cap, false),
+    }
+}
+
+/// 按当前实际采集显示器的 GDI 设备名查询对应的虚拟屏 IOCTL `0x805` DirtyRects 快照：
+/// - 若已取得 `cur_gdi_name`，仅精确匹配该虚拟屏设备，物理屏或未匹配屏直接返回 `None`；
+/// - 若某些采集路径无法取得 `gdi_device_name`，仅在 Solo 独占虚拟屏模式时允许回退查询单虚拟屏，扩展屏模式绝不跨屏误读。
+#[inline]
+fn query_vdd_dirty_rects_for_capture_with_solo(
+    mgr: &qlink_vdd::VirtualDisplayManager,
+    cur_gdi_name: Option<&str>,
+    solo_mode_active: bool,
+) -> Option<qlink_vdd::VddDirtyRectsSnapshot> {
+    if let Some(gdi_name) = cur_gdi_name.filter(|s| !s.trim().is_empty()) {
+        mgr.query_dirty_rects_for_gdi_device(gdi_name)
+    } else if solo_mode_active {
+        mgr.query_active_dirty_rects()
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn query_vdd_dirty_rects_for_capture(
+    mgr: &qlink_vdd::VirtualDisplayManager,
+    cur_gdi_name: Option<&str>,
+) -> Option<qlink_vdd::VddDirtyRectsSnapshot> {
+    query_vdd_dirty_rects_for_capture_with_solo(mgr, cur_gdi_name, mgr.is_solo_mode_active())
+}
+
+/// 解析当前采集器对应的 Windows GDI 设备名（如 `\\.\DISPLAY1`、`\\.\DISPLAY2`），
+/// 优先匹配 `(display_index, rect)` 双一致的活动显示器，其次匹配桌面矩形一致的活动显示器。
+#[cfg(windows)]
+fn resolve_capture_gdi_device_name(
+    display_index: u32,
+    rect: (i32, i32, u32, u32),
+) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ACTIVE, ENUM_CURRENT_SETTINGS,
+    };
+
+    let mut active_idx = 0u32;
+    let mut dev_idx = 0u32;
+    let mut by_index: Option<String> = None;
+    let mut by_rect: Option<String> = None;
+
+    unsafe {
+        loop {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            dev_idx += 1;
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0 {
+                continue;
+            }
+            let end = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let rect_matches = EnumDisplaySettingsW(
+                PCWSTR(dd.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool()
+                && {
+                    let pos = dm.Anonymous1.Anonymous2.dmPosition;
+                    (
+                        pos.x,
+                        pos.y,
+                        dm.dmPelsWidth.max(2),
+                        dm.dmPelsHeight.max(2),
+                    ) == rect
+                };
+
+            if active_idx == display_index {
+                if rect_matches {
+                    return Some(dev_name);
+                }
+                by_index = Some(dev_name);
+            } else if rect_matches && by_rect.is_none() {
+                by_rect = Some(dev_name);
+            }
+
+            active_idx += 1;
+        }
+    }
+
+    by_rect.or(by_index)
+}
+
 /// Computes target encode dimensions strictly without artificial post-capture upscaling:
 /// - `scale_pct < 100` (Smooth 75%): downscales native monitor (`1920x1080 -> 1440x810`).
 /// - `scale_pct >= 100` (Auto / HD / UHD / Original / 4K): strictly 1:1 native monitor resolution
@@ -6931,6 +7066,7 @@ fn run_win_capture_encode_loop(
     if let Ok(mut g) = active_monitor_rect.lock() {
         *g = cur_rect;
     }
+    let mut cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
     let (src_w, src_h) = (cur_rect.2, cur_rect.3);
     let (mut enc_w, mut enc_h) = compute_scaled_dimensions(
         src_w,
@@ -7281,6 +7417,7 @@ fn run_win_capture_encode_loop(
                 if let Ok(mut g) = active_monitor_rect.lock() {
                     *g = cur_rect;
                 }
+                cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
             }
             let br_now = target_bitrate.load(Ordering::Relaxed);
             let pmw = peer_max_w.load(Ordering::Acquire);
@@ -7420,6 +7557,7 @@ fn run_win_capture_encode_loop(
             if let Ok(mut g) = active_monitor_rect.lock() {
                 *g = cur_rect;
             }
+            cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
             last_frame = None;
             failed_reconfig = None;
             need_bitrate_reconfig = false;
@@ -7926,15 +8064,39 @@ fn run_win_capture_encode_loop(
             );
             match vram_res {
                 Ok(capture::DxgiAcquireOutcome::Updated) => {
+                    let was_first_frame = !capturer_delivered_real_frame;
                     capturer_delivered_real_frame = true;
                     wgc_zero_frame_retries = 0;
                     let now = Instant::now();
-                    last_damage_at = now;
-                    content_probe.observe(
-                        capturer.last_damage_ratio(),
-                        capture_reg.last_encoded_bytes(),
-                        now,
+                    // D2 IOCTL 0x805：仅按当前采集显示器 GDI 设备名精确匹配虚拟屏脏矩形；扩展屏模式绝不跨屏误读
+                    let vdd_dirty = query_vdd_dirty_rects_for_capture(
+                        qlink_vdd::VirtualDisplayManager::global(),
+                        cur_gdi_name.as_deref(),
                     );
+                    let (damage_ratio, vdd_static_or_pointer_only) =
+                        fuse_vdd_dirty_damage_ratio(capturer.last_damage_ratio(), vdd_dirty.as_ref());
+                    let keepalive_due = last_emit.elapsed() >= keepalive_iv;
+                    let has_pending_ltr = pending_ltr_invalidate
+                        .lock()
+                        .is_ok_and(|q| !q.is_empty());
+                    if was_first_frame || !vdd_static_or_pointer_only {
+                        last_damage_at = now;
+                    }
+                    // 若 0x805 确认当前虚拟屏为静态/仅指针且无光标/IDR/保活/LTR 刚需，
+                    // 以 0.0 与低字节基准喂给 ContentProbe，避免 WGC 固定 0.25 导致高活动误判
+                    let observed_bytes = if !was_first_frame
+                        && vdd_static_or_pointer_only
+                        && !(cursor_changed && bake_cursor)
+                        && !cursor_vis_toggled
+                        && !want_idr
+                        && !keepalive_due
+                        && !has_pending_ltr
+                    {
+                        1_200
+                    } else {
+                        capture_reg.last_encoded_bytes()
+                    };
+                    content_probe.observe(damage_ratio, observed_bytes, now);
                     rate_limiter.record_emitted_with_interval(now, frame_interval);
                     cadence.started(capture_started, frame_interval);
                     last_emit = now;
@@ -8044,6 +8206,7 @@ fn run_win_capture_encode_loop(
                             if let Ok(mut g) = active_monitor_rect.lock() {
                                 *g = cur_rect;
                             }
+                            cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
                             last_frame = None;
                             failed_reconfig = None;
                             hdr_vram_disabled = false;
@@ -8208,6 +8371,7 @@ fn run_win_capture_encode_loop(
                         if let Ok(mut g) = active_monitor_rect.lock() {
                             *g = cur_rect;
                         }
+                        cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
                         last_frame = None;
                         hdr_vram_disabled = false;
                         let br_now = target_bitrate.load(Ordering::Relaxed);
@@ -8323,6 +8487,7 @@ fn run_win_capture_encode_loop(
                         if let Ok(mut g) = active_monitor_rect.lock() {
                             *g = cur_rect;
                         }
+                        cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
                         last_frame = None;
                         failed_reconfig = None;
                         hdr_vram_disabled = false;
@@ -9676,5 +9841,113 @@ mod tests {
             "30-round async->sync transition must yield 0 frame_id reorders: {:?}",
             ids
         );
+    }
+
+    #[test]
+    fn d2_fuse_vdd_dirty_damage_ratio_handles_none_static_and_partial_rects() {
+        use qlink_vdd::{
+            VddDirtyRectsSnapshot, QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            QLINK_VDD_DIRTY_FLAG_POINTER_ONLY, QLINK_VDD_DIRTY_FLAG_STATIC_FRAME,
+        };
+
+        // 1. None（无虚拟屏或旧驱动不支持 0x805）：100% 回退保留 capturer_ratio
+        assert_eq!(fuse_vdd_dirty_damage_ratio(0.25, None), (0.25, false));
+        assert_eq!(fuse_vdd_dirty_damage_ratio(0.0, None), (0.0, false));
+
+        // 2. STATIC_FRAME / POINTER_ONLY：强制归零并标记 static_or_pointer_only = true
+        let static_snap = VddDirtyRectsSnapshot {
+            slot_id: 0,
+            frame_seq: 10,
+            dirty_count: 0,
+            flags: QLINK_VDD_DIRTY_FLAG_STATIC_FRAME,
+            frame_width: 1920,
+            frame_height: 1080,
+            ..Default::default()
+        };
+        assert_eq!(
+            fuse_vdd_dirty_damage_ratio(0.25, Some(&static_snap)),
+            (0.0, true)
+        );
+
+        let ptr_snap = VddDirtyRectsSnapshot {
+            slot_id: 0,
+            frame_seq: 11,
+            dirty_count: 1,
+            flags: QLINK_VDD_DIRTY_FLAG_POINTER_ONLY,
+            dirty_area_px: 4096,
+            frame_width: 1920,
+            frame_height: 1080,
+            ..Default::default()
+        };
+        assert_eq!(
+            fuse_vdd_dirty_damage_ratio(0.25, Some(&ptr_snap)),
+            (0.0, true)
+        );
+
+        // 3. 局部脏矩形（HAS_RECTS + dirty_count > 0）：采用精确面积占比而非 WGC 固定 0.25
+        let partial_snap = VddDirtyRectsSnapshot {
+            slot_id: 0,
+            frame_seq: 12,
+            dirty_count: 2,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            bbox_left: 0,
+            bbox_top: 0,
+            bbox_right: 320,
+            bbox_bottom: 180,
+            dirty_area_px: 192 * 108, // 1920x1080 的 1% = 0.01
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let (ratio, is_static) = fuse_vdd_dirty_damage_ratio(0.25, Some(&partial_snap));
+        assert!(!is_static);
+        assert!((ratio - 0.01).abs() < 1e-5, "expected 0.01, got {ratio}");
+
+        // 4. NaN / Infinity / 越界输入防护：绝不向 content_probe.observe 透传非有限值或越界值
+        let (nan_ratio, nan_static) = fuse_vdd_dirty_damage_ratio(f32::NAN, None);
+        assert!(!nan_static);
+        assert!(nan_ratio.is_finite());
+        assert_eq!(nan_ratio, 0.0);
+
+        let (inf_ratio, inf_static) = fuse_vdd_dirty_damage_ratio(f32::INFINITY, None);
+        assert!(!inf_static);
+        assert!(inf_ratio.is_finite());
+        assert_eq!(inf_ratio, 0.0);
+
+        let (neg_inf_ratio, _) = fuse_vdd_dirty_damage_ratio(f32::NEG_INFINITY, None);
+        assert!(neg_inf_ratio.is_finite());
+        assert_eq!(neg_inf_ratio, 0.0);
+
+        assert_eq!(fuse_vdd_dirty_damage_ratio(1.5, None), (1.0, false));
+        assert_eq!(fuse_vdd_dirty_damage_ratio(-0.5, None), (0.0, false));
+
+        // 帧尺寸无效时回退到 safe_cap，同样过滤 NaN / Infinity
+        let invalid_dim_snap = VddDirtyRectsSnapshot {
+            slot_id: 0,
+            frame_seq: 13,
+            dirty_count: 1,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            frame_width: 0,
+            frame_height: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            fuse_vdd_dirty_damage_ratio(f32::NAN, Some(&invalid_dim_snap)),
+            (0.0, false)
+        );
+        assert_eq!(
+            fuse_vdd_dirty_damage_ratio(f32::INFINITY, Some(&invalid_dim_snap)),
+            (0.0, false)
+        );
+
+        // 5. 扩展屏模式下无法取得 GDI 设备名时绝不跨屏回退查询
+        let tmp = std::env::temp_dir().join(format!("qlink_host_win_vdd_guard_{}.json", std::process::id()));
+        let empty_mgr = qlink_vdd::VirtualDisplayManager::with_backend_and_guard(
+            None,
+            None,
+            qlink_vdd::CcdTopologyGuard::new(tmp.clone()),
+        );
+        assert!(query_vdd_dirty_rects_for_capture_with_solo(&empty_mgr, None, false).is_none());
+        assert!(query_vdd_dirty_rects_for_capture_with_solo(&empty_mgr, Some(r"\\.\DISPLAY1"), false).is_none());
+        let _ = std::fs::remove_file(tmp);
     }
 }

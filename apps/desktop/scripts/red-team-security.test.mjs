@@ -143,11 +143,17 @@ test("Red-Team 6: Resilient localStorage loaders survive tampering, invalid sche
   const loaded = mod.loadSafePrefs((k) => (k === "qlink_prefs_v5" ? poisoned : null));
   assert.ok(loaded.hubHttp.startsWith("https://"));
   assert.equal(loaded.theme, "system");
-  assert.equal(loaded.fps, 144);
+  assert.equal(loaded.fps, 0);
   assert.equal(loaded.bitrateKbps, 500);
   assert.equal(loaded.clientLockEnabled, false);
   assert.equal(loaded.clientLockPinHash, "");
   assert.equal(loaded.proxy.mode, "none");
+
+  // 帧率边界归一化：240 保留，>= 241 归 0（无限制帧率）
+  const fps240 = mod.loadSafePrefs(() => JSON.stringify({ fps: 240 }));
+  assert.equal(fps240.fps, 240);
+  const fps241 = mod.loadSafePrefs(() => JSON.stringify({ fps: 241 }));
+  assert.equal(fps241.fps, 0);
 
   // Broken JSON recovery
   const recovered = mod.loadSafePrefs(() => "{not valid json");
@@ -230,7 +236,7 @@ test("Red-Team 8: Local dir validator & remote filename sanitizer block Zip-Slip
   assert.equal(poisonedDir.downloadDir, "");
 });
 
-test("Red-Team 9: Proxy URL builder, Keymap serializer, Custom Assist Code & 50Mbps bitrate validation", () => {
+test("Red-Team 9: Proxy URL builder, Keymap serializer, Custom Assist Code & 100Mbps bitrate validation", () => {
   assert.equal(
     mod.buildSafeProxyUrl({ mode: "http", host: "127.0.0.1", port: "7890", username: "", password: "" }),
     "http://127.0.0.1:7890"
@@ -270,7 +276,7 @@ test("Red-Team 9: Proxy URL builder, Keymap serializer, Custom Assist Code & 50M
   );
   assert.equal(tamperedCustom.assistAuthMode, "temp_only");
   assert.equal(tamperedCustom.customAssistCode, "");
-  assert.equal(tamperedCustom.bitrateKbps, 50000);
+  assert.equal(tamperedCustom.bitrateKbps, 100000);
 });
 
 test("Red-Team 10: Update-check version comparator rejects injection and orders semver correctly", () => {

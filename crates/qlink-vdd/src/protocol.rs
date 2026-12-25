@@ -59,6 +59,13 @@ pub const IOCTL_QLINK_VDD_UPDATE_MODE: u32 = ctl_code(
 );
 pub const IOCTL_QLINK_VDD_HEARTBEAT: u32 =
     ctl_code(FILE_DEVICE_QLINK_VDD, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS);
+pub const IOCTL_QLINK_VDD_GET_DIRTY_RECTS: u32 =
+    ctl_code(FILE_DEVICE_QLINK_VDD, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+pub const QLINK_VDD_DIRTY_FLAG_HAS_RECTS: u32 = 1 << 0;
+pub const QLINK_VDD_DIRTY_FLAG_STATIC_FRAME: u32 = 1 << 1;
+pub const QLINK_VDD_DIRTY_FLAG_POINTER_ONLY: u32 = 1 << 2;
+pub const QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE: u32 = 1 << 3;
 
 pub const QLINK_VDD_ABI_VERSION: u32 = 1;
 pub const QLINK_VDD_SLOT_ALL: u32 = 0xFFFF_FFFF;
@@ -112,6 +119,157 @@ pub struct QlinkVddUpdateModeIn {
     pub height: u32,
     pub refresh_hz: u32,
     pub hdr10: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QlinkVddDirtyRectsIn {
+    pub abi_version: u32,
+    pub slot_id: u32,
+}
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct QlinkVddDirtyRectsOut {
+    pub abi_version: u32,
+    pub slot_id: u32,
+    pub frame_seq: u64,
+    pub dirty_count: u32,
+    pub flags: u32,
+    pub bbox_left: i32,
+    pub bbox_top: i32,
+    pub bbox_right: i32,
+    pub bbox_bottom: i32,
+    pub dirty_area_px: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+impl std::fmt::Debug for QlinkVddDirtyRectsOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let abi_version = self.abi_version;
+        let slot_id = self.slot_id;
+        let frame_seq = self.frame_seq;
+        let dirty_count = self.dirty_count;
+        let flags = self.flags;
+        let bbox_left = self.bbox_left;
+        let bbox_top = self.bbox_top;
+        let bbox_right = self.bbox_right;
+        let bbox_bottom = self.bbox_bottom;
+        let dirty_area_px = self.dirty_area_px;
+        let frame_width = self.frame_width;
+        let frame_height = self.frame_height;
+        f.debug_struct("QlinkVddDirtyRectsOut")
+            .field("abi_version", &abi_version)
+            .field("slot_id", &slot_id)
+            .field("frame_seq", &frame_seq)
+            .field("dirty_count", &dirty_count)
+            .field("flags", &flags)
+            .field("bbox_left", &bbox_left)
+            .field("bbox_top", &bbox_top)
+            .field("bbox_right", &bbox_right)
+            .field("bbox_bottom", &bbox_bottom)
+            .field("dirty_area_px", &dirty_area_px)
+            .field("frame_width", &frame_width)
+            .field("frame_height", &frame_height)
+            .finish()
+    }
+}
+
+/// Safe, boundary-clipped snapshot of the latest VDD frame DirtyRects telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VddDirtyRectsSnapshot {
+    pub slot_id: u32,
+    pub frame_seq: u64,
+    pub dirty_count: u32,
+    pub flags: u32,
+    pub bbox_left: i32,
+    pub bbox_top: i32,
+    pub bbox_right: i32,
+    pub bbox_bottom: i32,
+    pub dirty_area_px: u32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+impl VddDirtyRectsSnapshot {
+    /// Converts a raw C-ABI `QlinkVddDirtyRectsOut` into a bounds-clamped snapshot.
+    pub fn from_raw(raw: QlinkVddDirtyRectsOut) -> Self {
+        let max_w = raw.frame_width.min(i32::MAX as u32) as i32;
+        let max_h = raw.frame_height.min(i32::MAX as u32) as i32;
+        let mut left = raw.bbox_left.clamp(0, max_w);
+        let mut top = raw.bbox_top.clamp(0, max_h);
+        let mut right = raw.bbox_right.clamp(0, max_w);
+        let mut bottom = raw.bbox_bottom.clamp(0, max_h);
+
+        if right <= left || bottom <= top {
+            left = 0;
+            top = 0;
+            right = 0;
+            bottom = 0;
+        }
+
+        let total_px = (raw.frame_width as u64)
+            .saturating_mul(raw.frame_height as u64)
+            .min(u32::MAX as u64) as u32;
+        let dirty_area_px = if right > left && bottom > top {
+            raw.dirty_area_px.min(total_px)
+        } else {
+            0
+        };
+        let dirty_count = if dirty_area_px > 0 { raw.dirty_count } else { 0 };
+
+        Self {
+            slot_id: raw.slot_id,
+            frame_seq: raw.frame_seq,
+            dirty_count,
+            flags: raw.flags,
+            bbox_left: left,
+            bbox_top: top,
+            bbox_right: right,
+            bbox_bottom: bottom,
+            dirty_area_px,
+            frame_width: raw.frame_width,
+            frame_height: raw.frame_height,
+        }
+    }
+
+    pub fn has_rects(&self) -> bool {
+        (self.flags & QLINK_VDD_DIRTY_FLAG_HAS_RECTS) != 0
+            && self.dirty_area_px > 0
+            && self.bbox_right > self.bbox_left
+            && self.bbox_bottom > self.bbox_top
+    }
+
+    pub fn is_static_frame(&self) -> bool {
+        (self.flags & QLINK_VDD_DIRTY_FLAG_STATIC_FRAME) != 0
+    }
+
+    pub fn is_pointer_only(&self) -> bool {
+        (self.flags & QLINK_VDD_DIRTY_FLAG_POINTER_ONLY) != 0
+    }
+
+    pub fn is_hdr10_active(&self) -> bool {
+        (self.flags & QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE) != 0
+    }
+
+    /// Returns `true` when the driver reports an unchanged desktop (`STATIC_FRAME`)
+    /// or hardware-cursor-only movement (`POINTER_ONLY`).
+    pub fn is_static_or_pointer_only(&self) -> bool {
+        (self.flags & (QLINK_VDD_DIRTY_FLAG_STATIC_FRAME | QLINK_VDD_DIRTY_FLAG_POINTER_ONLY)) != 0
+    }
+
+    /// Returns the fraction of screen pixels dirtied in `[0.0, 1.0]`.
+    pub fn damage_ratio(&self) -> f32 {
+        if self.is_static_or_pointer_only() {
+            return 0.0;
+        }
+        let total = (self.frame_width as u64).saturating_mul(self.frame_height as u64);
+        if total == 0 {
+            return 0.0;
+        }
+        ((self.dirty_area_px as f64) / (total as f64)).clamp(0.0, 1.0) as f32
+    }
 }
 
 /// Virtual display topology mode requested by Controller or Host policy.

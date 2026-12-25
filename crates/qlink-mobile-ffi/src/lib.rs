@@ -1039,7 +1039,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }),
                             force_takeover: takeover_now,
                             cellular_network: cellular_now,
-                            supports_sliding_rlnc_v1: false,
+                            supports_sliding_rlnc_v1: !qlink_proto::media::is_rlnc_disabled(),
                         }))
                         .await;
                 });
@@ -4691,6 +4691,8 @@ struct LocalNicAccum {
 }
 
 fn collect_local_macs_json() -> String {
+    // 非 Apple/Linux 平台（如 Windows/Android）不填充该 map，屏蔽 unused_mut 警告
+    #[cfg_attr(not(any(target_vendor = "apple", target_os = "linux")), allow(unused_mut))]
     let mut map: std::collections::BTreeMap<String, LocalNicAccum> =
         std::collections::BTreeMap::new();
 

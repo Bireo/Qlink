@@ -3,6 +3,10 @@
 
 #![cfg(windows)]
 
+pub use crate::nvenc::{
+    compute_optin_4strip_strips, is_optin_4strip_enabled, validate_single_au_annex_b,
+    OptIn4StripController, OptIn4StripPolicy, OptInStripRegion,
+};
 use crate::mf_h264::{
     ensure_mf_started, is_h264_idr, DecodedFrame, DecodedOutput, EncodedPacket, MfH264Decoder,
     MfH264Encoder, SharedD3d11Device,
@@ -448,6 +452,19 @@ pub fn negotiate_best_codec(
     VideoCodecKind::H264
 }
 
+/// Node D1：实时读取 `QLINK_DISABLE_NATIVE_VENDOR_CODEC` Kill-Switch（严禁使用 `OnceLock` / `LazyLock`）。
+/// 当设为 `"1"` / `"true"` / `"on"`（忽略大小写）时，实时跳过 AMD AMF 与 Intel oneVPL 原生编码器，
+/// 直接退回 `MfDualSlotEncoder`；不影响 NVIDIA NVENC 路径。
+#[inline]
+pub fn is_native_vendor_codec_disabled() -> bool {
+    std::env::var_os("QLINK_DISABLE_NATIVE_VENDOR_CODEC")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
+
 /// Make-before-break dual-slot Media Foundation encoder wrapper (M2 §5.2):
 /// initializes the replacement MF encoder slot *before* tearing down the active slot so
 /// resolution/codec cutovers never leave a multi-frame blackout gap (≤1 frame transition).
@@ -477,6 +494,161 @@ impl MfDualSlotEncoder {
         let next = builder()?;
         let _old = std::mem::replace(&mut self.active, next);
         Ok(())
+    }
+}
+
+impl VideoEncoder for MfDualSlotEncoder {
+    fn codec(&self) -> VideoCodecKind {
+        self.active.codec()
+    }
+
+    fn name(&self) -> &str {
+        self.active.name()
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.active.is_hardware()
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        self.active.is_zero_copy()
+    }
+
+    fn disable_zero_copy(&mut self) {
+        self.active.disable_zero_copy();
+    }
+
+    fn encoder_d3d11_device(&self) -> Option<ID3D11Device> {
+        self.active.encoder_d3d11_device()
+    }
+
+    fn supports_instant_bitrate_reconfigure(&self) -> bool {
+        self.active.supports_instant_bitrate_reconfigure()
+    }
+
+    fn is_chroma_444(&self) -> bool {
+        self.active.is_chroma_444()
+    }
+
+    fn is_intra_refresh_active(&self) -> bool {
+        self.active.is_intra_refresh_active()
+    }
+
+    fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        self.active.set_bitrate_kbps(bitrate_kbps)
+    }
+
+    fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+    ) -> bool {
+        self.active
+            .reconfigure_resolution(width, height, bitrate_kbps, min_qp, max_qp)
+    }
+
+    fn set_rate_and_qp(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+        fps: u32,
+        tight_vbv: bool,
+    ) -> bool {
+        self.active
+            .set_rate_and_qp(bitrate_kbps, min_qp, max_qp, fps, tight_vbv)
+    }
+
+    fn encode_d3d11_texture(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        self.active.encode_d3d11_texture(nv12_tex, force_idr)
+    }
+
+    fn supports_async_encode(&self) -> bool {
+        self.active.supports_async_encode()
+    }
+
+    fn async_slot_count(&self) -> usize {
+        self.active.async_slot_count()
+    }
+
+    fn submit_d3d11_async(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+        user_tag: u64,
+    ) -> Result<AsyncSubmitOutcome> {
+        self.active.submit_d3d11_async(nv12_tex, force_idr, user_tag)
+    }
+
+    fn finish_async_slot(&mut self, slot_idx: usize) -> Result<Vec<EncodedPacket>> {
+        self.active.finish_async_slot(slot_idx)
+    }
+
+    fn abort_async_slot(&mut self, slot_idx: usize) {
+        self.active.abort_async_slot(slot_idx);
+    }
+
+    fn try_reap_async(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<EncodedPacket>)>> {
+        self.active.try_reap_async(timeout_ms)
+    }
+
+    fn drain_async_outputs(&mut self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        self.active.drain_async_outputs()
+    }
+
+    fn set_external_async_reaper(&mut self, enabled: bool) {
+        self.active.set_external_async_reaper(enabled);
+    }
+
+    fn needs_slice_reconfigure(&self) -> bool {
+        self.active.needs_slice_reconfigure()
+    }
+
+    fn is_async_initialized_hw(&self) -> bool {
+        self.active.is_async_initialized_hw()
+    }
+
+    fn take_drained_async_outputs(&mut self) -> Vec<(u64, Vec<EncodedPacket>)> {
+        self.active.take_drained_async_outputs()
+    }
+
+    fn supports_ltr(&self) -> bool {
+        self.active.supports_ltr()
+    }
+
+    fn invalidate_ref_frame(&mut self, timestamp: u64) -> bool {
+        self.active.invalidate_ref_frame(timestamp)
+    }
+
+    fn encode_bgra_d3d11_texture(
+        &mut self,
+        bgra_tex: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        self.active.encode_bgra_d3d11_texture(bgra_tex, force_idr)
+    }
+
+    fn encode_nv12_buffer(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<EncodedPacket>> {
+        self.active.encode_nv12_buffer(nv12, force_idr)
+    }
+
+    fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        self.active
+            .encode_bgra(bgra, src_w, src_h, src_stride, force_idr)
     }
 }
 
@@ -684,7 +856,181 @@ pub fn open_best_video_encoder_phase3b(
         }
     }
 
-    // 2. Universal 0ms fallback to Phase 3A Media Foundation (`AV1 -> HEVC -> H.264`, FPS ladder)
+    // 2. Node D1 原生 AMD AMF / Intel oneVPL 后端优先选择（受 `QLINK_DISABLE_NATIVE_VENDOR_CODEC` 实时控制）
+    if let Some((enc, applied)) = try_open_native_vendor_encoder(
+        preferred,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        prefer_hardware,
+        shared_d3d11,
+        allow_sw_fallback,
+        full_range_bt709,
+    ) {
+        return Ok((enc, applied));
+    }
+
+    // 3. 通用 0ms 兜底至 Phase 3A Media Foundation (`MfDualSlotEncoder`：`AV1 -> HEVC -> H.264`，FPS 阶梯)
+    let (mf_dual, applied) = open_mf_dual_slot_fallback(
+        preferred,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        prefer_hardware,
+        shared_d3d11,
+        allow_sw_fallback,
+    )?;
+    Ok((Box::new(mf_dual), applied))
+}
+
+/// 在不启用跨卡 NVIDIA dGPU NVENC 的前提下，按 AMD AMF / Intel oneVPL → `MfDualSlotEncoder` 选择编码器
+/// （供同卡 AMD/Intel 测试与非 NVIDIA 主机直连复用）。
+#[allow(clippy::too_many_arguments)]
+pub fn open_vendor_or_mf_encoder_for_d3d11(
+    preferred: VideoCodecKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    prefer_hardware: bool,
+    shared_d3d11: Option<&ID3D11Device>,
+    allow_sw_fallback: bool,
+    full_range_bt709: bool,
+) -> Result<(Box<dyn VideoEncoder>, u32)> {
+    if let Some((enc, applied)) = try_open_native_vendor_encoder(
+        preferred,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        prefer_hardware,
+        shared_d3d11,
+        allow_sw_fallback,
+        full_range_bt709,
+    ) {
+        return Ok((enc, applied));
+    }
+    let (mf_dual, applied) = open_mf_dual_slot_fallback(
+        preferred,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        prefer_hardware,
+        shared_d3d11,
+        allow_sw_fallback,
+    )?;
+    Ok((Box::new(mf_dual), applied))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_open_native_vendor_encoder(
+    preferred: VideoCodecKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    prefer_hardware: bool,
+    shared_d3d11: Option<&ID3D11Device>,
+    allow_sw_fallback: bool,
+    full_range_bt709: bool,
+) -> Option<(Box<dyn VideoEncoder>, u32)> {
+    if !prefer_hardware || is_native_vendor_codec_disabled() {
+        return None;
+    }
+
+    let shared_vendor = shared_d3d11
+        .and_then(crate::amf::query_d3d11_vendor_luid)
+        .map(|(vid, _)| vid);
+
+    // AMD AMF (`0x1002`)
+    if matches!(preferred, VideoCodecKind::H264 | VideoCodecKind::Hevc)
+        && (shared_vendor == Some(crate::amf::AMD_VENDOR_ID) || shared_d3d11.is_none())
+    {
+        let owned_dev = if shared_d3d11.is_none() {
+            crate::amf::create_amd_d3d11_device()
+        } else {
+            None
+        };
+        if let Some(dev) = shared_d3d11.or(owned_dev.as_ref()) {
+            let opts = crate::amf::AmfEncoderOptions {
+                codec: preferred,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                full_range_bt709,
+                allow_sw_fallback,
+            };
+            match crate::amf::AmfEncoder::new_on_d3d11(dev, opts) {
+                Ok(enc) => {
+                    let applied = enc.fps();
+                    return Some((Box::new(enc), applied));
+                }
+                Err(e) => {
+                    tracing::info!(
+                        codec = preferred.label(),
+                        error = %e,
+                        "Native AMD AMF unavailable; falling back to MfDualSlotEncoder"
+                    );
+                }
+            }
+        }
+    }
+
+    // Intel oneVPL (`0x8086`)
+    if matches!(
+        preferred,
+        VideoCodecKind::H264 | VideoCodecKind::Hevc | VideoCodecKind::Av1
+    ) && (shared_vendor == Some(crate::onevpl::INTEL_VENDOR_ID) || shared_d3d11.is_none())
+    {
+        let owned_dev = if shared_d3d11.is_none() {
+            crate::onevpl::create_intel_d3d11_device()
+        } else {
+            None
+        };
+        if let Some(dev) = shared_d3d11.or(owned_dev.as_ref()) {
+            let opts = crate::onevpl::OneVplEncoderOptions {
+                codec: preferred,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                full_range_bt709,
+                allow_sw_fallback,
+            };
+            match crate::onevpl::OneVplEncoder::new_on_d3d11(dev, opts) {
+                Ok(enc) => {
+                    let applied = enc.fps();
+                    return Some((Box::new(enc), applied));
+                }
+                Err(e) => {
+                    tracing::info!(
+                        codec = preferred.label(),
+                        error = %e,
+                        "Native Intel oneVPL unavailable; falling back to MfDualSlotEncoder"
+                    );
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_mf_dual_slot_fallback(
+    preferred: VideoCodecKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    prefer_hardware: bool,
+    shared_d3d11: Option<&ID3D11Device>,
+    allow_sw_fallback: bool,
+) -> Result<(MfDualSlotEncoder, u32)> {
     let mut fps_ladder = Vec::with_capacity(3);
     fps_ladder.push(fps);
     if fps > 120 {
@@ -714,7 +1060,7 @@ pub fn open_best_video_encoder_phase3b(
             ) {
                 Ok(enc) => {
                     let applied = enc.fps;
-                    return Ok((Box::new(enc), applied));
+                    return Ok((MfDualSlotEncoder::new(Box::new(enc)), applied));
                 }
                 Err(e) => {
                     last_err = e;
@@ -769,6 +1115,15 @@ pub fn open_video_decoder_for_codec(
 ) -> Result<Box<dyn VideoDecoder>> {
     let dec = MfH264Decoder::new_for_codec(codec, shared_d3d11)?;
     Ok(Box::new(dec))
+}
+
+/// Node D3-Strip：Opt-in 4-Strip 模式门控胶水（默认关闭，保持单实例 `4-Slice` 0 开销、0 行为变更）。
+pub fn open_nvenc_with_optin_4strip_gate(
+    device: &ID3D11Device,
+    opts: crate::nvenc::NvencEncoderOptions,
+    is_lan: bool,
+) -> Result<OptIn4StripController> {
+    OptIn4StripController::new_on_d3d11(device, opts, is_lan)
 }
 
 #[cfg(test)]

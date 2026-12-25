@@ -936,9 +936,11 @@ impl FecDecoder {
 
         if !expired.is_empty() {
             let mut max_expired_id: Option<u32> = None;
+            let mut any_rlnc_expired = false;
             for &(id, _, is_rlnc) in &expired {
                 if is_rlnc {
                     self.rlnc.frames.remove(&id);
+                    any_rlnc_expired = true;
                 } else {
                     self.pending.remove(&id);
                 }
@@ -946,6 +948,10 @@ impl FecDecoder {
                 if max_expired_id.is_none_or(|prev| Self::is_frame_id_newer(id, prev)) {
                     max_expired_id = Some(id);
                 }
+            }
+            if any_rlnc_expired {
+                // 过期帧已移出 `rlnc.frames`，按滑窗安全边界回收其旧 unit pivot，防止稳态内存膨胀
+                self.rlnc.prune_stale_unit_pivots();
             }
             // If a newer recovery keyframe is already assembling in `pending` or `rlnc.frames`, expiring
             // pre-keyframe P-frames is harmless — do NOT wipe post-keyframe deferred P-frames or trigger a new IDR!
@@ -1434,7 +1440,9 @@ impl FecDecoder {
 // ============================================================================
 
 const GF_PRIM_POLY: u16 = 0x11D;
-const MAX_RLNC_PIVOTS: usize = 64;
+/// 须容纳单个最大分片帧（`MAX_RLNC_SHARDS = 2048`）及跨帧滑窗余量，
+/// 避免大关键帧在第 65 片到达时驱逐早期分片或误拒乱序/重传分片。
+const MAX_RLNC_PIVOTS: usize = MAX_RLNC_SHARDS + MAX_RLNC_WINDOW + 512;
 const MAX_RLNC_FRAMES: usize = 32;
 
 const fn build_gf256_tables() -> ([u8; 512], [u8; 256]) {
@@ -1979,7 +1987,8 @@ impl RlncFrameMeta {
 
 /// Online incremental GF(2^8) Gaussian elimination RLNC decoder (`0x12`).
 ///
-/// Maintains bounded `pivots` (max 64) and `frames` (max 32) in Reduced Row Echelon Form (RREF).
+/// Maintains bounded `pivots` (max `MAX_RLNC_PIVOTS`) and `frames` (max `MAX_RLNC_FRAMES`) in
+/// Reduced Row Echelon Form (RREF).
 /// As soon as all `data_shards` symbols of any frame become solved unit pivots, strips per-shard
 /// zero padding using `rlnc_shard_slice_len` and outputs `ReconstructedFrame` immediately.
 pub struct SlidingRlncDecoder {
@@ -2018,20 +2027,78 @@ impl SlidingRlncDecoder {
     }
 
     fn oldest_pivot_key(&self) -> Option<u32> {
-        self.pivots
-            .keys()
-            .copied()
-            .find(|&k| !self.pivots.keys().any(|&other| is_seq_newer(k, other)))
+        if let Some(h) = self.highest_symbol_seq_seen {
+            // 基于 `highest_symbol_seq_seen` 的 O(N) wrap-safe 线性查找（正常摄入的所有 pivot 均满足距离 < 2^31）
+            if let Some(oldest) = self
+                .pivots
+                .keys()
+                .copied()
+                .filter(|&k| h.wrapping_sub(k) < 0x8000_0000)
+                .max_by_key(|&k| h.wrapping_sub(k))
+            {
+                return Some(oldest);
+            }
+        }
+        // `highest_symbol_seq_seen` 为 None 时单次线性比较 `is_seq_newer` 找最小序号
+        self.pivots.keys().copied().reduce(|oldest, k| {
+            if is_seq_newer(oldest, k) {
+                k
+            } else {
+                oldest
+            }
+        })
     }
 
     fn oldest_frame_key(&self) -> Option<u32> {
-        self.frames
-            .keys()
-            .copied()
-            .find(|&k| !self.frames.keys().any(|&other| is_seq_newer(k, other)))
+        self.frames.keys().copied().reduce(|oldest, k| {
+            if is_seq_newer(oldest, k) {
+                k
+            } else {
+                oldest
+            }
+        })
+    }
+
+    #[inline]
+    fn is_symbol_protected_by_pending_frame(&self, seq: u32) -> bool {
+        self.frames.values().any(|m| {
+            let win_start = m.base_symbol_seq.wrapping_sub(MAX_RLNC_WINDOW as u32);
+            let span = u32::from(m.data_shards) + MAX_RLNC_WINDOW as u32;
+            seq.wrapping_sub(win_start) < span
+        })
+    }
+
+    /// 清理已提取或已过期（不再位于 `self.frames`）的帧所遗留的旧 unit pivot，
+    /// 仅清理序号严格早于 `highest_symbol_seq_seen - MAX_RLNC_WINDOW`（wrap-safe）且不被任何未完成帧
+    /// 及其前置跨帧修复窗口覆盖的 unit pivot，绝不提前删除滑窗内 pivot 以免跨帧修复包无法消元。
+    fn prune_stale_unit_pivots(&mut self) {
+        let Some(h) = self.highest_symbol_seq_seen else {
+            return;
+        };
+        let frames = &self.frames;
+        self.pivots.retain(|&seq, row| {
+            if !row.is_unit() {
+                return true;
+            }
+            let older_than_window =
+                is_seq_newer(h, seq) && h.wrapping_sub(seq) > MAX_RLNC_WINDOW as u32;
+            if !older_than_window {
+                return true;
+            }
+            let protected_by_pending_frame = frames.values().any(|m| {
+                let win_start = m.base_symbol_seq.wrapping_sub(MAX_RLNC_WINDOW as u32);
+                let span = u32::from(m.data_shards) + MAX_RLNC_WINDOW as u32;
+                seq.wrapping_sub(win_start) < span
+            });
+            protected_by_pending_frame
+        });
     }
 
     fn evict_pivots_if_full(&mut self) {
+        if self.pivots.len() < MAX_RLNC_PIVOTS {
+            return;
+        }
+        self.prune_stale_unit_pivots();
         while self.pivots.len() >= MAX_RLNC_PIVOTS {
             let Some(oldest) = self.oldest_pivot_key() else {
                 break;
@@ -2072,6 +2139,7 @@ impl SlidingRlncDecoder {
     pub fn discard_older_frames(&mut self, keyframe_id: u32) {
         self.frames
             .retain(|&id, _| id == keyframe_id || is_seq_newer(id, keyframe_id));
+        self.prune_stale_unit_pivots();
     }
 
     fn insert_equation(&mut self, mut eq: PivotRow) {
@@ -2151,6 +2219,17 @@ impl SlidingRlncDecoder {
                 && h.wrapping_sub(hdr.symbol_seq) >= MAX_RLNC_PIVOTS as u32
         }) {
             return false;
+        }
+        // 已完成/延迟帧（`!register_frame`）的迟到源分片若已早于 `h - MAX_RLNC_WINDOW`
+        // 且不服务任何未完成帧的跨帧修复窗口，直接跳过插入，避免重新污染 `self.pivots`。
+        if !register_frame {
+            let stale_for_window = self.highest_symbol_seq_seen.is_some_and(|h| {
+                is_seq_newer(h, hdr.symbol_seq)
+                    && h.wrapping_sub(hdr.symbol_seq) > MAX_RLNC_WINDOW as u32
+            });
+            if stale_for_window && !self.is_symbol_protected_by_pending_frame(hdr.symbol_seq) {
+                return false;
+            }
         }
         let base_symbol_seq = hdr.symbol_seq.wrapping_sub(u32::from(hdr.shard_index));
         if let Some(existing) = self.frames.get(&hdr.frame_id) {
@@ -2255,10 +2334,15 @@ impl SlidingRlncDecoder {
             self.highest_symbol_seq_seen = Some(win_end);
         }
 
+        let mut any_frame_active = false;
         for b in &hdr.boundaries {
+            if self.frames.contains_key(&b.frame_id) {
+                any_frame_active = true;
+            }
             if !can_register(b, &self.frames) {
                 continue;
             }
+            any_frame_active = true;
             let base_symbol_seq = hdr
                 .window_base_seq
                 .wrapping_add(u32::from(b.first_sym_offset))
@@ -2287,6 +2371,16 @@ impl SlidingRlncDecoder {
                 nack_rounds: 0,
             });
             entry.last_packet_at = now;
+        }
+
+        // 若修复包涉及的所有帧均已结束且其窗口尾端已早于 `h - MAX_RLNC_WINDOW`，避免重新写入陈旧非单位行
+        if !any_frame_active {
+            let stale_for_window = self.highest_symbol_seq_seen.is_some_and(|h| {
+                is_seq_newer(h, win_end) && h.wrapping_sub(win_end) > MAX_RLNC_WINDOW as u32
+            });
+            if stale_for_window && !self.is_symbol_protected_by_pending_frame(win_end) {
+                return false;
+            }
         }
 
         self.insert_equation(PivotRow {
@@ -2384,6 +2478,10 @@ impl SlidingRlncDecoder {
                 missing_data,
                 recovered_shards,
             ));
+        }
+        if !out.is_empty() || (self.frames.is_empty() && self.pivots.len() > MAX_RLNC_WINDOW + 1) {
+            // 有帧提取完成，或无未完成帧但 `pivots` 因迟到分片推进超过滑窗上限时，回收旧 unit pivot 保持稳态内存紧凑
+            self.prune_stale_unit_pivots();
         }
         out
     }
@@ -3738,5 +3836,293 @@ mod tests {
         assert!(is_rlnc_disabled());
         std::env::set_var("QLINK_FEC_MODE", "rlnc");
         assert!(!is_rlnc_disabled());
+    }
+
+    #[test]
+    fn c2_rlnc_large_keyframes_over_64_shards_loss_and_reorder_decode() {
+        let mut enc = SlidingRlncEncoder::new();
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+
+        // 1) 96 分片关键帧：将前 16 片置后乱序投递，并丢失 shard_index % 16 == 3 的分片，验证不驱逐/不误拒且修复解码完整
+        let kf96_len = 96 * 1066 - 100;
+        let kf96: Vec<u8> = (0..kf96_len)
+            .map(|i| ((i * 41 + 17) & 0xFF) as u8)
+            .collect();
+        let pkts96 = enc
+            .encode_frame(
+                &kf96,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 90_000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.25,
+                1200,
+                t0,
+            )
+            .unwrap();
+
+        let mut head_src = Vec::new();
+        let mut tail_and_repairs = Vec::new();
+        let mut data_shards_96 = 0u16;
+        for pkt in pkts96 {
+            if (pkt[2] & FLAG_RLNC_REPAIR) != 0 {
+                tail_and_repairs.push(pkt);
+            } else {
+                let (hdr, _) = RlncSourceHeader::decode(pkt.clone()).unwrap();
+                data_shards_96 = hdr.data_shards;
+                if hdr.shard_index % 16 == 3 {
+                    // 模拟丢包
+                    continue;
+                }
+                if hdr.shard_index < 16 {
+                    head_src.push(pkt);
+                } else {
+                    tail_and_repairs.push(pkt);
+                }
+            }
+        }
+        assert_eq!(data_shards_96, 96);
+
+        let mut decoded96 = None;
+        for pkt in tail_and_repairs.into_iter().chain(head_src) {
+            let out = dec.push_datagram(pkt, t0);
+            if let Some(f) = out.completed.into_iter().next() {
+                decoded96 = Some(f);
+            }
+        }
+        let f96 = decoded96.expect("96 分片关键帧在乱序与丢包下必须完整恢复");
+        assert_eq!(f96.frame_id, 1);
+        assert!(f96.keyframe);
+        assert!(f96.recovered_by_fec);
+        assert_eq!(f96.data.as_ref(), kf96.as_slice());
+        assert!(
+            dec.rlnc.pivot_count() <= MAX_RLNC_WINDOW + 1,
+            "96 分片关键帧解码后旧 unit pivot 应被紧凑回收，当前={}",
+            dec.rlnc.pivot_count()
+        );
+
+        // 2) 200 分片关键帧：后半 100..200 先于前半 0..100 到达，并丢失 shard_index % 16 == 5，最后送达修复包
+        let kf200_len = 200 * 1066 - 100;
+        let kf200: Vec<u8> = (0..kf200_len)
+            .map(|i| ((i * 53 + 29) & 0xFF) as u8)
+            .collect();
+        let t1 = t0 + Duration::from_millis(40);
+        let pkts200 = enc
+            .encode_frame(
+                &kf200,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 2,
+                    rtp_ts_90k: 93_000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.25,
+                1200,
+                t1,
+            )
+            .unwrap();
+
+        let mut first_half = Vec::new();
+        let mut second_half = Vec::new();
+        let mut repairs200 = Vec::new();
+        let mut data_shards_200 = 0u16;
+        for pkt in pkts200 {
+            if (pkt[2] & FLAG_RLNC_REPAIR) != 0 {
+                repairs200.push(pkt);
+            } else {
+                let (hdr, _) = RlncSourceHeader::decode(pkt.clone()).unwrap();
+                data_shards_200 = hdr.data_shards;
+                if hdr.shard_index % 16 == 5 {
+                    continue;
+                }
+                if hdr.shard_index < 100 {
+                    first_half.push(pkt);
+                } else {
+                    second_half.push(pkt);
+                }
+            }
+        }
+        assert_eq!(data_shards_200, 200);
+
+        let mut decoded200 = None;
+        for pkt in second_half
+            .into_iter()
+            .chain(first_half)
+            .chain(repairs200)
+        {
+            let out = dec.push_datagram(pkt, t1);
+            if let Some(f) = out.completed.into_iter().next() {
+                decoded200 = Some(f);
+            }
+        }
+        let f200 = decoded200.expect("200 分片关键帧在大幅乱序与丢包下必须完整恢复");
+        assert_eq!(f200.frame_id, 2);
+        assert!(f200.keyframe);
+        assert!(f200.recovered_by_fec);
+        assert_eq!(f200.data.as_ref(), kf200.as_slice());
+        assert!(
+            dec.rlnc.pivot_count() <= MAX_RLNC_WINDOW + 1,
+            "200 分片关键帧解码后旧 unit pivot 应被紧凑回收，当前={}",
+            dec.rlnc.pivot_count()
+        );
+    }
+
+    #[test]
+    fn c2_rlnc_cross_frame_repair_across_over_64_shards() {
+        let mut enc = SlidingRlncEncoder::new();
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+
+        // Frame 1: 96 分片关键帧，先完整解码并触发旧 pivot 清理，但必须保留末尾 MAX_RLNC_WINDOW 供跨帧消元
+        let kf96_len = 96 * 1066 - 100;
+        let f1_data: Vec<u8> = (0..kf96_len)
+            .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+            .collect();
+        let f1_pkts = enc
+            .encode_frame(
+                &f1_data,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 1000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.25,
+                1200,
+                t0,
+            )
+            .unwrap();
+        let mut got_f1 = false;
+        for pkt in f1_pkts {
+            let out = dec.push_datagram(pkt, t0);
+            if let Some(f) = out.completed.into_iter().next() {
+                assert_eq!(f.frame_id, 1);
+                assert_eq!(f.data.as_ref(), f1_data.as_slice());
+                got_f1 = true;
+            }
+        }
+        assert!(got_f1);
+        assert!(dec.rlnc.pivot_count() <= MAX_RLNC_WINDOW + 1);
+
+        // Frame 2: 4 分片 P 帧，丢弃第 0 片，并扣留跨帧修复包；验证存在同时覆盖 Frame 1 与 Frame 2 的修复包
+        let f2_data: Vec<u8> = (0..4_000).map(|i| ((i * 23 + 11) & 0xFF) as u8).collect();
+        let t1 = t0 + Duration::from_millis(4);
+        let f2_pkts = enc
+            .encode_frame(
+                &f2_data,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 2,
+                    rtp_ts_90k: 2000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.25,
+                1200,
+                t1,
+            )
+            .unwrap();
+        let mut delayed_cross_repairs = Vec::new();
+        let mut saw_cross_frame_boundary = false;
+        for pkt in f2_pkts {
+            if (pkt[2] & FLAG_RLNC_REPAIR) != 0 {
+                let (rh, _) = RlncRepairHeader::decode(pkt.clone()).unwrap();
+                let has_f1 = rh.boundaries.iter().any(|b| b.frame_id == 1);
+                let has_f2 = rh.boundaries.iter().any(|b| b.frame_id == 2);
+                if has_f1 && has_f2 {
+                    saw_cross_frame_boundary = true;
+                }
+                delayed_cross_repairs.push(pkt);
+            } else {
+                let (hdr, _) = RlncSourceHeader::decode(pkt.clone()).unwrap();
+                if hdr.shard_index == 0 {
+                    continue;
+                }
+                let out = dec.push_datagram(pkt, t1);
+                assert!(out.completed.is_empty());
+            }
+        }
+        assert!(
+            saw_cross_frame_boundary,
+            "编码器必须生成跨越 Frame 1 (>64 分片) 与 Frame 2 的跨帧修复包"
+        );
+
+        // Frame 3: 后续 80 分片 P 帧（跨越 >64 分片）在 Frame 2 修复包抵达前先完成并触发 prune_stale_unit_pivots
+        let f3_len = 80 * 1066 - 100;
+        let f3_data: Vec<u8> = (0..f3_len)
+            .map(|i| ((i * 31 + 5) & 0xFF) as u8)
+            .collect();
+        let t2 = t0 + Duration::from_millis(8);
+        let f3_pkts = enc
+            .encode_frame(
+                &f3_data,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 3,
+                    rtp_ts_90k: 3000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.0,
+                1200,
+                t2,
+            )
+            .unwrap();
+        for pkt in f3_pkts {
+            let out = dec.push_datagram(pkt, t2);
+            // Frame 2 尚在等待跨帧修复包，Frame 3 应被有序暂存
+            assert!(out.completed.is_empty());
+            assert!(!out.need_idr);
+        }
+
+        // Frame 2 的延迟跨帧修复包到达：必须仍能利用 Frame 1 末尾 pivot 消元恢复 Frame 2，并顺次冲刷出 Frame 3
+        let t3 = t0 + Duration::from_millis(12);
+        let mut completed = Vec::new();
+        for pkt in delayed_cross_repairs {
+            let out = dec.push_datagram(pkt, t3);
+            completed.extend(out.completed);
+        }
+        assert_eq!(completed.len(), 2, "必须按序输出 Frame 2 与 Frame 3");
+        assert_eq!(completed[0].frame_id, 2);
+        assert!(completed[0].recovered_by_fec);
+        assert_eq!(completed[0].data.as_ref(), f2_data.as_slice());
+        assert_eq!(completed[1].frame_id, 3);
+        assert_eq!(completed[1].data.as_ref(), f3_data.as_slice());
+        assert!(
+            dec.rlnc.pivot_count() <= MAX_RLNC_WINDOW + 1,
+            "跨帧恢复完成后稳态 pivot 应收敛到滑窗大小以内，当前={}",
+            dec.rlnc.pivot_count()
+        );
     }
 }

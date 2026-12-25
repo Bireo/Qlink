@@ -10,26 +10,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Low-latency 48kHz Stereo 16-bit PCM AudioTrack player backed by a dedicated bounded writer
- * thread with 60ms jitter pre-buffering and zero-click underrun ramping.
- *
- * Pre-buffering 3x20ms chunks before starting playback (and after any underrun/silence gap)
- * plus disabling aggressive FastMixer buffer shrinking prevents raspy/crackly audio on
- * HyperOS/Xiaomi/Android 14-17 over jittery Wi-Fi and 5G P2P links.
+ * 低延迟 48kHz 立体声 16-bit PCM AudioTrack 播放器（API 26+ 支持 `PERFORMANCE_MODE_LOW_LATENCY`，
+ * 并在 ROM 不兼容或写入异常时自动回退至 `PERFORMANCE_MODE_NONE`），搭配 2 帧首帧预缓冲、
+ * 6 帧队列上限与 3ms de-click 淡入斜坡，兼顾超低音频延迟与无爆音体验。
  */
 class LowLatencyAudioPlayer {
     private data class PcmChunk(val sampleRate: Int, val channels: Int, val pcm: ShortArray)
 
     companion object {
-        private const val PRIME_CHUNKS = 3          // 60ms initial prebuffer ONLY at session start/reset
-        private const val MAX_QUEUED_CHUNKS = 11    // 220ms backlog cap
-        private const val TRIM_TARGET_CHUNKS = 4    // 80ms target after catch-up trim
+        private const val PRIME_CHUNKS = 2          // 40ms 首帧预缓冲（收紧冷启动延迟）
+        private const val MAX_QUEUED_CHUNKS = 6     // 120ms 队列积压上限
+        private const val TRIM_TARGET_CHUNKS = 2    // 40ms 追帧裁剪目标
         private const val TARGET_TRACK_BYTES = 26880 // ~140ms @ 48kHz stereo 16-bit (HyperOS safe)
     }
 
     private var track: AudioTrack? = null
     private val queueLock = Object()
-    private val queue = ArrayDeque<PcmChunk>(12)
+    private val queue = ArrayDeque<PcmChunk>(6)
     private val running = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
     private var worker: Thread? = null
@@ -37,6 +34,8 @@ class LowLatencyAudioPlayer {
     private var needsFadeIn = true
     @Volatile
     private var primed = false
+    @Volatile
+    private var forceStandardPerfMode = false
     private var lastWriteNs: Long = 0L
     private var lastUnderrunCount: Int = 0
 
@@ -133,18 +132,25 @@ class LowLatencyAudioPlayer {
                 // Write blocking on dedicated audio thread; start playback only AFTER the first chunk
                 // is written into the pre-buffered AudioTrack so hardware never starts dry.
                 val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
-                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    t.play()
-                }
-                lastWriteNs = System.nanoTime()
-                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                if (written < 0) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !forceStandardPerfMode) {
+                        forceStandardPerfMode = true
+                    }
                     releaseTrack()
                     synchronized(queueLock) {
                         primed = false
                         needsFadeIn = true
                     }
+                    continue
                 }
+                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    t.play()
+                }
+                lastWriteNs = System.nanoTime()
             }.onFailure {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !forceStandardPerfMode) {
+                    forceStandardPerfMode = true
+                }
                 releaseTrack()
                 synchronized(queueLock) {
                     primed = false
@@ -159,23 +165,41 @@ class LowLatencyAudioPlayer {
         val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
         val targetBuf = maxOf(minBuf * 2, TARGET_TRACK_BYTES)
-        return AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(chMask)
-                    .build()
-            )
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(targetBuf)
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(chMask)
+            .build()
+
+        fun buildWithPerfMode(perfMode: Int?): AudioTrack {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(targetBuf)
+            if (perfMode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(perfMode)
+            }
+            return builder.build()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !forceStandardPerfMode) {
+            try {
+                return buildWithPerfMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            } catch (_: Throwable) {
+                // 部分 ROM 低延迟建轨异常时自动安全回退 PERFORMANCE_MODE_NONE
+                forceStandardPerfMode = true
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            buildWithPerfMode(AudioTrack.PERFORMANCE_MODE_NONE)
+        } else {
+            buildWithPerfMode(null)
+        }
     }
 
     private fun releaseTrack() {

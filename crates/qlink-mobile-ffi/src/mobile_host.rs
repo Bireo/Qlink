@@ -393,6 +393,119 @@ fn emit_session_event(
     });
 }
 
+fn sqc_route_from_net(route: qlink_net::connector::RouteKind) -> qlink_media::sqc::SqcRouteKind {
+    match route {
+        qlink_net::connector::RouteKind::LanDirect => qlink_media::sqc::SqcRouteKind::LanDirect,
+        qlink_net::connector::RouteKind::Ipv6Direct
+        | qlink_net::connector::RouteKind::Ipv4P2p => qlink_media::sqc::SqcRouteKind::DirectP2p,
+        qlink_net::connector::RouteKind::RelayBackup => qlink_media::sqc::SqcRouteKind::RelayBackup,
+    }
+}
+
+struct MobileSqcEval {
+    decision: qlink_media::sqc::SqcDecision,
+    single_loop_active: bool,
+    wire_budget_for_sender: u32,
+}
+
+fn evaluate_mobile_sqc(
+    net_sqc: &mut qlink_media::sqc::NetSqc,
+    t: &qlink_proto::control::TelemetryFeedback,
+    cur_br: u32,
+    effective_cap: u32,
+    now: Instant,
+) -> MobileSqcEval {
+    let single_loop_active = !qlink_media::sqc::is_single_loop_cc_disabled();
+    let v2_loss = if t.telemetry_schema_ver >= 2 {
+        t.transport_loss_percent
+    } else {
+        t.loss_percent
+    };
+    let effective_rtt_ms = if t.rtt_ms > 0.0 && t.rtt_ms.is_finite() {
+        f64::from(t.rtt_ms)
+    } else {
+        0.0
+    };
+    let decision = if single_loop_active
+        && t.telemetry_schema_ver >= 2
+        && t.feedback_interval_ms > 0
+    {
+        net_sqc.on_delay_gradient(
+            qlink_media::sqc::DelayGradientSample {
+                gradient_ms_per_s: t.one_way_delay_gradient_ms,
+                queue_delay_ms: f64::from(t.filtered_queue_delay_ms),
+                rtt_ms: effective_rtt_ms,
+                transport_loss_pct: v2_loss,
+                fec_unrec_frames: t.fec_unrecoverable_frames,
+                local_drop_frames: t.local_drop_frames,
+                actual_bitrate_kbps: cur_br,
+                bitrate_ceiling_kbps: effective_cap,
+            },
+            now,
+        )
+    } else {
+        net_sqc.on_telemetry(
+            qlink_media::sqc::TelemetrySampleV2 {
+                transport_loss_pct: v2_loss,
+                fec_unrec_frames: t.fec_unrecoverable_frames,
+                local_drop_frames: t.local_drop_frames,
+                rtt_ms: effective_rtt_ms,
+                actual_bitrate_kbps: cur_br,
+                bitrate_ceiling_kbps: effective_cap,
+            },
+            now,
+        )
+    };
+    let wire_budget_for_sender = if single_loop_active {
+        decision.total_budget_kbps
+    } else {
+        0
+    };
+    MobileSqcEval {
+        decision,
+        single_loop_active,
+        wire_budget_for_sender,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_started_event(
+    session_id: &str,
+    viewer_id: &str,
+    viewer_name: &str,
+    viewer_platform: &str,
+    same_account: bool,
+    granted_role: SessionRole,
+    route_now: qlink_net::connector::RouteKind,
+    viewer_max_width: u32,
+    viewer_max_height: u32,
+    max_fps_cap: u32,
+    initial_br_kbps: u32,
+    initial_fps: u32,
+    negotiated_codec: &str,
+    viewer_supports_hevc: bool,
+    sliding_rlnc_enabled: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "session_started",
+        "session_id": session_id,
+        "viewer_id": viewer_id,
+        "viewer_name": viewer_name,
+        "viewer_platform": viewer_platform,
+        "same_account": same_account,
+        "role": granted_role as i32,
+        "route": format!("{:?}", route_now),
+        "viewer_max_width": viewer_max_width,
+        "viewer_max_height": viewer_max_height,
+        "viewer_max_fps": max_fps_cap,
+        "initial_bitrate_kbps": initial_br_kbps,
+        "initial_fps": initial_fps,
+        "preferred_codec": negotiated_codec,
+        "viewer_supports_hevc": viewer_supports_hevc,
+        "sliding_rlnc_enabled": sliding_rlnc_enabled,
+    })
+}
+
 async fn handle_host_peer(
     mut peer: HostPeer,
     local_device_id: String,
@@ -719,7 +832,17 @@ async fn handle_host_peer(
     let (out_ctrl_tx, mut out_ctrl_rx) = mpsc::channel::<ControlPayload>(64);
     let close_handle = peer.close_handle();
     let video_sender = peer.video_sender();
+    video_sender.set_sliding_rlnc_enabled(hello.supports_sliding_rlnc_v1);
     video_sender.set_rate_hints(initial_br_kbps, initial_fps);
+    let mut current_sqc_route = route_now;
+    let mut net_sqc = qlink_media::sqc::NetSqc::new(
+        sqc_route_from_net(route_now),
+        initial_br_kbps,
+        qlink_media::tuning::TuningProfile::load_from_env(),
+    );
+    if !qlink_media::sqc::is_single_loop_cc_disabled() {
+        video_sender.sync_single_loop_cc_budget(initial_br_kbps);
+    }
     let video_queue = VideoFrameChannel::new();
 
     // Dedicated ordered async video sender task:
@@ -799,26 +922,24 @@ async fn handle_host_peer(
     }
 
     emit_host_state(&cb_slot, QLINK_HOST_STATE_IN_SESSION, &viewer_name);
-    emit_session_event(
-        &cb_slot,
-        &serde_json::json!({
-            "type": "session_started",
-            "session_id": session_id,
-            "viewer_id": peer.viewer_device_id,
-            "viewer_name": viewer_name,
-            "viewer_platform": viewer_platform,
-            "same_account": same_account,
-            "role": granted_role as i32,
-            "route": format!("{:?}", route_now),
-            "viewer_max_width": hello.max_width,
-            "viewer_max_height": hello.max_height,
-            "viewer_max_fps": max_fps_cap,
-            "initial_bitrate_kbps": initial_br_kbps,
-            "initial_fps": initial_fps,
-            "preferred_codec": negotiated_codec,
-            "viewer_supports_hevc": viewer_supports_hevc,
-        }),
+    let session_started_evt = build_session_started_event(
+        &session_id,
+        &peer.viewer_device_id,
+        &viewer_name,
+        &viewer_platform,
+        same_account,
+        granted_role,
+        route_now,
+        hello.max_width,
+        hello.max_height,
+        max_fps_cap,
+        initial_br_kbps,
+        initial_fps,
+        &negotiated_codec,
+        viewer_supports_hevc,
+        video_sender.is_sliding_rlnc_enabled(),
     );
+    emit_session_event(&cb_slot, &session_started_evt);
 
     // Ask native encoder for immediate IDR keyframe at negotiated initial rate
     with_host_cb(&cb_slot, |cb| {
@@ -967,6 +1088,12 @@ async fn handle_host_peer(
                             s.bitrate_kbps = next_br;
                             s.fps = next_fps;
                         }
+                        net_sqc.sync_manual_bitrate(next_br);
+                        if !qlink_media::sqc::is_single_loop_cc_disabled() {
+                            video_sender.sync_single_loop_cc_budget(next_br);
+                        } else {
+                            video_sender.sync_single_loop_cc_budget(0);
+                        }
                         video_sender.set_rate_hints(next_br, next_fps);
                         emit_session_event(
                             &cb_slot,
@@ -1016,11 +1143,31 @@ async fn handle_host_peer(
                             .lock()
                             .map(|s| (s.bitrate_kbps.max(800), s.fps.clamp(15, 144)))
                             .unwrap_or((initial_br_kbps, initial_fps));
+                        let live_route = peer.current_route();
+                        if live_route != current_sqc_route {
+                            current_sqc_route = live_route;
+                            net_sqc.set_route(sqc_route_from_net(live_route));
+                        }
+                        let sqc_eval = evaluate_mobile_sqc(
+                            &mut net_sqc,
+                            &t,
+                            cur_br,
+                            effective_cap,
+                            Instant::now(),
+                        );
+                        if sqc_eval.single_loop_active {
+                            peer.set_dynamic_fec_floor(sqc_eval.decision.fec_ratio);
+                        } else {
+                            peer.set_dynamic_fec_floor(0.0);
+                        }
+                        video_sender.sync_single_loop_cc_budget(sqc_eval.wire_budget_for_sender);
                         // Hold explicit manual bitrate on healthy links (both LAN and clean direct Wi-Fi/WAN);
                         // only yield under sustained loss and recover promptly back to the manual target.
                         let severe_loss = t.loss_percent >= 3.0 || t.transport_loss_percent >= 5.0;
                         let hold_manual = manual_bitrate_cap.is_some()
-                            && ((is_lan && t.loss_percent < 1.5 && t.transport_loss_percent < 2.5)
+                            && ((live_route == qlink_net::connector::RouteKind::LanDirect
+                                && t.loss_percent < 1.5
+                                && t.transport_loss_percent < 2.5)
                                 || (!severe_loss && cur_br >= effective_cap.saturating_sub(400)));
                         let dec = peer.apply_telemetry(
                             t.loss_percent.max(t.transport_loss_percent),
@@ -1032,23 +1179,51 @@ async fn handle_host_peer(
                             !is_desktop,
                         );
                         let req_idr = peer.take_idr_request();
+                        let next_fps = if sqc_eval.single_loop_active
+                            && sqc_eval.decision.step_down_operating_point
+                            && cur_fps > 30
+                        {
+                            30
+                        } else {
+                            cur_fps
+                        };
                         if !hold_manual {
                             let target_br = if manual_bitrate_cap.is_some() && !severe_loss && cur_br < effective_cap {
                                 let step = ((effective_cap - cur_br) / 2).max(1_000);
                                 Some((cur_br + step).min(effective_cap))
+                            } else if sqc_eval.single_loop_active {
+                                Some(sqc_eval.decision.video_bitrate_kbps)
                             } else {
                                 dec.bitrate_kbps
                             };
                             if let Some(next_br) = target_br {
                                 let clamped = next_br.clamp(1_200, effective_cap);
-                                if clamped.abs_diff(cur_br) >= 400 || req_idr {
+                                if clamped.abs_diff(cur_br) >= 400 || next_fps != cur_fps || req_idr {
                                     if let Ok(mut s) = status_snap.lock() {
                                         s.bitrate_kbps = clamped;
+                                        s.fps = next_fps;
                                     }
-                                    video_sender.set_rate_hints(clamped, cur_fps);
+                                    video_sender.set_rate_hints(clamped, next_fps);
+                                    if sqc_eval.single_loop_active {
+                                        emit_session_event(
+                                            &cb_slot,
+                                            &serde_json::json!({
+                                                "type": "qos_budget",
+                                                "session_id": session_id,
+                                                "route": format!("{:?}", live_route),
+                                                "bitrate_kbps": clamped,
+                                                "fps": next_fps,
+                                                "total_budget_kbps": sqc_eval.decision.total_budget_kbps,
+                                                "fec_ratio": sqc_eval.decision.fec_ratio,
+                                                "sliding_rlnc_enabled": video_sender.is_sliding_rlnc_enabled(),
+                                                "single_loop_cc": true,
+                                                "reason": sqc_eval.decision.reason,
+                                            }),
+                                        );
+                                    }
                                     with_host_cb(&cb_slot, |cb| {
                                         if let Some(f) = cb.on_encoder_config {
-                                            unsafe { f(cb.user_data, clamped, cur_fps, req_idr) };
+                                            unsafe { f(cb.user_data, clamped, next_fps, req_idr) };
                                         }
                                     });
                                 }
@@ -2090,5 +2265,158 @@ mod tests {
             assert_eq!(got[idx].2, *en);
             assert_eq!(got[idx].3, *arg);
         }
+    }
+
+    static ENV_GUARD_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(ref v) = self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn net_sqc_single_loop_and_kill_switch_integration() {
+        let _lock = ENV_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cc_clear = EnvVarGuard::remove("QLINK_DISABLE_SINGLE_LOOP_CC");
+        let _fec_clear = EnvVarGuard::remove("QLINK_FEC_MODE");
+
+        assert_eq!(
+            sqc_route_from_net(qlink_net::connector::RouteKind::LanDirect),
+            qlink_media::sqc::SqcRouteKind::LanDirect
+        );
+        assert_eq!(
+            sqc_route_from_net(qlink_net::connector::RouteKind::Ipv4P2p),
+            qlink_media::sqc::SqcRouteKind::DirectP2p
+        );
+        assert_eq!(
+            sqc_route_from_net(qlink_net::connector::RouteKind::RelayBackup),
+            qlink_media::sqc::SqcRouteKind::RelayBackup
+        );
+
+        let mut sqc = qlink_media::sqc::NetSqc::new(
+            qlink_media::sqc::SqcRouteKind::DirectP2p,
+            12_000,
+            qlink_media::tuning::TuningProfile::default(),
+        );
+        let t0 = Instant::now();
+        let sample = qlink_proto::control::TelemetryFeedback {
+            rtt_ms: 48.0,
+            loss_percent: 3.0,
+            transport_loss_percent: 3.0,
+            telemetry_schema_ver: 2,
+            one_way_delay_gradient_ms: 28.0,
+            filtered_queue_delay_ms: 26.0,
+            feedback_interval_ms: 40,
+            ..Default::default()
+        };
+
+        let eval_active = evaluate_mobile_sqc(&mut sqc, &sample, 12_000, 24_000, t0);
+        assert!(eval_active.single_loop_active);
+        assert_eq!(
+            eval_active.wire_budget_for_sender,
+            eval_active.decision.total_budget_kbps
+        );
+        assert!(eval_active.wire_budget_for_sender > 0);
+        assert_eq!(
+            eval_active.decision.reason,
+            "sqc_gradient_asymmetric_backoff"
+        );
+
+        // Live toggle QLINK_DISABLE_SINGLE_LOOP_CC=1 (must NOT be OnceLock-cached)
+        {
+            let _cc_off = EnvVarGuard::set("QLINK_DISABLE_SINGLE_LOOP_CC", "1");
+            let eval_disabled = evaluate_mobile_sqc(
+                &mut sqc,
+                &sample,
+                12_000,
+                24_000,
+                t0 + Duration::from_millis(80),
+            );
+            assert!(!eval_disabled.single_loop_active);
+            assert_eq!(eval_disabled.wire_budget_for_sender, 0);
+        }
+
+        // Restoring env immediately re-enables single-loop CC
+        let eval_restored = evaluate_mobile_sqc(
+            &mut sqc,
+            &sample,
+            10_000,
+            24_000,
+            t0 + Duration::from_millis(160),
+        );
+        assert!(eval_restored.single_loop_active);
+        assert!(eval_restored.wire_budget_for_sender > 0);
+    }
+
+    #[test]
+    fn session_started_event_propagates_sliding_rlnc_and_route() {
+        let _lock = ENV_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _fec_clear = EnvVarGuard::remove("QLINK_FEC_MODE");
+
+        assert!(!qlink_proto::media::is_rlnc_disabled());
+        let evt_on = build_session_started_event(
+            "sid-1",
+            "QL-VIEW-1",
+            "MacViewer",
+            "macos",
+            true,
+            SessionRole::Controller,
+            qlink_net::connector::RouteKind::Ipv6Direct,
+            2560,
+            1440,
+            120,
+            16_000,
+            120,
+            "hevc",
+            true,
+            true,
+        );
+        assert_eq!(evt_on["type"], "session_started");
+        assert_eq!(evt_on["route"], "Ipv6Direct");
+        assert_eq!(evt_on["sliding_rlnc_enabled"], true);
+        assert_eq!(evt_on["preferred_codec"], "hevc");
+
+        let evt_off = build_session_started_event(
+            "sid-2",
+            "QL-VIEW-2",
+            "LegacyViewer",
+            "android",
+            false,
+            SessionRole::Viewer,
+            qlink_net::connector::RouteKind::RelayBackup,
+            1920,
+            1080,
+            60,
+            3_500,
+            60,
+            "h264",
+            false,
+            false,
+        );
+        assert_eq!(evt_off["route"], "RelayBackup");
+        assert_eq!(evt_off["sliding_rlnc_enabled"], false);
     }
 }

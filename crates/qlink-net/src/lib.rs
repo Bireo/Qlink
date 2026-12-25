@@ -26,6 +26,7 @@ pub mod qlog;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+pub mod win_rio;
 
 pub use bytes;
 pub use quinn;

@@ -42,6 +42,15 @@ DEFINE_GUID(
 #define IOCTL_QLINK_VDD_HEARTBEAT \
     CTL_CODE(FILE_DEVICE_QLINK_VDD, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+// 纯增量 IOCTL 0x805：查询最近一帧 DirtyRects 外接矩形与静态帧/HDR10 状态快照（100% 兼容旧版 0x800..0x804）
+#define IOCTL_QLINK_VDD_GET_DIRTY_RECTS \
+    CTL_CODE(FILE_DEVICE_QLINK_VDD, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define QLINK_VDD_DIRTY_FLAG_HAS_RECTS     (1u << 0)
+#define QLINK_VDD_DIRTY_FLAG_STATIC_FRAME  (1u << 1)
+#define QLINK_VDD_DIRTY_FLAG_POINTER_ONLY  (1u << 2)
+#define QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE  (1u << 3)
+
 #pragma pack(push, 4)
 
 typedef struct _QLINK_VDD_DRIVER_INFO {
@@ -84,5 +93,25 @@ typedef struct _QLINK_VDD_UPDATE_MODE_IN {
     uint32_t refresh_hz;
     uint32_t hdr10;
 } QLINK_VDD_UPDATE_MODE_IN;
+
+typedef struct _QLINK_VDD_DIRTY_RECTS_IN {
+    uint32_t abi_version;
+    uint32_t slot_id;
+} QLINK_VDD_DIRTY_RECTS_IN; // 8 字节
+
+typedef struct _QLINK_VDD_DIRTY_RECTS_OUT {
+    uint32_t abi_version;
+    uint32_t slot_id;
+    uint64_t frame_seq;
+    uint32_t dirty_count;
+    uint32_t flags;
+    int32_t  bbox_left;
+    int32_t  bbox_top;
+    int32_t  bbox_right;
+    int32_t  bbox_bottom;
+    uint32_t dirty_area_px;
+    uint32_t frame_width;
+    uint32_t frame_height;
+} QLINK_VDD_DIRTY_RECTS_OUT; // 52 字节（#pragma pack(4)：11 个 32 位字段 + 1 个 64 位字段）
 
 #pragma pack(pop)

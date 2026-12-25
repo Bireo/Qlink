@@ -2,7 +2,10 @@ package io.qlink.viewer
 
 import java.util.ArrayDeque
 
-/** Callers serialize access. A dropped reference invalidates all following delta frames. */
+/**
+ * 调用方需持有序列化锁。一旦发生参考帧丢失，后续全部依赖 P 帧均失效，必须置位
+ * `needsKeyframe = true` 并拒绝入队，直到新 IDR 到达以杜绝解码花屏。
+ */
 internal class KeyframeQueue<T>(private val capacity: Int) {
     init { require(capacity > 0) }
     private val frames = ArrayDeque<T>()
@@ -10,11 +13,13 @@ internal class KeyframeQueue<T>(private val capacity: Int) {
 
     fun offer(frame: T, keyframe: Boolean): Boolean {
         if (keyframe) {
+            // 关键帧到达：立即清空全部积压旧帧，解除缺帧锁定并入队最新画面
             frames.clear()
             needsKeyframe = false
         } else if (needsKeyframe) {
             return false
         } else if (frames.size >= capacity) {
+            // 队列满时安全丢弃积压旧帧并置 needsKeyframe = true，触发节流 IDR 请求
             clear()
             return false
         }
@@ -22,6 +27,7 @@ internal class KeyframeQueue<T>(private val capacity: Int) {
         return true
     }
 
+    fun size(): Int = frames.size
     fun isEmpty(): Boolean = frames.isEmpty()
     fun pollFirst(): T? = frames.pollFirst()
     fun clear() {

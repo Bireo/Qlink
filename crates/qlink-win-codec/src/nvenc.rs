@@ -18,7 +18,7 @@ use crate::nvenc_ffi::*;
 use anyhow::{anyhow, ensure, Result};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{s, Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -74,6 +74,126 @@ pub fn is_nvenc_single_slice_forced() -> bool {
     std::env::var("QLINK_NVENC_SLICES")
         .ok()
         .is_some_and(|v| v.trim() == "1")
+}
+
+/// Node D3-Strip：实时读取 `QLINK_OPTIN_4STRIP` Kill-Switch（严禁使用 `OnceLock`/`LazyLock` 进程级缓存）。
+/// 仅当环境变量 trim 后为 `"1"` / `"true"` / `"on"`（忽略大小写）时返回 `true`；**默认 100% 关闭**。
+#[inline]
+pub fn is_optin_4strip_enabled() -> bool {
+    std::env::var_os("QLINK_OPTIN_4STRIP")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        })
+}
+
+/// Node D3-Strip：水平 4-Strip 几何条带描述（偶数像素对齐，`sum(strip_height) == height`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptInStripRegion {
+    /// 条带起始 Y 坐标（像素，偶数对齐）
+    pub y_offset: u32,
+    /// 条带高度（像素，偶数对齐且严格 `> 0`）
+    pub strip_height: u32,
+}
+
+impl OptInStripRegion {
+    #[inline]
+    pub const fn y_end(self) -> u32 {
+        self.y_offset + self.strip_height
+    }
+}
+
+/// Node D3-Strip：Opt-in 4-Strip 模式激活门控策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptIn4StripPolicy {
+    pub width: u32,
+    pub height: u32,
+    pub is_lan: bool,
+    pub is_yuv444: bool,
+}
+
+impl OptIn4StripPolicy {
+    #[inline]
+    pub const fn new(width: u32, height: u32, is_lan: bool, is_yuv444: bool) -> Self {
+        Self {
+            width,
+            height,
+            is_lan,
+            is_yuv444,
+        }
+    }
+
+    #[inline]
+    pub const fn from_chroma(
+        width: u32,
+        height: u32,
+        is_lan: bool,
+        chroma: NvencChromaMode,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            is_lan,
+            is_yuv444: matches!(chroma, NvencChromaMode::Yuv444),
+        }
+    }
+
+    /// 实时评估当前策略与 `QLINK_OPTIN_4STRIP` 开关，不满足门控条件时返回 `None`。
+    #[inline]
+    pub fn evaluate(&self) -> Option<[OptInStripRegion; 4]> {
+        compute_optin_4strip_strips(self.width, self.height, self.is_lan, self.is_yuv444)
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.evaluate().is_some()
+    }
+}
+
+/// 计算 Opt-in 4-Strip 水平条带几何布局：
+/// - 仅当 `is_optin_4strip_enabled() && is_lan && !is_yuv444 && width >= 1280 && height >= 1080`
+///   且 `height` 为偶数时返回 4 个连续水平条带 `(y_offset, strip_height)`；
+/// - 每条带 `y_offset` 与 `strip_height` 严格偶数对齐，且 4 条带高度之和严格等于 `height`；
+/// - 任意条件不满足（含默认未设置 `QLINK_OPTIN_4STRIP`、非 LAN、4:4:4、`720p` 等）立即返回 `None`，
+///   **默认单实例 `4-Slice`（`sliceMode=3, sliceModeData=4`）路径 0 开销、0 行为变更**。
+pub fn compute_optin_4strip_strips(
+    width: u32,
+    height: u32,
+    is_lan: bool,
+    is_yuv444: bool,
+) -> Option<[OptInStripRegion; 4]> {
+    if !is_optin_4strip_enabled()
+        || !is_lan
+        || is_yuv444
+        || width < 1280
+        || height < 1080
+        || (height & 1) != 0
+    {
+        return None;
+    }
+    let total_pairs = height / 2;
+    let base_pairs = total_pairs / 4;
+    let rem_pairs = total_pairs % 4;
+    if base_pairs == 0 {
+        return None;
+    }
+    let mut regions = [OptInStripRegion {
+        y_offset: 0,
+        strip_height: 0,
+    }; 4];
+    let mut y = 0u32;
+    for (idx, slot) in regions.iter_mut().enumerate() {
+        let pairs = base_pairs + u32::from((idx as u32) < rem_pairs);
+        let h = pairs * 2;
+        *slot = OptInStripRegion {
+            y_offset: y,
+            strip_height: h,
+        };
+        y += h;
+    }
+    debug_assert_eq!(y, height);
+    Some(regions)
 }
 
 /// 计算当前编码配置的 `(sliceMode, sliceModeData)`：
@@ -2363,6 +2483,613 @@ impl Drop for NvencEncoder {
             }
             self.encoder = std::ptr::null_mut();
         }
+    }
+}
+
+/// 校验对外输出码流是否严格满足单 AU 标准 Annex-B 线缆兼容语法（GAP-05），
+/// 并返回检测到的 VCL Slice NALU 数量（4-Slice / 4-Strip 下通常为 4）。
+pub fn validate_single_au_annex_b(
+    codec: VideoCodecKind,
+    data: &[u8],
+    expect_keyframe: bool,
+) -> Result<usize> {
+    ensure!(
+        matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc),
+        "4-Strip Annex-B validator only supports H.264/HEVC"
+    );
+    ensure!(
+        data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]),
+        "bitstream packet does not start with standard Annex-B start code"
+    );
+
+    let mut pos = 0usize;
+    let mut nalu_ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut cur_start: Option<usize> = None;
+
+    while pos < data.len() {
+        let sc_len = if pos + 4 <= data.len() && data[pos..pos + 4] == [0, 0, 0, 1] {
+            Some(4)
+        } else if pos + 3 <= data.len() && data[pos..pos + 3] == [0, 0, 1] {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(len) = sc_len {
+            if let Some(s) = cur_start {
+                ensure!(s < pos, "empty Annex-B NALU detected");
+                nalu_ranges.push((s, pos));
+            }
+            pos += len;
+            cur_start = Some(pos);
+        } else {
+            pos += 1;
+        }
+    }
+    if let Some(s) = cur_start {
+        ensure!(s < data.len(), "trailing empty Annex-B start code detected");
+        nalu_ranges.push((s, data.len()));
+    }
+    ensure!(!nalu_ranges.is_empty(), "no Annex-B NALUs found");
+
+    let mut vcl_slices = 0usize;
+    let mut aud_count = 0usize;
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+
+    for (start, end) in nalu_ranges {
+        let nalu = &data[start..end];
+        match codec {
+            VideoCodecKind::H264 => {
+                let nal_type = nalu[0] & 0x1F;
+                match nal_type {
+                    1..=4 => vcl_slices += 1,
+                    5 => {
+                        has_idr = true;
+                        vcl_slices += 1;
+                    }
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    9 => aud_count += 1,
+                    _ => {}
+                }
+            }
+            VideoCodecKind::Hevc => {
+                let nal_type = (nalu[0] >> 1) & 0x3F;
+                match nal_type {
+                    16..=21 => {
+                        has_idr = true;
+                        vcl_slices += 1;
+                    }
+                    0..=15 | 22..=31 => vcl_slices += 1,
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    35 => aud_count += 1,
+                    _ => {}
+                }
+            }
+            VideoCodecKind::Av1 => unreachable!(),
+        }
+    }
+
+    ensure!(aud_count <= 1, "multiple AUs concatenated in single packet");
+    ensure!(vcl_slices >= 1, "Annex-B AU contains zero VCL slices");
+    if expect_keyframe {
+        match codec {
+            VideoCodecKind::H264 => {
+                ensure!(
+                    has_sps && has_pps && has_idr,
+                    "H.264 keyframe AU missing SPS/PPS/IDR"
+                );
+            }
+            VideoCodecKind::Hevc => {
+                ensure!(
+                    has_vps && has_sps && has_pps && has_idr,
+                    "HEVC keyframe AU missing VPS/SPS/PPS/IDR"
+                );
+            }
+            VideoCodecKind::Av1 => unreachable!(),
+        }
+    }
+    Ok(vcl_slices)
+}
+
+/// 门禁测试用故障注入阶段（生产默认 `None`）。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OptIn4StripFaultStage {
+    None = 0,
+    Init = 1,
+    Encode = 2,
+    Reconfigure = 3,
+}
+
+/// Node D3-Strip：受控 Opt-in 4-Strip 模式控制器（GAP-05）。
+///
+/// - 默认（`QLINK_OPTIN_4STRIP` 未启用或任一门控条件不满足）下零开销透传单实例 `4-Slice` `NvencEncoder`；
+/// - 仅当 `QLINK_OPTIN_4STRIP=1` 且 `is_lan && !is_yuv444 && width >= 1280 && height >= 1080`
+///   且未强制单 Slice 时激活 4 水平条带切片控制，并严格保持对外单 AU `width x height` 标准 Annex-B 线缆兼容语法；
+/// - 初始化、编码或热重配任一异常立即安全卸载 4-Strip 状态并永久闩锁回落单实例 `4-Slice` 模式。
+pub struct OptIn4StripController {
+    encoder: NvencEncoder,
+    is_lan: bool,
+    active_strips: Mutex<Option<[OptInStripRegion; 4]>>,
+    latched_fallback: AtomicBool,
+    fallback_count: AtomicU64,
+    last_fallback_reason: Mutex<Option<String>>,
+    injected_fault: AtomicU8,
+}
+
+impl OptIn4StripController {
+    /// 基于同卡/独立 NVIDIA D3D11 设备初始化 `NvencEncoder` 并挂载 Opt-in 4-Strip 门控。
+    pub fn new_on_d3d11(
+        device: &ID3D11Device,
+        opts: NvencEncoderOptions,
+        is_lan: bool,
+    ) -> Result<Self> {
+        Self::new_on_d3d11_with_fault_for_test(device, opts, is_lan, OptIn4StripFaultStage::None)
+    }
+
+    /// 供门禁测试验证“4-Strip 初始化阶段异常立即卸载并安全回落单实例 `4-Slice`”的路径。
+    #[doc(hidden)]
+    pub fn new_on_d3d11_with_fault_for_test(
+        device: &ID3D11Device,
+        opts: NvencEncoderOptions,
+        is_lan: bool,
+        fault: OptIn4StripFaultStage,
+    ) -> Result<Self> {
+        let encoder = NvencEncoder::new_on_d3d11(device, opts)?;
+        let ctrl = Self::from_encoder(encoder, is_lan);
+        if fault == OptIn4StripFaultStage::Init && ctrl.is_4strip_active() {
+            ctrl.trigger_fallback("4-strip initialization fault injected");
+        } else if fault != OptIn4StripFaultStage::None {
+            ctrl.injected_fault.store(fault as u8, Ordering::Release);
+        }
+        Ok(ctrl)
+    }
+
+    /// 将既有 `NvencEncoder` 包装为受控 `OptIn4StripController`（默认未启用 4-Strip 时零开销透传）。
+    pub fn from_encoder(encoder: NvencEncoder, is_lan: bool) -> Self {
+        let strips = Self::compute_effective_strips(&encoder, is_lan, false);
+        Self {
+            encoder,
+            is_lan,
+            active_strips: Mutex::new(strips),
+            latched_fallback: AtomicBool::new(false),
+            fallback_count: AtomicU64::new(0),
+            last_fallback_reason: Mutex::new(None),
+            injected_fault: AtomicU8::new(OptIn4StripFaultStage::None as u8),
+        }
+    }
+
+    #[inline]
+    fn compute_effective_strips(
+        encoder: &NvencEncoder,
+        is_lan: bool,
+        latched_fallback: bool,
+    ) -> Option<[OptInStripRegion; 4]> {
+        if latched_fallback || is_nvenc_single_slice_forced() {
+            return None;
+        }
+        let (w, h) = encoder.current_dims();
+        compute_optin_4strip_strips(w, h, is_lan, encoder.is_chroma_444())
+    }
+
+    /// 实时同步 `QLINK_OPTIN_4STRIP` 与当前分辨率/切片状态（严禁进程级缓存）。
+    pub fn sync_policy_state(&self) {
+        let latched = self.latched_fallback.load(Ordering::Acquire);
+        let next = Self::compute_effective_strips(&self.encoder, self.is_lan, latched);
+        if let Ok(mut guard) = self.active_strips.lock() {
+            *guard = next;
+        }
+    }
+
+    /// 立即卸载 4-Strip 控制状态并永久闩锁回落单实例 `4-Slice` 模式。
+    fn trigger_fallback(&self, reason: &str) {
+        self.latched_fallback.store(true, Ordering::Release);
+        self.fallback_count.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.active_strips.lock() {
+            *guard = None;
+        }
+        if let Ok(mut r) = self.last_fallback_reason.lock() {
+            *r = Some(reason.to_string());
+        }
+        self.encoder.sync_slice_config_if_needed();
+        tracing::warn!(
+            reason = %reason,
+            slice_cfg = ?self.encoder.active_slice_config(),
+            "Opt-in 4-Strip 异常，已安全卸载并回落单实例 4-Slice 模式"
+        );
+    }
+
+    #[inline]
+    pub fn is_4strip_active(&self) -> bool {
+        if self.latched_fallback.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sync_policy_state();
+        self.active_strips
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_fallen_back(&self) -> bool {
+        self.latched_fallback.load(Ordering::Acquire)
+    }
+
+    pub fn fallback_count(&self) -> u64 {
+        self.fallback_count.load(Ordering::Acquire)
+    }
+
+    pub fn fallback_reason(&self) -> Option<String> {
+        self.last_fallback_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn active_strips(&self) -> Option<[OptInStripRegion; 4]> {
+        self.sync_policy_state();
+        self.active_strips.lock().ok().and_then(|g| *g)
+    }
+
+    #[inline]
+    pub fn active_slice_config(&self) -> (u32, u32) {
+        self.encoder.active_slice_config()
+    }
+
+    #[inline]
+    pub fn inner_encoder(&self) -> &NvencEncoder {
+        &self.encoder
+    }
+
+    #[inline]
+    pub fn inner_encoder_mut(&mut self) -> &mut NvencEncoder {
+        &mut self.encoder
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> NvencEncoder {
+        self.encoder
+    }
+
+    #[doc(hidden)]
+    pub fn inject_fault_for_test(&self, stage: OptIn4StripFaultStage) {
+        self.injected_fault.store(stage as u8, Ordering::Release);
+    }
+
+    fn take_injected_fault(&self, expected: OptIn4StripFaultStage) -> bool {
+        let cur = self.injected_fault.load(Ordering::Acquire);
+        if cur == expected as u8 {
+            self.injected_fault
+                .store(OptIn4StripFaultStage::None as u8, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn validate_packets_or_fallback(&self, pkts: &[EncodedPacket]) -> Result<()> {
+        for pkt in pkts {
+            validate_single_au_annex_b(self.encoder.codec, &pkt.data, pkt.keyframe)?;
+        }
+        Ok(())
+    }
+}
+
+impl VideoEncoder for OptIn4StripController {
+    fn codec(&self) -> VideoCodecKind {
+        self.encoder.codec()
+    }
+
+    fn name(&self) -> &str {
+        self.encoder.name()
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.encoder.is_hardware()
+    }
+
+    fn is_zero_copy(&self) -> bool {
+        self.encoder.is_zero_copy()
+    }
+
+    fn disable_zero_copy(&mut self) {
+        self.encoder.disable_zero_copy();
+    }
+
+    fn encoder_d3d11_device(&self) -> Option<ID3D11Device> {
+        self.encoder.encoder_d3d11_device()
+    }
+
+    fn supports_instant_bitrate_reconfigure(&self) -> bool {
+        self.encoder.supports_instant_bitrate_reconfigure()
+    }
+
+    fn is_chroma_444(&self) -> bool {
+        self.encoder.is_chroma_444()
+    }
+
+    fn is_intra_refresh_active(&self) -> bool {
+        self.encoder.is_intra_refresh_active()
+    }
+
+    fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        if self.is_4strip_active() && self.take_injected_fault(OptIn4StripFaultStage::Reconfigure) {
+            self.trigger_fallback("4-strip hot bitrate reconfigure fault injected");
+        }
+        self.encoder.set_bitrate_kbps(bitrate_kbps)
+    }
+
+    fn reconfigure_resolution(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+    ) -> bool {
+        let was_4strip = self.is_4strip_active();
+        if was_4strip && self.take_injected_fault(OptIn4StripFaultStage::Reconfigure) {
+            self.trigger_fallback("4-strip hot resolution reconfigure fault injected");
+        }
+        let ok = self
+            .encoder
+            .reconfigure_resolution(width, height, bitrate_kbps, min_qp, max_qp);
+        if !ok {
+            if was_4strip {
+                self.trigger_fallback("4-strip hot resolution reconfigure rejected");
+            }
+            return false;
+        }
+        self.sync_policy_state();
+        true
+    }
+
+    fn set_rate_and_qp(
+        &self,
+        bitrate_kbps: u32,
+        min_qp: u32,
+        max_qp: u32,
+        fps: u32,
+        tight_vbv: bool,
+    ) -> bool {
+        let was_4strip = self.is_4strip_active();
+        if was_4strip && self.take_injected_fault(OptIn4StripFaultStage::Reconfigure) {
+            self.trigger_fallback("4-strip set_rate_and_qp fault injected");
+        }
+        let ok = self
+            .encoder
+            .set_rate_and_qp(bitrate_kbps, min_qp, max_qp, fps, tight_vbv);
+        if !ok && was_4strip {
+            self.trigger_fallback("4-strip set_rate_and_qp rejected");
+        }
+        ok
+    }
+
+    fn encode_d3d11_texture(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        if !self.is_4strip_active() {
+            return self.encoder.encode_d3d11_texture(nv12_tex, force_idr);
+        }
+        if self.take_injected_fault(OptIn4StripFaultStage::Encode) {
+            self.trigger_fallback("4-strip encode_d3d11_texture fault injected");
+            return self.encoder.encode_d3d11_texture(nv12_tex, force_idr);
+        }
+        self.encoder.sync_slice_config_if_needed();
+        let pkts = match self.encoder.encode_d3d11_texture(nv12_tex, force_idr) {
+            Ok(p) => p,
+            Err(e) => {
+                self.trigger_fallback(&format!("4-strip encode_d3d11_texture error: {e}"));
+                return self.encoder.encode_d3d11_texture(nv12_tex, true);
+            }
+        };
+        if let Err(e) = self.validate_packets_or_fallback(&pkts) {
+            self.trigger_fallback(&format!("4-strip wire-format check failed: {e}"));
+            return self.encoder.encode_d3d11_texture(nv12_tex, true);
+        }
+        Ok(pkts)
+    }
+
+    fn supports_async_encode(&self) -> bool {
+        self.encoder.supports_async_encode()
+    }
+
+    fn async_slot_count(&self) -> usize {
+        self.encoder.async_slot_count()
+    }
+
+    fn submit_d3d11_async(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+        user_tag: u64,
+    ) -> Result<AsyncSubmitOutcome> {
+        if !self.is_4strip_active() {
+            return self.encoder.submit_d3d11_async(nv12_tex, force_idr, user_tag);
+        }
+        if self.take_injected_fault(OptIn4StripFaultStage::Encode) {
+            self.trigger_fallback("4-strip submit_d3d11_async fault injected");
+            return self.encoder.submit_d3d11_async(nv12_tex, force_idr, user_tag);
+        }
+        self.encoder.sync_slice_config_if_needed();
+        match self.encoder.submit_d3d11_async(nv12_tex, force_idr, user_tag) {
+            Ok(AsyncSubmitOutcome::Immediate(pkts)) => {
+                if let Err(e) = self.validate_packets_or_fallback(&pkts) {
+                    self.trigger_fallback(&format!("4-strip async immediate wire check failed: {e}"));
+                    let recovered = self.encoder.encode_d3d11_texture(nv12_tex, true)?;
+                    return Ok(AsyncSubmitOutcome::Immediate(recovered));
+                }
+                Ok(AsyncSubmitOutcome::Immediate(pkts))
+            }
+            Ok(AsyncSubmitOutcome::Pending {
+                slot_idx,
+                event_handle,
+                frame_idx,
+                reaped,
+            }) => {
+                if let Some((_, ref pkts)) = reaped {
+                    if let Err(e) = self.validate_packets_or_fallback(pkts) {
+                        self.trigger_fallback(&format!("4-strip async reaped wire check failed: {e}"));
+                    }
+                }
+                Ok(AsyncSubmitOutcome::Pending {
+                    slot_idx,
+                    event_handle,
+                    frame_idx,
+                    reaped,
+                })
+            }
+            Ok(AsyncSubmitOutcome::NeedMoreInput) => Ok(AsyncSubmitOutcome::NeedMoreInput),
+            Err(e) => {
+                self.trigger_fallback(&format!("4-strip submit_d3d11_async error: {e}"));
+                self.encoder.submit_d3d11_async(nv12_tex, true, user_tag)
+            }
+        }
+    }
+
+    fn finish_async_slot(&mut self, slot_idx: usize) -> Result<Vec<EncodedPacket>> {
+        let pkts = self.encoder.finish_async_slot(slot_idx)?;
+        if self.is_4strip_active() {
+            if let Err(e) = self.validate_packets_or_fallback(&pkts) {
+                self.trigger_fallback(&format!("4-strip finish_async_slot wire check failed: {e}"));
+            }
+        }
+        Ok(pkts)
+    }
+
+    fn abort_async_slot(&mut self, slot_idx: usize) {
+        self.encoder.abort_async_slot(slot_idx);
+    }
+
+    fn try_reap_async(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<EncodedPacket>)>> {
+        let res = self.encoder.try_reap_async(timeout_ms)?;
+        if let Some((_, ref pkts)) = res {
+            if self.is_4strip_active() {
+                if let Err(e) = self.validate_packets_or_fallback(pkts) {
+                    self.trigger_fallback(&format!("4-strip try_reap_async wire check failed: {e}"));
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn drain_async_outputs(&mut self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        let res = self.encoder.drain_async_outputs()?;
+        if self.is_4strip_active() {
+            for (_, pkts) in &res {
+                if let Err(e) = self.validate_packets_or_fallback(pkts) {
+                    self.trigger_fallback(&format!("4-strip drain_async_outputs wire check failed: {e}"));
+                    break;
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn set_external_async_reaper(&mut self, enabled: bool) {
+        self.encoder.set_external_async_reaper(enabled);
+    }
+
+    fn needs_slice_reconfigure(&self) -> bool {
+        self.encoder.needs_slice_reconfigure()
+    }
+
+    fn is_async_initialized_hw(&self) -> bool {
+        self.encoder.is_async_initialized_hw()
+    }
+
+    fn take_drained_async_outputs(&mut self) -> Vec<(u64, Vec<EncodedPacket>)> {
+        self.encoder.take_drained_async_outputs()
+    }
+
+    fn supports_ltr(&self) -> bool {
+        self.encoder.supports_ltr()
+    }
+
+    fn invalidate_ref_frame(&mut self, timestamp: u64) -> bool {
+        self.encoder.invalidate_ref_frame(timestamp)
+    }
+
+    fn encode_bgra_d3d11_texture(
+        &mut self,
+        bgra_tex: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        // 4:4:4 始终不启用 4-Strip，直接零开销透传
+        self.encoder.encode_bgra_d3d11_texture(bgra_tex, force_idr)
+    }
+
+    fn encode_nv12_buffer(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<EncodedPacket>> {
+        if !self.is_4strip_active() {
+            return self.encoder.encode_nv12_buffer(nv12, force_idr);
+        }
+        if self.take_injected_fault(OptIn4StripFaultStage::Encode) {
+            self.trigger_fallback("4-strip encode_nv12_buffer fault injected");
+            return self.encoder.encode_nv12_buffer(nv12, force_idr);
+        }
+        self.encoder.sync_slice_config_if_needed();
+        let pkts = match self.encoder.encode_nv12_buffer(nv12, force_idr) {
+            Ok(p) => p,
+            Err(e) => {
+                self.trigger_fallback(&format!("4-strip encode_nv12_buffer error: {e}"));
+                return self.encoder.encode_nv12_buffer(nv12, true);
+            }
+        };
+        if let Err(e) = self.validate_packets_or_fallback(&pkts) {
+            self.trigger_fallback(&format!("4-strip encode_nv12_buffer wire check failed: {e}"));
+            return self.encoder.encode_nv12_buffer(nv12, true);
+        }
+        Ok(pkts)
+    }
+
+    fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        if !self.is_4strip_active() {
+            return self
+                .encoder
+                .encode_bgra(bgra, src_w, src_h, src_stride, force_idr);
+        }
+        if self.take_injected_fault(OptIn4StripFaultStage::Encode) {
+            self.trigger_fallback("4-strip encode_bgra fault injected");
+            return self
+                .encoder
+                .encode_bgra(bgra, src_w, src_h, src_stride, force_idr);
+        }
+        self.encoder.sync_slice_config_if_needed();
+        let pkts = match self
+            .encoder
+            .encode_bgra(bgra, src_w, src_h, src_stride, force_idr)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                self.trigger_fallback(&format!("4-strip encode_bgra error: {e}"));
+                return self
+                    .encoder
+                    .encode_bgra(bgra, src_w, src_h, src_stride, true);
+            }
+        };
+        if let Err(e) = self.validate_packets_or_fallback(&pkts) {
+            self.trigger_fallback(&format!("4-strip encode_bgra wire check failed: {e}"));
+            return self
+                .encoder
+                .encode_bgra(bgra, src_w, src_h, src_stride, true);
+        }
+        Ok(pkts)
     }
 }
 

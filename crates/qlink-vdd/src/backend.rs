@@ -6,11 +6,12 @@
 
 use crate::gpu_luid::SelectedRenderGpu;
 use crate::protocol::{
-    CreateVirtualDisplayReq, VddBackendKind, IOCTL_QLINK_VDD_ADD_MONITOR,
-    IOCTL_QLINK_VDD_HEARTBEAT, IOCTL_QLINK_VDD_QUERY_INFO, IOCTL_QLINK_VDD_REMOVE_MONITOR,
-    IOCTL_QLINK_VDD_UPDATE_MODE, QLINK_VDD_ABI_VERSION, QLINK_VDD_DOS_DEVICE_PATH,
-    QLINK_VDD_SLOT_ALL, QlinkVddAddMonitorIn, QlinkVddAddMonitorOut, QlinkVddDriverInfo,
-    QlinkVddRemoveMonitorIn, QlinkVddUpdateModeIn,
+    CreateVirtualDisplayReq, VddBackendKind, VddDirtyRectsSnapshot, IOCTL_QLINK_VDD_ADD_MONITOR,
+    IOCTL_QLINK_VDD_GET_DIRTY_RECTS, IOCTL_QLINK_VDD_HEARTBEAT, IOCTL_QLINK_VDD_QUERY_INFO,
+    IOCTL_QLINK_VDD_REMOVE_MONITOR, IOCTL_QLINK_VDD_UPDATE_MODE, QLINK_VDD_ABI_VERSION,
+    QLINK_VDD_DOS_DEVICE_PATH, QLINK_VDD_SLOT_ALL, QlinkVddAddMonitorIn, QlinkVddAddMonitorOut,
+    QlinkVddDirtyRectsIn, QlinkVddDirtyRectsOut, QlinkVddDriverInfo, QlinkVddRemoveMonitorIn,
+    QlinkVddUpdateModeIn,
 };
 use anyhow::{anyhow, bail, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +44,9 @@ pub trait VddBackend: Send + Sync {
     ) -> Result<()>;
     fn remove_monitor(&self, slot_id: u32) -> Result<()>;
     fn remove_all(&self) -> Result<()>;
+    fn query_dirty_rects(&self, _slot_id: u32) -> Result<Option<VddDirtyRectsSnapshot>> {
+        Ok(None)
+    }
 }
 
 /// Probes the host and returns the highest-priority available VDD backend:
@@ -200,6 +204,33 @@ impl VddBackend for QlinkIddBackend {
 
     fn remove_all(&self) -> Result<()> {
         self.remove_monitor(QLINK_VDD_SLOT_ALL)
+    }
+
+    fn query_dirty_rects(&self, slot_id: u32) -> Result<Option<VddDirtyRectsSnapshot>> {
+        let h = *self.handle.lock().map_err(|_| anyhow!("vdd handle poisoned"))?;
+        if h == 0 {
+            return Ok(None);
+        }
+        let input = QlinkVddDirtyRectsIn {
+            abi_version: QLINK_VDD_ABI_VERSION,
+            slot_id,
+        };
+        let mut output = QlinkVddDirtyRectsOut::default();
+        match win_ioctl::ioctl_in_out(h, IOCTL_QLINK_VDD_GET_DIRTY_RECTS, &input, &mut output) {
+            Ok(()) => {
+                if output.abi_version != QLINK_VDD_ABI_VERSION {
+                    return Ok(None);
+                }
+                Ok(Some(VddDirtyRectsSnapshot::from_raw(output)))
+            }
+            Err(err) => {
+                if win_ioctl::is_unsupported_or_missing_slot_error(&err) {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
@@ -602,4 +633,30 @@ mod win_ioctl {
         }
         Ok(())
     }
+
+    /// 旧版驱动不支持 `0x805`（`ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` /
+    /// `STATUS_INVALID_DEVICE_REQUEST`）或 slot 已拔除（`ERROR_NOT_FOUND`）时优雅回落 `Ok(None)`。
+    pub fn is_unsupported_or_missing_slot_error(err: &anyhow::Error) -> bool {
+        if let Some(win_err) = err.downcast_ref::<windows::core::Error>() {
+            return is_legacy_ioctl_hresult(win_err.code().0);
+        }
+        false
+    }
+}
+
+/// Pure helper (platform-agnostic for unit testing) checking Win32/NTSTATUS codes for unsupported `0x805`.
+pub(crate) fn is_legacy_ioctl_hresult(hresult: i32) -> bool {
+    const HRESULT_ERROR_INVALID_FUNCTION: i32 = 0x8007_0001_u32 as i32;
+    const HRESULT_ERROR_NOT_SUPPORTED: i32 = 0x8007_0032_u32 as i32;
+    const HRESULT_ERROR_INVALID_PARAMETER: i32 = 0x8007_0057_u32 as i32;
+    const HRESULT_ERROR_NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
+    const NT_STATUS_INVALID_DEVICE_REQUEST: i32 = 0xC000_0010_u32 as i32;
+    matches!(
+        hresult,
+        HRESULT_ERROR_INVALID_FUNCTION
+            | HRESULT_ERROR_NOT_SUPPORTED
+            | HRESULT_ERROR_INVALID_PARAMETER
+            | HRESULT_ERROR_NOT_FOUND
+            | NT_STATUS_INVALID_DEVICE_REQUEST
+    )
 }

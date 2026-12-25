@@ -323,6 +323,7 @@ struct ViewerLaunchOptions {
     auto_quality: Option<bool>,
     #[serde(default)]
     force_takeover: Option<bool>,
+    // 保留该字段用于向后兼容旧版前端载荷（场景意图已在底层收口为 Auto 携带码率/FPS/缩放/4:4:4）
     #[serde(default)]
     #[allow(dead_code)]
     quality_intent: Option<String>,
@@ -2737,7 +2738,7 @@ fn default_autoboot_host_opts(hub_http: &str, assist_code: &str) -> HostLaunchOp
         fps: 60,
         bitrate_kbps: 14_000,
         privacy_screen: false,
-        privacy_wallpaper: Some("aurora_glass".to_string()),
+        privacy_wallpaper: Some("tech_grid".to_string()),
         mute_host: false,
         clipboard: true,
         clipboard_dir: Some("bidirectional".to_string()),

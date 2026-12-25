@@ -2176,12 +2176,14 @@ mod win_impl {
             }
         }
 
+        let interact = OverlayInteract::default();
+        let initial_net_hud = interact.cfg.desktop_net_hud;
         let initial_ui = ViewerUiState {
             view_only,
             muted: false,
             clipboard_enabled: true,
             privacy_active: false,
-            show_net_hud: true,
+            show_net_hud: initial_net_hud,
             display_count: 1,
             active_display: 0,
             quality_idx: 0,
@@ -2229,7 +2231,7 @@ mod win_impl {
             saved_rect: Mutex::new(None),
             hwnd: AtomicIsize::new(0),
             started_at: Instant::now(),
-            interact: Mutex::new(OverlayInteract::default()),
+            interact: Mutex::new(interact),
             presenter_submit: Mutex::new(None),
             d2d: Mutex::new(None),
         });
@@ -2482,6 +2484,22 @@ mod win_impl {
         UiHitId::None
     }
 
+    /// 同步翻转 `ui_state.show_net_hud`、更新 `ov.cfg.desktop_net_hud` 并持久化写入配置，
+    /// 确保工具栏点击与快捷键触发 `ToggleNetHud` 行为完全一致。
+    fn toggle_net_hud_state_and_persist(state: &SharedState) {
+        let next_hud = if let Ok(mut ui) = state.ui_state.lock() {
+            ui.show_net_hud = !ui.show_net_hud;
+            ui.show_net_hud
+        } else {
+            false
+        };
+        if let Ok(mut ov) = state.interact.lock() {
+            ov.cfg.desktop_net_hud = next_hud;
+            ov.last_anim_tick = Instant::now();
+            save_viewer_ui_config(&ov.cfg);
+        }
+    }
+
     fn dispatch_ui_click(hwnd: HWND, state: &SharedState, id: UiHitId) {
         let send_sc = |act: ViewerShortcutAction| {
             let _ = state.shortcut_tx.try_send(act);
@@ -2722,17 +2740,7 @@ mod win_impl {
             }
             UiHitId::ToggleClipboard => send_sc(ViewerShortcutAction::ToggleClipboard),
             UiHitId::ToggleNetHud => {
-                let next_hud = if let Ok(mut ui) = state.ui_state.lock() {
-                    ui.show_net_hud = !ui.show_net_hud;
-                    ui.show_net_hud
-                } else {
-                    false
-                };
-                if let Ok(mut ov) = state.interact.lock() {
-                    ov.cfg.desktop_net_hud = next_hud;
-                    ov.last_anim_tick = Instant::now();
-                    save_viewer_ui_config(&ov.cfg);
-                }
+                toggle_net_hud_state_and_persist(state);
                 send_sc(ViewerShortcutAction::ToggleNetHud);
             }
             UiHitId::ToggleAutoTest => send_sc(ViewerShortcutAction::ToggleAutoTest),
@@ -6484,6 +6492,11 @@ mod win_impl {
                                     }
                                     ViewerShortcutAction::QuickExit => {
                                         let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                                    }
+                                    ViewerShortcutAction::ToggleNetHud => {
+                                        toggle_net_hud_state_and_persist(state);
+                                        let _ = state.shortcut_tx.try_send(ViewerShortcutAction::ToggleNetHud);
+                                        let _ = InvalidateRect(hwnd, None, false);
                                     }
                                     other => {
                                         let _ = state.shortcut_tx.try_send(other);

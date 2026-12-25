@@ -6,6 +6,8 @@
 
 pub mod audio;
 #[cfg(windows)]
+pub mod amf;
+#[cfg(windows)]
 pub mod codec;
 pub mod color;
 #[cfg(windows)]
@@ -16,6 +18,14 @@ pub mod gpu_convert;
 pub mod nvenc;
 #[cfg(windows)]
 pub mod nvenc_ffi;
+#[cfg(windows)]
+pub mod onevpl;
 pub mod timer;
 #[cfg(windows)]
 pub mod vram_ring;
+
+#[cfg(windows)]
+pub use nvenc::{
+    compute_optin_4strip_strips, is_optin_4strip_enabled, validate_single_au_annex_b,
+    OptIn4StripController, OptIn4StripPolicy, OptInStripRegion,
+};

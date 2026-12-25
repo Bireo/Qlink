@@ -303,8 +303,8 @@ final class MacVideoToolboxEncoder {
         codecType = activeCodec
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // Depth 2 (with zero B-frames) lets 11ms HW GPU encode pipeline keep up with 90-120Hz (8.3ms cadence).
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 2))
+        // 零帧延迟队列：确保 VideoToolbox 立即吐出已编码帧以匹配端到端低延迟门禁
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
         if activeCodec == kCMVideoCodecType_H264 {
@@ -680,7 +680,12 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private var stream: SCStream?
     private let encoder: MacVideoToolboxEncoder
     private let onAudioPcm: (_ samples: [Int16]) -> Void
-    private var targetFps: UInt32 = 60
+    // 使用同一把 stateLock 保护 _targetFps 与 _scalePct，消除 configureEncoder 与 updateLiveStreamConfig 并发读写竞态
+    private var _targetFps: UInt32 = 60
+    private var targetFps: UInt32 {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _targetFps }
+        set { stateLock.lock(); _targetFps = newValue; stateLock.unlock() }
+    }
     private var captureAudio: Bool = true
     private let stateLock = NSLock()
     private var _showsCursor: Bool = true
@@ -694,7 +699,11 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private var baseDisplayHeight: Int = 1080
     private var viewerMaxWidth: Int = 0
     private var viewerMaxHeight: Int = 0
-    private var scalePct: UInt32 = 100
+    private var _scalePct: UInt32 = 100
+    private var scalePct: UInt32 {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _scalePct }
+        set { stateLock.lock(); _scalePct = newValue; stateLock.unlock() }
+    }
     private var currentWidth: UInt32 = 1920
     private var currentHeight: UInt32 = 1080
     // Track last config actually applied to `SCStream` so `configureEncoder` never suppresses live FPS updates.
@@ -761,8 +770,9 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
             targetW = Int((Double(targetW) * scale).rounded())
             targetH = Int((Double(targetH) * scale).rounded())
         }
-        if scalePct < 100 {
-            let factor = Double(max(25, min(100, scalePct))) / 100.0
+        let currentScalePct = self.scalePct
+        if currentScalePct < 100 {
+            let factor = Double(max(25, min(100, currentScalePct))) / 100.0
             targetW = Int((Double(targetW) * factor).rounded())
             targetH = Int((Double(targetH) * factor).rounded())
         }
@@ -777,8 +787,9 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     func configureEncoder(useHevc: Bool, bitrateKbps: UInt32, fps: UInt32, preferSoftware: Bool = false) {
-        targetFps = max(15, min(144, fps))
-        encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: targetFps, preferSoftware: preferSoftware)
+        let clampedFps = max(15, min(144, fps))
+        targetFps = clampedFps
+        encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
     }
 
     func requestKeyframe(retriggerIfPending: Bool = false) {
@@ -820,7 +831,8 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     ) async throws -> [MacDisplayDescriptor] {
         await stop()
         self.activeDisplayIndex = max(0, displayIndex)
-        self.targetFps = max(15, min(144, fps))
+        let clampedFps = max(15, min(144, fps))
+        self.targetFps = clampedFps
         self.captureAudio = captureAudio
         self.showsCursor = showsCursor
         self.viewerMaxWidth = viewerMaxWidth
@@ -847,7 +859,7 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         self.currentWidth = UInt32(evenW)
         self.currentHeight = UInt32(evenH)
 
-        encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: targetFps, preferSoftware: preferSoftware)
+        encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
         encoder.prepare(width: Int32(evenW), height: Int32(evenH))
         onCaptureDimensionsChanged?(currentWidth, currentHeight, targetDisplay.displayID)
 
@@ -872,10 +884,13 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
                 self.appliedStreamCursor = cursorSnapshot
                 stateLock.unlock()
                 self.startIdleKeepaliveTimer()
-                if self.showsCursor != cursorSnapshot || self.targetFps != fpsSnapshot {
-                    await updateLiveStreamConfig(fps: self.targetFps, scalePct: self.scalePct, showsCursor: self.showsCursor)
+                let latestCursor = self.showsCursor
+                let latestFps = self.targetFps
+                let latestScale = self.scalePct
+                if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
+                    await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
                 }
-                MacHostDiagLog.write("SCStream started (video+audio) \(evenW)x\(evenH) fps=\(targetFps) cursor=\(self.showsCursor) sw=\(preferSoftware)")
+                MacHostDiagLog.write("SCStream started (video+audio) \(evenW)x\(evenH) fps=\(latestFps) cursor=\(latestCursor) sw=\(preferSoftware)")
                 return descriptors
             } catch {
                 MacHostDiagLog.write("SCStream audio start failed (\(error.localizedDescription)), falling back to video-only")
@@ -893,10 +908,13 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
                 self.appliedStreamCursor = cursorSnapshot
                 stateLock.unlock()
                 self.startIdleKeepaliveTimer()
-                if self.showsCursor != cursorSnapshot || self.targetFps != fpsSnapshot {
-                    await updateLiveStreamConfig(fps: self.targetFps, scalePct: self.scalePct, showsCursor: self.showsCursor)
+                let latestCursor = self.showsCursor
+                let latestFps = self.targetFps
+                let latestScale = self.scalePct
+                if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
+                    await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
                 }
-                MacHostDiagLog.write("SCStream started (video-only fallback) \(evenW)x\(evenH) cursor=\(self.showsCursor)")
+                MacHostDiagLog.write("SCStream started (video-only fallback) \(evenW)x\(evenH) cursor=\(latestCursor)")
                 return descriptors
             }
         }
@@ -909,10 +927,13 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         self.appliedStreamCursor = cursorSnapshot
         stateLock.unlock()
         self.startIdleKeepaliveTimer()
-        if self.showsCursor != cursorSnapshot || self.targetFps != fpsSnapshot {
-            await updateLiveStreamConfig(fps: self.targetFps, scalePct: self.scalePct, showsCursor: self.showsCursor)
+        let latestCursor = self.showsCursor
+        let latestFps = self.targetFps
+        let latestScale = self.scalePct
+        if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
+            await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
         }
-        MacHostDiagLog.write("SCStream started (video-only) \(evenW)x\(evenH) cursor=\(self.showsCursor)")
+        MacHostDiagLog.write("SCStream started (video-only) \(evenW)x\(evenH) cursor=\(latestCursor)")
         return descriptors
     }
 
@@ -936,20 +957,25 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     /// Reconfigures active `SCStream` FPS (`minimumFrameInterval`), GPU resolution scaling (`scalePct`),
     /// and/or cursor visibility IN PLACE without tearing down the capture session.
     func updateLiveStreamConfig(fps: UInt32?, scalePct: UInt32?, showsCursor: Bool?) async {
+        // 在同一把 stateLock 下原子更新并读取快照，避免竞态，且不持锁调用 computeEffectiveCaptureSize 防止重入死锁
+        stateLock.lock()
         if let showsCursor {
-            self.showsCursor = showsCursor
+            _showsCursor = showsCursor
         }
         if let fps {
-            self.targetFps = max(15, min(144, fps))
+            _targetFps = max(15, min(144, fps))
         }
         if let scalePct {
-            self.scalePct = max(25, min(100, scalePct))
+            _scalePct = max(25, min(100, scalePct))
         }
+        let nextFps = _targetFps
+        let nextScale = _scalePct
+        let nextCursor = _showsCursor
+        stateLock.unlock()
+
         let (evenW, evenH) = computeEffectiveCaptureSize()
         let nextW = UInt32(evenW)
         let nextH = UInt32(evenH)
-        let nextFps = self.targetFps
-        let nextCursor = self.showsCursor
 
         stateLock.lock()
         let activeStream = self.stream
@@ -971,7 +997,7 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
             appliedStreamHeight = nextH
             appliedStreamCursor = nextCursor
             stateLock.unlock()
-            MacHostDiagLog.write("SCStream live config updated \(nextW)x\(nextH) fps=\(nextFps) scale=\(self.scalePct)% cursor=\(nextCursor)")
+            MacHostDiagLog.write("SCStream live config updated \(nextW)x\(nextH) fps=\(nextFps) scale=\(nextScale)% cursor=\(nextCursor)")
         } catch {
             MacHostDiagLog.write("SCStream updateConfiguration err=\(error.localizedDescription)")
         }
@@ -1006,7 +1032,7 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         let cfg = makeStreamConfiguration(width: evenW, height: evenH)
         try? await activeStream.updateConfiguration(cfg)
         stateLock.lock()
-        appliedStreamFps = targetFps
+        appliedStreamFps = _targetFps
         appliedStreamWidth = UInt32(evenW)
         appliedStreamHeight = UInt32(evenH)
         stateLock.unlock()
@@ -1297,6 +1323,7 @@ final class MacHostManager: ObservableObject {
     @Published var activeHeight: UInt32 = 0
     @Published var lastError: String? = nil
     @Published var pushedVideoFrames: UInt64 = 0
+    @Published var slidingRlncEnabled: Bool = false
 
     let privacyCurtain = MacPrivacyCurtainController()
     private let sys = MacSystemServices.shared
@@ -1752,6 +1779,7 @@ final class MacHostManager: ObservableObject {
             activeRoute = (obj["route"] as? String) ?? "-"
             activeScalePct = 100
             sessionCodecLockedToH264 = false
+            slidingRlncEnabled = (obj["sliding_rlnc_enabled"] as? Bool) ?? false
             let prefCodec = (obj["preferred_codec"] as? String)?.lowercased() ?? ""
             negotiatedUseHevc = (prefCodec == "hevc")
             if let h = hostHandle {
@@ -1785,8 +1813,39 @@ final class MacHostManager: ObservableObject {
             pushedVideoFrames = 0
             preSessionMuteState = sys.isSystemMuted()
             hostMuted = preSessionMuteState ?? false
-            MacHostDiagLog.write("session_started plat=\(activeViewerPlatform) route=\(activeRoute) codec=\(effectiveUseHevc ? "hevc" : "h264") br=\(targetBitrateKbps)kbps fps=\(targetFps) cursor=\(captureShowsCursor) axTrusted=\(sys.isAccessibilityGranted())")
+            MacHostDiagLog.write("session_started plat=\(activeViewerPlatform) route=\(activeRoute) codec=\(effectiveUseHevc ? "hevc" : "h264") rlnc=\(slidingRlncEnabled) br=\(targetBitrateKbps)kbps fps=\(targetFps) cursor=\(captureShowsCursor) axTrusted=\(sys.isAccessibilityGranted())")
             startScreenCaptureIfNeeded()
+        } else if type == "qos_budget" {
+            if let sid, let cur = activeSessionId, sid != cur {
+                return
+            }
+            if let rlnc = obj["sliding_rlnc_enabled"] as? Bool {
+                slidingRlncEnabled = rlnc
+            }
+            let nextBr = (obj["bitrate_kbps"] as? NSNumber)?.uint32Value ?? targetBitrateKbps
+            let nextFps = (obj["fps"] as? NSNumber)?.uint32Value ?? targetFps
+            let clampedBr = max(800, min(60_000, nextBr))
+            let clampedFps = max(15, min(144, nextFps))
+            let brChanged = (targetBitrateKbps != clampedBr)
+            let fpsChanged = (targetFps != clampedFps)
+            targetBitrateKbps = clampedBr
+            targetFps = clampedFps
+            let reason = (obj["reason"] as? String) ?? "-"
+            MacHostDiagLog.write("qos_budget br=\(clampedBr)kbps fps=\(clampedFps) rlnc=\(slidingRlncEnabled) reason=\(reason)")
+            if brChanged || fpsChanged {
+                capturePipeline?.configureEncoder(
+                    useHevc: effectiveUseHevc,
+                    bitrateKbps: clampedBr,
+                    fps: clampedFps,
+                    preferSoftware: useSoftwareEncoder
+                )
+                if fpsChanged {
+                    let fpsSnap = clampedFps
+                    Task { [weak self] in
+                        await self?.capturePipeline?.updateLiveStreamConfig(fps: fpsSnap, scalePct: nil, showsCursor: nil)
+                    }
+                }
+            }
         } else if type == "quality_intent" {
             let nextBr = (obj["bitrate_kbps"] as? NSNumber)?.uint32Value ?? targetBitrateKbps
             let nextFps = (obj["fps"] as? NSNumber)?.uint32Value ?? targetFps
@@ -1838,6 +1897,7 @@ final class MacHostManager: ObservableObject {
             activeSessionId = nil
             explicitCursorVisibilityForSession = nil
             negotiatedUseHevc = false
+            slidingRlncEnabled = false
             sessionCodecLockedToH264 = false
             activeScalePct = 100
             activeViewerName = nil

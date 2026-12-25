@@ -260,11 +260,21 @@ DriverPolicyFlags ReadDriverPolicyFlags() {
     return flags;
 }
 
+// Thread-safe per-slot DirtyRects snapshot shared between SwapChainProcessor (writer)
+// and EvtIoDeviceControl(0x805) (reader). The lightweight mutex ONLY protects copying
+// `QLINK_VDD_DIRTY_RECTS_OUT` and is never held across IddCx/D3D11 calls or nested with AdapterContext::lock.
+struct DirtyRectsSlotState {
+    std::mutex mutex;
+    std::atomic<uint64_t> cursorSeq{0};
+    QLINK_VDD_DIRTY_RECTS_OUT snapshot{};
+};
+
 void RunHardwareCursorLoop(
     IDDCX_MONITOR monitor,
     HANDLE cursorEvent,
     HANDLE cursorStopEvent,
-    UINT* pLastShapeId) {
+    UINT* pLastShapeId,
+    std::shared_ptr<DirtyRectsSlotState> dirtyState) {
     static constexpr UINT kMaxCursorW = 64;
     static constexpr UINT kMaxCursorH = 64;
     static constexpr UINT kCursorBufBytes = kMaxCursorW * kMaxCursorH * 4u;
@@ -289,6 +299,20 @@ void RunHardwareCursorLoop(
         inArgs.ShapeBufferSizeInBytes = kCursorBufBytes;
         inArgs.pShapeBuffer = shapeBuffer.data();
 
+#if defined(IDDCX_VERSION_MINOR) && (IDDCX_VERSION_MINOR >= 10)
+        IDARG_OUT_QUERY_HWCURSOR3 outArgs{};
+        NTSTATUS st = IddCxMonitorQueryHardwareCursor3(monitor, &inArgs, &outArgs);
+        if (!NT_SUCCESS(st)) {
+            continue;
+        }
+
+        if (outArgs.IsCursorShapeUpdated != FALSE) {
+            *pLastShapeId = outArgs.CursorShapeInfo.ShapeId;
+        }
+        if (dirtyState && (outArgs.IsCursorShapeUpdated != FALSE || outArgs.PositionValid != FALSE || outArgs.IsCursorVisible != FALSE)) {
+            dirtyState->cursorSeq.fetch_add(1, std::memory_order_relaxed);
+        }
+#else
         IDARG_OUT_QUERY_HWCURSOR outArgs{};
         NTSTATUS st = IddCxMonitorQueryHardwareCursor(monitor, &inArgs, &outArgs);
         if (!NT_SUCCESS(st)) {
@@ -298,12 +322,16 @@ void RunHardwareCursorLoop(
         if (outArgs.IsCursorShapeUpdated != FALSE) {
             *pLastShapeId = outArgs.CursorShapeInfo.ShapeId;
         }
+        if (dirtyState && (outArgs.IsCursorShapeUpdated != FALSE || outArgs.IsCursorVisible != FALSE)) {
+            dirtyState->cursorSeq.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
     }
 }
 
 // Zero-Overhead Virtual Sink SwapChainProcessor:
 // Pure event-driven wakeup on `m_newFrameEvent` (`E_PENDING` -> WaitForMultipleObjects)
-// with ZERO CPU staging readback and IddCx0104 DirtyRects inspection.
+// with ZERO CPU staging readback and IddCx0104/0110 DirtyRects inspection.
 class SwapChainProcessor {
 public:
     SwapChainProcessor(
@@ -312,13 +340,23 @@ public:
         HANDLE newFrameEvent,
         uint32_t targetHz,
         bool legacyHalfPeriodPacing,
-        bool disableDirtyRects)
+        bool disableDirtyRects,
+        uint32_t slotId,
+        uint32_t frameWidth,
+        uint32_t frameHeight,
+        bool hdr10Active,
+        std::shared_ptr<DirtyRectsSlotState> dirtyState)
         : m_swapChain(swapChain),
           m_device(std::move(dev)),
           m_newFrameEvent(newFrameEvent),
           m_targetHz(targetHz),
           m_legacyHalfPeriodPacing(legacyHalfPeriodPacing),
-          m_disableDirtyRects(disableDirtyRects) {
+          m_disableDirtyRects(disableDirtyRects),
+          m_slotId(slotId),
+          m_frameWidth(frameWidth),
+          m_frameHeight(frameHeight),
+          m_hdr10Active(hdr10Active),
+          m_dirtyState(std::move(dirtyState)) {
         m_dirtyRects.resize(256);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_thread = std::thread([this]() { Run(); });
@@ -333,6 +371,12 @@ public:
     }
 
 private:
+    void PublishSnapshot(const QLINK_VDD_DIRTY_RECTS_OUT& snap) {
+        if (!m_dirtyState) return;
+        std::lock_guard<std::mutex> guard(m_dirtyState->mutex);
+        m_dirtyState->snapshot = snap;
+    }
+
     void Run() {
         IDARG_IN_SWAPCHAINSETDEVICE setDev{};
         setDev.pDevice = m_device->device.Get();
@@ -347,11 +391,64 @@ private:
                 nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         }
 
+        uint64_t lastCursorSeq = m_dirtyState
+            ? m_dirtyState->cursorSeq.load(std::memory_order_relaxed)
+            : 0ull;
+
         while (!m_stopRequested.load(std::memory_order_acquire)) {
             ComPtr<IDXGIResource> acquiredBuffer;
+            IDXGIResource* rawSurface = nullptr;
+            UINT dirtyRectCount = 0;
+
+#if defined(IDDCX_VERSION_MINOR) && (IDDCX_VERSION_MINOR >= 10)
+            IDARG_IN_RELEASEANDACQUIREBUFFER2 inBuf2{};
+            inBuf2.Size = sizeof(inBuf2);
+            inBuf2.AcquireSystemMemoryBuffer = FALSE;
+            IDARG_OUT_RELEASEANDACQUIREBUFFER2 outBuf2{};
+            HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer2(m_swapChain, &inBuf2, &outBuf2);
+            if (SUCCEEDED(hr)) {
+                rawSurface = outBuf2.MetaData.pSurface;
+                dirtyRectCount = outBuf2.MetaData.DirtyRectCount;
+                const DXGI_COLOR_SPACE_TYPE cs = outBuf2.MetaData.SurfaceColorSpace;
+                const bool isHdr10ColorSpace =
+                    cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                    cs == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 ||
+                    cs == DXGI_COLOR_SPACE_YCBCR_FULL_G2084_NONE_P2020 ||
+                    cs == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_NONE_P2020 ||
+                    cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+                const bool hasHdr10Meta =
+                    (outBuf2.MetaData.ValidFlags & IDDCX_METADATA2_VALID_FLAGS_HDR10METADATA) != 0;
+                m_hdr10Active = isHdr10ColorSpace || hasHdr10Meta;
+            }
+#else
             IDARG_OUT_RELEASEANDACQUIREBUFFER outBuf{};
             HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(m_swapChain, &outBuf);
+            if (SUCCEEDED(hr)) {
+                rawSurface = outBuf.MetaData.pSurface;
+                dirtyRectCount = outBuf.MetaData.DirtyRectCount;
+            }
+#endif
             if (hr == E_PENDING) {
+                bool pointerOnly = false;
+                if (m_dirtyState) {
+                    const uint64_t curCursorSeq = m_dirtyState->cursorSeq.load(std::memory_order_relaxed);
+                    if (curCursorSeq != lastCursorSeq) {
+                        pointerOnly = true;
+                        lastCursorSeq = curCursorSeq;
+                    }
+                }
+                QLINK_VDD_DIRTY_RECTS_OUT staticSnap{};
+                staticSnap.abi_version = QLINK_VDD_ABI_VERSION;
+                staticSnap.slot_id = m_slotId;
+                staticSnap.frame_seq = m_frameSeq;
+                staticSnap.dirty_count = 0;
+                staticSnap.flags = QLINK_VDD_DIRTY_FLAG_STATIC_FRAME
+                    | (pointerOnly ? QLINK_VDD_DIRTY_FLAG_POINTER_ONLY : 0u)
+                    | (m_hdr10Active ? QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE : 0u);
+                staticSnap.frame_width = m_frameWidth;
+                staticSnap.frame_height = m_frameHeight;
+                PublishSnapshot(staticSnap);
+
                 DWORD wait = WaitForMultipleObjects(2, waitHandles, FALSE, 100);
                 if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_FAILED) break;
                 continue;
@@ -361,10 +458,41 @@ private:
             }
             // Zero-copy sink: Qlink captures directly from DWM via DXGI DuplicateOutput1 on
             // the same GPU VRAM. Query dirty rects before releasing the surface and committing.
-            acquiredBuffer.Attach(outBuf.MetaData.pSurface);
+            acquiredBuffer.Attach(rawSurface);
 
-            if (!m_disableDirtyRects && outBuf.MetaData.DirtyRectCount > 0) {
-                const UINT cappedCount = std::min<UINT>(outBuf.MetaData.DirtyRectCount, 4096u);
+            if (acquiredBuffer) {
+                ComPtr<ID3D11Texture2D> tex;
+                if (SUCCEEDED(acquiredBuffer.As(&tex))) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    tex->GetDesc(&desc);
+                    if (desc.Width > 0 && desc.Height > 0) {
+                        m_frameWidth = desc.Width;
+                        m_frameHeight = desc.Height;
+                    }
+                }
+            }
+
+            ++m_frameSeq;
+            QLINK_VDD_DIRTY_RECTS_OUT snap{};
+            snap.abi_version = QLINK_VDD_ABI_VERSION;
+            snap.slot_id = m_slotId;
+            snap.frame_seq = m_frameSeq;
+            snap.frame_width = m_frameWidth;
+            snap.frame_height = m_frameHeight;
+            const uint32_t hdrFlag = m_hdr10Active ? QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE : 0u;
+            const uint64_t totalPixels = static_cast<uint64_t>(m_frameWidth) * static_cast<uint64_t>(m_frameHeight);
+            const uint32_t fullAreaPx = static_cast<uint32_t>(std::min<uint64_t>(totalPixels, UINT32_MAX));
+
+            if (m_disableDirtyRects) {
+                snap.dirty_count = (m_frameWidth > 0 && m_frameHeight > 0) ? 1u : 0u;
+                snap.flags = ((snap.dirty_count > 0) ? QLINK_VDD_DIRTY_FLAG_HAS_RECTS : QLINK_VDD_DIRTY_FLAG_STATIC_FRAME) | hdrFlag;
+                snap.bbox_left = 0;
+                snap.bbox_top = 0;
+                snap.bbox_right = static_cast<int32_t>(m_frameWidth);
+                snap.bbox_bottom = static_cast<int32_t>(m_frameHeight);
+                snap.dirty_area_px = fullAreaPx;
+            } else if (dirtyRectCount > 0) {
+                const UINT cappedCount = std::min<UINT>(dirtyRectCount, 4096u);
                 if (cappedCount > static_cast<UINT>(m_dirtyRects.size())) {
                     m_dirtyRects.resize(cappedCount);
                 }
@@ -376,7 +504,77 @@ private:
                 if (SUCCEEDED(hrDirty) && dirtyOut.DirtyRectOutCount <= dirtyIn.DirtyRectInCount) {
                     m_dirtyRectBatches.fetch_add(1, std::memory_order_relaxed);
                     m_lastDirtyRectCount.store(dirtyOut.DirtyRectOutCount, std::memory_order_relaxed);
+
+                    const LONG maxW = static_cast<LONG>(m_frameWidth);
+                    const LONG maxH = static_cast<LONG>(m_frameHeight);
+                    LONG uLeft = maxW;
+                    LONG uTop = maxH;
+                    LONG uRight = 0;
+                    LONG uBottom = 0;
+                    uint64_t areaSum = 0;
+                    uint32_t validRects = 0;
+
+                    for (UINT i = 0; i < dirtyOut.DirtyRectOutCount; ++i) {
+                        const RECT& r = m_dirtyRects[i];
+                        const LONG l = std::max<LONG>(0, std::min<LONG>(r.left, maxW));
+                        const LONG t = std::max<LONG>(0, std::min<LONG>(r.top, maxH));
+                        const LONG ri = std::max<LONG>(0, std::min<LONG>(r.right, maxW));
+                        const LONG b = std::max<LONG>(0, std::min<LONG>(r.bottom, maxH));
+                        if (ri > l && b > t) {
+                            uLeft = std::min(uLeft, l);
+                            uTop = std::min(uTop, t);
+                            uRight = std::max(uRight, ri);
+                            uBottom = std::max(uBottom, b);
+                            areaSum += static_cast<uint64_t>(ri - l) * static_cast<uint64_t>(b - t);
+                            ++validRects;
+                        }
+                    }
+
+                    if (validRects > 0 && areaSum > 0) {
+                        snap.dirty_count = validRects;
+                        snap.flags = QLINK_VDD_DIRTY_FLAG_HAS_RECTS | hdrFlag;
+                        snap.bbox_left = static_cast<int32_t>(uLeft);
+                        snap.bbox_top = static_cast<int32_t>(uTop);
+                        snap.bbox_right = static_cast<int32_t>(uRight);
+                        snap.bbox_bottom = static_cast<int32_t>(uBottom);
+                        snap.dirty_area_px = static_cast<uint32_t>(
+                            std::min<uint64_t>(areaSum, static_cast<uint64_t>(fullAreaPx)));
+                    } else {
+                        bool pointerOnly = false;
+                        if (m_dirtyState) {
+                            const uint64_t curCursorSeq = m_dirtyState->cursorSeq.load(std::memory_order_relaxed);
+                            if (curCursorSeq != lastCursorSeq) {
+                                pointerOnly = true;
+                                lastCursorSeq = curCursorSeq;
+                            }
+                        }
+                        snap.dirty_count = 0;
+                        snap.flags = QLINK_VDD_DIRTY_FLAG_STATIC_FRAME
+                            | (pointerOnly ? QLINK_VDD_DIRTY_FLAG_POINTER_ONLY : 0u)
+                            | hdrFlag;
+                    }
+                } else {
+                    snap.dirty_count = (m_frameWidth > 0 && m_frameHeight > 0) ? 1u : 0u;
+                    snap.flags = ((snap.dirty_count > 0) ? QLINK_VDD_DIRTY_FLAG_HAS_RECTS : QLINK_VDD_DIRTY_FLAG_STATIC_FRAME) | hdrFlag;
+                    snap.bbox_left = 0;
+                    snap.bbox_top = 0;
+                    snap.bbox_right = static_cast<int32_t>(m_frameWidth);
+                    snap.bbox_bottom = static_cast<int32_t>(m_frameHeight);
+                    snap.dirty_area_px = fullAreaPx;
                 }
+            } else {
+                bool pointerOnly = false;
+                if (m_dirtyState) {
+                    const uint64_t curCursorSeq = m_dirtyState->cursorSeq.load(std::memory_order_relaxed);
+                    if (curCursorSeq != lastCursorSeq) {
+                        pointerOnly = true;
+                        lastCursorSeq = curCursorSeq;
+                    }
+                }
+                snap.dirty_count = 0;
+                snap.flags = QLINK_VDD_DIRTY_FLAG_STATIC_FRAME
+                    | (pointerOnly ? QLINK_VDD_DIRTY_FLAG_POINTER_ONLY : 0u)
+                    | hdrFlag;
             }
 
             acquiredBuffer.Reset();
@@ -385,6 +583,7 @@ private:
             if (FAILED(hr)) {
                 break;
             }
+            PublishSnapshot(snap);
             m_framesProcessed.fetch_add(1, std::memory_order_relaxed);
 
             // Legacy Kill-Switch fallback only: default event-driven path does not sleep here.
@@ -410,6 +609,12 @@ private:
     uint32_t m_targetHz{60};
     bool m_legacyHalfPeriodPacing{false};
     bool m_disableDirtyRects{false};
+    uint32_t m_slotId{0};
+    uint32_t m_frameWidth{1920};
+    uint32_t m_frameHeight{1080};
+    bool m_hdr10Active{false};
+    uint64_t m_frameSeq{0};
+    std::shared_ptr<DirtyRectsSlotState> m_dirtyState;
     std::vector<RECT> m_dirtyRects;
     std::atomic<bool> m_stopRequested{false};
     std::atomic<uint64_t> m_framesProcessed{0};
@@ -431,6 +636,7 @@ struct MonitorSlot {
     WDFFILEOBJECT ownerFile{nullptr};
     IDDCX_MONITOR monitor{nullptr};
     std::unique_ptr<SwapChainProcessor> processor;
+    std::shared_ptr<DirtyRectsSlotState> dirtyState;
     HANDLE cursorEvent{nullptr};
     HANDLE cursorStopEvent{nullptr};
     std::thread cursorThread;
@@ -509,6 +715,7 @@ NTSTATUS DepartSlotLocked(AdapterContext* ctx, uint32_t slotIdx, std::unique_loc
     slot.inUse = false;
     slot.departing = false;
     slot.ownerFile = nullptr;
+    slot.dirtyState.reset();
     return STATUS_SUCCESS;
 }
 
@@ -519,6 +726,9 @@ NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAP
     std::unique_ptr<SwapChainProcessor> oldProcessor;
     LUID targetLuid{};
     uint32_t refreshHz = 60;
+    uint32_t slotWidth = 1920;
+    uint32_t slotHeight = 1080;
+    bool slotHdr10 = false;
     {
         std::lock_guard<std::mutex> guard(actx->lock);
         auto& slot = actx->slots[mctx->slotId];
@@ -530,6 +740,9 @@ NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAP
             ? slot.renderLuid
             : inArgs->RenderAdapterLuid;
         refreshHz = slot.refreshHz;
+        slotWidth = slot.width;
+        slotHeight = slot.height;
+        slotHdr10 = slot.hdr10;
     }
     oldProcessor.reset();
 
@@ -544,6 +757,9 @@ NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAP
     if (!slot.inUse || slot.departing) {
         return STATUS_GRAPHICS_ADAPTER_CHAIN_NOT_READY;
     }
+    if (!slot.dirtyState) {
+        slot.dirtyState = std::make_shared<DirtyRectsSlotState>();
+    }
     actx->policy = policy;
     slot.processor = std::make_unique<SwapChainProcessor>(
         inArgs->hSwapChain,
@@ -551,7 +767,12 @@ NTSTATUS EvtMonitorAssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAP
         inArgs->hNextSurfaceAvailable,
         refreshHz,
         policy.legacyHalfPeriodPacing,
-        policy.disableDirtyRects);
+        policy.disableDirtyRects,
+        mctx->slotId,
+        slotWidth,
+        slotHeight,
+        slotHdr10,
+        slot.dirtyState);
     return STATUS_SUCCESS;
 }
 
@@ -715,7 +936,8 @@ NTSTATUS ArriveMonitorLocked(AdapterContext* ctx, uint32_t slotIdx) {
                         slot.monitor,
                         slot.cursorEvent,
                         slot.cursorStopEvent,
-                        &slot.lastShapeId);
+                        &slot.lastShapeId,
+                        slot.dirtyState);
                 } catch (...) {
                     slot.cursorEvent = nullptr;
                     slot.cursorStopEvent = nullptr;
@@ -816,6 +1038,12 @@ VOID EvtIoDeviceControl(
                     slot.hdr10 = (in->hdr10 != 0);
                     slot.renderLuid = reqLuid;
                     slot.ownerFile = fileObj;
+                    slot.dirtyState = std::make_shared<DirtyRectsSlotState>();
+                    slot.dirtyState->snapshot.abi_version = QLINK_VDD_ABI_VERSION;
+                    slot.dirtyState->snapshot.slot_id = freeIdx;
+                    slot.dirtyState->snapshot.frame_width = in->width;
+                    slot.dirtyState->snapshot.frame_height = in->height;
+                    slot.dirtyState->snapshot.flags = (in->hdr10 != 0) ? QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE : 0u;
 
                     status = ArriveMonitorLocked(ctx, freeIdx);
                     if (NT_SUCCESS(status)) {
@@ -827,6 +1055,7 @@ VOID EvtIoDeviceControl(
                     } else {
                         slot.inUse = false;
                         slot.ownerFile = nullptr;
+                        slot.dirtyState.reset();
                     }
                 }
             }
@@ -895,6 +1124,42 @@ VOID EvtIoDeviceControl(
     case IOCTL_QLINK_VDD_HEARTBEAT:
         status = STATUS_SUCCESS;
         break;
+
+    case IOCTL_QLINK_VDD_GET_DIRTY_RECTS: {
+        QLINK_VDD_DIRTY_RECTS_IN* in = nullptr;
+        QLINK_VDD_DIRTY_RECTS_OUT* out = nullptr;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), reinterpret_cast<PVOID*>(&in), nullptr);
+        if (NT_SUCCESS(status)) {
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out), reinterpret_cast<PVOID*>(&out), nullptr);
+        }
+        if (NT_SUCCESS(status)) {
+            if (in->abi_version != QLINK_VDD_ABI_VERSION || in->slot_id >= QLINK_VDD_MAX_MONITORS) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                std::shared_ptr<DirtyRectsSlotState> dirtyState;
+                {
+                    std::lock_guard<std::mutex> guard(ctx->lock);
+                    auto& slot = ctx->slots[in->slot_id];
+                    if (!slot.inUse || slot.departing || !slot.dirtyState) {
+                        status = STATUS_NOT_FOUND;
+                    } else {
+                        dirtyState = slot.dirtyState;
+                    }
+                }
+                if (dirtyState) {
+                    QLINK_VDD_DIRTY_RECTS_OUT snap{};
+                    {
+                        std::lock_guard<std::mutex> dguard(dirtyState->mutex);
+                        snap = dirtyState->snapshot;
+                    }
+                    *out = snap;
+                    bytesWritten = sizeof(*out);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
 
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;

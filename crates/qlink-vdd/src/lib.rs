@@ -21,8 +21,10 @@ pub use ccd_guard::{
 pub use gpu_luid::{select_best_render_gpu, SelectedRenderGpu};
 pub use manager::{CreateOutcome, ManagedVirtualDisplay, VirtualDisplayManager};
 pub use protocol::{
-    ConfigureVirtualDisplayReq, CreateVirtualDisplayReq, VddBackendKind, VddStatusKind,
-    VddStatusSnapshot, VirtualDisplayMode, MAX_VIRTUAL_DISPLAYS,
+    ConfigureVirtualDisplayReq, CreateVirtualDisplayReq, VddBackendKind, VddDirtyRectsSnapshot,
+    VddStatusKind, VddStatusSnapshot, VirtualDisplayMode, IOCTL_QLINK_VDD_GET_DIRTY_RECTS,
+    MAX_VIRTUAL_DISPLAYS, QLINK_VDD_DIRTY_FLAG_HAS_RECTS, QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE,
+    QLINK_VDD_DIRTY_FLAG_POINTER_ONLY, QLINK_VDD_DIRTY_FLAG_STATIC_FRAME,
 };
 
 #[cfg(test)]
@@ -36,6 +38,7 @@ mod tests {
     struct MockBackend {
         events: Mutex<Vec<String>>,
         next_slot: Mutex<u32>,
+        dirty_snapshot: Mutex<Option<VddDirtyRectsSnapshot>>,
     }
 
     impl MockBackend {
@@ -43,7 +46,11 @@ mod tests {
             Self {
                 events: Mutex::new(Vec::new()),
                 next_slot: Mutex::new(0),
+                dirty_snapshot: Mutex::new(None),
             }
+        }
+        fn set_dirty_snapshot(&self, snap: Option<VddDirtyRectsSnapshot>) {
+            *self.dirty_snapshot.lock().unwrap() = snap;
         }
         fn take_events(&self) -> Vec<String> {
             self.events.lock().unwrap().drain(..).collect()
@@ -100,6 +107,13 @@ mod tests {
         fn remove_all(&self) -> Result<()> {
             self.events.lock().unwrap().push("remove_all".into());
             Ok(())
+        }
+        fn query_dirty_rects(&self, slot_id: u32) -> Result<Option<VddDirtyRectsSnapshot>> {
+            let guard = self.dirty_snapshot.lock().unwrap();
+            Ok(guard.map(|mut s| {
+                s.slot_id = slot_id;
+                s
+            }))
         }
     }
 
@@ -283,5 +297,221 @@ mod tests {
         let after_displays = query_ccd_displays(true);
         println!("AFTER DISPLAYS ({}): {:?}", after_displays.len(), after_displays);
         assert_eq!(after_displays.len(), before_displays.len());
+    }
+
+    #[test]
+    fn ioctl_0x805_c_abi_layout_and_backward_compatibility() {
+        use crate::protocol::{
+            ctl_code, QlinkVddAddMonitorIn, QlinkVddAddMonitorOut, QlinkVddDirtyRectsIn,
+            QlinkVddDirtyRectsOut, QlinkVddDriverInfo, QlinkVddRemoveMonitorIn,
+            QlinkVddUpdateModeIn, IOCTL_QLINK_VDD_ADD_MONITOR, IOCTL_QLINK_VDD_GET_DIRTY_RECTS,
+            IOCTL_QLINK_VDD_HEARTBEAT, IOCTL_QLINK_VDD_QUERY_INFO,
+            IOCTL_QLINK_VDD_REMOVE_MONITOR, IOCTL_QLINK_VDD_UPDATE_MODE,
+        };
+        use std::mem::{offset_of, size_of};
+
+        // 0x800..0x804 编号与结构体尺寸保持字节级向后兼容
+        assert_eq!(IOCTL_QLINK_VDD_QUERY_INFO, ctl_code(0x8000, 0x800, 0, 0));
+        assert_eq!(IOCTL_QLINK_VDD_ADD_MONITOR, ctl_code(0x8000, 0x801, 0, 3));
+        assert_eq!(IOCTL_QLINK_VDD_REMOVE_MONITOR, ctl_code(0x8000, 0x802, 0, 3));
+        assert_eq!(IOCTL_QLINK_VDD_UPDATE_MODE, ctl_code(0x8000, 0x803, 0, 3));
+        assert_eq!(IOCTL_QLINK_VDD_HEARTBEAT, ctl_code(0x8000, 0x804, 0, 0));
+        assert_eq!(IOCTL_QLINK_VDD_GET_DIRTY_RECTS, ctl_code(0x8000, 0x805, 0, 0));
+
+        assert_eq!(size_of::<QlinkVddDriverInfo>(), 24);
+        assert_eq!(size_of::<QlinkVddAddMonitorIn>(), 32);
+        assert_eq!(size_of::<QlinkVddAddMonitorOut>(), 16);
+        assert_eq!(size_of::<QlinkVddRemoveMonitorIn>(), 8);
+        assert_eq!(size_of::<QlinkVddUpdateModeIn>(), 24);
+
+        // 0x805 新增结构体尺寸与字段偏移严格匹配 #pragma pack(4)
+        assert_eq!(size_of::<QlinkVddDirtyRectsIn>(), 8);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsIn, abi_version), 0);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsIn, slot_id), 4);
+
+        assert_eq!(size_of::<QlinkVddDirtyRectsOut>(), 52);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, abi_version), 0);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, slot_id), 4);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, frame_seq), 8);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, dirty_count), 16);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, flags), 20);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, bbox_left), 24);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, bbox_top), 28);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, bbox_right), 32);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, bbox_bottom), 36);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, dirty_area_px), 40);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, frame_width), 44);
+        assert_eq!(offset_of!(QlinkVddDirtyRectsOut, frame_height), 48);
+    }
+
+    #[test]
+    fn dirty_rects_snapshot_clamps_bounds_and_computes_damage_ratio() {
+        use crate::protocol::QlinkVddDirtyRectsOut;
+
+        // 越界矩形应严格裁剪到 [0, 1920] x [0, 1080]，area 裁剪到总像素上限
+        let raw_oob = QlinkVddDirtyRectsOut {
+            abi_version: 1,
+            slot_id: 0,
+            frame_seq: 42,
+            dirty_count: 3,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS | QLINK_VDD_DIRTY_FLAG_HDR10_ACTIVE,
+            bbox_left: -120,
+            bbox_top: -50,
+            bbox_right: 2500,
+            bbox_bottom: 1400,
+            dirty_area_px: 99_999_999,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let snap = VddDirtyRectsSnapshot::from_raw(raw_oob);
+        assert_eq!(snap.bbox_left, 0);
+        assert_eq!(snap.bbox_top, 0);
+        assert_eq!(snap.bbox_right, 1920);
+        assert_eq!(snap.bbox_bottom, 1080);
+        assert_eq!(snap.dirty_area_px, 1920 * 1080);
+        assert!(snap.has_rects());
+        assert!(snap.is_hdr10_active());
+        assert!(!snap.is_static_or_pointer_only());
+        assert!((snap.damage_ratio() - 1.0).abs() < 1e-6);
+
+        // 局部 ROI（例如 192x108 = 1% 屏幕）
+        let raw_roi = QlinkVddDirtyRectsOut {
+            abi_version: 1,
+            slot_id: 1,
+            frame_seq: 43,
+            dirty_count: 1,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            bbox_left: 100,
+            bbox_top: 100,
+            bbox_right: 292,
+            bbox_bottom: 208,
+            dirty_area_px: 192 * 108,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let roi = VddDirtyRectsSnapshot::from_raw(raw_roi);
+        assert!((roi.damage_ratio() - 0.01).abs() < 1e-5);
+
+        // 反向/空矩形应归零
+        let raw_empty = QlinkVddDirtyRectsOut {
+            abi_version: 1,
+            slot_id: 0,
+            frame_seq: 44,
+            dirty_count: 2,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            bbox_left: 500,
+            bbox_top: 500,
+            bbox_right: 400,
+            bbox_bottom: 500,
+            dirty_area_px: 1234,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let empty = VddDirtyRectsSnapshot::from_raw(raw_empty);
+        assert_eq!(empty.dirty_area_px, 0);
+        assert_eq!(empty.dirty_count, 0);
+        assert!(!empty.has_rects());
+
+        // 静态帧或仅指针移动应返回 damage_ratio == 0.0
+        let raw_static = QlinkVddDirtyRectsOut {
+            abi_version: 1,
+            slot_id: 0,
+            frame_seq: 45,
+            dirty_count: 0,
+            flags: QLINK_VDD_DIRTY_FLAG_STATIC_FRAME | QLINK_VDD_DIRTY_FLAG_POINTER_ONLY,
+            bbox_left: 0,
+            bbox_top: 0,
+            bbox_right: 0,
+            bbox_bottom: 0,
+            dirty_area_px: 0,
+            frame_width: 1920,
+            frame_height: 1080,
+        };
+        let st = VddDirtyRectsSnapshot::from_raw(raw_static);
+        assert!(st.is_static_frame());
+        assert!(st.is_pointer_only());
+        assert!(st.is_static_or_pointer_only());
+        assert_eq!(st.damage_ratio(), 0.0);
+    }
+
+    #[test]
+    fn manager_queries_active_dirty_rects_and_legacy_backend_falls_back_to_none() {
+        struct LegacyNoDirtyBackend;
+        impl VddBackend for LegacyNoDirtyBackend {
+            fn kind(&self) -> VddBackendKind {
+                VddBackendKind::ParsecVdd
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn add_monitor(
+                &self,
+                _req: &CreateVirtualDisplayReq,
+                _gpu: Option<&SelectedRenderGpu>,
+            ) -> Result<CreatedBackendSlot> {
+                Ok(CreatedBackendSlot {
+                    slot_id: 0,
+                    edid_serial: 1,
+                    backend: VddBackendKind::ParsecVdd,
+                    existing_monitor_uid: Some("legacy-uid-0".into()),
+                })
+            }
+            fn update_mode(&self, _: u32, _: u32, _: u32, _: u32, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn remove_monitor(&self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn remove_all(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. 旧版 / 外部后端默认返回 Ok(None) 不报错
+        let legacy_mgr = VirtualDisplayManager::with_backend_and_guard(
+            Some(Arc::new(LegacyNoDirtyBackend)),
+            None,
+            CcdTopologyGuard::new(std::env::temp_dir().join("qlink_vdd_legacy_0x805.json")),
+        );
+        assert!(legacy_mgr.query_active_dirty_rects().is_none());
+        assert!(legacy_mgr.query_dirty_rects(0).unwrap().is_none());
+
+        // 2. QlinkIdd 错误码映射验证：ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED 优雅回落
+        assert!(crate::backend::is_legacy_ioctl_hresult(0x8007_0001_u32 as i32));
+        assert!(crate::backend::is_legacy_ioctl_hresult(0x8007_0032_u32 as i32));
+        assert!(crate::backend::is_legacy_ioctl_hresult(0xC000_0010_u32 as i32));
+        assert!(!crate::backend::is_legacy_ioctl_hresult(0x8007_0005_u32 as i32)); // E_ACCESSDENIED 不吞掉
+
+        // 3. 活跃虚拟屏通过 VirtualDisplayManager 暴露 query_active_dirty_rects()
+        let tmp = std::env::temp_dir().join(format!("qlink_vdd_dirty_mgr_{}.json", std::process::id()));
+        let mock = Arc::new(MockBackend::new());
+        let mgr = VirtualDisplayManager::with_backend_and_guard(
+            Some(mock.clone()),
+            None,
+            CcdTopologyGuard::new(tmp),
+        );
+        // 无活跃显示时返回 None
+        assert!(mgr.query_active_dirty_rects().is_none());
+
+        mgr.set_mock_discovered_uid(Some("vdd-dirty-0".into()));
+        mgr.create_virtual_display(CreateVirtualDisplayReq::default()).unwrap();
+        mock.set_dirty_snapshot(Some(VddDirtyRectsSnapshot {
+            slot_id: 99,
+            frame_seq: 12,
+            dirty_count: 2,
+            flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+            bbox_left: 0,
+            bbox_top: 0,
+            bbox_right: 960,
+            bbox_bottom: 540,
+            dirty_area_px: 960 * 540,
+            frame_width: 1920,
+            frame_height: 1080,
+        }));
+        let active = mgr.query_active_dirty_rects().expect("expected active dirty rects");
+        assert_eq!(active.slot_id, 0);
+        assert_eq!(active.frame_seq, 12);
+        assert!((active.damage_ratio() - 0.25).abs() < 1e-5);
+        mgr.on_all_sessions_ended();
     }
 }

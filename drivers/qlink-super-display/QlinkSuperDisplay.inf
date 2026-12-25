@@ -12,36 +12,64 @@ DriverVer=12/06/2026,1.0.0.0
 PnpLockDown=1
 
 [Manufacturer]
-%ManufacturerName%=Standard,NTamd64.10.0...18362
+%ManufacturerName%=Standard,NTamd64.10.0...18362,NTamd64.10.0...22621
 
+; Win10 1903+ (Build >= 18362): 严格锁定 IddCx 1.4 / UMDF 2.15.0（禁止混用 IddCx0110）
 [Standard.NTamd64.10.0...18362]
-%DeviceName%=QlinkVdd_Install, Root\QlinkSuperDisplay
+%DeviceName%=QlinkVdd_Install_Win10, Root\QlinkSuperDisplay
 
-[QlinkVdd_Install.NT]
-CopyFiles=UMDriverCopy
+; Win11 22H2+ (Build >= 22621): 启用 IddCx 1.10 / UMDF 2.33.0（独立二进制与扩展）
+[Standard.NTamd64.10.0...22621]
+%DeviceName%=QlinkVdd_Install_Win11, Root\QlinkSuperDisplay
 
-[QlinkVdd_Install.NT.HW]
+; --- Win10 1903+ (IddCx 1.4) 安装节 ---
+[QlinkVdd_Install_Win10.NT]
+CopyFiles=UMDriverCopy_Win10
+
+[QlinkVdd_Install_Win10.NT.HW]
 AddReg=QlinkVdd_HW_AddReg
 
-[QlinkVdd_HW_AddReg]
-HKR,"UpperFilters",0x00010000,"IndirectKmd"
-HKR,,"Security",,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
-HKR,,"DeviceCharacteristics",0x10001,0x00000100
-
-[QlinkVdd_Install.NT.Services]
+[QlinkVdd_Install_Win10.NT.Services]
 AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
 
-[QlinkVdd_Install.NT.Wdf]
-UmdfService=QlinkSuperDisplay,QlinkVdd_UmdfInstall
+[QlinkVdd_Install_Win10.NT.Wdf]
+UmdfService=QlinkSuperDisplay,QlinkVdd_UmdfInstall_Win10
 UmdfServiceOrder=QlinkSuperDisplay
 UmdfKernelModeClientPolicy=AllowKernelModeClients
 UmdfHostProcessSharing=ProcessSharingDisabled
 UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
 
-[QlinkVdd_UmdfInstall]
+[QlinkVdd_UmdfInstall_Win10]
 UmdfLibraryVersion=2.15.0
 ServiceBinary=%13%\QlinkSuperDisplay.dll
 UmdfExtensions=IddCx0104
+
+; --- Win11 22H2+ (IddCx 1.10) 安装节 ---
+[QlinkVdd_Install_Win11.NT]
+CopyFiles=UMDriverCopy_Win11
+
+[QlinkVdd_Install_Win11.NT.HW]
+AddReg=QlinkVdd_HW_AddReg
+
+[QlinkVdd_Install_Win11.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[QlinkVdd_Install_Win11.NT.Wdf]
+UmdfService=QlinkSuperDisplay,QlinkVdd_UmdfInstall_Win11
+UmdfServiceOrder=QlinkSuperDisplay
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+
+[QlinkVdd_UmdfInstall_Win11]
+UmdfLibraryVersion=2.33.0
+ServiceBinary=%13%\win11\QlinkSuperDisplay_110.dll
+UmdfExtensions=IddCx0110
+
+[QlinkVdd_HW_AddReg]
+HKR,"UpperFilters",0x00010000,"IndirectKmd"
+HKR,,"Security",,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+HKR,,"DeviceCharacteristics",0x10001,0x00000100
 
 [WUDFRD_ServiceInstall]
 DisplayName=%WudfRdDisplayName%
@@ -51,16 +79,21 @@ ErrorControl=1
 ServiceBinary=%12%\WUDFRd.sys
 
 [DestinationDirs]
-UMDriverCopy=13
+UMDriverCopy_Win10=13
+UMDriverCopy_Win11=13,win11
 
-[UMDriverCopy]
+[UMDriverCopy_Win10]
 QlinkSuperDisplay.dll
+
+[UMDriverCopy_Win11]
+QlinkSuperDisplay_110.dll
 
 [SourceDisksNames]
 1=%DiskName%,,,
 
 [SourceDisksFiles]
 QlinkSuperDisplay.dll=1
+QlinkSuperDisplay_110.dll=1,win11
 
 [Strings]
 ManufacturerName="Qlink"

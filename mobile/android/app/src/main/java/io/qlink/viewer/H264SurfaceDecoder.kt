@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Zero-copy hardware H.264 decoder bound directly to Android Surface / TextureView.
@@ -71,10 +72,13 @@ class H264SurfaceDecoder(
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
-    // 12-frame queue absorbs 90/120fps wireless bursts without falsely dropping P-frames into IDR storms.
-    private val pendingQueue = KeyframeQueue<QueuedFrame>(12)
+    // 3 帧低延迟微队列：遇关键帧清空旧帧保最新，队满非关键帧安全清空并请求 IDR，绝不喂入断链 P 帧
+    private val pendingQueue = KeyframeQueue<QueuedFrame>(3)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
+    // 工作线程世代号与退出释放开关：防止 start() 重启时旧工作线程 finally 误释放新会话共享 Surface
+    private val workerGen = AtomicLong(0L)
+    private val allowSurfaceReleaseOnExit = AtomicBoolean(true)
     private var workerThread: Thread? = null
     @Volatile
     private var outputThread: Thread? = null
@@ -120,14 +124,20 @@ class H264SurfaceDecoder(
             lastPtsUs = 0L
             pendingQueue.clear()
         }
+        allowSurfaceReleaseOnExit.set(true)
         running.set(true)
+        val myGen = workerGen.incrementAndGet()
         workerThread = Thread({
             try {
                 decodeLoop()
             } finally {
-                running.set(false)
-                teardownCodec()
-                releaseSurfaceIfOwned()
+                if (workerGen.get() == myGen) {
+                    running.set(false)
+                    teardownCodec()
+                    if (allowSurfaceReleaseOnExit.get()) {
+                        releaseSurfaceIfOwned()
+                    }
+                }
             }
         }, "qlink-h264-in").apply {
             priority = Thread.MAX_PRIORITY
@@ -891,6 +901,7 @@ class H264SurfaceDecoder(
     }
 
     private fun stopInternal(releaseSurface: Boolean) {
+        allowSurfaceReleaseOnExit.set(releaseSurface)
         running.set(false)
         synchronized(queueLock) {
             pendingQueue.clear()

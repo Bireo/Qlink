@@ -12,8 +12,8 @@ use crate::backend::{detect_best_backend, VddBackend};
 use crate::ccd_guard::{query_ccd_displays, set_monitor_dpi_scale, CcdTopologyGuard};
 use crate::gpu_luid::{select_best_render_gpu, SelectedRenderGpu};
 use crate::protocol::{
-    ConfigureVirtualDisplayReq, CreateVirtualDisplayReq, VddBackendKind, VddStatusKind,
-    VddStatusSnapshot, VirtualDisplayMode, MAX_VIRTUAL_DISPLAYS,
+    ConfigureVirtualDisplayReq, CreateVirtualDisplayReq, VddBackendKind, VddDirtyRectsSnapshot,
+    VddStatusKind, VddStatusSnapshot, VirtualDisplayMode, MAX_VIRTUAL_DISPLAYS,
 };
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashSet;
@@ -173,6 +173,57 @@ impl VirtualDisplayManager {
             .lock()
             .map(|st| st.displays.iter().map(|d| d.monitor_uid.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Queries the driver's latest DirtyRects / static-frame snapshot for a specific slot.
+    /// Returns `Ok(None)` gracefully when the active backend does not support IOCTL `0x805`.
+    pub fn query_dirty_rects(&self, slot_id: u32) -> Result<Option<VddDirtyRectsSnapshot>> {
+        let backend = {
+            let st = self.state.lock().map_err(|_| anyhow!("vdd lock poisoned"))?;
+            st.backend.clone()
+        };
+        let Some(backend) = backend else {
+            return Ok(None);
+        };
+        backend.query_dirty_rects(slot_id)
+    }
+
+    /// Queries the DirtyRects / static-frame snapshot for the primary active virtual display.
+    /// Returns `None` if no virtual display is active or the backend does not expose `0x805`.
+    pub fn query_active_dirty_rects(&self) -> Option<VddDirtyRectsSnapshot> {
+        let (backend, slot_id) = {
+            let st = self.state.lock().ok()?;
+            let backend = st.backend.as_ref().filter(|b| b.is_available())?.clone();
+            let slot_id = st.displays.first()?.slot_id;
+            (backend, slot_id)
+        };
+        backend.query_dirty_rects(slot_id).ok().flatten()
+    }
+
+    /// 按当前采集显示器的 GDI 设备名（如 `\\.\DISPLAY2`）精确查询对应虚拟屏的 DirtyRects 快照。
+    /// - 传入空字符串或物理屏/未匹配的扩展屏名时直接返回 `None`，防止跨屏误读；
+    /// - 在 `st.displays` 中按 `eq_ignore_ascii_case` 精确匹配 `gdi_device_name` 后才查询对应 `slot_id`。
+    pub fn query_dirty_rects_for_gdi_device(
+        &self,
+        gdi_device_name: &str,
+    ) -> Option<VddDirtyRectsSnapshot> {
+        let target = gdi_device_name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let (backend, slot_id) = {
+            let st = self.state.lock().ok()?;
+            let backend = st.backend.as_ref().filter(|b| b.is_available())?.clone();
+            let slot_id = st
+                .displays
+                .iter()
+                .find(|d| {
+                    !d.gdi_device_name.is_empty() && d.gdi_device_name.eq_ignore_ascii_case(target)
+                })?
+                .slot_id;
+            (backend, slot_id)
+        };
+        backend.query_dirty_rects(slot_id).ok().flatten()
     }
 
     /// Creates a new virtual super display, waits for Windows CCD convergence, optionally applies
@@ -500,5 +551,106 @@ impl VirtualDisplayManager {
 impl Drop for VirtualDisplayManager {
     fn drop(&mut self) {
         let _ = self.destroy_virtual_display("all");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::CreatedBackendSlot;
+    use crate::protocol::QLINK_VDD_DIRTY_FLAG_HAS_RECTS;
+
+    struct MockDirtyBackend {
+        snap: VddDirtyRectsSnapshot,
+    }
+
+    impl VddBackend for MockDirtyBackend {
+        fn kind(&self) -> VddBackendKind {
+            VddBackendKind::QlinkIdd
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn add_monitor(
+            &self,
+            _req: &CreateVirtualDisplayReq,
+            _gpu: Option<&SelectedRenderGpu>,
+        ) -> Result<CreatedBackendSlot> {
+            Ok(CreatedBackendSlot {
+                slot_id: 0,
+                edid_serial: 1000,
+                backend: VddBackendKind::QlinkIdd,
+                existing_monitor_uid: None,
+            })
+        }
+        fn update_mode(&self, _: u32, _: u32, _: u32, _: u32, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn remove_monitor(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn remove_all(&self) -> Result<()> {
+            Ok(())
+        }
+        fn query_dirty_rects(&self, slot_id: u32) -> Result<Option<VddDirtyRectsSnapshot>> {
+            let mut s = self.snap;
+            s.slot_id = slot_id;
+            Ok(Some(s))
+        }
+    }
+
+    #[test]
+    fn query_dirty_rects_for_gdi_device_matches_exact_virtual_display_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qlink_vdd_mgr_gdi_match_{}.json",
+            std::process::id()
+        ));
+        let backend = Arc::new(MockDirtyBackend {
+            snap: VddDirtyRectsSnapshot {
+                slot_id: 99,
+                frame_seq: 7,
+                dirty_count: 1,
+                flags: QLINK_VDD_DIRTY_FLAG_HAS_RECTS,
+                bbox_left: 0,
+                bbox_top: 0,
+                bbox_right: 192,
+                bbox_bottom: 108,
+                dirty_area_px: 192 * 108,
+                frame_width: 1920,
+                frame_height: 1080,
+            },
+        });
+        let mgr = VirtualDisplayManager::with_backend_and_guard(
+            Some(backend),
+            None,
+            CcdTopologyGuard::new(tmp.clone()),
+        );
+
+        // 模拟存在 1 块扩展虚拟屏（\\.\DISPLAY2）
+        mgr.set_mock_discovered_uid(Some("vdd-extend-0".into()));
+        let created = mgr
+            .create_virtual_display(CreateVirtualDisplayReq {
+                mode: VirtualDisplayMode::Extend,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.display.gdi_device_name, r"\\.\DISPLAY2");
+
+        // 空字符串、物理屏 \\.\DISPLAY1、未匹配的扩展屏 \\.\DISPLAY3 必须全部返回 None
+        assert!(mgr.query_dirty_rects_for_gdi_device("").is_none());
+        assert!(mgr.query_dirty_rects_for_gdi_device("   ").is_none());
+        assert!(mgr.query_dirty_rects_for_gdi_device(r"\\.\DISPLAY1").is_none());
+        assert!(mgr.query_dirty_rects_for_gdi_device(r"\\.\DISPLAY3").is_none());
+
+        // 仅匹配的虚拟屏 \\.\DISPLAY2（含大小写不敏感）返回 Some(snap)
+        let matched = mgr
+            .query_dirty_rects_for_gdi_device(r"\\.\DISPLAY2")
+            .expect("expected dirty rects for matching virtual display");
+        assert_eq!(matched.slot_id, 0);
+        assert_eq!(matched.frame_seq, 7);
+        assert!(mgr.query_dirty_rects_for_gdi_device(r"\\.\display2").is_some());
+
+        mgr.on_all_sessions_ended();
+        let _ = std::fs::remove_file(tmp);
     }
 }

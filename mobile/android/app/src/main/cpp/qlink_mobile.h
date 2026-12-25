@@ -346,6 +346,41 @@ void qlink_client_disconnect(QlinkClient *client);
 /* Disconnects and frees all resources owned by `QlinkClient`. */
 void qlink_client_destroy(QlinkClient *client);
 
+/* ---- Network Diagnostics, Local NIC MAC Enumeration, WoL & Proxy Helpers ---- */
+
+/* Runs standalone P2P/NAT diagnostics (STUN probe, LAN IPv4, IPv6, verdict) and writes JSON into `out_buf`. Returns byte length (>=0) or negative error code. */
+int32_t qlink_net_run_diagnostics(
+    const char *hub_ws_url,
+    const char *stun_addr_opt,
+    char *out_buf,
+    size_t out_cap
+);
+
+/* Enumerates local network interfaces (`[{"name":"en0","mac":"...","ip":"...","ips":[...],"is_physical":true}]`) into `out_buf`. Returns byte length (>=0) or negative error code. */
+int32_t qlink_net_get_local_macs(
+    char *out_buf,
+    size_t out_cap
+);
+
+/* Sends an IEEE 802.3 Wake-on-LAN Magic Packet (`broadcast_ip_opt` NULL/empty defaults to 255.255.255.255:9). Returns 0 on success or negative error code. */
+int32_t qlink_net_send_wol(
+    const char *mac_utf8,
+    const char *broadcast_ip_opt,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Thread-safely sets or clears (NULL/empty) the process-wide `QLINK_PROXY_URL` ("http://..." or "socks5://..."). */
+void qlink_net_set_proxy_url(const char *proxy_url_utf8);
+
+/* Tests HTTP CONNECT or SOCKS5 proxy handshake latency & reachability to `target_ws_url_utf8`, writing JSON result to `out_buf`. Returns byte length (>=0) or negative error code. */
+int32_t qlink_net_test_proxy(
+    const char *proxy_url_utf8,
+    const char *target_ws_url_utf8,
+    char *out_buf,
+    size_t out_cap
+);
+
 #ifdef __cplusplus
 }
 #endif
