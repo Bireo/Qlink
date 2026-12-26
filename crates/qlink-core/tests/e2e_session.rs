@@ -1500,3 +1500,136 @@ fn a_poisoned_counter_lock_does_not_kill_the_session() {
     *g += 1;
     assert_eq!(*g, 1);
 }
+
+#[tokio::test]
+async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_relay_after_win() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "qlink_e2e_assist_only_{}_{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
+    store.set_allow_pure_relay(false).unwrap();
+    drop(store);
+
+    let (bound, _hub_task) = qlink_hub::start_hub_with_store(
+        HubArgs {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            stun_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            relay_max_mbps: 100,
+        },
+        Some(tmp_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_agent = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "AssistOnlyHost".into(),
+            os_name: "windows".into(),
+            p2p_grace: Duration::from_millis(1200),
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. With pure relay OFF, explicit force_relay MUST be rejected cleanly.
+    let force_err = ViewerSession::connect_with_policy_and_stage(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: true,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .err()
+    .expect("force_relay must fail when allow_pure_relay is false");
+    assert!(
+        force_err.to_string().contains("维护中"),
+        "unexpected error: {force_err}"
+    );
+
+    // 2. Normal connect with allow_pure_relay = false succeeds over Direct P2P/LAN and
+    //    releases Hub relay_route immediately (0 server media bytes!).
+    let mut viewer = ViewerSession::connect_with_policy_and_stage(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url,
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("viewer must converge to direct path when allow_pure_relay is false");
+
+    assert_ne!(viewer.path.route, RouteKind::RelayBackup);
+    assert!(
+        viewer.mux_handle().relay_route().is_none(),
+        "Viewer must release Hub relay_route immediately once direct path wins"
+    );
+
+    let host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+        .await
+        .unwrap()
+        .expect("host must accept peer");
+    assert_ne!(host_peer.path.route, RouteKind::RelayBackup);
+    assert!(
+        host_peer.mux_handle().relay_route().is_none(),
+        "Host must release Hub relay_route immediately once direct path wins"
+    );
+
+    // 3. Verify video frame delivery over direct path.
+    let mut video_rx = viewer.take_video_rx();
+    let payload = vec![0x5Au8; 10 * 1024];
+    host_peer
+        .video_sender()
+        .send_video_frame_paced(
+            &payload,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 90_000,
+                keyframe: true,
+                new_frame: true,
+            },
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+        .await
+        .unwrap()
+        .expect("direct video frame must arrive");
+    assert_eq!(got.frame_id, 1);
+    assert_eq!(got.data.as_ref(), payload.as_slice());
+
+    viewer.close();
+    host_peer.close();
+    host_agent.abort();
+    let _ = std::fs::remove_file(&tmp_path);
+}

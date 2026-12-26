@@ -1526,15 +1526,12 @@ impl GpuConverter {
                 if let Some((ref ctx4, ref fence)) = self.fence {
                     let next = self.fence_seq.get().wrapping_add(1).max(1);
                     self.fence_seq.set(next);
-                    if ctx4.Signal(fence, next).is_err() {
-                        self.context.Flush();
-                    }
-                } else {
-                    self.context.Flush();
+                    let _ = ctx4.Signal(fence, next);
                 }
-            } else {
-                self.context.Flush();
             }
+            // Always flush the immediate context after VideoProcessorBlt so independent GPU
+            // engines (NVENC / AMF / oneVPL) never read stale previous-frame NV12 ring contents!
+            self.context.Flush();
             Ok(out_tex)
         }
     }

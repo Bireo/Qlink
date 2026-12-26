@@ -261,10 +261,16 @@ pub async fn run_bg_birthday_hard_opener(
     let mut opened = 0usize;
     let mut confirmed_winner: Option<(usize, SocketAddr, f64)> = None;
     let mut confirm_counts: HashMap<(usize, SocketAddr), u32> = HashMap::new();
+    let already_direct = || {
+        matches!(
+            mux.alias_snapshot().map(|s| s.active),
+            Some(crate::mux::PhysicalTarget::Direct(_))
+        )
+    };
 
     // Open & punch sockets in paced waves, polling incoming events between waves so early hits win immediately!
     while opened < cfg.hard_sockets && tokio::time::Instant::now() < deadline {
-        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) || already_direct() {
             break;
         }
         let wave_end = (opened + batch_size).min(cfg.hard_sockets);
@@ -320,6 +326,9 @@ pub async fn run_bg_birthday_hard_opener(
         // Process any incoming probe hits during the pacing pause
         let wave_until = (tokio::time::Instant::now() + batch_delay).min(deadline);
         while tokio::time::Instant::now() < wave_until {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) || already_direct() {
+                break;
+            }
             let rem = wave_until.saturating_duration_since(tokio::time::Instant::now());
             match tokio::time::timeout(rem, ev_rx.recv()).await {
                 Ok(Some(ev)) => {
@@ -341,17 +350,31 @@ pub async fn run_bg_birthday_hard_opener(
                 _ => break,
             }
         }
-        if confirmed_winner.is_some() {
+        if confirmed_winner.is_some()
+            || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            || already_direct()
+        {
             break;
         }
     }
 
-    // Keep listening & refreshing pinholes every 2.5s until deadline or hit
+    // Keep listening & refreshing pinholes every 2.5s until deadline, hit, cancel, or Direct promotion
     let mut keepalive = tokio::time::interval(Duration::from_millis(2500));
     keepalive.tick().await; // consume immediate tick
-    while confirmed_winner.is_none() && tokio::time::Instant::now() < deadline {
+    let mut direct_check = tokio::time::interval(Duration::from_millis(120));
+    direct_check.tick().await; // consume immediate tick
+    while confirmed_winner.is_none()
+        && tokio::time::Instant::now() < deadline
+        && !cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        && !already_direct()
+    {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
+            _ = direct_check.tick() => {
+                if already_direct() || cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    break;
+                }
+            }
             _ = async {
                 match cancel_rx.as_mut() {
                     Some(rx) => { let _ = rx.changed().await; }
@@ -365,6 +388,12 @@ pub async fn run_bg_birthday_hard_opener(
             _ = keepalive.tick() => {
                 if let Some(&primary) = targets.first() {
                     for (idx, sock) in sockets.iter().enumerate() {
+                        if idx % 16 == 0
+                            && (cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                                || already_direct())
+                        {
+                            break;
+                        }
                         let local = sock.local_addr().unwrap_or_else(|_| mux.local_addr());
                         let mut nonce = [0u8; 8];
                         rand::thread_rng().fill_bytes(&mut nonce);
@@ -665,6 +694,102 @@ pub async fn run_bg_birthday_easy_sprayer(
     None
 }
 
+/// Host-side EasySprayer / DualStride background runner (does NOT contend for `probe_rx`,
+/// because Host's persistent `spawn_probe_responder` automatically replies PONG to every
+/// incoming PING on `mux`, allowing a remote mobile 4G/5G `HardOpener` (256 sockets) to hit
+/// 3-win confirmation with 99.9%+ hypergeometric collision probability!).
+pub async fn run_bg_birthday_host_sprayer(
+    mux: MuxHandle,
+    probe_key: [u8; 32],
+    hard_ip: Ipv4Addr,
+    anchor_ports: &[u16],
+    stride_hint: Option<i32>,
+    cfg: BgBirthdayConfig,
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + cfg.timeout;
+    let mut sprayed: HashSet<u16> = HashSet::with_capacity(cfg.easy_spray_ports + 128);
+    let mut queue: Vec<SocketAddr> = Vec::with_capacity(cfg.easy_spray_ports + 128);
+
+    let anchor_sas: Vec<SocketAddr> = anchor_ports
+        .iter()
+        .filter(|&&p| p != 0)
+        .map(|&p| SocketAddr::new(IpAddr::V4(hard_ip), p))
+        .collect();
+    for &sa in &anchor_sas {
+        if sprayed.insert(sa.port()) {
+            queue.push(sa);
+        }
+    }
+    for pred in build_symmetric_prediction_ports(&anchor_sas, stride_hint)
+        .into_iter()
+        .take(64)
+    {
+        if sprayed.insert(pred.port()) {
+            queue.push(pred);
+        }
+    }
+
+    let mut rng = StdRng::seed_from_u64(cfg.round_seed);
+    let low = cfg.port_min.max(1024);
+    let high = cfg.port_max.max(low);
+    let mut random_added = 0usize;
+    let mut attempts = 0usize;
+    while random_added < cfg.easy_spray_ports && attempts < cfg.easy_spray_ports * 8 {
+        attempts += 1;
+        let port = rng.gen_range(low..=high);
+        if sprayed.insert(port) {
+            queue.push(SocketAddr::new(IpAddr::V4(hard_ip), port));
+            random_added += 1;
+        }
+    }
+
+    let batch_size = 8usize;
+    let batch_interval_ms = ((batch_size as u64 * 1000) / cfg.pacing_pps.max(32) as u64).max(1);
+    let batch_delay = Duration::from_millis(batch_interval_ms);
+    let mut probes_sent = 0usize;
+    let mut cursor = 0usize;
+
+    while cursor < queue.len() && tokio::time::Instant::now() < deadline {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+        // Stop spraying immediately once the session has already promoted to Direct P2P!
+        if mux
+            .alias_snapshot()
+            .is_some_and(|a| matches!(a.active, crate::mux::PhysicalTarget::Direct(_)))
+        {
+            break;
+        }
+        let end = (cursor + batch_size).min(queue.len());
+        for &dst in &queue[cursor..end] {
+            let mut nonce = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut nonce);
+            let ping = build_probe(PROBE_PING, nonce, &probe_key);
+            if mux.send_raw(&ping, dst).await.is_ok() {
+                probes_sent += 1;
+            }
+        }
+        cursor = end;
+        match cancel_rx.as_mut() {
+            Some(rx) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(batch_delay) => {}
+                    _ = rx.changed() => {}
+                }
+            }
+            None => tokio::time::sleep(batch_delay).await,
+        }
+    }
+
+    tracing::info!(
+        hard_ip = %hard_ip,
+        probes_sent,
+        "M2 Host-side EasySprayer birthday campaign finished"
+    );
+    probes_sent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,5 +899,79 @@ mod tests {
             h_relay_orig,
             "relay_slot must remain completely intact!"
         );
+    }
+
+    #[tokio::test]
+    async fn host_sprayer_pairs_with_mobile_hard_opener_to_promote_direct() {
+        use crate::migration::spawn_probe_responder;
+        use crate::mux::{bind_mux_socket, PhysicalTarget, RelayRoute, RELAY_VIRTUAL_PEER_V4};
+
+        let (h_sock, h_mux, h_ch) = bind_mux_socket(0).unwrap();
+        let (v_sock, v_mux, _v_ch) = bind_mux_socket(0).unwrap();
+        let _h_ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(h_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let _v_ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(v_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let probe_key = [0x9Cu8; 32];
+        let dummy_relay = RelayRoute {
+            server_addr: "127.0.0.1:3479".parse().unwrap(),
+            session_token: [0x33; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        h_mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(dummy_relay.clone()),
+            Some(dummy_relay.clone()),
+        );
+        v_mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(dummy_relay.clone()),
+            Some(dummy_relay),
+        );
+
+        let responder = spawn_probe_responder(h_mux.clone(), h_ch.probe_rx, probe_key);
+        let h_easy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), h_mux.local_addr().port());
+        let cfg = BgBirthdayConfig {
+            hard_sockets: 16,
+            easy_spray_ports: 64,
+            pacing_pps: 1000,
+            confirm_wins: 2,
+            timeout: Duration::from_secs(3),
+            round_seed: 67890,
+            port_min: 1024,
+            port_max: 65535,
+        };
+        let hard_fut = run_bg_birthday_hard_opener(
+            v_mux.clone(),
+            probe_key,
+            vec![h_easy_addr],
+            cfg.clone(),
+            None,
+        );
+        let spray_fut = run_bg_birthday_host_sprayer(
+            h_mux.clone(),
+            probe_key,
+            Ipv4Addr::LOCALHOST,
+            &[],
+            None,
+            cfg,
+            None,
+        );
+        let (win, sent) = tokio::join!(hard_fut, spray_fut);
+        responder.abort();
+        assert!(win.is_some(), "Mobile HardOpener must win against Host EasySprayer + responder");
+        assert!(sent > 0);
+        assert!(v_mux.has_dedicated_direct_socket());
     }
 }

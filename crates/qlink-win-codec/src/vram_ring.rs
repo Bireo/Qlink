@@ -285,23 +285,24 @@ impl VramInputRing {
                 stride as u32,
                 0,
             );
-            if !is_gpu_fence_disabled() {
+            let fv = if !is_gpu_fence_disabled() {
                 if let Some((ref ctx4, ref fence)) = self.fence {
-                    let fv = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
-                    if ctx4.Signal(fence, fv).is_ok() {
-                        fv
+                    let val = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
+                    if ctx4.Signal(fence, val).is_ok() {
+                        val
                     } else {
-                        self.context.Flush();
                         0
                     }
                 } else {
-                    self.context.Flush();
                     0
                 }
             } else {
-                self.context.Flush();
                 0
-            }
+            };
+            // Always submit UpdateSubresource + Signal non-blockingly so cross-device/NVENC
+            // consumers immediately observe the uploaded slot without waiting for lazy flush.
+            self.context.Flush();
+            fv
         };
         meta.hdr_tonemapped = false;
         let mut inner = self.inner.lock().unwrap();
@@ -436,17 +437,17 @@ impl VramInputRing {
                             if ctx4.Signal(fence, val).is_ok() {
                                 val
                             } else {
-                                self.context.Flush();
                                 0
                             }
                         } else {
-                            self.context.Flush();
                             0
                         }
                     } else {
-                        self.context.Flush();
                         0
                     };
+                    // Always submit CopyResource + Signal non-blockingly so cross-device/NVENC
+                    // consumers immediately observe the freshly copied desktop slot.
+                    self.context.Flush();
                     meta.hdr_tonemapped = false;
                     fv
                 }

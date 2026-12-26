@@ -1001,9 +1001,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.2.6-macos".into()
+                                "2.2.7-macos".into()
                             } else {
-                                "2.2.6-mobile".into()
+                                "2.2.7-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -1051,6 +1051,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             // datagrams with 30ms stationary reliable tail flush, and automatic legacy fallback!
             let host_supports_fast_mouse = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let tx_fast_mouse_ok = host_supports_fast_mouse.clone();
+            let last_rx_video_frame_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let tx_last_rx_frame_id = last_rx_video_frame_id.clone();
             let tx_session = session.clone();
             let tx_local_id = local_device_id.clone();
             let tx_motion = task_motion.clone();
@@ -1168,8 +1170,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 Some(OutboundCmd::RequestIdr) => {
                                     if last_idr_sent.elapsed() >= Duration::from_millis(350) {
                                         last_idr_sent = Instant::now();
+                                        let last_fid = tx_last_rx_frame_id
+                                            .load(std::sync::atomic::Ordering::Acquire);
                                         let _ = tx_session.send_control(ControlPayload::RequestIdr(RequestIdr {
-                                            last_received_frame_id: 0,
+                                            last_received_frame_id: last_fid,
                                         })).await;
                                     }
                                 }
@@ -1394,6 +1398,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                                 continue;
                             }
+                            last_rx_video_frame_id
+                                .store(frame.frame_id, std::sync::atomic::Ordering::Release);
                             frames += 1;
                             let now_f = Instant::now();
                             if let Some(prev_f) = last_frame_at {
@@ -1483,15 +1489,14 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
                             let raw_fps = frames as f32 / secs;
-                            // 0-FPS Stall Auto-Recovery Watchdog: if no video frame arrived for >= 1.5s
-                            // (e.g. Wi-Fi <-> 5G roaming or dropped IDR), auto-request a fresh IDR so
-                            // the user never has to manually toggle quality to unfreeze 0 FPS!
+                            // 0-FPS Stall Auto-Recovery Watchdog: brisk 600ms first-frame recovery
+                            // and 1000ms mid-session stall recovery so mobile never stalls at 0 FPS!
                             let stalled = frames == 0
                                 && last_frame_at.map_or(
-                                    connected_at.elapsed() >= Duration::from_millis(2000),
-                                    |t| t.elapsed() >= Duration::from_millis(1500),
+                                    connected_at.elapsed() >= Duration::from_millis(600),
+                                    |t| t.elapsed() >= Duration::from_millis(1000),
                                 );
-                            if stalled && last_stall_idr_at.elapsed() >= Duration::from_millis(1500) {
+                            if stalled && last_stall_idr_at.elapsed() >= Duration::from_millis(900) {
                                 last_stall_idr_at = Instant::now();
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                             }

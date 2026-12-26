@@ -10,9 +10,9 @@ use bytes::Bytes;
 pub use qlink_proto::media::{is_ltr_disabled, is_rlnc_disabled};
 use qlink_proto::media::{
     rlnc_shard_slice_len, NackShardsDatagram, RlncFrameBoundary, RlncRepairHeader,
-    RlncSourceHeader, VideoShardHeader, FLAG_KEYFRAME, FLAG_NEW_FRAME, FLAG_RLNC_END_OF_FRAME,
-    FLAG_RLNC_REPAIR, MAX_RLNC_BOUNDARIES, MAX_RLNC_REPAIR_HEADER_LEN, MAX_RLNC_SHARDS,
-    MAX_RLNC_WINDOW, MAX_RLNC_WINDOW_SPAN_MS, MEDIA_VIDEO_RLNC_V1,
+    RlncSourceHeader, VideoShardHeader, FLAG_KEYFRAME, FLAG_LTR_RECOVERY, FLAG_NEW_FRAME,
+    FLAG_RLNC_END_OF_FRAME, FLAG_RLNC_REPAIR, MAX_RLNC_BOUNDARIES, MAX_RLNC_REPAIR_HEADER_LEN,
+    MAX_RLNC_SHARDS, MAX_RLNC_WINDOW, MAX_RLNC_WINDOW_SPAN_MS, MEDIA_VIDEO_RLNC_V1,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -278,6 +278,10 @@ pub struct FecDecoder {
     verify_missing: BTreeMap<u32, (Instant, Vec<usize>)>,
     /// Node B3：是否启用高 RTT 1-RTT LTR 局部参考帧自愈（默认 `false` 保持既有单测 100% 不变）。
     ltr_enabled: bool,
+    /// When `true` (production ViewerSession), LTR recovery ONLY unbreaks the chain on a frame
+    /// explicitly stamped with `FLAG_LTR_RECOVERY` (or a true IDR keyframe), preventing unmarked
+    /// broken-reference P-frames from freezing hardware decoders at 90Hz when Host lacks NVENC LTR.
+    require_explicit_ltr_flag: bool,
     /// Node B3：是否已至少完整收到过一个 IDR 关键帧（未见首个关键帧前严禁抑制 `need_idr`）。
     has_seen_keyframe: bool,
     /// Node B3：已观测到的最大 `frame_id`（使用 `Option<u32>` 避免 `0` 与回绕边界歧义）。
@@ -306,6 +310,7 @@ impl FecDecoder {
             rtt_ms: 0.0,
             verify_missing: BTreeMap::new(),
             ltr_enabled: false,
+            require_explicit_ltr_flag: false,
             has_seen_keyframe: false,
             highest_frame_id_seen: None,
             ltr_last_sent_at: None,
@@ -318,6 +323,12 @@ impl FecDecoder {
     /// Node B3：配置是否启用高 RTT LTR 参考帧局部失效自愈（运行期仍受 `QLINK_DISABLE_LTR` 实时门控）。
     pub fn set_ltr_enabled(&mut self, enabled: bool) {
         self.ltr_enabled = enabled;
+    }
+
+    /// Requires explicit `FLAG_LTR_RECOVERY` on `0x11` LTR recovery frames before resuming P-frame
+    /// delivery after a reference break (protects hardware decoders from static/frozen DPB stalls).
+    pub fn set_require_explicit_ltr_flag(&mut self, require: bool) {
+        self.require_explicit_ltr_flag = require;
     }
 
     #[inline]
@@ -468,6 +479,90 @@ impl FecDecoder {
         let nack = NackShardsDatagram::from_missing_indices(assembly.meta.frame_id, is_kf, &missing)?;
         assembly.nack_sent_at = Some(now);
         assembly.nack_rounds = assembly.nack_rounds.saturating_add(1);
+        Some(nack)
+    }
+
+    /// R9 time-budget gated selective `0x24` NACK builder for incomplete `0x12` RLNC frames
+    /// (especially large startup/recovery IDR keyframes whose shards exceed `MAX_RLNC_WINDOW`).
+    fn maybe_build_rlnc_nack(
+        meta: &mut RlncFrameMeta,
+        pivots: &BTreeMap<u32, PivotRow>,
+        now: Instant,
+        rtt_ms: f64,
+        reorder_grace: Duration,
+        force_tail_check: bool,
+    ) -> Option<NackShardsDatagram> {
+        let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 || meta.nack_rounds >= max_rounds {
+            return None;
+        }
+        let k = usize::from(meta.data_shards);
+        if k == 0 || meta.received_source_shards.len() >= k {
+            return None;
+        }
+        let is_kf = meta.is_keyframe();
+        let cooldown = Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0);
+        if meta
+            .nack_sent_at
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
+        {
+            return None;
+        }
+        let age_ms = now.saturating_duration_since(meta.created_at).as_secs_f64() * 1000.0;
+        let predicted_arrival_ms = age_ms + rtt_ms * 1.2;
+        if is_kf {
+            let kf_budget_ms = (rtt_ms * 2.5).max(KEYFRAME_EXPIRE.as_millis() as f64);
+            if predicted_arrival_ms >= kf_budget_ms {
+                return None;
+            }
+        } else {
+            if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
+                return None;
+            }
+            let p_budget_ms = (rtt_ms * 1.85 + 22.0)
+                .max(reorder_grace.as_millis() as f64 + 22.0)
+                .clamp(45.0, 250.0);
+            if predicted_arrival_ms >= p_budget_ms {
+                return None;
+            }
+        }
+
+        let seen_span = meta.highest_shard_seen + 1;
+        let observed_holes = seen_span.saturating_sub(meta.received_source_shards.len());
+        let tail_arrived = meta.highest_shard_seen + 1 >= k;
+        let reorder_credit: usize = if rtt_ms >= 30.0 { 2 } else { 1 };
+        let holes_detected = observed_holes > reorder_credit.saturating_add(1);
+        let stall_threshold_ms = if rtt_ms < 25.0 { 5 } else { 8 };
+        let tail_stalled = force_tail_check
+            && now.saturating_duration_since(meta.last_packet_at)
+                >= Duration::from_millis(stall_threshold_ms);
+        if !(tail_arrived || holes_detected || tail_stalled) {
+            return None;
+        }
+
+        let scan_end = if tail_arrived || tail_stalled {
+            k
+        } else {
+            k.min(meta.highest_shard_seen)
+        };
+        let mut missing = Vec::with_capacity(48);
+        for idx in 0..scan_end {
+            let sym = meta.base_symbol_seq.wrapping_add(idx as u32);
+            if !meta.received_source_shards.contains(&(idx as u16))
+                && !pivots.get(&sym).is_some_and(PivotRow::is_unit)
+            {
+                missing.push(idx as u16);
+                if missing.len() >= 48 {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        let nack = NackShardsDatagram::from_missing_indices(meta.frame_id, is_kf, &missing)?;
+        meta.nack_sent_at = Some(now);
+        meta.nack_rounds = meta.nack_rounds.saturating_add(1);
         Some(nack)
     }
 
@@ -644,14 +739,25 @@ impl FecDecoder {
                 .any(|(&id, a)| Self::is_frame_id_newer(hdr.frame_id, id) && a.meta.is_keyframe());
             if !has_older_recovery_kf {
                 if self.ltr_recovery_until.is_some() && self.ltr_active() {
-                    let wait_floor = Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
-                    let elapsed = self
-                        .ltr_sent_at
-                        .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-                    let min_fid = self.ltr_min_frame_id.unwrap_or(0);
-                    let strictly_after_trigger = Self::is_frame_id_newer(hdr.frame_id, min_fid);
-                    if !strictly_after_trigger || elapsed < wait_floor {
-                        return out;
+                    if self.require_explicit_ltr_flag {
+                        // In strict mode, only accept an explicitly stamped `FLAG_LTR_RECOVERY`
+                        // frame (or frames newer than an already-assembling recovery frame).
+                        let has_older_ltr = self.pending.iter().any(|(&id, a)| {
+                            Self::is_frame_id_newer(hdr.frame_id, id) && a.meta.is_ltr_recovery()
+                        });
+                        if !hdr.is_ltr_recovery() && !has_older_ltr {
+                            return out;
+                        }
+                    } else {
+                        let wait_floor = Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                        let elapsed = self
+                            .ltr_sent_at
+                            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                        let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                        let strictly_after_trigger = Self::is_frame_id_newer(hdr.frame_id, min_fid);
+                        if !strictly_after_trigger || elapsed < wait_floor {
+                            return out;
+                        }
                     }
                 } else {
                     self.clear_ltr_pending();
@@ -808,6 +914,27 @@ impl FecDecoder {
                         self.break_chain(&mut out);
                         return out;
                     }
+                    if self.require_explicit_ltr_flag {
+                        if (frame.flags & FLAG_LTR_RECOVERY) != 0 {
+                            self.pending.retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                            self.rlnc.discard_older_frames(frame.frame_id);
+                            self.deferred_p_frames
+                                .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
+                            self.broken_chain = false;
+                            self.clear_ltr_pending();
+                            self.last_completed_frame = Some(frame.frame_id);
+                            out.completed.push(frame);
+                            self.flush_ready_deferred(&mut out);
+                            return out;
+                        }
+                        let has_older_ltr = self.pending.iter().any(|(&id, a)| {
+                            Self::is_frame_id_newer(frame.frame_id, id) && a.meta.is_ltr_recovery()
+                        });
+                        if has_older_ltr {
+                            self.push_deferred(frame, now, deferred_cap);
+                        }
+                        return out;
+                    }
                     if !still_older {
                         let wait_floor =
                             Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
@@ -834,8 +961,6 @@ impl FecDecoder {
                             self.flush_ready_deferred(&mut out);
                             return out;
                         } else {
-                            self.clear_ltr_pending();
-                            self.break_chain(&mut out);
                             return out;
                         }
                     }
@@ -994,6 +1119,16 @@ impl FecDecoder {
                     }
                 }
             }
+            let pivots = &self.rlnc.pivots;
+            for meta in self.rlnc.frames.values_mut() {
+                if meta.is_keyframe() {
+                    if let Some(nack) =
+                        Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, true)
+                    {
+                        out.nack_requests.push(nack);
+                    }
+                }
+            }
             return out;
         }
 
@@ -1001,6 +1136,12 @@ impl FecDecoder {
         let rtt_ms = self.rtt_ms;
         for assembly in self.pending.values_mut() {
             if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, true) {
+                out.nack_requests.push(nack);
+            }
+        }
+        let pivots = &self.rlnc.pivots;
+        for meta in self.rlnc.frames.values_mut() {
+            if let Some(nack) = Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, true) {
                 out.nack_requests.push(nack);
             }
         }
@@ -1177,18 +1318,22 @@ impl FecDecoder {
                 let has_older_recovery_kf = self.has_older_pending_keyframe_than(hdr.frame_id);
                 if !has_older_recovery_kf {
                     if self.ltr_recovery_until.is_some() && self.ltr_active() {
-                        let wait_floor =
-                            Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
-                        let elapsed = self
-                            .ltr_sent_at
-                            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-                        let min_fid = self.ltr_min_frame_id.unwrap_or(0);
-                        let strictly_after_trigger =
-                            Self::is_frame_id_newer(hdr.frame_id, min_fid);
-                        if !strictly_after_trigger || elapsed < wait_floor {
-                            false
+                        if self.require_explicit_ltr_flag {
+                            // Explicit LTR recovery frames travel on `0x11` with `FLAG_LTR_RECOVERY`;
+                            // only keep newer `0x12` P-frames that trail an already-assembling `0x11` LTR frame.
+                            self.pending.iter().any(|(&id, a)| {
+                                Self::is_frame_id_newer(hdr.frame_id, id) && a.meta.is_ltr_recovery()
+                            })
                         } else {
-                            true
+                            let wait_floor =
+                                Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
+                            let elapsed = self
+                                .ltr_sent_at
+                                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+                            let min_fid = self.ltr_min_frame_id.unwrap_or(0);
+                            let strictly_after_trigger =
+                                Self::is_frame_id_newer(hdr.frame_id, min_fid);
+                            strictly_after_trigger && elapsed >= wait_floor
                         }
                     } else {
                         self.clear_ltr_pending();
@@ -1231,6 +1376,7 @@ impl FecDecoder {
             let deferred = &self.deferred_p_frames;
             let broken_chain = self.broken_chain;
             let ltr_active = self.ltr_active();
+            let require_explicit_ltr = self.require_explicit_ltr_flag;
             let ltr_until = self.ltr_recovery_until;
             let ltr_sent_at = self.ltr_sent_at;
             let ltr_min_fid = self.ltr_min_frame_id;
@@ -1253,6 +1399,12 @@ impl FecDecoder {
                     });
                     if !has_older_kf {
                         if ltr_until.is_some() && ltr_active {
+                            if require_explicit_ltr {
+                                return pending_rs.iter().any(|(&id, a)| {
+                                    Self::is_frame_id_newer(b.frame_id, id)
+                                        && a.meta.is_ltr_recovery()
+                                });
+                            }
                             let wait_floor =
                                 Duration::from_millis((rtt_ms * 0.90).max(12.0) as u64);
                             let elapsed =
@@ -1388,6 +1540,15 @@ impl FecDecoder {
                     self.break_chain(&mut out);
                     return out;
                 }
+                if self.require_explicit_ltr_flag {
+                    let has_older_ltr = self.pending.iter().any(|(&id, a)| {
+                        Self::is_frame_id_newer(frame.frame_id, id) && a.meta.is_ltr_recovery()
+                    });
+                    if has_older_ltr {
+                        self.push_deferred(frame, now, deferred_cap);
+                    }
+                    continue;
+                }
                 if !still_older {
                     let wait_floor =
                         Duration::from_millis((self.rtt_ms * 0.90).max(12.0) as u64);
@@ -1413,9 +1574,7 @@ impl FecDecoder {
                         self.flush_ready_deferred(&mut out);
                         continue;
                     } else {
-                        self.clear_ltr_pending();
-                        self.break_chain(&mut out);
-                        return out;
+                        continue;
                     }
                 }
                 self.push_deferred(frame, now, deferred_cap);
@@ -1428,6 +1587,17 @@ impl FecDecoder {
                 self.last_completed_frame = Some(frame.frame_id);
                 out.completed.push(frame);
                 self.flush_ready_deferred(&mut out);
+            }
+        }
+
+        // Proactively NACK incomplete RLNC frames (e.g. startup/recovery large IDRs with lost shards).
+        let rtt_ms = self.rtt_ms;
+        let grace = self.reorder_grace;
+        let pivots = &self.rlnc.pivots;
+        for meta in self.rlnc.frames.values_mut() {
+            if let Some(nack) = Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, false)
+            {
+                out.nack_requests.push(nack);
             }
         }
 
@@ -4124,5 +4294,144 @@ mod tests {
             "跨帧恢复完成后稳态 pivot 应收敛到滑窗大小以内，当前={}",
             dec.rlnc.pivot_count()
         );
+    }
+
+    #[test]
+    fn explicit_ltr_flag_blocks_unmarked_pframes_and_recovers_on_flagged_frame() {
+        let _env_lock = B3_FEC_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("QLINK_DISABLE_LTR").ok();
+        std::env::remove_var("QLINK_DISABLE_LTR");
+        struct ResetEnv(Option<String>);
+        impl Drop for ResetEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("QLINK_DISABLE_LTR", v),
+                    None => std::env::remove_var("QLINK_DISABLE_LTR"),
+                }
+            }
+        }
+        let _reset = ResetEnv(prev);
+
+        let mut dec = FecDecoder::new();
+        dec.set_ltr_enabled(true);
+        dec.set_require_explicit_ltr_flag(true);
+        dec.set_rtt_ms(60.0);
+        let t0 = Instant::now();
+
+        let kf = encode_frame(
+            &vec![0xAA; 2_400],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 1, rtp_ts_90k: 1000, keyframe: true, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in kf {
+            dec.push_datagram(s, t0);
+        }
+
+        // Break P#2 by dropping tail shard; P#3 triggers LTR-NACK
+        let p2 = encode_frame(
+            &vec![0x22; 2_400],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 2, rtp_ts_90k: 2000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        let p3 = encode_frame(
+            &vec![0x33; 1_000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 3, rtp_ts_90k: 3000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        dec.push_datagram(p2[0].clone(), t0 + Duration::from_millis(5));
+        let mut saw_ltr = false;
+        for s in p3 {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(45));
+            saw_ltr |= out.nack_requests.iter().any(|n| n.is_ltr_invalidate());
+        }
+        assert!(saw_ltr, "must emit LTR-NACK on first break");
+
+        // Unmarked P#4 arriving AFTER 1 RTT MUST NOT be blindly delivered (prevents 90Hz static freeze!)
+        let p4_unmarked = encode_frame(
+            &vec![0x44; 1_000],
+            FrameMeta { codec: 1, display_index: 0, frame_id: 4, rtp_ts_90k: 4000, keyframe: false, new_frame: true },
+            0.0,
+        ).unwrap();
+        for s in p4_unmarked {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(120));
+            assert!(
+                out.completed.is_empty(),
+                "unmarked P-frame must NEVER clear broken_chain under explicit LTR flag mode"
+            );
+            assert!(!out.need_idr, "must keep waiting inside LTR deadline instead of thrashing");
+        }
+
+        // Explicitly stamped `FLAG_LTR_RECOVERY` P#5 MUST resume cleanly in 1 RTT
+        let p5_data = vec![0x55; 1_200];
+        let p5_ltr = encode_frame_v2(
+            &p5_data,
+            FrameMeta { codec: 1, display_index: 0, frame_id: 5, rtp_ts_90k: 5000, keyframe: false, new_frame: true },
+            FrameTelemetryV2 {
+                protocol_v2: true,
+                extra_flags: FLAG_LTR_RECOVERY,
+                ..Default::default()
+            },
+            0.0,
+        ).unwrap();
+        let mut recovered = Vec::new();
+        for s in p5_ltr {
+            recovered.extend(dec.push_datagram(s, t0 + Duration::from_millis(130)).completed);
+        }
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].frame_id, 5);
+        assert_eq!(recovered[0].data.as_ref(), p5_data.as_slice());
+    }
+
+    #[test]
+    fn rlnc_keyframe_tail_loss_emits_0x24_nack_for_fast_recovery() {
+        let mut enc = SlidingRlncEncoder::new();
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(20.0);
+        let t0 = Instant::now();
+        let kf_data: Vec<u8> = (0..18_000).map(|i| (i * 13 & 0xFF) as u8).collect();
+        let pkts = enc
+            .encode_frame(
+                &kf_data,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 1000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.0,
+                1200,
+                t0,
+            )
+            .unwrap();
+        assert!(pkts.len() >= 10);
+        // Drop shard #2 and deliver all other source shards
+        let dropped = pkts[2].clone();
+        let mut nacks = Vec::new();
+        for (idx, p) in pkts.into_iter().enumerate() {
+            if idx == 2 {
+                continue;
+            }
+            let out = dec.push_datagram(p, t0 + Duration::from_millis(2));
+            nacks.extend(out.nack_requests);
+        }
+        if nacks.is_empty() {
+            let exp = dec.expire(t0 + Duration::from_millis(12));
+            nacks.extend(exp.nack_requests);
+        }
+        assert!(
+            nacks.iter().any(|n| n.frame_id == 1 && n.is_keyframe() && n.missing_indices().contains(&2)),
+            "incomplete 0x12 RLNC keyframe must emit 0x24 NACK for missing shard 2; got {nacks:?}"
+        );
+        // Retransmitted shard #2 completes the startup IDR immediately!
+        let rescued = dec.push_datagram(dropped, t0 + Duration::from_millis(24));
+        assert_eq!(rescued.completed.len(), 1);
+        assert!(rescued.completed[0].keyframe);
+        assert_eq!(rescued.completed[0].data.as_ref(), kf_data.as_slice());
     }
 }

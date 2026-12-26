@@ -44,14 +44,12 @@ const MAX_CONCURRENT_BIRTHDAY: usize = 2;
 
 static BIRTHDAY_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Resolves a `RelayGrant.relay_udp_addr` specification (`ip:port`, `[ipv6]:port`, or `host:port`)
-/// into a routable `SocketAddr`, preferring IPv4 over IPv6 and rejecting port-0 / unspecified /
-/// multicast addresses. Returns `None` if empty or unresolvable so callers can cleanly fall back
-/// to Tier 3B WebSocket E2EE Relay.
-pub async fn resolve_relay_addr(spec: &str) -> Option<SocketAddr> {
+/// Resolves all usable IPv4 + IPv6 endpoints for a `RelayGrant.relay_udp_addr` specification
+/// (IPv4 first, followed by at most one global IPv6 address for dual-stack QAD pinhole opening).
+pub async fn resolve_relay_addrs(spec: &str) -> Vec<SocketAddr> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
     let is_usable = |sa: &SocketAddr| {
         sa.port() != 0
@@ -60,36 +58,83 @@ pub async fn resolve_relay_addr(spec: &str) -> Option<SocketAddr> {
             && !is_vpn_fake_ip(sa)
     };
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return is_usable(&sa).then_some(sa);
+        return if is_usable(&sa) { vec![sa] } else { Vec::new() };
     }
-    // Reject missing host (e.g. ":3479") or missing/zero port BEFORE calling OS lookup_host,
-    // because Windows getaddrinfo("", port) resolves an empty hostname to loopback!
-    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Vec::new();
+    };
     let host_clean = host.trim().trim_matches(|c| c == '[' || c == ']');
-    let port: u16 = port_str.trim().parse().ok()?;
+    let Ok(port) = port_str.trim().parse::<u16>() else {
+        return Vec::new();
+    };
     if host_clean.is_empty() || port == 0 {
-        return None;
+        return Vec::new();
     }
-    let resolved = tokio::time::timeout(
+    let Ok(Ok(resolved)) = tokio::time::timeout(
         Duration::from_millis(2500),
         tokio::net::lookup_host((host_clean, port)),
     )
     .await
-    .ok()?
-    .ok()?;
-    let mut fallback_v6 = None;
+    else {
+        return Vec::new();
+    };
+    let mut v4_first = None;
+    let mut v6_first = None;
     for sa in resolved {
         if !is_usable(&sa) {
             continue;
         }
-        if sa.is_ipv4() {
-            return Some(sa);
-        }
-        if fallback_v6.is_none() {
-            fallback_v6 = Some(sa);
+        if sa.is_ipv4() && v4_first.is_none() {
+            v4_first = Some(sa);
+        } else if sa.is_ipv6() && v6_first.is_none() {
+            v6_first = Some(sa);
         }
     }
-    fallback_v6
+    let mut out = Vec::with_capacity(2);
+    if let Some(a) = v4_first {
+        out.push(a);
+    }
+    if let Some(a) = v6_first {
+        out.push(a);
+    }
+    out
+}
+
+/// Selects a single relay UDP endpoint from `addrs` so a client never registers both IPv4 and
+/// IPv6 with the same `session_token` (which would occupy both slots of Hub's `AtomicPeerPair`).
+/// Prefers IPv6 only on IPv6-only hosts (no non-loopback IPv4 route, global IPv6 present);
+/// otherwise prefers IPv4 and falls back to `addrs.first().copied()`.
+pub fn select_best_relay_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs.first().copied();
+    }
+    let local_ips = nic::probe_route_local_ips();
+    let has_v4 = local_ips
+        .iter()
+        .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback()));
+    let has_v6 = local_ips.iter().any(IpAddr::is_ipv6);
+    if !has_v4 && has_v6 {
+        addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv6)
+            .or_else(|| addrs.first().copied())
+    } else {
+        addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .or_else(|| addrs.first().copied())
+    }
+}
+
+/// Resolves a `RelayGrant.relay_udp_addr` specification (`ip:port`, `[ipv6]:port`, or `host:port`)
+/// into a single routable `SocketAddr` via [`select_best_relay_addr`], rejecting port-0 /
+/// unspecified / multicast addresses. Returns `None` if empty or unresolvable so callers can
+/// cleanly fall back to Tier 3B WebSocket E2EE Relay.
+pub async fn resolve_relay_addr(spec: &str) -> Option<SocketAddr> {
+    let addrs = resolve_relay_addrs(spec).await;
+    select_best_relay_addr(&addrs)
 }
 
 /// RAII permit for one concurrent Birthday-Attack punch slot.
@@ -467,15 +512,18 @@ fn store_stun_pool(extra_hosts: &[&str], addrs: &[SocketAddr], now: Instant) {
 }
 
 /// Resolves multiple STUN endpoints concurrently (filtering out VPN Fake-IPs).
-/// P4: Automatically appends Hub's secondary STUN port (`3478` -> `3480`) when `primary` is a
-/// non-loopback self-hosted Hub STUN address on port `3478`, enabling `<25ms` dual-port
-/// Symmetric NAT stride detection on Aliyun BGP without waiting for third-party STUNs.
+/// P4: Automatically appends Hub's secondary STUN port (`3478` -> `3480`) ONLY when `primary`
+/// is a non-loopback self-hosted Hub STUN address (not a known third-party public STUN IP
+/// from `DEFAULT_PUBLIC_STUN_HOSTS` that does not listen on `:3480`).
 pub async fn resolve_stun_pool(
     primary: Option<SocketAddr>,
     extra_hosts: &[&str],
 ) -> Vec<SocketAddr> {
     let derived_secondary = primary.and_then(|p| {
-        if !p.ip().is_loopback() && p.port() == 3478 {
+        let is_third_party_literal = extra_hosts
+            .iter()
+            .any(|h| h.parse::<SocketAddr>().ok() == Some(p));
+        if !p.ip().is_loopback() && p.port() == 3478 && !is_third_party_literal {
             Some(SocketAddr::new(p.ip(), 3480))
         } else {
             None
@@ -820,8 +868,21 @@ pub fn gather_instant_candidates(local_port: u16) -> (Vec<Candidate>, Vec<IpAddr
 /// responds (true RFC 8838 Trickle), eliminating 650-950ms serial gathering stalls on both peers.
 pub fn spawn_trickle_gatherer(
     mux: MuxHandle,
+    stun_rx: mpsc::Receiver<DemuxPacket>,
+    stun_server: Option<SocketAddr>,
+    local_ips: Vec<IpAddr>,
+) -> mpsc::Receiver<TrickleUpdate> {
+    spawn_trickle_gatherer_with_extras(mux, stun_rx, stun_server, Vec::new(), local_ips)
+}
+
+/// Same as [`spawn_trickle_gatherer`], plus `extra_priority_stuns` (e.g. Hub IPv6 AAAA `:3478`
+/// endpoint) that are blasted immediately on Round 0 alongside IPv4 STUNs to punch cellular
+/// IPv6 stateful firewalls in 1 RTT with ~40 bytes of traffic!
+pub fn spawn_trickle_gatherer_with_extras(
+    mux: MuxHandle,
     mut stun_rx: mpsc::Receiver<DemuxPacket>,
     stun_server: Option<SocketAddr>,
+    extra_priority_stuns: Vec<SocketAddr>,
     local_ips: Vec<IpAddr>,
 ) -> mpsc::Receiver<TrickleUpdate> {
     let (tx, rx) = mpsc::channel::<TrickleUpdate>(16);
@@ -850,11 +911,18 @@ pub fn spawn_trickle_gatherer(
             }
         });
 
-        let servers = if is_loopback_stun {
+        let mut servers = if is_loopback_stun {
             stun_server.into_iter().collect::<Vec<_>>()
         } else {
             rank_stun_servers(&resolve_stun_pool(stun_server, DEFAULT_PUBLIC_STUN_HOSTS).await)
         };
+        if !is_loopback_stun {
+            for extra in extra_priority_stuns {
+                if !is_vpn_fake_ip(&extra) && !servers.contains(&extra) {
+                    servers.insert(0, extra);
+                }
+            }
+        }
 
         let mut nat_type = NatType::Unknown;
         if !servers.is_empty() {
@@ -872,13 +940,19 @@ pub fn spawn_trickle_gatherer(
                 .collect::<HashSet<_>>()
                 .len();
             let want_v4 = distinct_v4.min(2);
+            let has_local_v4 = local_ips
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback()));
             let mut emitted: HashSet<SocketAddr> = HashSet::new();
             let mut observations: Vec<StunObservation> = Vec::new();
             let mut replied_v4: HashSet<IpAddr> = HashSet::new();
-            let mut replied_v4_endpoints: HashSet<SocketAddr> = HashSet::new();
+            let mut replied_endpoints: HashSet<SocketAddr> = HashSet::new();
             let mut first_v4_at: Option<tokio::time::Instant> = None;
             let mut enough_v4_at: Option<tokio::time::Instant> = None;
-            let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+            let mut first_v6_at: Option<tokio::time::Instant> = None;
+            // Generous 1800ms upper bound for cold 4G/5G cellular DNS+STUN while keeping 40ms
+            // early exit as soon as 2 STUN endpoints reply (0ms extra latency on healthy links).
+            let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
             let mut retry = tokio::time::interval(Duration::from_millis(220));
             let mut rounds = 0u8;
 
@@ -888,21 +962,39 @@ pub fn spawn_trickle_gatherer(
                     deadline = deadline.min(t + Duration::from_millis(40));
                 } else if let Some(t) = first_v4_at {
                     deadline = deadline.min(t + Duration::from_millis(220));
+                } else if !has_local_v4 || want_v4 == 0 {
+                    if let Some(t) = first_v6_at {
+                        deadline = deadline.min(t + Duration::from_millis(120));
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
                     _ = retry.tick() => {
                         if rounds < 3 {
                             let now = Instant::now();
-                            for (idx, (tid, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
-                                if rounds == 0 && idx >= 4 {
-                                    continue;
+                            let mut v4_sent_r0 = 0usize;
+                            let mut v6_sent_r0 = 0usize;
+                            for (_idx, (tid, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
+                                if rounds == 0 {
+                                    // Round 0: probe top 4 IPv4 STUNs AND up to 2 IPv6 STUNs
+                                    // concurrently (0ms stagger for cellular IPv6 pinhole opening!).
+                                    if srv.is_ipv6() {
+                                        if v6_sent_r0 >= 2 {
+                                            continue;
+                                        }
+                                        v6_sent_r0 += 1;
+                                    } else {
+                                        if v4_sent_r0 >= 4 {
+                                            continue;
+                                        }
+                                        v4_sent_r0 += 1;
+                                    }
                                 }
-                                if replied_v4_endpoints.contains(srv) {
+                                if replied_endpoints.contains(srv) {
                                     continue;
                                 }
                                 let req = stun::build_binding_request(*tid);
-                                if mux.send_raw(&req, *srv).await.is_ok() && (rounds == 0 || (rounds == 1 && idx >= 4)) {
+                                if mux.send_raw(&req, *srv).await.is_ok() && rounds <= 1 {
                                     *sent_at = now;
                                 }
                             }
@@ -919,6 +1011,7 @@ pub fn spawn_trickle_gatherer(
                         };
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                         record_stun_rtt(*srv, rtt_ms);
+                        replied_endpoints.insert(*srv);
                         if !observations.iter().any(|o| o.server == *srv && o.mapped == mapped) {
                             observations.push(StunObservation { server: *srv, mapped, rtt_ms });
                         }
@@ -935,7 +1028,6 @@ pub fn spawn_trickle_gatherer(
                             }).await;
                         }
                         if mapped.is_ipv4() {
-                            replied_v4_endpoints.insert(*srv);
                             replied_v4.insert(srv.ip());
                             if first_v4_at.is_none() {
                                 first_v4_at = Some(tokio::time::Instant::now());
@@ -948,6 +1040,8 @@ pub fn spawn_trickle_gatherer(
                             if (replied_v4.len() >= want_v4 || fast_sym) && enough_v4_at.is_none() {
                                 enough_v4_at = Some(tokio::time::Instant::now());
                             }
+                        } else if mapped.is_ipv6() && first_v6_at.is_none() {
+                            first_v6_at = Some(tokio::time::Instant::now());
                         }
                     }
                 }
@@ -1851,7 +1945,7 @@ pub async fn race_free_first_with_trickle(
                     tracing::info!(
                         relay = %server_addr,
                         assist_only = grant.assist_only,
-                        "Relay-Assisted P2P enabled: pre-warmed relay/QAD channel and accelerating P2P hole-punching"
+                        "Relay-Assisted P2P enabled: pre-warmed single-family relay/QAD channel and accelerating P2P hole-punching"
                     );
                 }
             }
@@ -2059,6 +2153,26 @@ pub async fn race_free_first_with_trickle(
                             let ping = build_probe(PROBE_PING, nonce, &probe_key);
                             if mux.send_raw(&ping, addr).await.is_ok() {
                                 pending.insert(nonce, (kind, addr, Instant::now()));
+                            }
+                            // If Birthday-Attack auxiliary sockets are already live and a fresh
+                            // remote public IPv4 candidate (STUN/QAD) just trickled in, blast it
+                            // immediately across the aux pool so Symmetric NATs converge in 1 RTT!
+                            if aux_spawned
+                                && kind == CandidateKind::SrflxV4
+                                && addr.is_ipv4()
+                                && !aux_sockets.is_empty()
+                            {
+                                for (idx, sock) in aux_sockets.iter().enumerate() {
+                                    let aux_local =
+                                        sock.local_addr().unwrap_or_else(|_| mux.local_addr());
+                                    let mut aux_nonce = [0u8; 8];
+                                    rand::thread_rng().fill_bytes(&mut aux_nonce);
+                                    let aux_ping = build_probe(PROBE_PING, aux_nonce, &probe_key);
+                                    let norm = normalize_target(aux_local, addr);
+                                    if sock.send_to(&aux_ping, norm).await.is_ok() {
+                                        aux_pending.insert(aux_nonce, (idx, addr, Instant::now()));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2421,6 +2535,46 @@ pub async fn race_free_first_with_trickle(
     }
 
     if !allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only) {
+        // Minimal-traffic Punch-Assist Bootstrap: when pure relay is disabled (`assist_only`),
+        // allow a tiny hard-capped UDP control-plane bootstrap ONLY when a valid `relay_grant`
+        // + `relay_assist` is active so both peers can run 256-socket role-asymmetric `PunchSync v2`
+        // and hot-switch to Direct P2P with ZERO video bytes sent over the server!
+        let bootstrap_enabled = std::env::var("QLINK_ASSIST_BOOTSTRAP_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12)
+            > 0;
+        let relay_mode_boot = relay_mode_from_env();
+        if bootstrap_enabled && relay_assist && !force_relay && relay_mode_boot.allows_udp_legacy() {
+            if let Some(grant) = relay_grant {
+                if let (Some(server_addr), Ok(token)) = (
+                    resolve_relay_addr(&grant.relay_udp_addr).await,
+                    <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                ) {
+                    mux.set_masque_relay(None);
+                    mux.set_ws_relay(None);
+                    mux.set_relay_route(Some(RelayRoute {
+                        server_addr,
+                        session_token: token,
+                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                    }));
+                    for _ in 0..2 {
+                        let _ = mux.register_with_relay(server_addr, token).await;
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                    tracing::info!(
+                        relay = %server_addr,
+                        "Initial P2P window elapsed; activating minimal-traffic Punch-Assist Bootstrap for coordinated 256-socket P2P promotion"
+                    );
+                    return Ok(WonPath {
+                        route: RouteKind::RelayBackup,
+                        peer_addr: RELAY_VIRTUAL_PEER_V4,
+                        rtt_ms: 0.0,
+                        hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
+                    });
+                }
+            }
+        }
         return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
     }
 
@@ -2980,6 +3134,12 @@ mod tests {
         assert_eq!(resolve_relay_addr("").await, None);
         assert_eq!(resolve_relay_addr("0.0.0.0:3479").await, None);
         assert_eq!(resolve_relay_addr("127.0.0.1:0").await, None);
+        assert_eq!(select_best_relay_addr(&[]), None);
+        let v4: SocketAddr = "8.156.41.13:3479".parse().unwrap();
+        let v6: SocketAddr = "[2408:4001::1]:3479".parse().unwrap();
+        assert_eq!(select_best_relay_addr(&[v4]), Some(v4));
+        assert_eq!(select_best_relay_addr(&[v6]), Some(v6));
+        assert!(matches!(select_best_relay_addr(&[v4, v6]), Some(a) if a == v4 || a == v6));
     }
 
     #[tokio::test]

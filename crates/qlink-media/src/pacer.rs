@@ -8,7 +8,7 @@
 //! - Bypasses pacing sleep completely on LAN or ultra-low RTT (`< 15ms`) links while still populating the cache.
 
 use bytes::Bytes;
-use qlink_proto::media::NackShardsDatagram;
+use qlink_proto::media::{NackShardsDatagram, RlncSourceHeader, MEDIA_VIDEO_RLNC_V1};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -36,7 +36,7 @@ struct CachedShard {
 struct CachedFrame {
     expires_at: Instant,
     byte_len: usize,
-    shards: Vec<CachedShard>,
+    shards: Vec<Option<CachedShard>>,
 }
 
 /// Bounded sender-side shard cache indexed by `(frame_id, shard_index)`.
@@ -104,8 +104,51 @@ impl RetransmitRing {
             Duration::from_millis(scaled_ms)
         };
 
-        let byte_len: usize = shards.iter().map(|s| s.len()).sum();
-        if byte_len > self.max_bytes {
+        let (slots, byte_len) =
+            if shards.first().and_then(|b| b.first()).copied() == Some(MEDIA_VIDEO_RLNC_V1) {
+                // `0x12` RLNC streams interleave `FLAG_RLNC_REPAIR` packets among source shards;
+                // index strictly by `RlncSourceHeader::shard_index` so `0x24` NACK never mis-indexes.
+                let mut slots: Vec<Option<CachedShard>> = Vec::new();
+                let mut total = 0usize;
+                for b in shards {
+                    let Some((hdr, _)) = RlncSourceHeader::decode(b.clone()) else {
+                        continue;
+                    };
+                    if hdr.frame_id != frame_id {
+                        continue;
+                    }
+                    let k = usize::from(hdr.data_shards);
+                    let idx = usize::from(hdr.shard_index);
+                    if k == 0 || idx >= k {
+                        continue;
+                    }
+                    if slots.len() < k {
+                        slots.resize(k, None);
+                    }
+                    if slots[idx].is_none() {
+                        total += b.len();
+                        slots[idx] = Some(CachedShard {
+                            payload: b.clone(),
+                            last_resent_at: None,
+                        });
+                    }
+                }
+                (slots, total)
+            } else {
+                let total: usize = shards.iter().map(|s| s.len()).sum();
+                let slots = shards
+                    .iter()
+                    .map(|b| {
+                        Some(CachedShard {
+                            payload: b.clone(),
+                            last_resent_at: None,
+                        })
+                    })
+                    .collect();
+                (slots, total)
+            };
+
+        if byte_len == 0 || byte_len > self.max_bytes {
             return;
         }
         if let Some(prev) = self.frames.remove(&frame_id) {
@@ -123,13 +166,7 @@ impl RetransmitRing {
         let cached = CachedFrame {
             expires_at: now + ttl,
             byte_len,
-            shards: shards
-                .iter()
-                .map(|b| CachedShard {
-                    payload: b.clone(),
-                    last_resent_at: None,
-                })
-                .collect(),
+            shards: slots,
         };
         self.total_bytes += byte_len;
         self.frames.insert(frame_id, cached);
@@ -143,7 +180,7 @@ impl RetransmitRing {
         };
         let mut out = Vec::new();
         for idx in nack.missing_indices() {
-            let Some(slot) = frame.shards.get_mut(idx as usize) else {
+            let Some(Some(slot)) = frame.shards.get_mut(idx as usize) else {
                 continue;
             };
             if slot
@@ -1144,5 +1181,92 @@ mod tests {
             p_spread >= Duration::from_millis(1) && p_spread <= Duration::from_millis(5),
             "LAN P-frame dispersion must stay ultra-tight (<=5ms), got {p_spread:?}"
         );
+    }
+
+    #[test]
+    fn rlnc_retransmit_ring_indexes_source_shards_past_interleaved_repairs() {
+        use crate::fec::{FecDecoder, FrameMeta, FrameTelemetryV2, SlidingRlncEncoder};
+        use qlink_proto::media::FLAG_RLNC_REPAIR;
+
+        let t0 = Instant::now();
+        let raw: Vec<u8> = (0..32 * 1024).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let mut enc = SlidingRlncEncoder::new();
+        let pkts = enc
+            .encode_frame_with_mtu(
+                &raw,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 90_000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.20,
+                1066,
+                1200,
+                t0,
+            )
+            .unwrap();
+
+        let repair_count = pkts
+            .iter()
+            .filter(|p| p.len() >= 3 && (p[2] & FLAG_RLNC_REPAIR) != 0)
+            .count();
+        assert!(repair_count >= 3, "expected interleaved RLNC repair packets");
+
+        let mut ring = RetransmitRing::default();
+        ring.insert_frame(1, true, &pkts, 30.0, t0);
+
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(30.0);
+        let mut nacks = Vec::new();
+        let mut data_shards = 0u16;
+        for pkt in &pkts {
+            if pkt.len() >= 3 && (pkt[2] & FLAG_RLNC_REPAIR) != 0 {
+                // Drop repair packets so recovery relies on 0x24 selective NACK.
+                continue;
+            }
+            let (hdr, _) = RlncSourceHeader::decode(pkt.clone()).unwrap();
+            data_shards = hdr.data_shards;
+            if hdr.shard_index == 18 || hdr.shard_index == 22 {
+                continue;
+            }
+            let out = dec.push_datagram(pkt.clone(), t0);
+            assert!(out.completed.is_empty());
+            nacks.extend(out.nack_requests);
+        }
+        assert!(data_shards > 24, "expected k > 24, got {data_shards}");
+        assert_eq!(nacks.len(), 1, "expected 0x24 NACK for missing tail shards");
+        assert_eq!(nacks[0].missing_indices(), vec![18, 22]);
+
+        let resent = ring.lookup_nack(&nacks[0], t0 + Duration::from_millis(5));
+        assert_eq!(resent.len(), 2);
+        let resent_indices: Vec<u16> = resent
+            .iter()
+            .map(|p| {
+                let (hdr, _) = RlncSourceHeader::decode(p.clone())
+                    .expect("NACK retransmit must return RLNC source shard, not repair packet");
+                assert_eq!(hdr.frame_id, 1);
+                hdr.shard_index
+            })
+            .collect();
+        assert_eq!(resent_indices, vec![18, 22]);
+
+        let mut completed = None;
+        for pkt in resent {
+            let out = dec.push_datagram(pkt, t0 + Duration::from_millis(10));
+            if let Some(frame) = out.completed.into_iter().next() {
+                completed = Some(frame);
+            }
+        }
+        let frame = completed.expect("IDR frame must complete once NACKed RLNC shards arrive");
+        assert_eq!(frame.frame_id, 1);
+        assert!(frame.keyframe);
+        assert_eq!(frame.data.as_ref(), raw.as_slice());
     }
 }

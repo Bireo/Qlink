@@ -2174,6 +2174,10 @@ async fn serve_peer(
     let mut host_dl_win_start_rtt = Instant::now();
     let mut last_synced_route = peer.current_route();
     let mut last_synced_path_epoch = peer.path_epoch();
+    let session_started_at = Instant::now();
+    let mut last_first_frame_idr_at: Option<Instant> = None;
+    let video_sent_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let video_sent_frames_tx = video_sent_frames.clone();
     let mut fec_unrec_1s_win: std::collections::VecDeque<(Instant, u32)> =
         std::collections::VecDeque::with_capacity(8);
     let mut fec_boost_until: Option<Instant> = None;
@@ -2530,15 +2534,17 @@ async fn serve_peer(
                     }
                     dropping = true;
                     backlog_drop_streak = backlog_drop_streak.saturating_add(1);
-                    let idr_allowed = idr_arbiter_tx
+                    let (idr_allowed, fallback_cooldown) = idr_arbiter_tx
                         .lock()
                         .ok()
-                        .is_some_and(|mut a| {
-                            a.request(qlink_media::idr::IdrReason::BacklogDrop, Instant::now())
-                        });
-                    // Respect IdrArbiter pacing on backlog drops (fallback guard raised from 300ms to 800ms
-                    // so transient WAN queue dips never trigger >3 IDRs/sec bitrate storms).
-                    if idr_allowed || last_backlog_idr.elapsed() >= Duration::from_millis(800) {
+                        .map(|mut a| {
+                            let cd = a.cooldown().max(Duration::from_millis(350));
+                            let ok = a.request(qlink_media::idr::IdrReason::BacklogDrop, Instant::now());
+                            (ok, cd)
+                        })
+                        .unwrap_or((false, Duration::from_millis(350)));
+                    // Respect route-aware IDR cooldown (min 350ms) so Relay doesn't pierce its 600ms gate.
+                    if idr_allowed || last_backlog_idr.elapsed() >= fallback_cooldown {
                         last_backlog_idr = Instant::now();
                         video_idr.store(true, Ordering::Release);
                     }
@@ -2583,6 +2589,7 @@ async fn serve_peer(
                     dropping_since = None;
                     backlog_drop_streak = 0;
                     sent_frames += 1;
+                    video_sent_frames_tx.store(sent_frames, Ordering::Relaxed);
                     if sent_frames == 1 || sent_frames % 120 == 0 {
                         tracing::info!(
                             capture_encode_ms = ready.encoded_at.duration_since(ready.capture_started).as_secs_f64() * 1000.0,
@@ -4428,14 +4435,29 @@ async fn serve_peer(
                             }
                         }
                     }
-                    Some(ControlPayload::RequestIdr(_)) => {
+                    Some(ControlPayload::RequestIdr(req_idr)) => {
+                        // Only grant Reconfigure fast-path for genuine first-frame requests
+                        // (before any frame is sent or within the first 2s, throttled to >=180ms);
+                        // steady-state requests always go through route-aware ViewerRequest cooldown.
+                        let now = Instant::now();
+                        let startup_first_frame = req_idr.last_received_frame_id == 0
+                            && (video_sent_frames.load(Ordering::Relaxed) == 0
+                                || session_started_at.elapsed() <= Duration::from_secs(2))
+                            && last_first_frame_idr_at
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(180));
+                        let reason = if startup_first_frame {
+                            qlink_media::idr::IdrReason::Reconfigure
+                        } else {
+                            qlink_media::idr::IdrReason::ViewerRequest
+                        };
                         let allowed = idr_arbiter
                             .lock()
                             .ok()
-                            .is_some_and(|mut a| {
-                                a.request(qlink_media::idr::IdrReason::ViewerRequest, Instant::now())
-                            });
+                            .is_some_and(|mut a| a.request(reason, now));
                         if allowed {
+                            if startup_first_frame {
+                                last_first_frame_idr_at = Some(now);
+                            }
                             force_idr_flag.store(true, Ordering::Release);
                             qlink_media::metrics::emit_decision_trace(
                                 qlink_media::metrics::ControllerSource::IdrLimiter,
@@ -6322,6 +6344,7 @@ impl VramEncodeWorker {
 
                     let cleared_idr = force_idr.swap(false, Ordering::AcqRel);
                     let mut ltr_fallback_idr = false;
+                    let mut ltr_invalidated_ok = false;
                     let pending_bad_ts = pending_ltr_invalidate
                         .lock()
                         .ok()
@@ -6333,7 +6356,9 @@ impl VramEncodeWorker {
                             let ok = encoder_shared.lock().ok().is_some_and(|mut enc| {
                                 enc.supports_ltr() && enc.invalidate_ref_frame(bad_ts)
                             });
-                            if !ok {
+                            if ok {
+                                ltr_invalidated_ok = true;
+                            } else {
                                 ltr_fallback_idr = true;
                             }
                         } else {
@@ -6349,6 +6374,9 @@ impl VramEncodeWorker {
                     let capture_started = slot.meta.capture_started;
                     let cap_delta_10us = slot.meta.cap_delta_10us;
                     let mut extra_flags = slot.meta.extra_flags;
+                    if ltr_invalidated_ok && !do_idr {
+                        extra_flags |= qlink_proto::media::FLAG_LTR_RECOVERY;
+                    }
                     // 在 encoder_shared 锁外快照本帧 `QLINK_DISABLE_NVENC_ASYNC` 状态，
                     // 该帧后续不再重复采样引发半途状态翻脸。
                     let async_disabled_snapshot = qlink_win_codec::nvenc::is_nvenc_async_disabled();
@@ -8608,6 +8636,7 @@ fn run_win_capture_encode_loop(
         };
 
         let mut ltr_fallback_idr = false;
+        let mut ltr_invalidated_ok = false;
         let pending_bad_ts = pending_ltr_invalidate
             .lock()
             .ok()
@@ -8615,7 +8644,9 @@ fn run_win_capture_encode_loop(
         if let Some(bad_ts) = pending_bad_ts {
             let single_viewer = capture_reg.total_subscriber_count() <= 1;
             if single_viewer && !qlink_win_codec::nvenc::is_ltr_disabled() {
-                if !encoder.supports_ltr() || !encoder.invalidate_ref_frame(bad_ts) {
+                if encoder.supports_ltr() && encoder.invalidate_ref_frame(bad_ts) {
+                    ltr_invalidated_ok = true;
+                } else {
                     ltr_fallback_idr = true;
                 }
             } else {
@@ -8623,6 +8654,11 @@ fn run_win_capture_encode_loop(
             }
         }
         let do_idr = force_idr.swap(false, Ordering::AcqRel) || wait_idr_after_drop || ltr_fallback_idr;
+        let frame_extra_flags = if ltr_invalidated_ok && !do_idr {
+            extra_flags | qlink_proto::media::FLAG_LTR_RECOVERY
+        } else {
+            extra_flags
+        };
         cadence.started(capture_started, frame_interval);
         let encode_started = Instant::now();
         let encode_res = if used_vram_path {
@@ -8717,7 +8753,7 @@ fn run_win_capture_encode_loop(
                         capture_started,
                         cap_delta_10us,
                         enc_delta_10us,
-                        extra_flags,
+                        extra_flags: if keyframe { extra_flags } else { frame_extra_flags },
                         encode_timestamp: pkt.encode_timestamp,
                     });
                     let _ = capture_reg.fanout_frame(disp_key, tier, shared);

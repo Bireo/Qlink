@@ -4734,7 +4734,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.6")"
+                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.7")"
                     ) { activeSubPage = .about }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))

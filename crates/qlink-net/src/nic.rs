@@ -812,8 +812,9 @@ pub fn local_has_public_v6() -> bool {
 }
 
 /// Gathers Tier 0 (LAN IPv4/IPv6) and Tier 1 (Public IPv6) candidates from physical NICs only.
-/// Automatically falls back to zero-packet OS UDP route probing on Android 11+ where SELinux
-/// blocks `getifaddrs()` / `NETLINK_ROUTE`, unlocking LAN Direct & IPv6 P2P on modern phones!
+/// Always supplements with zero-packet OS UDP route probing whenever `PublicV6` or `LanV4` is
+/// missing from `getifaddrs()` (e.g. Android 11+ SELinux restricting cellular `rmnet` IPv6 reads),
+/// unlocking native 4G/5G IPv6 direct P2P and LAN direct on modern phones!
 pub fn gather_physical_candidates(local_port: u16) -> Vec<Candidate> {
     let mut out = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
@@ -836,7 +837,9 @@ pub fn gather_physical_candidates(local_port: u16) -> Vec<Candidate> {
             }
         }
     }
-    if out.is_empty() {
+    let has_public_v6 = out.iter().any(|c| c.kind_enum() == CandidateKind::PublicV6);
+    let has_lan_v4 = out.iter().any(|c| c.kind_enum() == CandidateKind::LanV4);
+    if out.is_empty() || !has_public_v6 || !has_lan_v4 {
         for ip in probe_route_local_ips() {
             let kind = match ip {
                 IpAddr::V4(v4) if is_private_v4(v4) => CandidateKind::LanV4,
@@ -852,6 +855,46 @@ pub fn gather_physical_candidates(local_port: u16) -> Vec<Candidate> {
     }
     out.sort_by(|a, b| b.priority.cmp(&a.priority));
     out
+}
+
+/// Returns `true` only when local and remote candidates could plausibly share the same LAN
+/// (either an overlapping private IPv4 `/24` or both sides advertising a ULA `LanV6`).
+/// Prevents cellular 4G/5G phones from mistaking a home PC's `192.168.x.x` for a local LAN peer!
+pub fn same_lan_subnet_possible(local: &[Candidate], remote: &[Candidate]) -> bool {
+    let mut local_v4_24: Vec<[u8; 3]> = Vec::new();
+    let mut local_has_ula_v6 = false;
+    for c in local {
+        match c.kind_enum() {
+            CandidateKind::LanV4 => {
+                if let Ok(SocketAddr::V4(v4)) = c.addr.parse::<SocketAddr>() {
+                    let o = v4.ip().octets();
+                    local_v4_24.push([o[0], o[1], o[2]]);
+                }
+            }
+            CandidateKind::LanV6 => {
+                local_has_ula_v6 = true;
+            }
+            _ => {}
+        }
+    }
+    if local_v4_24.is_empty() && !local_has_ula_v6 {
+        return false;
+    }
+    for c in remote {
+        match c.kind_enum() {
+            CandidateKind::LanV4 => {
+                if let Ok(SocketAddr::V4(v4)) = c.addr.parse::<SocketAddr>() {
+                    let o = v4.ip().octets();
+                    if local_v4_24.contains(&[o[0], o[1], o[2]]) {
+                        return true;
+                    }
+                }
+            }
+            CandidateKind::LanV6 if local_has_ula_v6 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Phase 2.3: Physical IPv4 NIC with its directed subnet broadcast address for zero-Hub LAN discovery.
@@ -1071,5 +1114,23 @@ mod tests {
         }
         // Smoke-check read-only primary interface probe does not panic.
         let _ = is_primary_interface_wireless_or_cellular();
+    }
+
+    #[test]
+    fn same_lan_subnet_rejects_cellular_against_home_lan() {
+        let cellular = vec![
+            Candidate::new(CandidateKind::PublicV6, "[2409:8900::1]:50000"),
+            Candidate::new(CandidateKind::LanV4, "10.128.44.9:50000"),
+        ];
+        let home_pc = vec![
+            Candidate::new(CandidateKind::LanV4, "192.168.1.105:45678"),
+            Candidate::new(CandidateKind::PublicV6, "[240e:3b0::2]:45678"),
+        ];
+        assert!(
+            !same_lan_subnet_possible(&cellular, &home_pc),
+            "cellular 10.128.44.x must not be treated as same LAN as 192.168.1.x"
+        );
+        let same_wifi = vec![Candidate::new(CandidateKind::LanV4, "192.168.1.88:50001")];
+        assert!(same_lan_subnet_possible(&same_wifi, &home_pc));
     }
 }

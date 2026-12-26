@@ -16,13 +16,14 @@ use qlink_media::fec::{
 use qlink_media::governor::{auto_ceiling_for, Governor, GovernorDecision};
 use qlink_media::pacer::{MicroPacer, PacerStats};
 use qlink_net::birthday::{
-    run_bg_birthday_hard_opener, BgBirthdayConfig, BgBirthdayPermit, BirthdayRole,
+    run_bg_birthday_hard_opener, run_bg_birthday_host_sprayer, BgBirthdayConfig, BgBirthdayPermit,
+    BirthdayRole, BG_BIRTHDAY_EASY_SPRAY_ROUND1, BG_BIRTHDAY_EASY_SPRAY_ROUND2,
 };
 use qlink_net::cf_relay::CfRelayHandle;
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
-    spawn_trickle_gatherer, CfWsBackgroundDial, RouteKind, TrickleUpdate, WonPath,
+    spawn_trickle_gatherer_with_extras, CfWsBackgroundDial, RouteKind, TrickleUpdate, WonPath,
 };
 use qlink_net::identity::{
     infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
@@ -154,6 +155,10 @@ pub struct HostPeer {
     /// Phase C (Node C2): 对端 `Hello.supports_sliding_rlnc_v1` 协商标志与独立滑窗编码器。
     supports_sliding_rlnc: Arc<AtomicBool>,
     rlnc_encoder: Arc<Mutex<SlidingRlncEncoder>>,
+    /// Minimal-traffic Punch-Assist Bootstrap gate: true while pure relay is OFF and session is
+    /// temporarily borrowing Hub 3479 strictly for QUIC control-plane PunchSync/SwitchPath until
+    /// P2P promotes (0 video/audio bytes allowed over relay while armed).
+    assist_bootstrap_only: Arc<AtomicBool>,
 }
 
 impl Drop for HostPeer {
@@ -245,6 +250,7 @@ pub struct HostAudioSender {
     live_route: Arc<std::sync::atomic::AtomicU8>,
     hotspot_link: bool,
     fec_ratio: Arc<Mutex<f32>>,
+    assist_bootstrap_only: Arc<AtomicBool>,
 }
 
 impl HostAudioSender {
@@ -255,6 +261,11 @@ impl HostAudioSender {
         timestamp_48k: u32,
         payload: &[u8],
     ) -> Result<()> {
+        if self.assist_bootstrap_only.load(AtomicOrdering::Acquire)
+            && route_from_u8(self.live_route.load(AtomicOrdering::Acquire)).is_relay()
+        {
+            return Ok(());
+        }
         // Adaptive N+1 ADPCM XOR-FEC gating: zero extra overhead on clean wired LAN
         // (`LanDirect && !hotspot_link && fec == 0.0`), always enabled on phone hotspots,
         // lossy Wi-Fi LAN, IPv6 Direct, IPv4 P2P, 5G, and Relay!
@@ -307,6 +318,7 @@ pub struct HostVideoSender {
     cc_bridge: Option<Arc<qlink_net::congestion_cc::MediaCcBridge>>,
     supports_sliding_rlnc: Arc<AtomicBool>,
     rlnc_encoder: Arc<Mutex<SlidingRlncEncoder>>,
+    assist_bootstrap_only: Arc<AtomicBool>,
 }
 
 impl HostVideoSender {
@@ -408,6 +420,9 @@ impl HostVideoSender {
             return Err(anyhow!("QUIC connection closed"));
         }
         let route = self.current_route();
+        if self.assist_bootstrap_only.load(AtomicOrdering::Acquire) && route.is_relay() {
+            return Ok(0);
+        }
         let queued = self.queued_bytes();
         let limit = self.backlog_limit();
         // Gate both delta frames and runaway IDR floods, while keeping keyframe headroom well
@@ -438,7 +453,8 @@ impl HostVideoSender {
         let wire_hint_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wan_cellular_link = route != RouteKind::LanDirect && rtt_ms >= 25.0;
         let wifi_lan_link = route == RouteKind::LanDirect && rtt_ms >= 4.0;
-        let ratio = if meta.keyframe {
+        let is_ltr_recovery = (v2.extra_flags & qlink_proto::media::FLAG_LTR_RECOVERY) != 0;
+        let ratio = if meta.keyframe || is_ltr_recovery {
             if route == RouteKind::LanDirect && base_ratio < 0.01 {
                 // Wi-Fi LAN (RTT >= 4ms) gets 15% 0-RTT IDR RS-FEC so AP tail drops never
                 // trigger IDR storms; wired Gigabit LAN (< 4ms) stays at lightweight 10%.
@@ -464,7 +480,10 @@ impl HostVideoSender {
             base_ratio
         };
 
-        let use_rlnc = self.is_sliding_rlnc_enabled();
+        // Explicit `FLAG_LTR_RECOVERY` frames reset the cross-frame RLNC window and travel as a
+        // standalone self-contained `0x11` RS-FEC frame so Viewer never mixes pre-break symbols
+        // and strictly verifies `FLAG_LTR_RECOVERY` before unblocking hardware decoders!
+        let use_rlnc = self.is_sliding_rlnc_enabled() && !is_ltr_recovery;
         let target_mtu = self.max_shard_payload.load(AtomicOrdering::Relaxed);
         let raw_quic_max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
         let effective_quic_max_dgram =
@@ -499,7 +518,7 @@ impl HostVideoSender {
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
         // home-router / 5G uplink buffers into a 1000ms+ startup latency spike!
         let is_relay = route == RouteKind::RelayBackup;
-        let startup_pacing = route != RouteKind::LanDirect && elapsed_ms < 800;
+        let startup_pacing = route != RouteKind::LanDirect && elapsed_ms < 500;
         // Fast zero-sleep path (M4):
         // - LAN direct only up to `LAN_DIRECT_BURST_SHARDS` (16 shards, ~21 KiB); larger 2K/3K/4K
         //   frames & IDRs always pass through MicroPacer (1.2-3.5ms) so Wi-Fi AP & mobile UDP
@@ -521,8 +540,8 @@ impl HostVideoSender {
                     && rtt_ms < 25.0));
         let raw_wire_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
         let wire_kbps = if startup_pacing {
-            let progress = (elapsed_ms as f32 / 800.0).clamp(0.0, 1.0);
-            let floor = if is_relay { 3_500.0 } else { 6_000.0 };
+            let progress = (elapsed_ms as f32 / 500.0).clamp(0.0, 1.0);
+            let floor = if is_relay { 4_000.0 } else { 10_000.0 };
             let ramp_cap = (floor + progress * (raw_wire_kbps.saturating_sub(floor as u32) as f32)) as u32;
             raw_wire_kbps.min(ramp_cap.max(floor as u32))
         } else {
@@ -637,6 +656,7 @@ impl HostPeer {
             cc_bridge: self.cc_bridge.clone(),
             supports_sliding_rlnc: self.supports_sliding_rlnc.clone(),
             rlnc_encoder: self.rlnc_encoder.clone(),
+            assist_bootstrap_only: self.assist_bootstrap_only.clone(),
         }
     }
 
@@ -837,6 +857,7 @@ impl HostPeer {
             live_route: self.live_route.clone(),
             hotspot_link: self.path.hotspot_link,
             fec_ratio: self.fec_ratio.clone(),
+            assist_bootstrap_only: self.assist_bootstrap_only.clone(),
         }
     }
 
@@ -864,6 +885,9 @@ impl HostPeer {
     /// Keyframes always receive a minimum 18% RS-FEC parity floor so the first frame / IDR
     /// survives transient Wi-Fi, 5G, or initial-burst packet loss in 0 RTT!
     pub fn send_video_frame(&self, frame: &[u8], meta: FrameMeta) -> Result<usize> {
+        if self.assist_bootstrap_only.load(AtomicOrdering::Acquire) && self.current_route().is_relay() {
+            return Ok(0);
+        }
         self.send_video_frame_v2(frame, meta, FrameTelemetryV2::default())
     }
 
@@ -873,6 +897,9 @@ impl HostPeer {
         meta: FrameMeta,
         v2: FrameTelemetryV2,
     ) -> Result<usize> {
+        if self.assist_bootstrap_only.load(AtomicOrdering::Acquire) && self.current_route().is_relay() {
+            return Ok(0);
+        }
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let ratio = if meta.keyframe {
             base_ratio.max(0.18)
@@ -932,6 +959,9 @@ impl HostPeer {
         timestamp_48k: u32,
         payload: &[u8],
     ) -> Result<()> {
+        if self.assist_bootstrap_only.load(AtomicOrdering::Acquire) && self.current_route().is_relay() {
+            return Ok(());
+        }
         let hdr = qlink_proto::media::AudioPacketHeader {
             kind,
             seq,
@@ -1166,6 +1196,7 @@ async fn run_host_once(
         .await?;
 
     let mut stun_addr: Option<SocketAddr> = None;
+    let mut extra_stun_addrs: Vec<SocketAddr> = Vec::new();
     let mut pending_grants: HashMap<String, oneshot::Sender<Option<RelayGrant>>> = HashMap::new();
     let ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -1240,7 +1271,9 @@ async fn run_host_once(
                     if !ack.ok {
                         return Err(anyhow!("hub rejected host registration: {}", ack.error));
                     }
-                    stun_addr = resolve_stun_addr(&ack.stun_addr).await;
+                    let (primary_stun, extras) = resolve_stun_addrs(&ack.stun_addr).await;
+                    stun_addr = primary_stun;
+                    extra_stun_addrs = extras;
                     if stun_addr.is_none()
                         && !cfg.hub_ws_url.contains("127.0.0.1")
                         && !cfg.hub_ws_url.contains("localhost")
@@ -1250,8 +1283,14 @@ async fn run_host_once(
                             "stun.qq.com:3478",
                             "stun.cloudflare.com:3478",
                         ] {
-                            if let Some(sa) = resolve_stun_addr(fallback).await {
+                            let (sa, fb_extras) = resolve_stun_addrs(fallback).await;
+                            if let Some(sa) = sa {
                                 stun_addr = Some(sa);
+                                for e in fb_extras {
+                                    if !extra_stun_addrs.contains(&e) {
+                                        extra_stun_addrs.push(e);
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -1263,6 +1302,7 @@ async fn run_host_once(
                     tracing::info!(
                         device_id = %identity.device_id,
                         stun = ?stun_addr,
+                        extra_stuns = extra_stun_addrs.len(),
                         "Host registered online with Qlink Hub"
                     );
                 }
@@ -1305,6 +1345,7 @@ async fn run_host_once(
                     let out = peer_tx.clone();
                     let grace = cfg.p2p_grace;
                     let stun = stun_addr;
+                    let stun_extras = extra_stun_addrs.clone();
                     let relays_map = ws_relays.clone();
                     let trickle_map = trickle_routes.clone();
                     tokio::spawn(async move {
@@ -1312,6 +1353,7 @@ async fn run_host_once(
                             id,
                             req,
                             stun,
+                            stun_extras,
                             sig,
                             grant_rx,
                             trickle_rx,
@@ -1343,33 +1385,37 @@ fn is_vpn_fake_ip(sa: &SocketAddr) -> bool {
     }
 }
 
-async fn resolve_stun_addr(spec: &str) -> Option<SocketAddr> {
+async fn resolve_stun_addrs(spec: &str) -> (Option<SocketAddr>, Vec<SocketAddr>) {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return (!is_vpn_fake_ip(&sa)).then_some(sa);
+        return ((!is_vpn_fake_ip(&sa)).then_some(sa), Vec::new());
     }
-    // Resolve DNS STUN hostnames (e.g. `stun.cloudflare.com:3478`), preferring real public IPv4.
-    let addrs: Vec<SocketAddr> =
-        tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host(trimmed))
-            .await
-            .ok()?
-            .ok()?
-            .filter(|a| !is_vpn_fake_ip(a))
-            .collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .copied()
-        .or_else(|| addrs.into_iter().next())
+    // Resolve DNS STUN hostnames (e.g. `stun.qlinkapp.top:3478`), returning primary IPv4 plus
+    // optional dual-stack IPv6 AAAA so Host opens IPv6 pinholes on Round 0 (0ms).
+    let Ok(Ok(iter)) =
+        tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host(trimmed)).await
+    else {
+        return (None, Vec::new());
+    };
+    let addrs: Vec<SocketAddr> = iter.filter(|a| !is_vpn_fake_ip(a)).collect();
+    let v4 = addrs.iter().find(|a| a.is_ipv4()).copied();
+    let v6 = addrs.iter().find(|a| a.is_ipv6()).copied();
+    match (v4, v6) {
+        (Some(a4), Some(a6)) => (Some(a4), vec![a6]),
+        (Some(a4), None) => (Some(a4), Vec::new()),
+        (None, Some(a6)) => (Some(a6), Vec::new()),
+        (None, None) => (None, Vec::new()),
+    }
 }
 
 async fn accept_peer_session(
     identity: DeviceIdentity,
     req: ConnectRequest,
     stun_addr: Option<SocketAddr>,
+    extra_stun_addrs: Vec<SocketAddr>,
     sig_tx: qlink_net::signaling::SignalSender,
     grant_rx: oneshot::Receiver<Option<RelayGrant>>,
     remote_trickle_rx: mpsc::Receiver<TrickleUpdate>,
@@ -1492,8 +1538,13 @@ async fn accept_peer_session(
 
     let local_nat_hint = Arc::new(AtomicU32::new(0));
     let host_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> = Arc::new(Mutex::new(None));
-    let mut local_trickle_rx =
-        spawn_trickle_gatherer(mux_handle.clone(), channels.stun_rx, stun_addr, local_ips);
+    let mut local_trickle_rx = spawn_trickle_gatherer_with_extras(
+        mux_handle.clone(),
+        channels.stun_rx,
+        stun_addr,
+        extra_stun_addrs,
+        local_ips,
+    );
     let local_trickle_abort = {
         let sig_trickle = sig_tx.clone();
         let sid_trickle = req.session_id.clone();
@@ -1523,6 +1574,49 @@ async fn accept_peer_session(
     // None = WebSocket). A timeout is not an acknowledgement: guessing WS here
     // can strand the Viewer on UDP when the grant echo arrives after 40ms.
     let relay_grant = await_relay_grant(grant_rx).await?;
+    // Trickle Hub `0x05` QAD observed public IP:port to Viewer immediately when learned
+    // so symmetric/CGNAT punching converges even if public STUNs time out on mobile networks.
+    let qad_trickle_abort = if relay_grant.is_some() && !req.force_relay {
+        let qad_mux = mux_handle.clone();
+        let qad_sig = sig_tx.clone();
+        let qad_sid = req.session_id.clone();
+        let qad_viewer = req.viewer_device_id.clone();
+        Some(
+            tokio::spawn(async move {
+                let mut last_sent: Option<SocketAddr> = None;
+                for _ in 0..80 {
+                    if let Some(obs) = qad_mux.relay_observed_addr() {
+                        if last_sent != Some(obs) {
+                            last_sent = Some(obs);
+                            let kind = match obs {
+                                SocketAddr::V4(_) => qlink_proto::signaling::CandidateKind::SrflxV4,
+                                SocketAddr::V6(_) => {
+                                    qlink_proto::signaling::CandidateKind::PublicV6
+                                }
+                            };
+                            let upd = TrickleUpdate {
+                                candidates: vec![qlink_proto::signaling::Candidate::new(
+                                    kind,
+                                    obs.to_string(),
+                                )],
+                                nat_hint: None,
+                                end_of_candidates: false,
+                                port_mapping: None,
+                            };
+                            let proto = upd.into_proto(qad_sid.clone(), qad_viewer.clone());
+                            let _ = qad_sig
+                                .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(proto)))
+                                .await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .abort_handle(),
+        )
+    } else {
+        None
+    };
 
     // C3: 500ms parallel race between self-hosted HTTP/3 MASQUE CONNECT-UDP and CF WS relay
     // (governed in real time by `QLINK_RELAY_MODE`: auto / ws_only / udp_legacy).
@@ -1707,7 +1801,17 @@ async fn accept_peer_session(
             // on `req.relay_assist` below once P2P converges!
             let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
             let host_punch_assist = !req.force_relay;
-            let effective_grace = if !host_allow_pure_relay && !req.force_relay {
+            let has_assist_udp_bootstrap = !host_allow_pure_relay
+                && !req.force_relay
+                && relay_mode_from_env().allows_udp_legacy()
+                && relay_grant
+                    .as_ref()
+                    .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16);
+            let effective_grace = if has_assist_udp_bootstrap {
+                // 0-2.4s pure 0-byte direct race first; if hard NAT hasn't converged, both sides
+                // immediately open the tiny control-only Punch-Assist Bootstrap (<128 KiB, 0 video).
+                p2p_grace.min(Duration::from_millis(2400))
+            } else if !host_allow_pure_relay && !req.force_relay {
                 p2p_grace.max(Duration::from_millis(6500))
             } else if req.relay_assist && !req.force_relay {
                 p2p_grace.max(Duration::from_millis(4500))
@@ -1766,6 +1870,9 @@ async fn accept_peer_session(
         );
 
         if let Some(h) = pre_reg_handle {
+            h.abort();
+        }
+        if let Some(h) = qad_trickle_abort {
             h.abort();
         }
         local_trickle_abort.abort();
@@ -1864,7 +1971,7 @@ async fn accept_peer_session(
                 // is already registered and accepts the fallback handshake in 1 RTT!
                 if !(host_allow_pure_relay && relay_mode_now.is_ws_only()) {
                     if let Some(ref grant) = relay_grant {
-                        if !grant.assist_only || req.relay_assist {
+                        if !grant.assist_only || req.relay_assist || !req.force_relay {
                             if let (Some(server_addr), Ok(token)) = (
                                 qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr)
                                     .await,
@@ -2427,6 +2534,12 @@ async fn accept_peer_session(
     let ctrl_cc_bridge = cc_bridge.clone();
     let ctrl_pacer = pacer.clone();
     let live_route = Arc::new(std::sync::atomic::AtomicU8::new(route_to_u8(won.route)));
+    let assist_bootstrap_only = Arc::new(AtomicBool::new(
+        assist_only_grant && won.route == RouteKind::RelayBackup,
+    ));
+    let ctrl_assist_bootstrap_only = assist_bootstrap_only.clone();
+    let ctrl_assist_only_grant = assist_only_grant;
+    let ctrl_user_bgp_assist = user_bgp_assist;
     let ctrl_live_route = live_route.clone();
     let ctrl_rlnc_flag = supports_sliding_rlnc.clone();
     let ctrl_rlnc_enc = rlnc_encoder.clone();
@@ -2434,6 +2547,7 @@ async fn accept_peer_session(
     let ctrl_cf_slot = cf_relay_slot.clone();
     let ctrl_cf_ws_bg_slot = cf_ws_bg_slot.clone();
     tokio::spawn(async move {
+        let mut active_birthday_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
             if let Some(ControlPayload::Hello(ref h)) = msg.payload {
                 let prev = ctrl_rlnc_flag.swap(h.supports_sliding_rlnc_v1, AtomicOrdering::AcqRel);
@@ -2476,11 +2590,21 @@ async fn accept_peer_session(
                         .filter(|a| a.is_ipv4())
                         .collect();
                     if !easy_targets.is_empty() {
+                        if let Some(prev_cancel) = active_birthday_cancel.take() {
+                            let _ = prev_cancel.send(true);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                        active_birthday_cancel = Some(cancel_tx);
                         tokio::spawn(async move {
+                            if *cancel_rx.borrow() {
+                                return;
+                            }
                             let Some(_permit) = BgBirthdayPermit::try_acquire() else {
                                 return;
                             };
                             let cfg = BgBirthdayConfig {
+                                timeout: Duration::from_millis(2800),
                                 round_seed: if round_seed != 0 { round_seed } else { 1 },
                                 ..BgBirthdayConfig::default()
                             };
@@ -2489,12 +2613,90 @@ async fn accept_peer_session(
                                 probe_key,
                                 easy_targets,
                                 cfg,
-                                None,
+                                Some(cancel_rx),
+                            )
+                            .await;
+                        });
+                    }
+                } else if allow_pred
+                    && matches!(peer_role, BirthdayRole::EasySprayer | BirthdayRole::DualStride)
+                {
+                    let mut v4_ports_by_ip: HashMap<Ipv4Addr, Vec<u16>> = HashMap::new();
+                    let mut fallback_v4_by_ip: HashMap<Ipv4Addr, Vec<u16>> = HashMap::new();
+                    for s in &addrs {
+                        if let Ok(SocketAddr::V4(v4)) = s.parse::<SocketAddr>() {
+                            let target_map = if qlink_net::upnp::is_routable_public_v4(*v4.ip()) {
+                                &mut v4_ports_by_ip
+                            } else {
+                                &mut fallback_v4_by_ip
+                            };
+                            let e = target_map.entry(*v4.ip()).or_default();
+                            if !e.contains(&v4.port()) {
+                                e.push(v4.port());
+                            }
+                        }
+                    }
+                    let chosen = v4_ports_by_ip
+                        .into_iter()
+                        .next()
+                        .or_else(|| fallback_v4_by_ip.into_iter().next());
+                    if let Some((hard_ip, anchor_ports)) = chosen {
+                        let sender_nat = qlink_net::connector::NatType::from_hint(ps.sender_nat_hint);
+                        let stride_hint = match sender_nat {
+                            qlink_net::connector::NatType::Symmetric { stride: Some(s) } => Some(s),
+                            _ if anchor_ports.len() >= 2 => {
+                                let d = anchor_ports[1] as i32 - anchor_ports[0] as i32;
+                                (d != 0 && d.abs() <= 16).then_some(d)
+                            }
+                            _ => None,
+                        };
+                        let spray_ports = if ps.round_id <= 1 {
+                            BG_BIRTHDAY_EASY_SPRAY_ROUND1
+                        } else {
+                            BG_BIRTHDAY_EASY_SPRAY_ROUND2
+                        };
+                        if let Some(prev_cancel) = active_birthday_cancel.take() {
+                            let _ = prev_cancel.send(true);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                        active_birthday_cancel = Some(cancel_tx);
+                        tokio::spawn(async move {
+                            if *cancel_rx.borrow() {
+                                return;
+                            }
+                            let Some(_permit) = BgBirthdayPermit::try_acquire() else {
+                                return;
+                            };
+                            // Wait 120ms so Viewer's HardOpener finishes opening its initial socket
+                            // waves before Host fires anchor + stride-predicted ports.
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                                _ = cancel_rx.changed() => {}
+                            }
+                            if *cancel_rx.borrow() {
+                                return;
+                            }
+                            let cfg = BgBirthdayConfig {
+                                easy_spray_ports: spray_ports,
+                                timeout: Duration::from_millis(2800),
+                                round_seed: if round_seed != 0 { round_seed } else { 1 },
+                                ..BgBirthdayConfig::default()
+                            };
+                            let _ = run_bg_birthday_host_sprayer(
+                                punch_mux,
+                                probe_key,
+                                hard_ip,
+                                &anchor_ports,
+                                stride_hint,
+                                cfg,
+                                Some(cancel_rx),
                             )
                             .await;
                         });
                     }
                 }
+                continue;
             }
             if let Some(ControlPayload::CandidateUpdate(ref cu)) = msg.payload {
                 let punch_mux = ctrl_mux.clone();
@@ -2515,13 +2717,14 @@ async fn accept_peer_session(
                 });
             }
             if let Some(ControlPayload::SwitchPath(ref sw)) = msg.payload {
-                // Prefer the live NAT-mapped `known_direct` address matching the requested IP family
-                // (`route_kind == 1` -> IPv6, `0 | 2` -> IPv4) so dual-stack probes never misroute!
+                // Strictly use the live NAT-mapped `known_direct` address matching the requested
+                // IP family (`route_kind == 1` -> IPv6, `0 | 2` -> IPv4). Never fall back to
+                // `sw.peer_addr`, which is Viewer's view of Host's own address (self-loop!).
                 let want_v6 = sw.route_kind == 1;
-                let target_peer = ctrl_mux
-                    .known_direct_for_family(want_v6)
-                    .or_else(|| sw.peer_addr.parse::<SocketAddr>().ok());
-                if let Some(peer_addr) = target_peer {
+                if let Some(peer_addr) = ctrl_mux.known_direct_for_family(want_v6) {
+                    if let Some(cancel_tx) = active_birthday_cancel.take() {
+                        let _ = cancel_tx.send(true);
+                    }
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);
                     let _ = ctrl_mux
                         .switch_alias_with_dual_send(PhysicalTarget::Direct(peer_addr), overlap);
@@ -2531,9 +2734,13 @@ async fn accept_peer_session(
                     if let Ok(mut enc) = ctrl_rlnc_enc.lock() {
                         enc.reset();
                     }
-                    // Release MASQUE/WS relay tunnels cleanly once the dual-send overlap window
-                    // completes so GSO (`max_transmit_segments() > 1`) unlocks on Direct P2P.
-                    if ctrl_mux.has_masque_relay()
+                    // Release relay tunnels cleanly once the dual-send overlap window completes:
+                    // - MASQUE/WS tunnels are released so GSO unlocks on Direct P2P;
+                    // - In `assist_only` Punch-Assist Bootstrap mode (without persistent BGP Assist),
+                    //   Hub UDP `3479` relay_route is also immediately cleared so server traffic hits 0!
+                    let release_udp_assist = ctrl_assist_only_grant && !ctrl_user_bgp_assist;
+                    if release_udp_assist
+                        || ctrl_mux.has_masque_relay()
                         || ctrl_mux.has_ws_relay()
                         || ctrl_cf_ws_bg_slot
                             .lock()
@@ -2545,7 +2752,10 @@ async fn accept_peer_session(
                         let clean_cf = ctrl_cf_slot.clone();
                         let clean_cf_ws_bg = ctrl_cf_ws_bg_slot.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(overlap + Duration::from_millis(500)).await;
+                            tokio::time::sleep(overlap + Duration::from_millis(250)).await;
+                            if release_udp_assist {
+                                clean_mux.set_relay_route(None);
+                            }
                             if let Some(bg) = clean_cf_ws_bg
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -2569,6 +2779,10 @@ async fn accept_peer_session(
                         _ => RouteKind::RelayBackup,
                     };
                     ctrl_live_route.store(route_to_u8(promoted_route), AtomicOrdering::Release);
+                    if sw.route_kind <= 2 {
+                        ctrl_assist_bootstrap_only.store(false, AtomicOrdering::Release);
+                        idr_flag.store(true, AtomicOrdering::Release);
+                    }
                     if let Ok(mut g) = ctrl_gov.lock() {
                         g.on_path_switched(sw.route_kind == 0, sw.route_kind <= 2);
                         g.set_fast_ramp(sw.route_kind == 0);
@@ -2587,7 +2801,16 @@ async fn accept_peer_session(
                         overlap_ms = sw.overlap_ms,
                         "Host executed SwitchPath hot promotion with dual-send overlap"
                     );
+                } else {
+                    tracing::warn!(
+                        epoch = sw.epoch,
+                        route_kind = sw.route_kind,
+                        want_v6,
+                        reported_peer = %sw.peer_addr,
+                        "Host skipped SwitchPath: no verified known_direct address for requested IP family"
+                    );
                 }
+                continue;
             }
             if let Some(ControlPayload::Input(ev)) = msg.payload {
                 let ready = {
@@ -2604,6 +2827,9 @@ async fn accept_peer_session(
                         .await
                         .is_err()
                     {
+                        if let Some(cancel_tx) = active_birthday_cancel.take() {
+                            let _ = cancel_tx.send(true);
+                        }
                         return;
                     }
                 }
@@ -2612,6 +2838,9 @@ async fn accept_peer_session(
             if in_tx.send(msg).await.is_err() {
                 break;
             }
+        }
+        if let Some(cancel_tx) = active_birthday_cancel.take() {
+            let _ = cancel_tx.send(true);
         }
     });
 
@@ -2673,6 +2902,7 @@ async fn accept_peer_session(
         cc_bridge: Some(cc_bridge),
         supports_sliding_rlnc,
         rlnc_encoder,
+        assist_bootstrap_only,
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -3098,6 +3328,7 @@ async fn accept_direct_lan_connection(
         cc_bridge: None,
         supports_sliding_rlnc,
         rlnc_encoder,
+        assist_bootstrap_only: Arc::new(AtomicBool::new(false)),
     };
     let _ = peer_tx.send(peer).await;
     Ok(())

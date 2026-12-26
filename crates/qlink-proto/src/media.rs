@@ -42,6 +42,9 @@ pub const FLAG_CHROMA_444: u8 = 0x08;
 pub const FLAG_INTRA_REFRESH: u8 = 0x10;
 /// Host omitted cursor from the video frame; Viewer must render native HW cursor passthrough.
 pub const FLAG_CURSOR_OMITTED: u8 = 0x20;
+/// Host encoder explicitly executed `nvEncInvalidateRefFrames` LTR recovery on this `0x11` frame
+/// (strictly isolated to `0x11` headers; `0x12` RLNC reuses bit 6 as `FLAG_RLNC_REPAIR = 0x40`).
+pub const FLAG_LTR_RECOVERY: u8 = 0x40;
 
 /// Fixed 22-byte v1 header carried by `0x10` Video FEC shard datagrams (100% mobile-compatible):
 /// `[0] kind (0x10)`
@@ -180,6 +183,10 @@ impl VideoShardHeader {
 
     pub fn is_bt709_full(&self) -> bool {
         self.flags & FLAG_BT709_FULL != 0
+    }
+
+    pub fn is_ltr_recovery(&self) -> bool {
+        self.flags & FLAG_LTR_RECOVERY != 0
     }
 }
 

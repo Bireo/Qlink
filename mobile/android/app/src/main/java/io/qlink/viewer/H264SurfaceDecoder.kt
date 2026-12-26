@@ -48,8 +48,15 @@ class H264SurfaceDecoder(
     private var codec: MediaCodec? = null
     private var activeCodecType: Int = CODEC_H264
     private var codecProfile: Int = PROFILE_HW_LOW_LATENCY
+    @Volatile
     private var firstIdrSubmittedMs: Long = 0L
+    @Volatile
     private var hevcFallbackRequested: Boolean = false
+    private var lastHevcFallbackReqMs: Long = 0L
+    private var consecutiveSubmitFailures: Int = 0
+    private var consecutiveInitFailures: Int = 0
+    @Volatile
+    private var receivedAnyFrame: Boolean = false
     @Volatile
     private var lastOutputRenderedMs: Long = 0L
     @Volatile
@@ -59,6 +66,7 @@ class H264SurfaceDecoder(
     private var midSessionStallCount: Int = 0
     private var configuredHevcSps: ByteArray? = null
 
+    @Volatile
     private var waitingKeyframe = true
     @Volatile
     private var notifiedFirstFrame = false
@@ -107,6 +115,10 @@ class H264SurfaceDecoder(
             codecProfile = PROFILE_HW_LOW_LATENCY
             firstIdrSubmittedMs = 0L
             hevcFallbackRequested = false
+            lastHevcFallbackReqMs = 0L
+            consecutiveSubmitFailures = 0
+            consecutiveInitFailures = 0
+            receivedAnyFrame = false
             lastOutputRenderedMs = 0L
             lastFrameSubmittedMs = 0L
             framesSubmittedSinceOutput = 0
@@ -219,10 +231,13 @@ class H264SurfaceDecoder(
                 val format = MediaFormat.createVideoFormat(mime, w, h)
                 val maxInput = maxOf(w * h, minInputBytes * 2, 4 * 1024 * 1024)
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInput)
-                // Declare adaptive 4K max bounds so Qualcomm/MediaTek decoders handle dynamic 1080p->2K->3K->4K
-                // resolution switches without stalling or black-screening!
-                format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(w, 3840))
-                format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(h, 2160))
+                // Only declare 4K adaptive max bounds on the primary HW low-latency profile;
+                // compatibility & software AVC fallback profiles use exact coded dimensions so
+                // devices with 1080p/2K decoder limits never reject configure() or stall on frame 0!
+                if (profile == PROFILE_HW_LOW_LATENCY) {
+                    format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(w, 3840))
+                    format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(h, 2160))
+                }
                 if (isHevc) {
                     // Android MediaCodec HEVC spec requires combined VPS+SPS+PPS in single "csd-0"
                     if (vpsRaw != null && spsRaw != null && ppsRaw != null) {
@@ -283,12 +298,17 @@ class H264SurfaceDecoder(
         }
     }
 
+    fun hasReceivedFrames(): Boolean = receivedAnyFrame
+
+    fun hasRenderedFirstFrame(): Boolean = notifiedFirstFrame
+
     /**
      * Non-blocking enqueue safe to call directly from JNI / Tokio threads.
      * Drops stale P-frames on backpressure and fast-forwards immediately to fresh IDR keyframes.
      */
     fun decodeFrame(annexB: ByteArray, keyframe: Boolean, rtpTs90k: Int, codecType: Int = CODEC_H264) {
         if (!running.get() || annexB.isEmpty()) return
+        receivedAnyFrame = true
         // Trust Rust's already-parsed keyframe flag to avoid full O(N) Annex-B byte scanning on every P-frame.
         val independent = keyframe
         var dropped = false
@@ -310,14 +330,16 @@ class H264SurfaceDecoder(
             val nowMs = SystemClock.elapsedRealtime()
             if (activeMc != null && !notifiedFirstFrame && firstIdrSubmittedMs > 0L) {
                 val stalledMs = nowMs - firstIdrSubmittedMs
-                if (stalledMs >= 1200L) {
+                if (stalledMs >= 900L) {
                     if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT) {
-                        if (!hevcFallbackRequested) {
+                        if (!hevcFallbackRequested || nowMs - lastHevcFallbackReqMs >= 1000L) {
                             hevcFallbackRequested = true
+                            lastHevcFallbackReqMs = nowMs
                             firstIdrSubmittedMs = 0L
                             waitingKeyframe = true
                             teardownCodec()
-                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_watchdog_1200ms")
+                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_watchdog_900ms")
+                            triggerIdrThrottled(force = true)
                         }
                     } else if (codecProfile < PROFILE_SW_COMPAT) {
                         codecProfile += 1
@@ -327,11 +349,11 @@ class H264SurfaceDecoder(
                         triggerIdrThrottled(force = true)
                     }
                 }
-            } else if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 2 && lastFrameSubmittedMs > 0L) {
-                // Mid-session 0-FPS self-heal watchdog: catches driver stalls after first frame rendered!
+            } else if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 6 && lastFrameSubmittedMs > 0L) {
+                // Mid-session 0-FPS / static-screen self-heal watchdog: catches driver stalls after first frame rendered!
                 val sinceOutMs = nowMs - maxOf(lastOutputRenderedMs, firstIdrSubmittedMs)
                 val activeInputRecent = (nowMs - lastFrameSubmittedMs) < 1500L
-                if (activeInputRecent && sinceOutMs >= 1200L) {
+                if (activeInputRecent && sinceOutMs >= 1000L) {
                     framesSubmittedSinceOutput = 0
                     lastOutputRenderedMs = nowMs
                     midSessionStallCount += 1
@@ -339,9 +361,11 @@ class H264SurfaceDecoder(
                         midSessionStallCount = 0
                         if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT && !hevcFallbackRequested) {
                             hevcFallbackRequested = true
+                            lastHevcFallbackReqMs = nowMs
                             teardownCodec()
                             waitingKeyframe = true
                             onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_midsession_stall")
+                            triggerIdrThrottled(force = true)
                         } else {
                             if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
                             teardownCodec()
@@ -655,6 +679,7 @@ class H264SurfaceDecoder(
         if (created == null) {
             if (isHevc && !hevcFallbackRequested) {
                 hevcFallbackRequested = true
+                lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
                 onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_failed")
             }
             return null
@@ -800,15 +825,36 @@ class H264SurfaceDecoder(
 
     private fun processFrame(item: QueuedFrame) {
         val isHevc = (item.codecType == CODEC_HEVC)
-        // Clean mid-session codec switch (e.g. HEVC -> H.264 fallback): tear down old MediaCodec cleanly!
-        if (codec != null && item.codecType != activeCodecType) {
-            teardownCodec()
+        // Once HEVC has failed and H.264 fallback was requested, NEVER re-instantiate the broken
+        // HEVC decoder on trailing in-flight HEVC frames; keep nudging Host until H.264 arrives!
+        if (isHevc && hevcFallbackRequested) {
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastHevcFallbackReqMs >= 1000L) {
+                lastHevcFallbackReqMs = nowMs
+                onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_fallback_retry")
+                triggerIdrThrottled(force = true)
+            }
+            return
+        }
+        if (!isHevc && hevcFallbackRequested) {
+            hevcFallbackRequested = false
+            lastHevcFallbackReqMs = 0L
+            consecutiveInitFailures = 0
+            consecutiveSubmitFailures = 0
+        }
+        // Clean mid-session codec switch (e.g. HEVC -> H.264 fallback, even after teardownCodec() set codec = null).
+        if (item.codecType != activeCodecType) {
+            if (codec != null) teardownCodec()
+            activeCodecType = item.codecType
+            configuredHevcSps = null
             cachedVps = null
             cachedSps = null
             cachedPps = null
             codecProfile = PROFILE_HW_LOW_LATENCY
             waitingKeyframe = true
             firstIdrSubmittedMs = 0L
+            consecutiveInitFailures = 0
+            consecutiveSubmitFailures = 0
         }
         val scan = scanAnnexB(item.annexB, isHevc)
         if (waitingKeyframe) {
@@ -842,14 +888,29 @@ class H264SurfaceDecoder(
         val payload = prependParamSets(item.annexB, scan, isHevc)
         val mc = ensureCodecStarted(item.codecType, scan, payload.size)
         if (mc == null) {
+            if (scan.hasIdr) {
+                consecutiveInitFailures += 1
+                if (consecutiveInitFailures >= 2) {
+                    consecutiveInitFailures = 0
+                    if (isHevc) {
+                        hevcFallbackRequested = true
+                        lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
+                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_retry_failed")
+                    } else if (codecProfile < PROFILE_SW_COMPAT) {
+                        codecProfile += 1
+                    }
+                }
+            }
             waitingKeyframe = true
             triggerIdrThrottled()
             return
         }
+        consecutiveInitFailures = 0
 
         runCatching {
             val ok = submitPayloadToCodec(mc, payload, scan.hasIdr, isHevc)
             if (ok) {
+                consecutiveSubmitFailures = 0
                 val subNow = SystemClock.elapsedRealtime()
                 lastFrameSubmittedMs = subNow
                 framesSubmittedSinceOutput += 1
@@ -857,18 +918,46 @@ class H264SurfaceDecoder(
                     firstIdrSubmittedMs = subNow
                 }
             } else {
+                consecutiveSubmitFailures += 1
+                if (consecutiveSubmitFailures >= 3) {
+                    consecutiveSubmitFailures = 0
+                    if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
+                        hevcFallbackRequested = true
+                        lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
+                        teardownCodec()
+                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_failed")
+                    } else {
+                        if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
+                        teardownCodec()
+                    }
+                } else {
+                    synchronized(codecFlushLock) {
+                        runCatching { mc.flush() }
+                    }
+                }
+                waitingKeyframe = true
+                triggerIdrThrottled(force = true)
+            }
+        }.onFailure {
+            consecutiveSubmitFailures += 1
+            if (consecutiveSubmitFailures >= 3) {
+                consecutiveSubmitFailures = 0
+                if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
+                    hevcFallbackRequested = true
+                    lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
+                    teardownCodec()
+                    onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_exception")
+                } else {
+                    if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
+                    teardownCodec()
+                }
+            } else {
                 synchronized(codecFlushLock) {
                     runCatching { mc.flush() }
                 }
-                waitingKeyframe = true
-                triggerIdrThrottled()
-            }
-        }.onFailure {
-            synchronized(codecFlushLock) {
-                runCatching { mc.flush() }
             }
             waitingKeyframe = true
-            triggerIdrThrottled()
+            triggerIdrThrottled(force = true)
         }
     }
 
@@ -884,6 +973,10 @@ class H264SurfaceDecoder(
             framesSubmittedSinceOutput = 0
             midSessionStallCount = 0
             hevcFallbackRequested = false
+            lastHevcFallbackReqMs = 0L
+            consecutiveSubmitFailures = 0
+            consecutiveInitFailures = 0
+            receivedAnyFrame = false
             hasOutputFormatAspect = false
             lastIdrReqMs = 0L
             codec

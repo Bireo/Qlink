@@ -22,7 +22,8 @@ use qlink_net::cf_relay::CfRelayHandle;
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
-    spawn_trickle_gatherer, CfWsBackgroundDial, NatType, RouteKind, TrickleUpdate, WonPath,
+    spawn_trickle_gatherer_with_extras, CfWsBackgroundDial, NatType, RouteKind, TrickleUpdate,
+    WonPath,
 };
 use qlink_net::identity::{
     infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
@@ -311,10 +312,11 @@ impl ViewerSession {
             .await
             {
                 Ok(session) => return Ok(session),
-                Err(e) => {
+                Err((e, no_retry)) => {
                     let msg = e.to_string();
                     let low = msg.to_ascii_lowercase();
-                    let non_retryable = msg.contains("权限")
+                    let non_retryable = no_retry
+                        || msg.contains("权限")
                         || msg.contains("暂不可用")
                         || msg.contains("拒绝")
                         || msg.contains("不在线")
@@ -362,6 +364,29 @@ impl ViewerSession {
         allow_pure_relay: bool,
         tools_only: bool,
         on_stage: Option<StageCallback>,
+    ) -> std::result::Result<Self, (anyhow::Error, bool)> {
+        let mut no_retry_on_err = false;
+        let res = Self::connect_once_inner(
+            identity,
+            opts,
+            user_persistent_assist,
+            allow_pure_relay,
+            tools_only,
+            on_stage,
+            &mut no_retry_on_err,
+        )
+        .await;
+        res.map_err(|e| (e, no_retry_on_err))
+    }
+
+    async fn connect_once_inner(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        user_persistent_assist: bool,
+        allow_pure_relay: bool,
+        tools_only: bool,
+        on_stage: Option<StageCallback>,
+        no_retry_on_err: &mut bool,
     ) -> Result<Self> {
         let emit_stage = |s: &'static str| {
             if let Some(ref cb) = on_stage {
@@ -393,13 +418,16 @@ impl ViewerSession {
         if !is_loopback_hub {
             mux_handle.enable_tun_bypass();
         }
-        let stun_addr = match opts.stun_addr {
-            Some(sa) => Some(sa),
-            None if is_loopback_hub => None,
-            // Pass a direct-IP STUN anchor straight into `gather_candidates_with_report`, which
-            // already resolves `DEFAULT_PUBLIC_STUN_HOSTS` concurrently alongside UPnP IGD (0ms
-            // extra sequential DNS stall on cold mobile first connect!).
-            None => "111.206.174.2:3478".parse().ok(),
+        let (stun_addr, extra_stun_addrs) = match opts.stun_addr {
+            Some(sa) => (Some(sa), Vec::new()),
+            None if is_loopback_hub => (None, Vec::new()),
+            // Derive self-hosted Hub dual-stack STUN (IPv4 `:3478` + optional IPv6 AAAA `:3478`)
+            // from `hub_ws_url` so mobile 4G/5G uses the exact same BGP STUN anchor as Host on
+            // Round 0 (0ms) for both IPv4 NAT classification and IPv6 pinhole opening.
+            None => {
+                let (primary, extras) = derive_hub_stun_addrs(&opts.hub_ws_url).await;
+                (primary.or_else(|| "111.206.174.2:3478".parse().ok()), extras)
+            }
         };
 
         let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
@@ -456,10 +484,11 @@ impl ViewerSession {
         let viewer_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> =
             Arc::new(Mutex::new(None));
         let local_trickle_abort = if !(is_loopback_hub && stun_addr.is_none()) {
-            let mut local_trickle_rx = spawn_trickle_gatherer(
+            let mut local_trickle_rx = spawn_trickle_gatherer_with_extras(
                 mux_handle.clone(),
                 channels.stun_rx,
                 stun_addr,
+                extra_stun_addrs,
                 local_ips,
             );
             let sig_trickle = sig_tx.clone();
@@ -541,6 +570,14 @@ impl ViewerSession {
             return Err(anyhow!("不能远程控制本机设备"));
         }
 
+        // Reconcile local policy with Hub's live grant (`assist_only = true` overrides stale local
+        // `allow_pure_relay = true` cache so we never stall 6s probing disabled WS/UDP pure relay).
+        let effective_allow_pure_relay =
+            allow_pure_relay && resp.relay_grant.as_ref().is_none_or(|g| !g.assist_only);
+        if !effective_allow_pure_relay {
+            mux_handle.set_ws_relay(None);
+        }
+
         // Pump incoming WS relay datagrams and live CandidateTrickle updates in background.
         let ws_mux = mux_handle.clone();
         let ws_sid = session_id.clone();
@@ -579,7 +616,7 @@ impl ViewerSession {
         });
 
         // P1: CF-First independent WS relay pre-dial (zero Aliyun data bandwidth; 900ms fast-fail -> Aliyun UDP).
-        let signal_ws_backup = allow_pure_relay.then(|| {
+        let signal_ws_backup = effective_allow_pure_relay.then(|| {
             let mut sid16 = [0u8; 16];
             sid16.copy_from_slice(session_id.as_bytes());
             WsRelayRoute {
@@ -617,21 +654,77 @@ impl ViewerSession {
             arr.copy_from_slice(session_id.as_bytes());
             arr
         });
-        let has_remote_lan = resp.candidates.iter().any(|c| {
-            matches!(
-                c.kind_enum(),
-                qlink_proto::signaling::CandidateKind::LanV4 | qlink_proto::signaling::CandidateKind::LanV6
+        let same_lan_possible =
+            qlink_net::nic::same_lan_subnet_possible(&instant_candidates, &resp.candidates);
+        // Feed Hub `0x05` QAD observed public IP:port into outbound CandidateTrickle immediately
+        // so even when 4G/5G carriers drop all third-party public STUNs, both peers still exchange
+        // exact NAT-mapped public IP:port in 1 RTT!
+        let qad_trickle_abort = if resp.relay_grant.is_some() && !opts.force_relay {
+            let qad_mux = mux_handle.clone();
+            let qad_sig = sig_tx.clone();
+            let qad_sid = session_id.clone();
+            let qad_target = opts.target_device_id.clone();
+            let qad_seen = local_addrs_for_punch.clone();
+            Some(
+                tokio::spawn(async move {
+                    let mut last_sent: Option<SocketAddr> = None;
+                    for _ in 0..80 {
+                        if let Some(obs) = qad_mux.relay_observed_addr() {
+                            if last_sent != Some(obs) {
+                                last_sent = Some(obs);
+                                let addr_str = obs.to_string();
+                                let is_new = qad_seen.lock().ok().is_some_and(|mut g| {
+                                    if g.contains(&addr_str) {
+                                        false
+                                    } else {
+                                        g.push(addr_str.clone());
+                                        true
+                                    }
+                                });
+                                if is_new {
+                                    let kind = match obs {
+                                        SocketAddr::V4(_) => {
+                                            qlink_proto::signaling::CandidateKind::SrflxV4
+                                        }
+                                        SocketAddr::V6(_) => {
+                                            qlink_proto::signaling::CandidateKind::PublicV6
+                                        }
+                                    };
+                                    let upd = TrickleUpdate {
+                                        candidates: vec![qlink_proto::signaling::Candidate::new(
+                                            kind, addr_str,
+                                        )],
+                                        nat_hint: None,
+                                        end_of_candidates: false,
+                                        port_mapping: None,
+                                    };
+                                    let proto = upd.into_proto(qad_sid.clone(), qad_target.clone());
+                                    let _ = qad_sig
+                                        .send(SignalEnvelope::wrap(SignalBody::CandidateTrickle(
+                                            proto,
+                                        )))
+                                        .await;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                })
+                .abort_handle(),
             )
-        });
-        // Skip blocking 500-900ms MASQUE/CF-WS pre-dial before P2P race when LAN candidates are
-        // already present (unless user forced relay), keeping Wi-Fi/LAN connect near 0ms!
-        if allow_pure_relay && (opts.force_relay || !has_remote_lan) {
+        } else {
+            None
+        };
+        // Skip blocking 500-900ms MASQUE/CF-WS pre-dial before P2P race ONLY when local & remote
+        // actually share a plausible LAN subnet (never let a home PC's `192.168.x.x` trick a 4G/5G
+        // phone into skipping relay pre-warm!).
+        if effective_allow_pure_relay && (opts.force_relay || !same_lan_possible) {
             let prepared = prepare_relay_race(
                 &mux_handle,
                 resp.relay_grant.as_ref(),
                 sid16,
                 'v',
-                allow_pure_relay,
+                effective_allow_pure_relay,
             )
             .await;
             if let Some(mh) = prepared.masque {
@@ -654,11 +747,18 @@ impl ViewerSession {
         // on hard NAT (Symmetric without IPv6 / 4G-5G cellular / phone hotspot) instead of waiting
         // 4.5s, while keeping clean direct-first (0 bytes through Aliyun) on LAN/IPv6/Cone links!
         let safe_mode_plan1 = stability_guard().is_safe_mode(&opts.target_device_id);
-        let has_full_udp_relay = allow_pure_relay
+        let has_full_udp_relay = effective_allow_pure_relay
             && resp
                 .relay_grant
                 .as_ref()
                 .is_some_and(|g| !g.assist_only && !g.relay_udp_addr.trim().is_empty());
+        let has_assist_udp_bootstrap = !effective_allow_pure_relay
+            && !opts.force_relay
+            && relay_mode_from_env().allows_udp_legacy()
+            && resp
+                .relay_grant
+                .as_ref()
+                .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16);
         let cur_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
         let no_v6_sym = cur_nat.is_symmetric() && !qlink_net::nic::local_has_public_v6();
         let on_hotspot = qlink_net::nic::local_on_phone_hotspot();
@@ -678,9 +778,14 @@ impl ViewerSession {
         } else if persistent_bgp_assist && !opts.force_relay && has_full_udp_relay {
             // Easy NAT with user assist toggle: give direct LAN/IPv6/Cone P2P a brisk 1.2s window
             opts.p2p_grace.min(Duration::from_millis(1200))
-        } else if !allow_pure_relay && !opts.force_relay {
-            // Pure relay is OFF: give full-speed QAD + 0ms prediction + 60ms Birthday-Attack
-            // generous headroom (6.5s) to converge cleanly on 5G/CGNAT/Symmetric NAT!
+        } else if has_assist_udp_bootstrap {
+            // Pure relay is OFF, but minimal-traffic Punch-Assist Bootstrap is available:
+            // try 0-byte direct P2P first for 2.2s, then escalate into a <128 KiB control-only
+            // coordinated Birthday punch that disconnects from Hub the instant P2P converges!
+            opts.p2p_grace.min(Duration::from_millis(2200))
+        } else if !effective_allow_pure_relay && !opts.force_relay {
+            // Pure relay is OFF with no UDP bootstrap grant: give full-speed QAD + 0ms prediction
+            // + 60ms Birthday-Attack generous headroom (6.5s) to converge cleanly on 5G/CGNAT.
             opts.p2p_grace.max(Duration::from_millis(6500))
         } else {
             opts.p2p_grace
@@ -704,7 +809,7 @@ impl ViewerSession {
             resp.relay_grant.as_ref(),
             opts.force_relay,
             punch_assist,
-            allow_pure_relay,
+            effective_allow_pure_relay,
             effective_grace,
             local_nat_hint.clone(),
         )
@@ -763,7 +868,7 @@ impl ViewerSession {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|bg| bg.is_connected());
-        let has_relay_backup = allow_pure_relay
+        let has_relay_backup = effective_allow_pure_relay
             && (resp
                 .relay_grant
                 .as_ref()
@@ -782,7 +887,7 @@ impl ViewerSession {
         let udp_relay_has_ws_backup = won.route == RouteKind::RelayBackup
             && mux_handle.relay_route().is_some()
             && (mux_handle.has_ws_relay() || cf_ws_bg_pending);
-        let has_aliyun_udp_backup = allow_pure_relay
+        let has_aliyun_udp_backup = effective_allow_pure_relay
             && relay_mode_live.allows_udp_legacy()
             && resp
                 .relay_grant
@@ -1138,7 +1243,7 @@ impl ViewerSession {
                         resp.relay_grant.as_ref(),
                         sid16,
                         'v',
-                        allow_pure_relay,
+                        effective_allow_pure_relay,
                     )
                     .await;
                     if let Some(mh) = prepared.masque {
@@ -1294,16 +1399,70 @@ impl ViewerSession {
                     }
                 }
             }
-            Err(direct_err) if won.route != RouteKind::RelayBackup && !allow_pure_relay => {
-                ws_pump.abort();
-                ping_responder.abort();
-                tracing::warn!(
-                    route = won.route.label(),
-                    peer = %won.peer_addr,
-                    error = %direct_err,
-                    "Direct QUIC handshake failed while pure relay is in maintenance"
-                );
-                return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
+            Err(direct_err) if won.route != RouteKind::RelayBackup && !effective_allow_pure_relay => {
+                let bootstrap_enabled = std::env::var("QLINK_ASSIST_BOOTSTRAP_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|s| s > 0)
+                    .unwrap_or(true);
+                let mut bootstrapped = None;
+                if bootstrap_enabled
+                    && !opts.force_relay
+                    && relay_mode_live.allows_udp_legacy()
+                {
+                    if let Some(ref grant) = resp.relay_grant {
+                        if let (Some(server_addr), Ok(token)) = (
+                            qlink_net::connector::resolve_relay_addr(&grant.relay_udp_addr).await,
+                            <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                        ) {
+                            tracing::warn!(
+                                route = won.route.label(),
+                                peer = %won.peer_addr,
+                                error = %direct_err,
+                                "Direct QUIC handshake stalled; falling back to minimal-traffic Punch-Assist Bootstrap"
+                            );
+                            mux_handle.set_relay_route(Some(RelayRoute {
+                                server_addr,
+                                session_token: token,
+                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                            }));
+                            for _ in 0..3 {
+                                let _ = mux_handle.register_with_relay(server_addr, token).await;
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            let relay_addr =
+                                normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
+                            if let Ok(connecting) = endpoint.connect_with(
+                                client_cfg.clone(),
+                                relay_addr,
+                                "qlink.local",
+                            ) {
+                                if let Ok(Ok(c)) =
+                                    tokio::time::timeout(Duration::from_millis(3500), connecting)
+                                        .await
+                                {
+                                    won.route = RouteKind::RelayBackup;
+                                    won.peer_addr = RELAY_VIRTUAL_PEER_V4;
+                                    bootstrapped = Some(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = bootstrapped {
+                    c
+                } else {
+                    mux_handle.set_relay_route(None);
+                    ws_pump.abort();
+                    ping_responder.abort();
+                    tracing::warn!(
+                        route = won.route.label(),
+                        peer = %won.peer_addr,
+                        error = %direct_err,
+                        "Direct QUIC handshake failed while pure relay is in maintenance"
+                    );
+                    return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
+                }
             }
             Err(e) => {
                 ws_pump.abort();
@@ -1313,6 +1472,9 @@ impl ViewerSession {
         };
 
         if let Some(ref h) = local_trickle_abort {
+            h.abort();
+        }
+        if let Some(ref h) = qad_trickle_abort {
             h.abort();
         }
         let effective_qlog_profile = if won.route == RouteKind::RelayBackup {
@@ -1362,8 +1524,8 @@ impl ViewerSession {
                 None => None,
             },
         };
-        let allow_full_relay_rescue =
-            allow_pure_relay && resp.relay_grant.as_ref().is_none_or(|g| !g.assist_only);
+        let allow_full_relay_rescue = effective_allow_pure_relay;
+        let assist_bootstrap_only = won.route == RouteKind::RelayBackup && !allow_full_relay_rescue;
         let need_session_relay =
             won.route == RouteKind::RelayBackup || allow_full_relay_rescue || persistent_bgp_assist;
         let armed_relay = if allow_full_relay_rescue {
@@ -1439,6 +1601,241 @@ impl ViewerSession {
                 }
             }
         });
+
+        // Minimal-traffic Punch-Assist Bootstrap promotion:
+        // Pure relay is OFF, so we borrowed Hub UDP 3479 strictly for ~8 KiB of QUIC control-plane
+        // signaling (`PunchSync` + `SwitchPath`) with ZERO video/audio frames. Promote to Direct
+        // P2P (LAN / IPv6 / IPv4 Birthday) BEFORE returning `ViewerSession` and immediately clear
+        // Hub relay; if P2P still cannot converge after 2 full rounds, fail cleanly without ever
+        // streaming media over the server!
+        let mut promoted_from_assist_bootstrap = false;
+        if assist_bootstrap_only {
+            emit_stage("借道协同加速 P2P 打洞...");
+            if let Ok(guard) = seen_remote_direct.lock() {
+                for &sa in guard.iter() {
+                    if !remote_direct_candidates.contains(&sa) {
+                        remote_direct_candidates.push(sa);
+                    }
+                }
+            }
+            let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+            let mut promoted_win: Option<(SocketAddr, u64)> = None;
+            for round_id in 1u64..=2 {
+                let mut fresh_addrs = local_addrs_for_punch
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Some(qad_addr) = mux_handle.relay_observed_addr() {
+                    let s = qad_addr.to_string();
+                    if !fresh_addrs.contains(&s) {
+                        fresh_addrs.push(s);
+                    }
+                }
+                let local_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
+                let mut pub_v4_by_ip: std::collections::HashMap<std::net::Ipv4Addr, Vec<u16>> =
+                    std::collections::HashMap::new();
+                let mut any_v4_by_ip: std::collections::HashMap<std::net::Ipv4Addr, Vec<u16>> =
+                    std::collections::HashMap::new();
+                for &sa in &remote_direct_candidates {
+                    if let SocketAddr::V4(v4) = sa {
+                        let target_map = if qlink_net::upnp::is_routable_public_v4(*v4.ip()) {
+                            &mut pub_v4_by_ip
+                        } else {
+                            &mut any_v4_by_ip
+                        };
+                        let e = target_map.entry(*v4.ip()).or_default();
+                        if !e.contains(&v4.port()) {
+                            e.push(v4.port());
+                        }
+                    }
+                }
+                let chosen_v4 = pub_v4_by_ip
+                    .iter()
+                    .next()
+                    .or_else(|| any_v4_by_ip.iter().next())
+                    .map(|(&ip, ports)| (ip, ports.clone()));
+                let remote_stride = chosen_v4.as_ref().and_then(|(_, ports)| {
+                    if ports.len() >= 2 {
+                        let d = ports[1] as i32 - ports[0] as i32;
+                        (d != 0 && d.abs() <= 16).then_some(d)
+                    } else {
+                        None
+                    }
+                });
+                let remote_inferred_nat = if chosen_v4.as_ref().is_some_and(|(_, p)| p.len() >= 2) {
+                    NatType::Symmetric {
+                        stride: remote_stride,
+                    }
+                } else {
+                    NatType::Unknown
+                };
+                let mut my_role = negotiate_birthday_role(local_nat, remote_inferred_nat, true);
+                if my_role == BirthdayRole::None && chosen_v4.is_some() {
+                    // Direct Phase-0 already failed; force asymmetric 256-socket Birthday even
+                    // when STUN didn't finish (R1: mobile HardOpener <-> Host EasySprayer;
+                    // R2: reverse roles so home-Symmetric <-> mobile-Cone also converges!).
+                    my_role = if round_id == 1 {
+                        BirthdayRole::HardOpener
+                    } else {
+                        BirthdayRole::EasySprayer
+                    };
+                }
+                let round_seed = rand::random::<u64>().max(1);
+                let _ = out_tx
+                    .send(ControlMessage {
+                        seq: 0,
+                        ts_ms: now_ms(),
+                        payload: Some(ControlPayload::PunchSync(PunchSync {
+                            round_id,
+                            allow_birthday: my_role != BirthdayRole::None,
+                            fresh_addrs,
+                            sender_nat_hint: local_nat.to_hint(),
+                            peer_birthday_role: my_role.complement() as u32,
+                            round_seed,
+                        })),
+                    })
+                    .await;
+                let mut guard = probe_rx_slot.lock().await;
+                let Some(rx) = guard.as_mut() else {
+                    break;
+                };
+                let mut promoted = run_p2p_promotion_probe_burst_ex(
+                    &mux_handle,
+                    rx,
+                    &probe_key,
+                    &remote_direct_candidates,
+                    &mut ctrl,
+                    Duration::from_millis(180),
+                    true,
+                )
+                .await;
+                if promoted.is_none() && my_role != BirthdayRole::None {
+                    if let Some((hard_ip, ref anchor_ports)) = chosen_v4 {
+                        if let Some(_permit) = BgBirthdayPermit::try_acquire() {
+                            let cfg = BgBirthdayConfig {
+                                easy_spray_ports: if round_id == 1 {
+                                    BG_BIRTHDAY_EASY_SPRAY_ROUND1
+                                } else {
+                                    BG_BIRTHDAY_EASY_SPRAY_ROUND2
+                                },
+                                timeout: Duration::from_millis(2800),
+                                round_seed,
+                                ..BgBirthdayConfig::default()
+                            };
+                            let bg_win = match my_role {
+                                BirthdayRole::EasySprayer | BirthdayRole::DualStride => {
+                                    run_bg_birthday_easy_sprayer(
+                                        mux_handle.clone(),
+                                        rx,
+                                        probe_key,
+                                        hard_ip,
+                                        anchor_ports,
+                                        remote_stride,
+                                        cfg,
+                                        None,
+                                    )
+                                    .await
+                                }
+                                BirthdayRole::HardOpener => {
+                                    let targets: Vec<SocketAddr> = remote_direct_candidates
+                                        .iter()
+                                        .copied()
+                                        .filter(|a| a.is_ipv4())
+                                        .collect();
+                                    run_bg_birthday_hard_opener(
+                                        mux_handle.clone(),
+                                        probe_key,
+                                        targets,
+                                        cfg,
+                                        None,
+                                    )
+                                    .await
+                                }
+                                BirthdayRole::None => None,
+                            };
+                            if let Some(win) = bg_win {
+                                let ep = mux_handle.switch_alias_with_dual_send(
+                                    PhysicalTarget::Direct(win.peer_addr),
+                                    Duration::from_millis(120),
+                                );
+                                promoted = Some((win.peer_addr, ep));
+                            }
+                        }
+                    }
+                }
+                if let Some((peer_addr, epoch)) = promoted {
+                    let route_kind = match peer_addr {
+                        SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => 0,
+                        SocketAddr::V6(_) => 1,
+                        SocketAddr::V4(_) => 2,
+                    };
+                    let _ = out_tx
+                        .send(ControlMessage {
+                            seq: 0,
+                            ts_ms: now_ms(),
+                            payload: Some(ControlPayload::SwitchPath(SwitchPath {
+                                epoch,
+                                route_kind,
+                                peer_addr: peer_addr.to_string(),
+                                overlap_ms: 120,
+                            })),
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    won.route = match route_kind {
+                        0 => RouteKind::LanDirect,
+                        1 => RouteKind::Ipv6Direct,
+                        _ => RouteKind::Ipv4P2p,
+                    };
+                    won.peer_addr = peer_addr;
+                    won.rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
+                    promoted_win = Some((peer_addr, epoch));
+                    tracing::info!(
+                        round_id,
+                        route = won.route.label(),
+                        peer = %peer_addr,
+                        "Minimal-traffic Punch-Assist Bootstrap promoted to Direct P2P; releasing Hub relay"
+                    );
+                    if !persistent_bgp_assist {
+                        let clean_mux = mux_handle.clone();
+                        let clean_cf = cf_relay_slot.clone();
+                        let clean_cf_ws_bg = cf_ws_bg_slot.clone();
+                        let clean_masque = masque_relay_slot.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            clean_mux.set_relay_route(None);
+                            disarm_viewer_cf_ws(&clean_mux, &clean_cf, &clean_cf_ws_bg);
+                            clean_mux.set_masque_relay(None);
+                            *clean_masque.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            let _ = clean_mux.refresh_transmit_segments();
+                        });
+                    }
+                    break;
+                }
+                if round_id == 1 {
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            if promoted_win.is_some() {
+                promoted_from_assist_bootstrap = true;
+            } else {
+                *no_retry_on_err = true;
+                conn.close(0u32.into(), b"p2p_assist_failed");
+                mux_handle.set_relay_route(None);
+                disarm_viewer_cf_ws(&mux_handle, &cf_relay_slot, &cf_ws_bg_slot);
+                mux_handle.set_masque_relay(None);
+                if let Some(ref h) = ws_pump_handle {
+                    h.abort();
+                }
+                tracing::warn!(
+                    candidates = remote_direct_candidates.len(),
+                    "Minimal-traffic Punch-Assist Bootstrap exhausted 2 rounds without Direct P2P; aborting with 0 media relayed"
+                );
+                return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
+            }
+        }
+        let _ = promoted_from_assist_bootstrap;
 
         // P4: Inbound `0x06` E2EE BGP Assist pump (delivers mirrored Opus audio straight to
         // `audio_tx`, where `OrderedAudioReceiver` deduplicates by `seq` with 0 glitch).
@@ -1580,6 +1977,7 @@ impl ViewerSession {
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
             decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
+            decoder.set_require_explicit_ltr_flag(true);
             let mut migration_ctrl = PathMigrationController::new(if safe_mode_plan1 {
                 PathMigrationConfig::safe_plan1()
             } else {
@@ -2171,8 +2569,18 @@ impl ViewerSession {
                                 }
                             }
                         }
+                        let remote_stride = v4_ports_by_ip.values().find_map(|ports| {
+                            if ports.len() >= 2 {
+                                let d = ports[1] as i32 - ports[0] as i32;
+                                (d != 0 && d.abs() <= 16).then_some(d)
+                            } else {
+                                None
+                            }
+                        });
                         let remote_inferred_nat = if v4_ports_by_ip.values().any(|p| p.len() >= 2) {
-                            NatType::Symmetric { stride: None }
+                            NatType::Symmetric {
+                                stride: remote_stride,
+                            }
                         } else {
                             NatType::Unknown
                         };
@@ -2236,7 +2644,7 @@ impl ViewerSession {
                                                 probe_key,
                                                 hard_ip,
                                                 anchor_ports,
-                                                None,
+                                                remote_stride,
                                                 cfg,
                                                 None,
                                             )
@@ -2322,7 +2730,12 @@ impl ViewerSession {
                                     remote_nat: "Unknown".to_string(),
                                     mode: prom_mode.clone(),
                                     initial_route: prom_init_route.clone(),
-                                    final_route: if route_kind == 0 { "lan" } else { "ipv4_p2p" }.into(),
+                                    final_route: match route_kind {
+                                        0 => "lan",
+                                        1 => "ipv6",
+                                        _ => "ipv4_p2p",
+                                    }
+                                    .into(),
                                     promoted_to_p2p: true,
                                     cf_fallback_to_aliyun,
                                     signaling_ms,
@@ -2333,7 +2746,7 @@ impl ViewerSession {
                                     fail_reason: None,
                                 },
                             );
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            tokio::time::sleep(Duration::from_millis(450)).await;
                             disarm_viewer_cf_ws(&prom_mux, &prom_cf_slot, &prom_cf_ws_bg_slot);
                             prom_mux.set_masque_relay(None);
                             *prom_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2919,6 +3332,7 @@ impl ViewerSession {
             let mut decoder = FecDecoder::new();
             decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
             decoder.set_ltr_enabled(!qlink_proto::media::is_ltr_disabled());
+            decoder.set_require_explicit_ltr_flag(true);
             let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_idr_req = Instant::now();
@@ -3293,4 +3707,59 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+async fn derive_hub_stun_addrs(hub_ws_url: &str) -> (Option<SocketAddr>, Vec<SocketAddr>) {
+    let Some(without_scheme) = hub_ws_url
+        .trim()
+        .strip_prefix("wss://")
+        .or_else(|| hub_ws_url.trim().strip_prefix("ws://"))
+        .or_else(|| hub_ws_url.trim().strip_prefix("https://"))
+        .or_else(|| hub_ws_url.trim().strip_prefix("http://"))
+    else {
+        return (None, Vec::new());
+    };
+    let Some(authority) = without_scheme.split('/').next().map(str::trim) else {
+        return (None, Vec::new());
+    };
+    if authority.is_empty() {
+        return (None, Vec::new());
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split(']').next().map(str::trim) {
+            Some(h) if !h.is_empty() => h,
+            _ => return (None, Vec::new()),
+        }
+    } else {
+        match authority.split(':').next().map(str::trim) {
+            Some(h) if !h.is_empty() => h,
+            _ => return (None, Vec::new()),
+        }
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return (Some(SocketAddr::new(ip, 3478)), Vec::new());
+    }
+    let Ok(Ok(resolved)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::lookup_host((host, 3478)),
+    )
+    .await
+    else {
+        return (None, Vec::new());
+    };
+    let mut v4 = None;
+    let mut v6 = None;
+    for sa in resolved {
+        if sa.is_ipv4() && v4.is_none() {
+            v4 = Some(sa);
+        } else if sa.is_ipv6() && v6.is_none() {
+            v6 = Some(sa);
+        }
+    }
+    match (v4, v6) {
+        (Some(a4), Some(a6)) => (Some(a4), vec![a6]),
+        (Some(a4), None) => (Some(a4), Vec::new()),
+        (None, Some(a6)) => (Some(a6), Vec::new()),
+        (None, None) => (None, Vec::new()),
+    }
 }

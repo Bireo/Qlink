@@ -683,14 +683,14 @@ impl MuxHandle {
         }
     }
 
-    /// Returns the known direct address matching `prefer_v6`, falling back to `known_direct`.
+    /// Returns the known direct address strictly matching `prefer_v6` (never crosses IP family).
     pub fn known_direct_for_family(&self, prefer_v6: bool) -> Option<SocketAddr> {
         let guard = self.peer_alias.read().unwrap();
         let alias = guard.as_ref()?;
         if prefer_v6 {
-            alias.known_direct_v6.or(alias.known_direct)
+            alias.known_direct_v6
         } else {
-            alias.known_direct_v4.or(alias.known_direct)
+            alias.known_direct_v4
         }
     }
 

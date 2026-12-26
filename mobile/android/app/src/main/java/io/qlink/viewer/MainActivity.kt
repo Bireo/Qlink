@@ -1522,8 +1522,12 @@ private fun QlinkAndroidRoot(
                                     isRelayOnly = isRelay,
                                 )
                                 sessionStatus = "同步桌面画面..."
-                                if (!hasFirstVideoFrame) {
-                                    surfaceDecoderRef.get()?.resetForNewSession()
+                                val decNow = surfaceDecoderRef.get()
+                                // Sync early first-frame render or reset stale decoder state if no frames arrived yet.
+                                if (decNow?.hasRenderedFirstFrame() == true) {
+                                    hasFirstVideoFrame = true
+                                } else if (!hasFirstVideoFrame && decNow?.hasReceivedFrames() != true) {
+                                    decNow?.resetForNewSession()
                                 }
                                 nativeClient.requestIdr()
                                 val appTarget = pendingLaunchAppTarget
@@ -1539,6 +1543,7 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_ERROR -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = localizeDetail(detail)
                                 if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {
@@ -1556,6 +1561,7 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_DISCONNECTED -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
                                 val wasKicked = detail.contains("接管") || detail.contains("主动断开")
                                 sessionStatus = if (wasKicked) detail else "连接已断开"
                                 if (wasKicked) {
@@ -5090,7 +5096,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.6" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.7" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),

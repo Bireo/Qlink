@@ -104,6 +104,34 @@ fn relay_mono_ms() -> u64 {
 /// Stage 6 (QLK-047) + P4 + C4: Lock-free `AtomicPeerPair` SeqLock hot path + `AtomicU64` stats
 /// + smooth 200ms token buckets separated for full Relay (`0x03`) vs low-bandwidth BGP Assist
 /// (`0x06`), supporting live roaming rebind with strict one-way lock ordering.
+/// Real-time kill-switch & budget for minimal-traffic Punch-Assist Bootstrap when `allow_pure_relay = false`.
+/// Allows only tiny E2EE QUIC control-plane coordination (handshake + `PunchSync v2` + `SwitchPath`)
+/// for up to `QLINK_ASSIST_BOOTSTRAP_SECS` (default 12s) and `QLINK_ASSIST_BOOTSTRAP_KIB` (default 128 KiB),
+/// strictly blocking sustained video relay traffic while unlocking 256-socket asymmetric P2P punching.
+pub fn assist_bootstrap_window_ms() -> u64 {
+    std::env::var("QLINK_ASSIST_BOOTSTRAP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(12)
+        .min(30)
+        * 1000
+}
+
+pub fn assist_bootstrap_max_bytes() -> u64 {
+    std::env::var("QLINK_ASSIST_BOOTSTRAP_KIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(128)
+        .min(1024)
+        * 1024
+}
+
+fn hub_dual_stack_disabled() -> bool {
+    std::env::var("QLINK_HUB_DISABLE_DUAL_STACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
 struct RelaySession {
     peers_pair: AtomicPeerPair,
     created_at_ms: u64,
@@ -112,6 +140,8 @@ struct RelaySession {
     window_bytes: AtomicU64,
     assist_bucket_200ms: AtomicU64,
     assist_bytes: AtomicU64,
+    bootstrap_started_ms: AtomicU64,
+    bootstrap_bytes: AtomicU64,
 }
 
 impl RelaySession {
@@ -125,6 +155,8 @@ impl RelaySession {
             window_bytes: AtomicU64::new(0),
             assist_bucket_200ms: AtomicU64::new(bucket),
             assist_bytes: AtomicU64::new(0),
+            bootstrap_started_ms: AtomicU64::new(0),
+            bootstrap_bytes: AtomicU64::new(0),
         }
     }
 
@@ -183,6 +215,39 @@ impl RelaySession {
             n,
             max_bytes_per_sec,
         )
+    }
+
+    /// Strict hard-capped budget for `assist_only` Punch-Assist Bootstrap (`<=12s` from first
+    /// non-registration bootstrap packet, hard-capped at `60s` from session creation, and `<=128 KiB`).
+    fn record_and_check_bootstrap(&self, now_ms: u64, n: usize) -> bool {
+        const MAX_SESSION_AGE_MS: u64 = 60_000;
+        let max_win = assist_bootstrap_window_ms();
+        let max_bytes = assist_bootstrap_max_bytes();
+        if max_win == 0 || max_bytes == 0 {
+            return false;
+        }
+        if now_ms.saturating_sub(self.created_at_ms) > MAX_SESSION_AGE_MS {
+            return false;
+        }
+        let stamp = now_ms.max(1);
+        let started_ms = match self.bootstrap_started_ms.compare_exchange(
+            0,
+            stamp,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => stamp,
+            Err(prev) => prev,
+        };
+        if now_ms.saturating_sub(started_ms) > max_win {
+            return false;
+        }
+        let prev = self.bootstrap_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        if prev.saturating_add(n as u64) > max_bytes {
+            return false;
+        }
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+        true
     }
 }
 
@@ -589,6 +654,42 @@ pub async fn start_hub_with_store(
     start_hub_with_security(args, data_file, SecurityConfig::from_env()).await
 }
 
+fn bind_single_udp_dual_stack_or_addr(bind_addr: SocketAddr) -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    // When binding wildcard IPv4 `0.0.0.0:port`, prefer a dual-stack `[::]:port` socket
+    // (`IPV6_V6ONLY = false`) so the same STUN/Relay port natively serves BOTH IPv4 and IPv6
+    // mobile cellular clients (falling back cleanly to IPv4-only if the host lacks IPv6).
+    if bind_addr.is_ipv4() && bind_addr.ip().is_unspecified() && !hub_dual_stack_disabled() {
+        let v6_addr = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), bind_addr.port());
+        if let Ok(sock) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            let _ = sock.set_reuse_address(true);
+            if sock.set_only_v6(false).is_ok()
+                && sock.set_nonblocking(true).is_ok()
+                && sock.bind(&v6_addr.into()).is_ok()
+            {
+                let std_sock: std::net::UdpSocket = sock.into();
+                if let Ok(tokio_sock) = UdpSocket::from_std(std_sock) {
+                    return Ok(tokio_sock);
+                }
+            }
+        }
+    }
+    let domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
+    if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
+        let _ = sock.set_only_v6(false);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
+
 fn bind_tuned_udp_sockets(bind_addr: SocketAddr, workers: usize, buf_bytes: usize) -> Result<Vec<UdpSocket>> {
     use socket2::{Domain, Protocol, Socket, Type};
     #[cfg(unix)]
@@ -598,33 +699,74 @@ fn bind_tuned_udp_sockets(bind_addr: SocketAddr, workers: usize, buf_bytes: usiz
         let _ = workers;
         1usize
     };
-    let domain = if bind_addr.is_ipv6() {
-        Domain::IPV6
+    let try_dual_v6 =
+        bind_addr.is_ipv4() && bind_addr.ip().is_unspecified() && !hub_dual_stack_disabled();
+    let bind_candidates: Vec<(Domain, SocketAddr, bool)> = if try_dual_v6 {
+        vec![
+            (
+                Domain::IPV6,
+                SocketAddr::new(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    bind_addr.port(),
+                ),
+                true,
+            ),
+            (Domain::IPV4, bind_addr, false),
+        ]
     } else {
-        Domain::IPV4
+        vec![(
+            if bind_addr.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            },
+            bind_addr,
+            bind_addr.is_ipv6() && bind_addr.ip().is_unspecified(),
+        )]
     };
-    let mut out = Vec::with_capacity(count);
-    let mut actual_bind_addr = bind_addr;
-    for idx in 0..count {
-        let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        let _ = sock.set_reuse_address(true);
-        #[cfg(unix)]
-        if count > 1 {
-            // Must set SO_REUSEPORT on socket 0 BEFORE bind() so `:0` ephemeral port siblings
-            // can also bind to the resolved port without EADDRINUSE.
-            sock.set_reuse_port(true)?;
+
+    let mut last_err = None;
+    for (domain, start_addr, dual_v6) in bind_candidates {
+        let mut out = Vec::with_capacity(count);
+        let mut actual_bind_addr = start_addr;
+        let mut ok = true;
+        for idx in 0..count {
+            let res: Result<UdpSocket> = (|| {
+                let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+                let _ = sock.set_reuse_address(true);
+                if dual_v6 {
+                    sock.set_only_v6(false)?;
+                }
+                #[cfg(unix)]
+                if count > 1 {
+                    // Must set SO_REUSEPORT on socket 0 BEFORE bind() so `:0` ephemeral port siblings
+                    // can also bind to the resolved port without EADDRINUSE.
+                    sock.set_reuse_port(true)?;
+                }
+                let _ = sock.set_recv_buffer_size(buf_bytes);
+                let _ = sock.set_send_buffer_size(buf_bytes);
+                sock.set_nonblocking(true)?;
+                sock.bind(&actual_bind_addr.into())?;
+                let std_sock: std::net::UdpSocket = sock.into();
+                if idx == 0 {
+                    actual_bind_addr = std_sock.local_addr()?;
+                }
+                Ok(UdpSocket::from_std(std_sock)?)
+            })();
+            match res {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    last_err = Some(e);
+                    ok = false;
+                    break;
+                }
+            }
         }
-        let _ = sock.set_recv_buffer_size(buf_bytes);
-        let _ = sock.set_send_buffer_size(buf_bytes);
-        sock.set_nonblocking(true)?;
-        sock.bind(&actual_bind_addr.into())?;
-        let std_sock: std::net::UdpSocket = sock.into();
-        if idx == 0 {
-            actual_bind_addr = std_sock.local_addr()?;
+        if ok && !out.is_empty() {
+            return Ok(out);
         }
-        out.push(UdpSocket::from_std(std_sock)?);
     }
-    Ok(out)
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to bind UDP relay sockets")))
 }
 
 /// Starts Qlink Hub with explicit persistent storage and custom `SecurityConfig`.
@@ -633,7 +775,7 @@ pub async fn start_hub_with_security(
     data_file: Option<PathBuf>,
     security_cfg: SecurityConfig,
 ) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
-    let stun_sock = UdpSocket::bind(args.stun_bind).await?;
+    let stun_sock = bind_single_udp_dual_stack_or_addr(args.stun_bind)?;
     let default_relay_workers: usize = if cfg!(unix) {
         std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 16))
     } else {
@@ -667,7 +809,7 @@ pub async fn start_hub_with_security(
         }
     };
     let stun2_sock = match stun2_bind {
-        Some(addr) => match UdpSocket::bind(addr).await {
+        Some(addr) => match bind_single_udp_dual_stack_or_addr(addr) {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::warn!(bind = %addr, error = %e, "Optional secondary STUN port unavailable; continuing with primary STUN");
@@ -3078,7 +3220,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.2.6";
+pub const LATEST_CLIENT_VERSION: &str = "2.2.7";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
 const GITHUB_ICON_URL: &str =
@@ -3157,7 +3299,7 @@ fn build_effective_update_manifest(_origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "- 全面优化远控延迟、高帧率流畅度与弱网抗丢包表现\n- 修复虚拟鼠标偶发消失、锁屏断连与系统语音输入中断问题\n- 升级触控拖拽框选、双端设备左滑删除及麦克风通话体验\n- 重绘安卓全套图标并优化按键映射、悬浮球与工具栏交互",
+        "notes": "- 新增最小流量协同辅助打洞与双栈 IPv6 探测，大幅提升 4G/5G 流量直连成功率\n- 修复连接初期及偶发掉 0 帧问题，解决高刷模式下帧率正常但画面静止卡死\n- 彻底修复安卓端首帧及重连卡在加载桌面内容、HEVC 回退黑屏问题",
         "mandatory": false,
         "windows": {
             "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
@@ -3441,7 +3583,7 @@ fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("2026-12-26T12:00:00Z")
+        .unwrap_or("2026-12-26T17:20:00Z")
         .to_string();
     let source_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
     let icon_url = GITHUB_ICON_URL.to_string();
@@ -4214,7 +4356,9 @@ async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
                 continue;
             }
             let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
-            if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+            let pure_relay_allowed = state.accounts.allow_pure_relay();
+            let bootstrap_only = magic == MAGIC_RELAY && !is_reg && !pure_relay_allowed;
+            if bootstrap_only && !state.bgp_assist_enabled {
                 continue;
             }
             if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
@@ -4237,6 +4381,14 @@ async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
                 let _ = sock.send_to(&qad, dst).await;
             } else if magic == MAGIC_ASSIST {
                 if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                        let dst = relay_batch::normalize_udp_target(local_addr, peer);
+                        let _ = sock.send_to(&legacy_buf[..n], dst).await;
+                    }
+                }
+            } else if bootstrap_only {
+                if sess.record_and_check_bootstrap(now_ms, n) {
                     if let Some(peer) = target {
                         state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
                         let dst = relay_batch::normalize_udp_target(local_addr, peer);
@@ -4294,7 +4446,9 @@ async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
                 continue;
             }
             let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
-            if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+            let pure_relay_allowed = state.accounts.allow_pure_relay();
+            let bootstrap_only = magic == MAGIC_RELAY && !is_reg && !pure_relay_allowed;
+            if bootstrap_only && !state.bgp_assist_enabled {
                 continue;
             }
             if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
@@ -4324,6 +4478,17 @@ async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
                 }
             } else if magic == MAGIC_ASSIST {
                 if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+                    if let Some(peer) = target {
+                        assist_bytes_batch += n as u64;
+                        send_buf.push(
+                            relay_batch::normalize_udp_target(local_addr, peer),
+                            idx,
+                            n,
+                        );
+                    }
+                }
+            } else if bootstrap_only {
+                if sess.record_and_check_bootstrap(now_ms, n) {
                     if let Some(peer) = target {
                         assist_bytes_batch += n as u64;
                         send_buf.push(
@@ -4628,5 +4793,32 @@ mod relay_c4_tests {
             assert_eq!(socks.len(), 1);
             assert_ne!(socks[0].local_addr().unwrap().port(), 0);
         }
+    }
+
+    #[test]
+    fn assist_bootstrap_enforces_byte_and_time_cap_and_kill_switch() {
+        let sess = RelaySession::new(1_000);
+        // Default window is 12s and default byte cap is 128 KiB.
+        assert!(sess.record_and_check_bootstrap(1_500, 16 * 1024));
+        assert!(sess.record_and_check_bootstrap(2_000, 112 * 1024));
+        // Exceeding 128 KiB cap must hard-drop immediately!
+        assert!(!sess.record_and_check_bootstrap(2_100, 1));
+
+        // Bootstrap starting 5s after session creation still receives the full 12s window
+        // (15_000..=27_000) and enforces the 128 KiB byte cap.
+        let sess2 = RelaySession::new(10_000);
+        assert!(sess2.record_and_check_bootstrap(15_000, 64 * 1024));
+        assert!(sess2.record_and_check_bootstrap(26_999, 64 * 1024));
+        // Exceeding 128 KiB cap within window must hard-drop!
+        assert!(!sess2.record_and_check_bootstrap(26_999, 1));
+        // Exceeding 12s window from bootstrap start must hard-drop!
+        let sess3 = RelaySession::new(10_000);
+        assert!(sess3.record_and_check_bootstrap(15_000, 1_024));
+        assert!(sess3.record_and_check_bootstrap(26_999, 1_024));
+        assert!(!sess3.record_and_check_bootstrap(27_001, 1_024));
+
+        // Hard 60s age ceiling from `created_at_ms` must still reject stale sessions.
+        let sess4 = RelaySession::new(10_000);
+        assert!(!sess4.record_and_check_bootstrap(70_001, 1_024));
     }
 }
