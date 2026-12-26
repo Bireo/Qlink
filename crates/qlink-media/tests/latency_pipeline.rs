@@ -47,6 +47,7 @@ fn governor_fps_decision_maps_to_target_fps() {
     assert_eq!(map_fps_decision(Some(Some(3)), 60, 144), Some(15));
     // Restoring to a ceiling we are already at is a no-op (no needless encoder rebuild).
     assert_eq!(map_fps_decision(Some(None), 144, 144), None);
-    // The ceiling itself is clamped to the supported 15..=144 range.
-    assert_eq!(map_fps_decision(Some(Some(200)), 60, 200), Some(144));
+    // The ceiling itself is clamped to the supported 15..=240 range.
+    assert_eq!(map_fps_decision(Some(Some(200)), 60, 200), Some(200));
+    assert_eq!(map_fps_decision(Some(Some(300)), 60, 300), Some(240));
 }

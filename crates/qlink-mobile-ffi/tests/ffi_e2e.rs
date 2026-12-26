@@ -347,8 +347,8 @@ async fn mobile_ffi_hello_advertises_h264_only_and_opus_audio() {
             hello.codecs
         );
         assert!(
-            hello.supports_opus_audio,
-            "Mobile Hello must advertise Opus (0x20) audio support"
+            !hello.supports_opus_audio,
+            "Mobile Hello must keep Opus (0x20) disabled in favor of 36.3 dB Stereo ADPCM over STREAM_AUDIO_V2"
         );
         assert!(
             !hello.supports_hw_cursor_passthrough,

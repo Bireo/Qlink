@@ -171,6 +171,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
 
     let host_bin = env!("CARGO_BIN_EXE_qlink-host-win");
     let child = Command::new(host_bin)
+        .env("QLINK_ALLOW_MULTI_VIEWER", "1")
         .args([
             "--hub-url",
             &hub_ws_url,
@@ -515,16 +516,54 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
         }
     }
 
-    // S1 Capability Gate: Controller download MUST succeed cleanly DURING peak multi-viewer storm,
-    // while read-only Viewers (`PRESET_VIEW_ONLY`) are denied both upload and unauthorized download!
+    // S1 Capability Gate & M3 Isolation: primary `ctrl.conn` (`qlink/2`) MUST reject bulk download,
+    // while `ctrl_bulk` bound via `qlink-bulk/2` MUST succeed cleanly DURING peak multi-viewer storm,
+    // and read-only Viewers (`PRESET_VIEW_ONLY`) are denied upload and unauthorized download!
     let dl_out = dl_dir.join("endurance_out.bin");
-    download_file_resumable(&ctrl.conn, "endurance.bin", &dl_out, 0, |_, _| {})
+    assert!(
+        download_file_resumable(&ctrl.conn, "endurance.bin", &dl_out, 0, |_, _| {})
+            .await
+            .is_err(),
+        "M3 isolation: primary interactive qlink/2 ctrl.conn must reject bulk download!"
+    );
+    let mut ctrl_bulk = ViewerSession::connect_bulk_bound(
+        &ctrl_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        true,
+        Some(&ctrl.session_id),
+    )
+    .await
+    .expect("Controller qlink-bulk/2 connect_bulk_bound must succeed under multi-viewer storm");
+    let mut ctrl_bulk_bound = false;
+    let bulk_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < bulk_dl {
+        if let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(250), ctrl_bulk.recv_control()).await
+        {
+            if let Some(ControlPayload::HostStatus(hs)) = msg.payload {
+                assert!(hs.auth_accepted, "ctrl_bulk HostStatus rejected: {hs:?}");
+                if hs.auth_message == "bind_bulk_ok" {
+                    ctrl_bulk_bound = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(ctrl_bulk_bound, "ctrl_bulk must receive bind_bulk_ok HostStatus!");
+    download_file_resumable(&ctrl_bulk.conn, "endurance.bin", &dl_out, 0, |_, _| {})
         .await
-        .expect("Controller file download must succeed under multi-viewer storm");
+        .expect("Controller file download on qlink-bulk/2 must succeed under multi-viewer storm");
     assert_eq!(
         blake3::hash(&std::fs::read(&dl_out).unwrap()).to_hex().to_string(),
         seed_hash
     );
+    drop(ctrl_bulk);
     assert!(
         upload_file_resumable(&viewers[0].conn, &dl_out, "should_fail.bin", |_, _| {})
             .await

@@ -3,12 +3,12 @@
 //! Launches a real `qlink-hub` + the REAL compiled `qlink-host-win.exe` binary on this Windows PC
 //! (real DXGI/WGC + real NVIDIA NVENC ULL + real Win32 `PhysicalOverlayManager` layered HWNDs +
 //! real `PrivacyScreen` + real `HostSessionHub` + real `MultiVoiceMixer`), and drives:
-//!   - **1 Controller + 4 Concurrent Viewers (`INP-15`, `INP-16`, `COMBO-03`)** simultaneously!
+//!   - **1 Controller + 3 Concurrent Viewers (`INP-15`, `INP-16`, `COMBO-03`, `MAX_V2_CONCURRENT_VIEWERS = 4`)** simultaneously (plus 4th Viewer cap-rejection check)!
 //!   - Strict Host protocol-layer isolation: Viewers attempt forged Input / FastMouse / Clipboard
 //!     (read & write!) / HostCommand(Lock/Shutdown/Privacy) / File Upload / Terminal / PortForward ->
 //!     100% REJECTED at Host protocol layer!
 //!   - Confirmed Viewer Whitelist: Viewers execute real **Annotations (`VIEW-01`, `DESK-08`)**,
-//!     **Download-Only File Transfer (`VIEW-03`)**, **Multi-Viewer Voice Chat (`VIEW-04`)**, and
+//!     **Controller File Transfer (`CAP_FILE_DOWNLOAD`) with Viewer S1 Download/ListDir Rejection**, **Multi-Viewer Voice Chat (`VIEW-04`)**, and
 //!     **Message Popups (`VIEW-05`, anti-phishing + BiDi/RTL strip + flood coalescing)** on Host's
 //!     REAL physical screen!
 //!   - **Privacy Screen 60s Deferred Popup Linkage (`VIEW-11`, `PRIV-01/02/03/06`)**: Controller turns
@@ -149,7 +149,7 @@ fn stress_cli_01_02_04_host_binary_args_and_fail_closed() {
     }
 }
 
-/// Full Real-Process 1-Controller + 4-Viewers Ultra-High-Pressure Stress Test on Real GPU!
+/// Full Real-Process 1-Controller + 3-Viewers (+ 4th Viewer Cap-Rejection) Stress Test on Real GPU!
 #[tokio::test]
 async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_and_video() {
     let t0 = Instant::now();
@@ -180,6 +180,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
 
     let bin = env!("CARGO_BIN_EXE_qlink-host-win");
     let child = Command::new(bin)
+        .env("QLINK_ALLOW_MULTI_VIEWER", "1")
         .args([
             "--hub-url",
             &hub_ws_url,
@@ -274,9 +275,9 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     }
     assert!(ctrl_frames >= 3 && ctrl_keyframes >= 1, "Real Host must stream live GPU frames: frames={ctrl_frames} kf={ctrl_keyframes}");
 
-    // 2. Connect 4 Concurrent Viewers (`INP-15`, `COMBO-03`) -> ALL 4 MUST be assigned `SessionRole::Viewer`!
+    // 2. Connect 3 Concurrent Viewers (`INP-15`, `COMBO-03`, v2 cap: 1 Controller + 3 Viewers = 4) -> ALL 3 MUST be assigned `SessionRole::Viewer`!
     let mut viewers = Vec::new();
-    for idx in 0..4usize {
+    for idx in 0..3usize {
         let vid = DeviceIdentity::generate();
         let mut v = ViewerSession::connect(
             &vid,
@@ -335,12 +336,83 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         viewers.push((vid, v, v_epoch));
     }
 
+    // Verify 4th Viewer (5th concurrent non-tools session) is safely rejected by `MAX_V2_CONCURRENT_VIEWERS = 4`!
+    let over_cap_id = DeviceIdentity::generate();
+    let mut over_cap_v = ViewerSession::connect(
+        &over_cap_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+    )
+    .await
+    .expect("Over-cap 4th Viewer transport connect should complete before Hello rejection");
+    over_cap_v
+        .send_control(ControlPayload::Hello(Hello {
+            client_version: "2.2.0-viewer".into(),
+            platform: "windows".into(),
+            codecs: vec![VideoCodec::H264 as i32],
+            supports_444: false,
+            max_fps: 60,
+            max_width: 1920,
+            max_height: 1080,
+            protocol_version: 2,
+            supports_hw_cursor_passthrough: false,
+            supports_nv12_srv_shader: false,
+            supports_fast_input_v2: true,
+            hevc_444_decode: false,
+            requested_role: SessionRole::Viewer as i32,
+            sender_name: "Viewer-OverCap".into(),
+            supports_opus_audio: false,
+            capabilities: None,
+            force_takeover: false,
+            cellular_network: false,
+            supports_sliding_rlnc_v1: false,
+        }))
+        .await
+        .ok();
+    let mut over_cap_rejected = false;
+    let mut over_cap_got_role = false;
+    let cap_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < cap_dl {
+        match tokio::time::timeout(Duration::from_millis(250), over_cap_v.recv_control()).await {
+            Ok(Some(msg)) => match msg.payload {
+                Some(ControlPayload::HostStatus(hs)) => {
+                    assert!(
+                        !hs.auth_accepted,
+                        "Over-cap 4th Viewer MUST NOT receive auth_accepted=true: {hs:?}"
+                    );
+                    over_cap_rejected = true;
+                    break;
+                }
+                Some(ControlPayload::RoleUpdate(_)) => {
+                    over_cap_got_role = true;
+                    break;
+                }
+                _ => {}
+            },
+            Ok(None) => {
+                over_cap_rejected = true;
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(
+        over_cap_rejected && !over_cap_got_role,
+        "Over-cap 4th Viewer (5th non-tools session) MUST be rejected and NEVER granted RoleUpdate!"
+    );
+    drop(over_cap_v);
+
     // =========================================================================
-    // 3. INP-16 & VIEW-03: Protocol-Layer Attack Storm from Viewers + Download-Only Allowed!
+    // 3. INP-16 & VIEW-03: Protocol-Layer Attack Storm from Viewers + M3 qlink-bulk/2 S1 Gate!
     // =========================================================================
     // Viewer #0 blasts forbidden commands: Input, FastMouse, Clipboard, HostCommand(Shutdown/Lock/Privacy),
     // File Upload, ConPTY Terminal -> ALL MUST BE REJECTED without killing Host!
-    let (_, ref mut v0, v0_epoch) = viewers[0];
+    let (ref v0_id, ref mut v0, v0_epoch) = viewers[0];
     for i in 1..=20u32 {
         let _ = v0.send_mouse_abs_fast_with_seq(i, 0.25, 0.25);
         let _ = v0
@@ -377,7 +449,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         }))
         .await;
 
-    // Viewer #0 File Upload & Terminal MUST fail at Host protocol layer!
+    // Viewer #0 File Upload, Terminal, and unauthorized ListDir / Download MUST fail on primary `qlink/2`!
     let evil_file = viewer_dl_dir.join("evil_up.bin");
     std::fs::write(&evil_file, b"FORBIDDEN_UPLOAD").unwrap();
     assert!(
@@ -389,18 +461,139 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
         RemoteTerminalClient::attach(&v0.conn, "evil-term", 80, 24, None).await.is_err(),
         "Real Host MUST reject Viewer ConPTY Terminal (INP-16)!"
     );
+    assert!(
+        list_remote_dir(&v0.conn, ".").await.is_err(),
+        "Real Host MUST reject read-only Viewer ListDir under S1 PRESET_VIEW_ONLY!"
+    );
+    let viewer_dl_out = viewer_dl_dir.join("shared_doc_v0.bin");
+    assert!(
+        download_file_resumable(&v0.conn, "shared_doc.bin", &viewer_dl_out, 0, |_, _| {})
+            .await
+            .is_err(),
+        "Real Host MUST reject read-only Viewer Download under S1 PRESET_VIEW_ONLY!"
+    );
 
-    // Viewer #0 Download-Only MUST SUCCEED with BLAKE3 integrity!
-    let dir_entries = list_remote_dir(&v0.conn, ".").await.expect("Viewer ListDir must succeed");
-    assert!(dir_entries.iter().any(|e| e.name == "shared_doc.bin"));
-    let dl_out = viewer_dl_dir.join("shared_doc_v0.bin");
-    download_file_resumable(&v0.conn, "shared_doc.bin", &dl_out, 0, |_, _| {})
+    // Even when Viewer #0 dials `qlink-bulk/2` via `connect_bulk_bound`, S1 `PRESET_VIEW_ONLY`
+    // (`CAP_LEGACY_VIEWER & PRESET_FILE_ONLY == 0`) strictly rejects binding and all file/terminal calls!
+    if let Ok(mut v0_bulk) = ViewerSession::connect_bulk_bound(
+        v0_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        true,
+        Some(&v0.session_id),
+    )
+    .await
+    {
+        let mut v0_bulk_rejected = false;
+        let mut v0_bulk_accepted = false;
+        let v0_dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < v0_dl {
+            match tokio::time::timeout(Duration::from_millis(250), v0_bulk.recv_control()).await {
+                Ok(Some(msg)) => {
+                    if let Some(ControlPayload::HostStatus(hs)) = msg.payload {
+                        if !hs.auth_accepted {
+                            v0_bulk_rejected = true;
+                            break;
+                        }
+                        if hs.auth_message == "bind_bulk_ok" {
+                            v0_bulk_accepted = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    v0_bulk_rejected = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(
+            v0_bulk_rejected && !v0_bulk_accepted,
+            "S1 PRESET_VIEW_ONLY must reject Viewer #0 qlink-bulk/2 binding (never grant bind_bulk_ok)!"
+        );
+        assert!(
+            upload_file_resumable(&v0_bulk.conn, &evil_file, "evil_up_bulk.bin", |_, _| {})
+                .await
+                .is_err(),
+            "Real Host MUST reject Viewer File Upload on qlink-bulk/2!"
+        );
+        assert!(!host_root.join("evil_up_bulk.bin").exists());
+        assert!(
+            RemoteTerminalClient::attach(&v0_bulk.conn, "evil-term-bulk", 80, 24, None)
+                .await
+                .is_err(),
+            "Real Host MUST reject Viewer ConPTY Terminal on qlink-bulk/2!"
+        );
+        assert!(
+            list_remote_dir(&v0_bulk.conn, ".").await.is_err(),
+            "Real Host MUST reject read-only Viewer ListDir on qlink-bulk/2!"
+        );
+        assert!(
+            download_file_resumable(&v0_bulk.conn, "shared_doc.bin", &viewer_dl_out, 0, |_, _| {})
+                .await
+                .is_err(),
+            "Real Host MUST reject read-only Viewer Download on qlink-bulk/2!"
+        );
+        drop(v0_bulk);
+    }
+
+    // M3 Isolation: primary interactive `ctrl.conn` (`qlink/2`) MUST reject bulk file streams,
+    // while `ctrl_bulk` bound via `qlink-bulk/2` (`connect_bulk_bound` + `bind_bulk_ok`) MUST SUCCEED!
+    assert!(
+        list_remote_dir(&ctrl.conn, ".").await.is_err(),
+        "M3 isolation: primary interactive qlink/2 ctrl.conn must reject bulk ListDir!"
+    );
+    let mut ctrl_bulk = ViewerSession::connect_bulk_bound(
+        &ctrl_id,
+        ViewerConnectOptions {
+            hub_ws_url: hub_ws_url.clone(),
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_identity.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::from_millis(1200),
+        },
+        true,
+        Some(&ctrl.session_id),
+    )
+    .await
+    .expect("Controller qlink-bulk/2 connect_bulk_bound must succeed");
+    let mut ctrl_bulk_bound = false;
+    let bulk_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < bulk_dl {
+        if let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(250), ctrl_bulk.recv_control()).await
+        {
+            if let Some(ControlPayload::HostStatus(hs)) = msg.payload {
+                assert!(hs.auth_accepted, "ctrl_bulk HostStatus rejected: {hs:?}");
+                if hs.auth_message == "bind_bulk_ok" {
+                    ctrl_bulk_bound = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(ctrl_bulk_bound, "ctrl_bulk must receive bind_bulk_ok HostStatus!");
+
+    // Controller (`CAP_FILE_DOWNLOAD`) ListDir + Download on `qlink-bulk/2` MUST SUCCEED with BLAKE3 integrity!
+    let dir_entries = list_remote_dir(&ctrl_bulk.conn, ".")
         .await
-        .expect("Viewer Download must succeed on real Host!");
+        .expect("Controller ListDir on qlink-bulk/2 must succeed");
+    assert!(dir_entries.iter().any(|e| e.name == "shared_doc.bin"));
+    let dl_out = viewer_dl_dir.join("shared_doc_ctrl.bin");
+    download_file_resumable(&ctrl_bulk.conn, "shared_doc.bin", &dl_out, 0, |_, _| {})
+        .await
+        .expect("Controller Download on qlink-bulk/2 must succeed on real Host!");
     assert_eq!(
         blake3::hash(&std::fs::read(&dl_out).unwrap()).to_hex().to_string(),
         sample_hash
     );
+    drop(ctrl_bulk);
 
     // =========================================================================
     // 4. VIEW-01, VIEW-04, VIEW-05, DESK-08: Real Physical Annotations, Multi-Voice, Popups!
@@ -457,7 +650,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             }
         }
     }
-    assert_eq!(popup_acks_ok, 4, "All 4 Viewers must receive immediate PopupAck from real Host!");
+    assert_eq!(popup_acks_ok, 3, "All 3 Viewers must receive immediate PopupAck from real Host!");
 
     // =========================================================================
     // 5. VIEW-11 & PRIV-01/02/03/06: Privacy Screen ON -> Annotations Dropped & Popup Deferred (60s TTL) -> OFF!
@@ -574,7 +767,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     }
 
     // =========================================================================
-    // 8. INP-17 & VIEW-12: Controller releases control cleanly; drop all 4 Viewers (0 residue),
+    // 8. INP-17 & VIEW-12: Controller releases control cleanly; drop all 3 Viewers (0 residue),
     //    and verify Host stays healthy & responsive!
     // =========================================================================
     ctrl.send_control(ControlPayload::HostCommand(HostCommand {
@@ -593,7 +786,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
     .await
     .unwrap();
 
-    // Drop all 4 Viewers (`VIEW-12`: Host cleans up each sender's physical overlays & sessions!)
+    // Drop all 3 Viewers (`VIEW-12`: Host cleans up each sender's physical overlays & sessions!)
     drop(viewers);
     tokio::time::sleep(Duration::from_millis(250)).await;
 
@@ -607,14 +800,14 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             }
         }
     }
-    assert!(post_frames >= 1, "Host video stream must stay alive after 4 Viewers disconnect (COMBO-07)");
+    assert!(post_frames >= 1, "Host video stream must stay alive after 3 Viewers disconnect (COMBO-07)");
 
     let _ = std::fs::remove_dir_all(&work_dir);
 
     let metrics = serde_json::json!({
-        "concurrent_peers": 5,
+        "concurrent_peers": 4,
         "controllers": 1,
-        "viewers": 4,
+        "viewers": 3,
         "ctrl_initial_frames": ctrl_frames,
         "ctrl_keyframes": ctrl_keyframes,
         "viewer_popup_acks": popup_acks_ok,
@@ -635,7 +828,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             cid.split('-').next().unwrap_or("E2E"),
             t0.elapsed().as_millis() as u64,
             metrics.clone(),
-            "Real qlink-host-win.exe on RTX 3060 GPU with 1 Controller + 4 Concurrent Viewers, protocol isolation, physical overlays, 60s privacy popup deferral, chroma 444/420 toggle, and clean recovery",
+            "Real qlink-host-win.exe on RTX 3060 GPU with 1 Controller + 3 Concurrent Viewers (4-session cap enforced), protocol isolation, physical overlays, 60s privacy popup deferral, chroma 444/420 toggle, and clean recovery",
         );
     }
 }

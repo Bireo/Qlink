@@ -2692,27 +2692,81 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             {
                 Ok(mut s) => {
                     if let Ok(Some(first)) = tokio::time::timeout(Duration::from_millis(4500), s.recv_control()).await {
-                        if let Some(ControlPayload::AuthChallenge(ch)) = first.payload {
-                            if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
-                                let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
-                                let _ = s.send_control(ControlPayload::AuthResponse(resp)).await;
-                                let _ = tokio::time::timeout(Duration::from_secs(5), s.recv_control()).await;
+                        let mut early_rejected: Option<String> = None;
+                        let (seen_initial_hs, initial_epoch) = match first.payload {
+                            Some(ControlPayload::AuthChallenge(ch)) => {
+                                if let Some(code) = preset_code.as_deref().filter(|c| !c.trim().is_empty()) {
+                                    let resp = qlink_advanced::assist_auth::answer_challenge(&ch, code);
+                                    let _ = s.send_control(ControlPayload::AuthResponse(resp)).await;
+                                    if let Ok(Some(reply)) = tokio::time::timeout(Duration::from_secs(5), s.recv_control()).await {
+                                        if let Some(ControlPayload::HostStatus(st)) = reply.payload {
+                                            if !st.auth_accepted {
+                                                early_rejected = Some(st.auth_message);
+                                                (false, None)
+                                            } else if st.auth_message != "authenticated" {
+                                                (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+                                            } else {
+                                                (false, None)
+                                            }
+                                        } else {
+                                            (false, None)
+                                        }
+                                    } else {
+                                        (false, None)
+                                    }
+                                } else {
+                                    (false, None)
+                                }
                             }
-                        }
-                        if s.send_bind_bulk(&identity, &sid).await.is_ok() {
+                            Some(ControlPayload::HostStatus(st)) => {
+                                if !st.auth_accepted {
+                                    early_rejected = Some(st.auth_message);
+                                    (false, None)
+                                } else {
+                                    (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+                                }
+                            }
+                            _ => (false, None),
+                        };
+                        let mut rejected_reason = early_rejected;
+                        if rejected_reason.is_none() && s.send_bind_bulk(&identity, &sid).await.is_ok() {
+                            let mut barrier = BindBulkBarrierState::new(seen_initial_hs, initial_epoch);
                             let dl = Instant::now() + Duration::from_secs(2);
                             while Instant::now() < dl {
                                 let rem = dl.saturating_duration_since(Instant::now());
                                 match tokio::time::timeout(rem, s.recv_control()).await {
-                                    Ok(Some(m)) if matches!(m.payload, Some(ControlPayload::HostStatus(_))) => break,
-                                    Ok(Some(_)) => continue,
+                                    Ok(Some(m)) => {
+                                        if let Some(ControlPayload::HostStatus(ref st)) = m.payload {
+                                            match barrier.on_host_status(st) {
+                                                BindBulkBarrierDecision::Continue => continue,
+                                                BindBulkBarrierDecision::Confirmed => break,
+                                                BindBulkBarrierDecision::Rejected(reason) => {
+                                                    rejected_reason = Some(reason);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                     _ => break,
                                 }
                             }
                         }
-                        let c = s.conn.clone();
-                        autotest_bulk_session = Some(s);
-                        Ok((c, "qlink-bulk/2"))
+                        if let Some(reason) = rejected_reason {
+                            s.conn.close(0u32.into(), b"bulk bind rejected");
+                            if let Some(live) = live_conn_opt.clone() {
+                                qlink_media::diagnostics::dev_telemetry().emit(
+                                    "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                                    0, &run_id, &sid, &serde_json::json!({ "reason": reason }).to_string(),
+                                );
+                                Ok((live, "qlink/2-fallback"))
+                            } else {
+                                anyhow::bail!("被控端拒绝连接: {reason}")
+                            }
+                        } else {
+                            let c = s.conn.clone();
+                            autotest_bulk_session = Some(s);
+                            Ok((c, "qlink-bulk/2"))
+                        }
                     } else if let Some(live) = live_conn_opt.clone() {
                         qlink_media::diagnostics::dev_telemetry().emit(
                             "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
@@ -3530,6 +3584,54 @@ fn strip_ansi_csi(s: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BindBulkBarrierDecision {
+    Continue,
+    Confirmed,
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+struct BindBulkBarrierState {
+    seen_initial_hs: bool,
+    initial_epoch: Option<u64>,
+}
+
+impl BindBulkBarrierState {
+    fn new(seen_initial_hs: bool, initial_epoch: Option<u64>) -> Self {
+        Self {
+            seen_initial_hs,
+            initial_epoch,
+        }
+    }
+
+    fn on_host_status(&mut self, st: &qlink_proto::control::HostStatus) -> BindBulkBarrierDecision {
+        if !st.auth_accepted {
+            return BindBulkBarrierDecision::Rejected(st.auth_message.clone());
+        }
+        if st.auth_message == "bind_bulk_ok" {
+            return BindBulkBarrierDecision::Confirmed;
+        }
+        if st.auth_message == "authenticated" {
+            return BindBulkBarrierDecision::Continue;
+        }
+        let epoch_advanced = st
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| self.initial_epoch.is_some_and(|e| c.grant_epoch > e));
+        if !self.seen_initial_hs {
+            self.seen_initial_hs = true;
+            self.initial_epoch = st.capabilities.as_ref().map(|c| c.grant_epoch);
+            return BindBulkBarrierDecision::Continue;
+        }
+        let no_epoch_metadata = self.initial_epoch.is_none() || st.capabilities.is_none();
+        if epoch_advanced || (no_epoch_metadata && st.auth_message != "authenticated") {
+            return BindBulkBarrierDecision::Confirmed;
+        }
+        BindBulkBarrierDecision::Continue
+    }
+}
+
 async fn resolve_file_conn(
     client: &QlinkClient,
     hub_ws_url: &str,
@@ -3645,7 +3747,7 @@ async fn resolve_file_conn(
             anyhow::bail!("等待被控端响应超时，请确认对方在线且已开启被控");
         }
     };
-    match first.payload {
+    let (seen_initial_hs, initial_epoch) = match first.payload {
         Some(ControlPayload::AuthChallenge(ch)) => {
             let Some(code) = preset_code.filter(|c| !c.trim().is_empty()) else {
                 session.conn.close(0u32.into(), b"assist code required");
@@ -3661,29 +3763,52 @@ async fn resolve_file_conn(
                 if !st.auth_accepted {
                     anyhow::bail!("Host rejected assistance code: {}", st.auth_message);
                 }
+                if st.auth_message != "authenticated" {
+                    (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
             }
         }
-        Some(ControlPayload::HostStatus(st)) if !st.auth_accepted => {
-            anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
+        Some(ControlPayload::HostStatus(st)) => {
+            if !st.auth_accepted {
+                anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
+            }
+            (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
         }
-        _ => {}
-    }
+        _ => (false, None),
+    };
 
     // M3: Bind this `qlink-bulk/2` session to the active primary interactive session's capability
     // epoch via Ed25519 signature and wait for the Host's `HostStatus` acknowledgement barrier.
     if let Some(ref pid) = active_primary_sid {
         if session.send_bind_bulk(&client.identity, pid).await.is_ok() {
+            let mut barrier = BindBulkBarrierState::new(seen_initial_hs, initial_epoch);
+            let mut rejected_reason: Option<String> = None;
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(rem, session.recv_control()).await {
                     Ok(Some(msg)) => {
-                        if matches!(msg.payload, Some(ControlPayload::HostStatus(_))) {
-                            break;
+                        if let Some(ControlPayload::HostStatus(ref st)) = msg.payload {
+                            match barrier.on_host_status(st) {
+                                BindBulkBarrierDecision::Continue => continue,
+                                BindBulkBarrierDecision::Confirmed => break,
+                                BindBulkBarrierDecision::Rejected(reason) => {
+                                    rejected_reason = Some(reason);
+                                    break;
+                                }
+                            }
                         }
                     }
                     _ => break,
                 }
+            }
+            if let Some(reason) = rejected_reason {
+                session.conn.close(0u32.into(), b"bulk bind rejected");
+                anyhow::bail!("被控端拒绝连接: {reason}");
             }
         }
     }
@@ -5968,5 +6093,77 @@ mod tests {
             qlink_client_destroy(client);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_bulk_barrier_waits_past_initial_hs_and_handles_legacy_or_reject() {
+        use qlink_proto::control::{HostStatus, NegotiatedCapabilities};
+
+        let make_hs = |accepted: bool, msg: &str, caps_mask: u32, epoch: u64| HostStatus {
+            auth_accepted: accepted,
+            auth_message: msg.to_string(),
+            capabilities: Some(NegotiatedCapabilities {
+                granted_caps_mask: caps_mask,
+                grant_epoch: epoch,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // 1. AuthChallenge flow: initial_hs ("ok", 0x0030, epoch=1) and any redundant same-epoch "ok"
+        //    must NOT release prematurely; "bind_bulk_ok" (0x00f0, epoch=2) confirms.
+        let mut barrier = BindBulkBarrierState::new(false, None);
+        assert_eq!(
+            barrier.on_host_status(&make_hs(true, "authenticated", 0, 0)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert_eq!(
+            barrier.on_host_status(&make_hs(true, "ok", 0x0030, 1)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert!(barrier.seen_initial_hs);
+        assert_eq!(barrier.initial_epoch, Some(1));
+        assert_eq!(
+            barrier.on_host_status(&make_hs(true, "ok", 0x0030, 1)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert_eq!(
+            barrier.on_host_status(&make_hs(true, "bind_bulk_ok", 0x00f0, 2)),
+            BindBulkBarrierDecision::Confirmed
+        );
+
+        // 2. Legacy Host (no "bind_bulk_ok") under AuthChallenge: same-epoch "ok" stays Continue,
+        //    epoch increment (epoch=2) confirms.
+        let mut legacy = BindBulkBarrierState::new(false, None);
+        assert_eq!(
+            legacy.on_host_status(&make_hs(true, "ok", 0x0030, 1)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert_eq!(
+            legacy.on_host_status(&make_hs(true, "ok", 0x0030, 1)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert_eq!(
+            legacy.on_host_status(&make_hs(true, "ok", 0x00f0, 2)),
+            BindBulkBarrierDecision::Confirmed
+        );
+
+        // 3. Direct HostStatus flow (seen_initial_hs = true) ignores same-epoch "ok" and confirms on epoch=2.
+        let mut direct = BindBulkBarrierState::new(true, Some(1));
+        assert_eq!(
+            direct.on_host_status(&make_hs(true, "ok", 0x0030, 1)),
+            BindBulkBarrierDecision::Continue
+        );
+        assert_eq!(
+            direct.on_host_status(&make_hs(true, "ok", 0x00f0, 2)),
+            BindBulkBarrierDecision::Confirmed
+        );
+
+        // 4. Host rejection (!auth_accepted) immediately aborts regardless of seen_initial_hs.
+        let mut reject_early = BindBulkBarrierState::new(false, None);
+        assert_eq!(
+            reject_early.on_host_status(&make_hs(false, "invalid_signature", 0, 0)),
+            BindBulkBarrierDecision::Rejected("invalid_signature".to_string())
+        );
     }
 }

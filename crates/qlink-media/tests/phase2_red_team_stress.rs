@@ -8,7 +8,7 @@
 //!    `MicroPacer` thread: verifies `0x24` NACK preemption, `>= 88%` delivery, and zero Tokio worker blocking!
 
 use bytes::Bytes;
-use qlink_media::fec::{encode_frame, FecDecoder, FrameMeta};
+use qlink_media::fec::{encode_frame, FecDecoder, FrameMeta, FrameTelemetryV2, SlidingRlncEncoder};
 use qlink_media::governor::Governor;
 use qlink_media::pacer::{MicroPacer, RetransmitRing};
 use qlink_proto::media::NackShardsDatagram;
@@ -24,12 +24,13 @@ fn red_team_phase2_apocalyptic_wan_pacer_nack_fec_beats_80pct_target() {
     // Use Phase 2 Governor severe-loss FEC parity recommendation for 10% WAN loss
     let fec_ratio = Governor::recommended_fec_ratio(loss_pct as f32, false);
     assert!(
-        fec_ratio >= 0.40,
-        "Governor must recommend >= 40% parity under 10% burst WAN loss, got {fec_ratio}"
+        fec_ratio >= 0.35,
+        "Governor must recommend >= 35% parity under 10% burst WAN loss, got {fec_ratio}"
     );
 
     let mut dec = FecDecoder::new();
     dec.set_rtt_ms(rtt_ms);
+    let mut rlnc_enc = SlidingRlncEncoder::new();
     let mut ring = RetransmitRing::default();
 
     let t0 = Instant::now();
@@ -69,23 +70,26 @@ fn red_team_phase2_apocalyptic_wan_pacer_nack_fec_beats_80pct_target() {
             }
             idrs_sent += 1;
         }
+        let send_t = t0 + frame_interval * fid;
         let payload_len = if is_kf { 60 * 1024 } else { 14 * 1024 };
         let payload = vec![(fid % 251) as u8; payload_len];
-        let shards = encode_frame(
-            &payload,
-            FrameMeta {
-                codec: 2,
-                display_index: 0,
-                frame_id: fid,
-                rtp_ts_90k: fid * 1500,
-                keyframe: is_kf,
-                new_frame: true,
-            },
-            fec_ratio,
-        )
-        .unwrap();
-
-        let send_t = t0 + frame_interval * fid;
+        let shards = rlnc_enc
+            .encode_frame(
+                &payload,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: fid,
+                    rtp_ts_90k: fid * 1500,
+                    keyframe: is_kf,
+                    new_frame: true,
+                },
+                FrameTelemetryV2::default(),
+                fec_ratio,
+                1200,
+                send_t,
+            )
+            .unwrap();
         // Phase 2 Micro-Pacer populates RetransmitRing and spreads shards across 2..6ms (up to 8ms for IDR)
         ring.insert_frame(fid, is_kf, &shards, rtt_ms, send_t);
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();

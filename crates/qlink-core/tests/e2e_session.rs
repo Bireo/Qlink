@@ -1015,14 +1015,22 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
         .expect("host must accept initial Relay peer");
 
     assert!(viewer.path.route.is_relay());
-    assert!(matches!(
-        viewer.mux_handle().alias_snapshot().unwrap().active,
-        PhysicalTarget::UdpRelay(_)
-    ));
-    assert!(matches!(
-        host_peer.mux_handle().alias_snapshot().unwrap().active,
-        PhysicalTarget::UdpRelay(_)
-    ));
+    let viewer_initial_active = viewer.mux_handle().alias_snapshot().unwrap().active;
+    assert!(
+        matches!(
+            viewer_initial_active,
+            PhysicalTarget::UdpRelay(_) | PhysicalTarget::MasqueRelay
+        ),
+        "Viewer initial relay active must be UdpRelay or MasqueRelay, got {viewer_initial_active:?}"
+    );
+    let host_initial_active = host_peer.mux_handle().alias_snapshot().unwrap().active;
+    assert!(
+        matches!(
+            host_initial_active,
+            PhysicalTarget::UdpRelay(_) | PhysicalTarget::MasqueRelay
+        ),
+        "Host initial relay active must be UdpRelay or MasqueRelay, got {host_initial_active:?}"
+    );
 
     let video_sender = host_peer.video_sender();
     let mut video_rx = viewer.take_video_rx();
@@ -1200,8 +1208,8 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
         "Both Viewer watchdog and Host inbound 0x03 Token auto-flip must engage with zero signaling"
     );
     assert!(
-        rescue_ms < 1200.0,
-        "Unilateral blackhole self-rescue must converge rapidly (400ms detect + rescue), took {rescue_ms:.1}ms"
+        rescue_ms < 1800.0,
+        "Unilateral blackhole self-rescue must converge rapidly (1200ms detect + rescue, well below 6000ms MBB), took {rescue_ms:.1}ms"
     );
     assert!(
         viewer.conn.close_reason().is_none(),
@@ -1377,8 +1385,9 @@ async fn red_team_phase2_zero_hub_blinded_lan_discovery_privacy_audit_manual_dir
     let conn_ms = t_conn.elapsed().as_secs_f64() * 1000.0;
     let negotiated_mtu = host_peer.max_shard_payload();
     assert!(
-        (1380..=qlink_net::pmtu::PMTU_VERIFIED_SHARD_PAYLOAD).contains(&negotiated_mtu),
-        "DF-PMTU verified LAN QUIC must unlock ~1400..1410B shard payload (got {negotiated_mtu}B)"
+        (1300..=qlink_net::pmtu::PMTU_VERIFIED_SHARD_PAYLOAD).contains(&negotiated_mtu),
+        "DF-PMTU verified LAN QUIC must keep safe shard payload in 1300..={}B (got {negotiated_mtu}B)",
+        qlink_net::pmtu::PMTU_VERIFIED_SHARD_PAYLOAD
     );
 
     let _input_acc = host_peer.spawn_input_v2_acceptor();

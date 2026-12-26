@@ -47,7 +47,10 @@ fn a_lost_packet_is_concealed_not_left_as_silence() {
 fn buffer_depth_is_bounded_and_adapts_to_jitter() {
     let mut jb = AudioJitterBuffer::new();
     jb.set_jitter(90.0);
-    assert!(jb.depth_ms() <= 120, "depth must stay bounded");
+    assert!(jb.depth_ms() <= 180, "depth must stay bounded");
+    assert_eq!(jb.depth_ms(), 180, "90ms jitter adapts up to the 180ms cap");
+    jb.set_jitter(150.0);
+    assert_eq!(jb.depth_ms(), 180, "excess jitter must stay hard-capped at 180ms");
     jb.set_jitter(0.0);
     assert_eq!(jb.depth_ms(), FRAME_MS, "clean links collapse to one frame of depth");
 }

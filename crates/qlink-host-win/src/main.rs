@@ -4170,13 +4170,13 @@ async fn serve_peer(
                                     "M3 qlink-bulk/2 bound to primary session capability epoch"
                                 );
                                 let st_now = stream_state_rx.borrow().clone();
+                                let mut hs = build_host_status(&st_now, &producer_ctrl);
+                                hs.auth_message = "bind_bulk_ok".to_string();
                                 let _ = peer
                                     .send_control(qlink_proto::control::ControlMessage {
                                         seq: ctrl_seq,
                                         ts_ms: 0,
-                                        payload: Some(ControlPayload::HostStatus(
-                                            build_host_status(&st_now, &producer_ctrl),
-                                        )),
+                                        payload: Some(ControlPayload::HostStatus(hs)),
                                     })
                                     .await;
                                 ctrl_seq = ctrl_seq.wrapping_add(1);
