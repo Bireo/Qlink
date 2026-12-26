@@ -30,10 +30,15 @@ struct IOSRemoteNetworkHudView: View {
         // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
         let inFpsTransition = store.superResPendingAction != nil
             || Date().timeIntervalSince(store.lastFpsSwitchAt) < 2.5
+        let isStalledRecovering = bridge.hasFirstVideoFrame
+            && t.fps < 1.0
+            && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0 || Date().timeIntervalSince(bridge.lastVideoFrameAt) >= 1.5)
         let steadyFpsActive = !inFpsTransition
+            && !isStalledRecovering
+            && t.fps >= 1.0
             && t.activeFps >= 15
             && Int(t.activeFps) + 2 < expectedMaxFps
-        let isStaticIdle = t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
+        let isStaticIdle = !isStalledRecovering && t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
         let isPad = QlinkOrientationManager.isPad
 
         Button {
@@ -65,7 +70,9 @@ struct IOSRemoteNetworkHudView: View {
                             .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
                             .allowsHitTesting(false)
                     }
-                    Text(isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps")
+                    Text(isStalledRecovering
+                        ? "\(Int(t.rttMs))ms · 恢复中"
+                        : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps"))
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(relayWarn ? Color(red: 1.0, green: 0.90, blue: 0.55) : Color.white.opacity(0.9))
@@ -82,7 +89,9 @@ struct IOSRemoteNetworkHudView: View {
                     ? String(format: "%.1f Mbps", t.kbps / 1000.0)
                     : String(format: "%.1f Kbps", t.kbps)
                 let fpsLine: String = {
-                    if steadyFpsActive {
+                    if isStalledRecovering {
+                        return "\(Int(t.fps)) fps (恢复中)"
+                    } else if steadyFpsActive {
                         return "\(Int(t.fps)) fps (稳帧\(t.activeFps))"
                     } else if isStaticIdle {
                         return "\(Int(t.fps)) fps (静止·\(String(targetFpsVal)))"
@@ -90,7 +99,7 @@ struct IOSRemoteNetworkHudView: View {
                         return "\(Int(t.fps)) fps"
                     }
                 }()
-                let lines = [
+                var lines = [
                     store.formattedDuration(t.connectedSecs),
                     t.routeName,
                     fpsLine,
@@ -100,6 +109,9 @@ struct IOSRemoteNetworkHudView: View {
                     String(format: "%.1f%% loss", t.lossPct),
                     resText,
                 ]
+                if t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05 {
+                    lines.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
+                }
                 VStack(alignment: .leading, spacing: 1.5) {
                     if relayWarn {
                         HStack(spacing: 4) {

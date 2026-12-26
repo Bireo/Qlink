@@ -153,13 +153,16 @@ pub fn gather_physical_gateways() -> Vec<Ipv4Addr> {
     }
 }
 
+pub fn is_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
 pub fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
     !ip.is_loopback()
         && !ip.is_unspecified()
         && !ip.is_multicast()
-        && (seg0 & 0xffc0) != 0xfe80 // exclude link-local fe80::/10
-        && (seg0 & 0xfe00) != 0xfc00 // exclude ULA fc00::/7
+        && !is_link_local_v6(ip) // exclude link-local fe80::/10
+        && !is_ula_v6(ip)        // exclude ULA fc00::/7
         && !ip.to_ipv4_mapped().is_some()
 }
 
@@ -1040,8 +1043,18 @@ mod tests {
     fn classifies_ipv6_correctly() {
         assert!(is_public_v6("240e:390:1234:5678::1".parse().unwrap()));
         assert!(!is_public_v6("fe80::1".parse().unwrap()));
+        assert!(is_link_local_v6("fe80::1".parse().unwrap()));
+        assert!(!is_link_local_v6("240e:390::1".parse().unwrap()));
         assert!(!is_public_v6("fd00::1".parse().unwrap()));
         assert!(!is_public_v6("::1".parse().unwrap()));
+        for c in gather_physical_candidates(44330) {
+            if let Ok(SocketAddr::V6(v6)) = c.addr.parse::<SocketAddr>() {
+                assert!(
+                    !is_link_local_v6(*v6.ip()) || v6.scope_id() != 0,
+                    "unscoped link-local fe80:: leaked in physical candidates: {v6}"
+                );
+            }
+        }
     }
 
     #[test]

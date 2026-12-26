@@ -82,6 +82,7 @@ pub struct NetSqc {
     clean_since: Option<Instant>,
     last_gradient_backoff_at: Option<Instant>,
     last_gradient_ramp_at: Option<Instant>,
+    delivery_rate_ema_kbps: f64,
 }
 
 impl NetSqc {
@@ -101,6 +102,7 @@ impl NetSqc {
             clean_since: None,
             last_gradient_backoff_at: None,
             last_gradient_ramp_at: None,
+            delivery_rate_ema_kbps: 0.0,
         }
     }
 
@@ -124,6 +126,29 @@ impl NetSqc {
         self.clean_since = None;
         self.last_gradient_backoff_at = None;
         self.last_gradient_ramp_at = None;
+        self.delivery_rate_ema_kbps = 0.0;
+    }
+
+    /// Feeds measured Receiver delivery throughput (`rx_bytes_delta / dt`, in kbps) into an EWMA
+    /// anchor so mild wireless/5G jitter never crushes `total_budget_kbps` far below what the link
+    /// is actively delivering with low loss.
+    pub fn observe_delivery_rate_kbps(&mut self, delivery_kbps: u32) {
+        if delivery_kbps == 0 {
+            return;
+        }
+        let sample = f64::from(delivery_kbps.min(150_000));
+        if self.delivery_rate_ema_kbps <= 0.0 {
+            self.delivery_rate_ema_kbps = sample;
+        } else {
+            let alpha = if sample > self.delivery_rate_ema_kbps { 0.30 } else { 0.18 };
+            self.delivery_rate_ema_kbps =
+                self.delivery_rate_ema_kbps * (1.0 - alpha) + sample * alpha;
+        }
+    }
+
+    #[inline]
+    pub fn delivery_rate_ema_kbps(&self) -> u32 {
+        self.delivery_rate_ema_kbps.round().max(0.0) as u32
     }
 
     pub fn sync_manual_bitrate(&mut self, kbps: u32) {
@@ -473,10 +498,13 @@ impl NetSqc {
             };
         }
 
+        let is_wifi_lan = self.route == SqcRouteKind::LanDirect
+            && (self.baseline_rtt_ms >= 4.0 || (self.baseline_rtt_ms <= 0.0 && s.rtt_ms >= 4.5));
         let (q_th, g_th, floor_kbps, fec_floor) = match self.route {
-            SqcRouteKind::LanDirect => (4.0_f64, 12.0_f32, 6_000.0_f64, 0.0_f32),
-            SqcRouteKind::DirectP2p => (8.0_f64, 12.0_f32, 1_450.0_f64, 0.08_f32),
-            SqcRouteKind::RelayBackup => (12.0_f64, 12.0_f32, 1_450.0_f64, 0.08_f32),
+            SqcRouteKind::LanDirect if is_wifi_lan => (22.0_f64, 30.0_f32, 6_000.0_f64, 0.0_f32),
+            SqcRouteKind::LanDirect => (6.0_f64, 18.0_f32, 12_000.0_f64, 0.0_f32),
+            SqcRouteKind::DirectP2p => (23.0_f64, 28.0_f32, 1_450.0_f64, 0.08_f32),
+            SqcRouteKind::RelayBackup => (23.0_f64, 24.0_f32, 1_450.0_f64, 0.08_f32),
         };
         let q_est = if s.queue_delay_ms.is_finite() {
             s.queue_delay_ms.max(0.0)
@@ -485,10 +513,27 @@ impl NetSqc {
         };
         let severe_loss = s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4;
         let queue_over = q_est > q_th;
-        let gradient_rising = s.gradient_ms_per_s > g_th && q_est > 0.5 * q_th;
+        let gradient_rising = s.gradient_ms_per_s > g_th && q_est > 0.4 * q_th;
 
         if queue_over || gradient_rising || s.transport_loss_pct >= 6.0 || s.fec_unrec_frames >= 3 {
             self.clean_since = None;
+            // On shared/dorm Wi-Fi LAN, require 2 consecutive congested samples before cutting
+            // budget so single 802.11 A-MPDU / CSMA-CA spikes never trigger false bitrate drops.
+            if is_wifi_lan && !severe_loss && q_est < 55.0 {
+                self.lan_rtt_streak = self.lan_rtt_streak.saturating_add(1);
+                if self.lan_rtt_streak < 2 {
+                    let capped = self.total_budget_kbps.min(ceiling);
+                    return SqcDecision {
+                        total_budget_kbps: capped,
+                        video_bitrate_kbps: Self::video_bitrate_for_budget(capped, self.fec_ratio),
+                        fec_ratio: self.fec_ratio,
+                        step_down_operating_point: false,
+                        reason: "wifi_lan_jitter_unconfirmed_hold",
+                    };
+                }
+            } else {
+                self.lan_rtt_streak = 0;
+            }
             let micro_cooled = self
                 .last_gradient_backoff_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(40));
@@ -504,13 +549,27 @@ impl NetSqc {
             }
             let prev = self.total_budget_kbps;
             let excess_ratio = ((q_est - q_th) / q_th).max(0.0);
-            let mut beta = (1.0 - 0.18 * excess_ratio).clamp(0.72, 0.96);
-            if severe_loss {
-                beta = beta.min(0.78);
+            let mut beta = if is_wifi_lan {
+                (1.0 - 0.12 * excess_ratio).clamp(0.84, 0.96)
+            } else {
+                (1.0 - 0.18 * excess_ratio).clamp(0.72, 0.96)
+            };
+            if severe_loss || q_est >= 120.0 {
+                beta = beta.min(0.75);
             }
+            let effective_floor = if !severe_loss
+                && q_est < 100.0
+                && self.delivery_rate_ema_kbps >= 1_500.0
+                && self.route != SqcRouteKind::RelayBackup
+            {
+                (self.delivery_rate_ema_kbps * 0.88).max(floor_kbps)
+            } else {
+                floor_kbps
+            };
             self.total_budget_kbps = ((f64::from(self.total_budget_kbps) * beta).round())
-                .clamp(floor_kbps.min(f64::from(ceiling)), f64::from(ceiling))
+                .clamp(effective_floor.min(f64::from(ceiling)), f64::from(ceiling))
                 as u32;
+            self.lan_rtt_streak = 0;
             if self.route != SqcRouteKind::LanDirect || s.transport_loss_pct >= 2.0 {
                 let raw_fec = ((s.transport_loss_pct / 100.0) * 1.6).clamp(fec_floor, 0.28);
                 self.fec_ratio = if s.transport_loss_pct >= 18.0 || q_est >= 80.0 {
@@ -546,10 +605,30 @@ impl NetSqc {
             };
         }
 
-        // Steady/clean recovery: requires >= 200 ms clean queue <= 0.5*q_th and gradient <= 2.0 ms/s.
-        if q_est <= 0.5 * q_th
-            && s.gradient_ms_per_s <= 2.0
-            && s.transport_loss_pct < 1.0
+        self.lan_rtt_streak = 0;
+
+        // Steady/clean recovery: requires >= 200 ms clean queue and gentle gradient.
+        // 5G/DirectP2p tolerates mild radio TTI micro-jitter so budget recovers promptly after spikes.
+        let clean_q_cap = if self.route == SqcRouteKind::DirectP2p {
+            0.75 * q_th
+        } else {
+            0.5 * q_th
+        };
+        let clean_grad_cap = if self.route == SqcRouteKind::DirectP2p {
+            8.0_f32
+        } else if is_wifi_lan {
+            5.0_f32
+        } else {
+            3.0_f32
+        };
+        let clean_loss_cap = if self.route == SqcRouteKind::DirectP2p {
+            1.5_f32
+        } else {
+            1.0_f32
+        };
+        if q_est <= clean_q_cap
+            && s.gradient_ms_per_s <= clean_grad_cap
+            && s.transport_loss_pct < clean_loss_cap
             && s.fec_unrec_frames == 0
         {
             self.fec_ratio = (self.fec_ratio * 0.90).max(fec_floor);
@@ -925,5 +1004,117 @@ mod tests {
         }
         // Removing env var restores single-loop gradient response immediately
         assert!(!is_single_loop_cc_disabled());
+    }
+
+    #[test]
+    fn sqc_wifi_lan_jitter_does_not_crush_budget_to_6mbps() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::LanDirect, 24_000, TuningProfile::default());
+
+        // Dorm Wi-Fi LAN: 8-12ms RTT with normal 6-16ms wireless queue jitter and 0% loss
+        // MUST NEVER collapse budget down to 6 Mbps!
+        for i in 0..20u64 {
+            let q = if i % 2 == 0 { 14.0 } else { 8.0 };
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 15.0,
+                    queue_delay_ms: q,
+                    rtt_ms: 9.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 22_000,
+                    bitrate_ceiling_kbps: 40_000,
+                },
+                t0 + Duration::from_millis(i * 45),
+            );
+            assert!(
+                d.total_budget_kbps >= 24_000,
+                "Wi-Fi LAN normal 8-14ms jitter must not crush budget (step {i}: {})",
+                d.total_budget_kbps
+            );
+        }
+    }
+
+    #[test]
+    fn sqc_5g_bufferbloat_1000ms_rapid_drain_without_oscillation() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 24_000, TuningProfile::default());
+
+        // Normal 5G jitter (16ms queue, low gradient) holds steady without false cuts
+        let hold = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 6.0,
+                queue_delay_ms: 16.0,
+                rtt_ms: 55.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 20_000,
+                bitrate_ceiling_kbps: 24_000,
+            },
+            t0,
+        );
+        assert_eq!(hold.total_budget_kbps, 24_000);
+
+        // Severe bufferbloat onset (180ms+ queue heading toward 1000ms) rapidly drains budget
+        let mut budget = hold.total_budget_kbps;
+        for i in 1..=5u64 {
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 140.0,
+                    queue_delay_ms: 180.0,
+                    rtt_ms: 240.0,
+                    transport_loss_pct: 0.5,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: budget,
+                    bitrate_ceiling_kbps: 24_000,
+                },
+                t0 + Duration::from_millis(i * 50),
+            );
+            assert!(d.total_budget_kbps < budget);
+            budget = d.total_budget_kbps;
+        }
+        assert!(
+            budget <= 10_000,
+            "sustained 180ms bufferbloat must rapidly drain rate below 10 Mbps, got {budget}"
+        );
+    }
+
+    #[test]
+    fn sqc_5g_p2p_delivery_rate_floor_prevents_1450kbps_collapse_under_zero_loss() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 14_000, TuningProfile::default());
+        // Simulate 5G P2P actively delivering ~7.5 Mbps with 0% loss while experiencing mild 30-45ms jitter.
+        for _ in 0..8 {
+            sqc.observe_delivery_rate_kbps(7_500);
+        }
+        for i in 0..12u64 {
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 36.0,
+                    queue_delay_ms: 35.0,
+                    rtt_ms: 68.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 7_500,
+                    bitrate_ceiling_kbps: 24_000,
+                },
+                t0 + Duration::from_millis(i * 50),
+            );
+            assert!(
+                d.total_budget_kbps >= 6_000,
+                "5G delivery-rate floor must prevent 1450kbps collapse under 0% loss (step {i}: {})",
+                d.total_budget_kbps
+            );
+        }
     }
 }

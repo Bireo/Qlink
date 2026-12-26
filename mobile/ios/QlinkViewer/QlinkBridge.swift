@@ -45,7 +45,11 @@ struct RemoteTelemetry: Equatable {
     var kbps: Float = 0
     var rttMs: Float = 0
     var frameDelayMs: Float = 0
+    var encP50Ms: Float = 0
+    var netFecP50Ms: Float = 0
+    var decP50Ms: Float = 0
     var lossPct: Float = 0
+    var fecUnrecFrames: UInt32 = 0
     var fecRecovered: UInt32 = 0
     var activeWidth: UInt32 = 0
     var activeHeight: UInt32 = 0
@@ -320,6 +324,11 @@ final class QlinkBridge: ObservableObject {
                     qlink_client_record_decode_present(rawH, decMs, presentMs)
                 }
             }
+            self.videoController.onLocalFrameDropped = { [weak self] count in
+                if let rawH = self?.mediaCallbacks.rawHandle {
+                    qlink_client_record_local_drop(rawH, count)
+                }
+            }
             var buf = [CChar](repeating: 0, count: 64)
             let len = qlink_client_device_id(h, &buf, buf.count)
             if len > 0 {
@@ -400,9 +409,13 @@ final class QlinkBridge: ObservableObject {
             var t = telemetry
             if let v = obj["rtt_ms"] as? NSNumber { t.rttMs = v.floatValue }
             if let v = obj["frame_delay_ms"] as? NSNumber { t.frameDelayMs = v.floatValue }
+            if let v = obj["enc_p50_ms"] as? NSNumber { t.encP50Ms = v.floatValue }
+            if let v = obj["net_fec_p50_ms"] as? NSNumber { t.netFecP50Ms = v.floatValue }
+            if let v = obj["dec_p50_ms"] as? NSNumber { t.decP50Ms = v.floatValue }
             if let v = obj["fps"] as? NSNumber { t.fps = v.floatValue }
             if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
             if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
+            if let v = obj["fec_unrec_frames"] as? NSNumber { t.fecUnrecFrames = v.uint32Value }
             if let v = obj["fec_recovered"] as? NSNumber { t.fecRecovered = v.uint32Value }
             if let v = obj["active_width"] as? NSNumber, v.uint32Value >= 320 { t.activeWidth = v.uint32Value }
             if let v = obj["active_height"] as? NSNumber, v.uint32Value >= 240 { t.activeHeight = v.uint32Value }

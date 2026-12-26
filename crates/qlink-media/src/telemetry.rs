@@ -5,8 +5,10 @@
 //! merged with exact FEC reassembly span (`completed_at - first_shard_at`).
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const RING_CAP: usize = 128;
+const SAMPLE_TTL: Duration = Duration::from_secs(2);
 const OFFSET_WINDOW: usize = 120;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -28,7 +30,7 @@ pub struct LatencySnapshot {
 
 #[derive(Clone, Debug)]
 struct SampleRing {
-    buf: VecDeque<f32>,
+    buf: VecDeque<(Instant, f32)>,
 }
 
 impl Default for SampleRing {
@@ -41,20 +43,43 @@ impl Default for SampleRing {
 
 impl SampleRing {
     fn push(&mut self, val: f32) {
+        self.push_at(Instant::now(), val);
+    }
+
+    fn push_at(&mut self, now: Instant, val: f32) {
         if !val.is_finite() || val < 0.0 {
             return;
+        }
+        while self
+            .buf
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) > SAMPLE_TTL)
+        {
+            self.buf.pop_front();
         }
         if self.buf.len() >= RING_CAP {
             self.buf.pop_front();
         }
-        self.buf.push_back(val);
+        self.buf.push_back((now, val));
     }
 
     fn p50_p99(&self) -> (f32, f32) {
+        self.p50_p99_at(Instant::now())
+    }
+
+    fn p50_p99_at(&self, now: Instant) -> (f32, f32) {
         if self.buf.is_empty() {
             return (0.0, 0.0);
         }
-        let mut sorted: Vec<f32> = self.buf.iter().copied().collect();
+        let mut sorted: Vec<f32> = self
+            .buf
+            .iter()
+            .filter(|(ts, _)| now.saturating_duration_since(*ts) <= SAMPLE_TTL)
+            .map(|&(_, v)| v)
+            .collect();
+        if sorted.is_empty() {
+            return (0.0, 0.0);
+        }
         sorted.sort_by(|a, b| a.total_cmp(b));
         let n = sorted.len();
         let p50 = sorted[((n - 1) * 50) / 100];
@@ -446,5 +471,18 @@ mod tests {
         let after = est.snapshot();
         assert_eq!(after.filtered_queue_delay_ms, 0.0);
         assert_eq!(after.gradient_ms_per_s, 0.0);
+    }
+
+    #[test]
+    fn sample_ring_expires_stale_samples_after_2s() {
+        let mut ring = SampleRing::default();
+        let t0 = Instant::now();
+        ring.push_at(t0, 342.0);
+        assert_eq!(ring.p50_p99_at(t0 + Duration::from_millis(500)), (342.0, 342.0));
+        // After 2.5s of 0-fps stall, stale 342ms sample expires instead of freezing HUD for 20s
+        assert_eq!(ring.p50_p99_at(t0 + Duration::from_millis(2500)), (0.0, 0.0));
+        // Fresh 28ms sample after tier switch dominates immediately (no 6s trailing median)
+        ring.push_at(t0 + Duration::from_millis(2510), 28.0);
+        assert_eq!(ring.p50_p99_at(t0 + Duration::from_millis(2520)), (28.0, 28.0));
     }
 }

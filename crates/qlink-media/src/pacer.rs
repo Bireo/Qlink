@@ -7,8 +7,11 @@
 //! - Preempts regular video shards immediately when a 14B `0x24` `NackShardsDatagram` arrives.
 //! - Bypasses pacing sleep completely on LAN or ultra-low RTT (`< 15ms`) links while still populating the cache.
 
-use bytes::Bytes;
-use qlink_proto::media::{NackShardsDatagram, RlncSourceHeader, MEDIA_VIDEO_RLNC_V1};
+use bytes::{Bytes, BytesMut};
+use qlink_proto::media::{
+    NackShardsDatagram, RlncSourceHeader, FLAG_RLNC_REPAIR, MEDIA_VIDEO_RLNC_V1,
+    MEDIA_VIDEO_SHARD_V2, RLNC_REPAIR_PREFIX_LEN, RLNC_SOURCE_HEADER_LEN,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -228,8 +231,40 @@ struct PacerShared {
     /// so overflow/IDR eviction NEVER truncates a half-sent P-frame (eliminates self-feeding loss storms!).
     in_flight_frame_id: Option<u32>,
     last_release_at: Option<Instant>,
+    wire_clock_origin: Option<Instant>,
     retransmit_ring: RetransmitRing,
     stats: PacerStats,
+}
+
+/// Stamps the live wire-emission timestamp (`send_ts_ms_low`, u16 BE) into `0x11` RS-FEC or
+/// `0x12` RLNC headers right before transmitting over UDP/QUIC so local `MicroPacer` dispersion
+/// (e.g. 20–55ms IDR spread) never pollutes the receiver's `DelayGradientEstimator`.
+pub fn stamp_wire_send_ts_ms_low(pkt: Bytes, origin: Instant, now: Instant) -> Bytes {
+    let ts_offset = match pkt.first().copied() {
+        Some(MEDIA_VIDEO_SHARD_V2) if pkt.len() >= 32 => Some(26usize),
+        Some(MEDIA_VIDEO_RLNC_V1) if pkt.len() >= RLNC_REPAIR_PREFIX_LEN => {
+            if (pkt[2] & FLAG_RLNC_REPAIR) != 0 {
+                Some(20usize)
+            } else if pkt.len() >= RLNC_SOURCE_HEADER_LEN {
+                Some(28usize)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(off) = ts_offset else {
+        return pkt;
+    };
+    let wire_ms_low = (now.saturating_duration_since(origin).as_millis() & 0xFFFF) as u16;
+    let be = wire_ms_low.to_be_bytes();
+    if pkt[off] == be[0] && pkt[off + 1] == be[1] {
+        return pkt;
+    }
+    let mut mut_buf = BytesMut::from(pkt.as_ref());
+    mut_buf[off] = be[0];
+    mut_buf[off + 1] = be[1];
+    mut_buf.freeze()
 }
 
 /// Callback invoked by the Micro-Pacer to emit one QUIC datagram payload.
@@ -273,6 +308,7 @@ impl MicroPacer {
                 paced_queue: VecDeque::with_capacity(MAX_PACED_QUEUE_SHARDS),
                 in_flight_frame_id: None,
                 last_release_at: None,
+                wire_clock_origin: None,
                 retransmit_ring: RetransmitRing::default(),
                 stats: PacerStats::default(),
             }),
@@ -305,12 +341,61 @@ impl MicroPacer {
         self.external_budget_kbps.load(Ordering::Acquire)
     }
 
+    /// Configures the monotonic clock origin used to stamp `send_ts_ms_low` at exact wire-emission
+    /// time so receiver delay-gradient estimation measures true network queuing instead of pacer spread.
+    pub fn set_wire_clock_origin(&self, origin: Instant) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.wire_clock_origin = Some(origin);
+        }
+    }
+
+    /// Drops all unsent queued shards belonging to stale frames (preserving any currently in-flight
+    /// frame shards so we never bisect a half-sent frame) and resets pacing release timing.
+    /// Called on live quality/preset switches to eliminate multi-second drain lag.
+    pub fn flush_stale_non_inflight(&self) -> usize {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut st) = lock.lock() else {
+            return 0;
+        };
+        let active_fid = st.in_flight_frame_id;
+        let before = st.paced_queue.len();
+        st.paced_queue
+            .retain(|s| active_fid.is_some_and(|fid| s.frame_id == fid));
+        let dropped = before.saturating_sub(st.paced_queue.len());
+        if st.paced_queue.is_empty() {
+            st.last_release_at = None;
+        } else {
+            let now = Instant::now();
+            st.last_release_at = Some(now);
+            for shard in &mut st.paced_queue {
+                if shard.release_at > now + Duration::from_millis(4) {
+                    shard.release_at = now;
+                }
+            }
+        }
+        cv.notify_one();
+        dropped
+    }
+
     /// Resets the pacing timeline anchor (`last_release_at`) on path transitions so stale
     /// slow-path dispersion never delays packets on a newly promoted LAN/Direct path.
     pub fn reset_pacing_timeline(&self) {
-        let (lock, _) = &*self.shared;
+        let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             st.last_release_at = None;
+            if !st.paced_queue.is_empty() {
+                let now = Instant::now();
+                let max_cap = now + Duration::from_millis(8);
+                let n = st.paced_queue.len().max(1);
+                let step = Duration::from_millis(8) / (n as u32);
+                for (i, shard) in st.paced_queue.iter_mut().enumerate() {
+                    if shard.release_at > max_cap {
+                        shard.release_at = now + step.saturating_mul(i as u32);
+                    }
+                }
+                cv.notify_one();
+            }
         }
     }
 
@@ -592,26 +677,11 @@ impl MicroPacer {
                 // Bound queue depth via whole-frame atomic eviction (never bisect an in-flight frame!).
                 let needed = st.paced_queue.len() + shards.len();
                 if needed > MAX_PACED_QUEUE_SHARDS {
-                    // Evict whole unsent non-keyframe frames from oldest to newest until room fits.
-                    while st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
-                        let victim_fid = st
-                            .paced_queue
-                            .iter()
-                            .find(|s| {
-                                (!s.is_keyframe || is_keyframe) && active_fid != Some(s.frame_id)
-                            })
-                            .map(|s| s.frame_id);
-                        let Some(vfid) = victim_fid else {
-                            break;
-                        };
-                        let before = st.paced_queue.len();
-                        st.paced_queue.retain(|s| s.frame_id != vfid);
-                        st.stats.dropped_queue_overflow +=
-                            before.saturating_sub(st.paced_queue.len()) as u64;
-                    }
-                    // If protected keyframes / in-flight frame prevented evicting enough room, drop the
-                    // incoming P-frame atomically rather than blowing past MAX_PACED_QUEUE_SHARDS.
-                    if !is_keyframe && st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                    if !is_keyframe {
+                        // Never evict an older P-frame and still enqueue a newer dependent P-frame
+                        // (that creates a guaranteed reference-chain break & HEVC corruption!).
+                        // Drop the incoming P-frame atomically and signal DroppedOverflow so upstream
+                        // cleanly halts dependent P-frames and emits a recovery IDR.
                         st.stats.dropped_queue_overflow += shards.len() as u64;
                         crate::metrics::emit_decision_trace(
                             crate::metrics::ControllerSource::MicroPacer,
@@ -628,6 +698,21 @@ impl MicroPacer {
                         );
                         cv.notify_one();
                         return EnqueueOutcome::DroppedOverflow;
+                    }
+                    // Incoming keyframe starts a fresh GOP: evict whole unsent frames from oldest to newest.
+                    while st.paced_queue.len() + shards.len() > MAX_PACED_QUEUE_SHARDS {
+                        let victim_fid = st
+                            .paced_queue
+                            .iter()
+                            .find(|s| active_fid != Some(s.frame_id))
+                            .map(|s| s.frame_id);
+                        let Some(vfid) = victim_fid else {
+                            break;
+                        };
+                        let before = st.paced_queue.len();
+                        st.paced_queue.retain(|s| s.frame_id != vfid);
+                        st.stats.dropped_queue_overflow +=
+                            before.saturating_sub(st.paced_queue.len()) as u64;
                     }
                 }
 
@@ -777,7 +862,12 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                             None
                         };
                         st.stats.shards_sent += 1;
-                        break PacerAction::SendNow(item.payload);
+                        let wire_pkt = if let Some(origin) = st.wire_clock_origin {
+                            stamp_wire_send_ts_ms_low(item.payload, origin, now)
+                        } else {
+                            item.payload
+                        };
+                        break PacerAction::SendNow(wire_pkt);
                     }
                     let wait_for = front.release_at.saturating_duration_since(now);
                     // For short waits (<= 1.5ms), release lock and use HiResWaiter to avoid OS condvar jitter;
@@ -1114,6 +1204,26 @@ mod tests {
     }
 
     #[test]
+    fn pacer_overflow_on_pframe_never_silently_evicts_older_pframe_without_signaling() {
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        // Fill paced_queue with unsent P-frames near MAX_PACED_QUEUE_SHARDS at slow wire rate.
+        let chunk = 512usize;
+        for fid in 1..=5u32 {
+            let pf: Vec<Bytes> = (0..chunk).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1000])).collect();
+            let _ = pacer.enqueue_frame_routed_checked(fid, false, pf, 2_000, 120.0, false, false);
+        }
+        // Next P-frame pushing past MAX_PACED_QUEUE_SHARDS MUST return DroppedOverflow so
+        // upstream halts dependent P-frames and emits a recovery IDR instead of breaking DPB!
+        let overflow_pf: Vec<Bytes> = (0..1024).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1000])).collect();
+        let outcome = pacer.enqueue_frame_routed_checked(6, false, overflow_pf, 2_000, 120.0, false, false);
+        assert_eq!(
+            outcome,
+            EnqueueOutcome::DroppedOverflow,
+            "P-frame overflow must signal DroppedOverflow to caller rather than silently evicting older P-frames"
+        );
+    }
+
+    #[test]
     fn pframe_retransmit_ring_scales_ttl_for_high_rtt_nack_recovery() {
         let mut ring = RetransmitRing::default();
         let t0 = Instant::now();
@@ -1268,5 +1378,103 @@ mod tests {
         assert_eq!(frame.frame_id, 1);
         assert!(frame.keyframe);
         assert_eq!(frame.data.as_ref(), raw.as_slice());
+    }
+
+    #[test]
+    fn micro_pacer_never_drops_keyframe_tail_shards_and_resets_timeline_on_switch_path() {
+        let delivered = Arc::new(Mutex::new(Vec::<(u8, u16)>::new()));
+        let tx = delivered.clone();
+        let pacer = MicroPacer::new(Arc::new(move |pkt: Bytes| {
+            let tag = pkt[0];
+            let seq = u16::from_le_bytes([pkt[1], pkt[2]]);
+            tx.lock().unwrap().push((tag, seq));
+        }));
+
+        // Saturate paced_queue near MAX_PACED_QUEUE_SHARDS with slow-paced P-frames (tag = 1).
+        for fid in 1..=60u32 {
+            let pf: Vec<Bytes> = (0..50u16)
+                .map(|i| {
+                    let mut b = vec![1u8; 1000];
+                    let bytes = i.to_le_bytes();
+                    b[1] = bytes[0];
+                    b[2] = bytes[1];
+                    Bytes::from(b)
+                })
+                .collect();
+            pacer.enqueue_frame_routed_checked(fid, false, pf, 2_000, 120.0, false, true);
+        }
+
+        // Enqueue a large 120-shard IDR keyframe (tag = 9): all 120 shards (including tail) MUST survive!
+        let kf_count = 120u16;
+        let kf: Vec<Bytes> = (0..kf_count)
+            .map(|i| {
+                let mut b = vec![9u8; 1000];
+                let bytes = i.to_le_bytes();
+                b[1] = bytes[0];
+                b[2] = bytes[1];
+                Bytes::from(b)
+            })
+            .collect();
+        let outcome = pacer.enqueue_frame_routed_checked(99, true, kf, 2_000, 120.0, false, true);
+        assert_eq!(outcome, EnqueueOutcome::Queued);
+
+        // Simulate SwitchPath route promotion -> reset_pacing_timeline collapses slow Relay deadlines!
+        pacer.reset_pacing_timeline();
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            let kf_seqs: usize = delivered
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(tag, _)| tag == 9)
+                .count();
+            if kf_seqs >= kf_count as usize {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut got_seqs: Vec<u16> = delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(tag, seq)| if tag == 9 { Some(seq) } else { None })
+            .collect();
+        got_seqs.sort_unstable();
+        let expected: Vec<u16> = (0..kf_count).collect();
+        assert_eq!(
+            got_seqs, expected,
+            "MicroPacer must deliver 100% of keyframe shards including tail shards without dropping"
+        );
+    }
+
+    #[test]
+    fn pacer_wire_send_ts_rewrite_and_flush_stale_non_inflight() {
+        let origin = Instant::now();
+        let mut raw = vec![0u8; 40];
+        raw[0] = MEDIA_VIDEO_SHARD_V2;
+        raw[26] = 0x00;
+        raw[27] = 0x05;
+        let stamped = stamp_wire_send_ts_ms_low(
+            Bytes::from(raw),
+            origin,
+            origin + Duration::from_millis(42),
+        );
+        assert_eq!(u16::from_be_bytes([stamped[26], stamped[27]]), 42);
+
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_c = sent.clone();
+        let pacer = MicroPacer::new(Arc::new(move |_| {
+            sent_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let big_kf: Vec<Bytes> = (0..120).map(|_| Bytes::from(vec![0x11u8; 1000])).collect();
+        let _ = pacer.enqueue_frame_routed_checked(101, true, big_kf, 4_000, 45.0, false, false);
+        let stale_p: Vec<Bytes> = (0..20).map(|_| Bytes::from(vec![0x11u8; 1000])).collect();
+        let _ = pacer.enqueue_frame_routed_checked(102, false, stale_p, 4_000, 45.0, false, false);
+        let flushed = pacer.flush_stale_non_inflight();
+        assert!(
+            flushed >= 20,
+            "flush_stale_non_inflight must immediately discard queued stale frames, dropped={flushed}"
+        );
     }
 }

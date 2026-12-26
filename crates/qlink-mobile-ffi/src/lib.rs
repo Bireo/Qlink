@@ -239,6 +239,7 @@ struct ActiveSession {
     live_session_id: Arc<Mutex<Option<String>>>,
     live_path_epoch: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
     live_latency: Arc<Mutex<Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>>,
+    live_local_drops: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU32>>>>,
     link_coord: Arc<Mutex<qlink_media::link_coordinator::LinkCoordinator>>,
     task: tokio::task::JoinHandle<()>,
     tx_task: Option<tokio::task::JoinHandle<()>>,
@@ -773,6 +774,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let live_latency: Arc<
         Mutex<Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>>,
     > = Arc::new(Mutex::new(None));
+    let live_local_drops: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU32>>>> =
+        Arc::new(Mutex::new(None));
     let link_coord = Arc::new(Mutex::new(
         qlink_media::link_coordinator::LinkCoordinator::new(
             qlink_media::link_coordinator::RouteBudgetKind::DirectP2p,
@@ -784,6 +787,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_session_id = live_session_id.clone();
     let task_path_epoch = live_path_epoch.clone();
     let task_latency = live_latency.clone();
+    let task_local_drops = live_local_drops.clone();
     let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
     let task_latest_snap = client.latest_snap.clone();
@@ -827,25 +831,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 );
             }
 
-            // Resolve explicit STUN hostname or auto-derive Hub's self-hosted Aliyun STUN (`host:3478`,
-            // which automatically pairs with `:3480` dual-port stride detection in `resolve_stun_pool`).
-            let stun_addr = match stun_addr_spec.as_deref() {
-                Some(spec) => qlink_net::connector::resolve_relay_addr(spec).await,
-                None => {
-                    let derived = qlink_net::diag::parse_telemetry_endpoint(&hub_ws_url)
-                        .map(|(_, host, _, _)| {
-                            if host.contains(':') && !host.starts_with('[') {
-                                format!("[{host}]:3478")
-                            } else {
-                                format!("{host}:3478")
-                            }
-                        });
-                    match derived {
-                        Some(spec) => qlink_net::connector::resolve_relay_addr(&spec).await,
-                        None => None,
-                    }
-                }
-            };
+            // Keep explicit user/CLI STUN override if provided; otherwise pass `None` so `ViewerSession`
+            // runs `derive_hub_stun_addrs` dual-stack IPv4+IPv6 STUN resolution instead of collapsing
+            // mobile/macOS connections to an IPv4-only single address.
+            let stun_addr = resolve_viewer_stun_override(stun_addr_spec.as_deref()).await;
             // User's explicit "中转优化辅助" toggle controls persistent `0x06` BGP Assist only;
             // connection-time hole-punch assist runs automatically and releases once P2P wins.
             let effective_relay_assist = relay_assist && !force_relay;
@@ -905,6 +894,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             }
             if let Ok(mut g) = task_latency.lock() {
                 *g = Some(session.latency_tracker());
+            }
+            if let Ok(mut g) = task_local_drops.lock() {
+                *g = Some(session.local_drop_counter());
             }
             let session_thermal = session.thermal_level_handle();
             if let Ok(mut g) = task_live_thermal.lock() {
@@ -1001,9 +993,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.2.7-macos".into()
+                                "2.2.8-macos".into()
                             } else {
-                                "2.2.7-mobile".into()
+                                "2.2.8-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -1106,6 +1098,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     }
                                 }
                                 Some(OutboundCmd::HostCommand(hc)) => {
+                                    let trimmed = hc.arg.trim();
+                                    if trimmed.eq_ignore_ascii_case("assist:on") {
+                                        tx_session.set_bgp_assist_opt_in(true);
+                                    } else if trimmed.eq_ignore_ascii_case("assist:off") {
+                                        tx_session.set_bgp_assist_opt_in(false);
+                                    }
                                     let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
                                 }
                                 Some(OutboundCmd::QualityIntent(qi)) => {
@@ -1746,6 +1744,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             live_session_id,
             live_path_epoch,
             live_latency,
+            live_local_drops,
             link_coord,
             task,
             tx_task: None,
@@ -2696,12 +2695,11 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         // Helper: dial dedicated `qlink-bulk/2` (with BindBulk) or fallback to active `qlink/2` conn
         let mut autotest_bulk_session: Option<ViewerSession> = None;
         let bulk_conn_res: anyhow::Result<(quinn::Connection, &'static str)> = async {
-            let default_stun = derive_stun_addr_from_hub(&hub_ws_url);
             match ViewerSession::connect_with_policy_ex(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
-                    stun_addr: default_stun,
+                    stun_addr: None,
                     target_device_id: target_id.clone(),
                     force_relay,
                     p2p_grace: Duration::from_millis(4000),
@@ -3552,6 +3550,17 @@ unsafe fn write_c_buf(out_buf: *mut c_char, out_cap: usize, text: &str) -> i32 {
     n as i32
 }
 
+async fn resolve_viewer_stun_override(
+    stun_addr_spec: Option<&str>,
+) -> Option<std::net::SocketAddr> {
+    let spec = stun_addr_spec?.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    qlink_net::connector::resolve_relay_addr(spec).await
+}
+
+#[allow(dead_code)]
 fn derive_stun_addr_from_hub(hub_ws_url: &str) -> Option<std::net::SocketAddr> {
     let trimmed = hub_ws_url
         .trim()
@@ -3720,7 +3729,7 @@ async fn resolve_file_conn(
         &client.identity,
         ViewerConnectOptions {
             hub_ws_url: hub_ws_url.to_string(),
-            stun_addr: derive_stun_addr_from_hub(hub_ws_url),
+            stun_addr: None,
             target_device_id: target_device_id.to_string(),
             force_relay,
             p2p_grace: Duration::from_millis(7500),
@@ -4720,6 +4729,21 @@ pub unsafe extern "C" fn qlink_client_record_decode_present(
                 lt.record_present_ms(present_ms.clamp(0.05, 500.0), None);
             }
         }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_record_local_drop(client: *mut QlinkClient, count: u32) {
+    if client.is_null() {
+        return;
+    }
+    let c = &*client;
+    let drops_arc = c.active.lock().ok().and_then(|g| {
+        g.as_ref()
+            .and_then(|a| a.live_local_drops.lock().ok().and_then(|d| d.clone()))
+    });
+    if let Some(counter) = drops_arc {
+        counter.fetch_add(count.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -6187,5 +6211,37 @@ mod tests {
             reject_early.on_host_status(&make_hs(false, "invalid_signature", 0, 0)),
             BindBulkBarrierDecision::Rejected("invalid_signature".to_string())
         );
+    }
+
+    #[test]
+    fn stun_override_propagates_none_for_dual_stack_and_resolves_explicit_specs() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert_eq!(resolve_viewer_stun_override(None).await, None);
+            assert_eq!(resolve_viewer_stun_override(Some("")).await, None);
+            assert_eq!(resolve_viewer_stun_override(Some("   ")).await, None);
+            assert_eq!(
+                resolve_viewer_stun_override(Some("127.0.0.1:3478")).await,
+                Some("127.0.0.1:3478".parse().unwrap())
+            );
+            assert_eq!(
+                resolve_viewer_stun_override(Some("[::1]:3478")).await,
+                Some("[::1]:3478".parse().unwrap())
+            );
+            let opts = ViewerConnectOptions {
+                hub_ws_url: "wss://hub.qlinkapp.top/ws".to_string(),
+                stun_addr: resolve_viewer_stun_override(None).await,
+                target_device_id: "QL-TEST".to_string(),
+                force_relay: false,
+                p2p_grace: Duration::from_millis(4500),
+            };
+            assert!(
+                opts.stun_addr.is_none(),
+                "default mobile/macOS connect options must keep stun_addr = None so ViewerSession uses dual-stack derive_hub_stun_addrs"
+            );
+        });
     }
 }

@@ -12,6 +12,19 @@ private final class IOSCursorPositionModel: ObservableObject {
     @Published var norm = CGPoint(x: 0.5, y: 0.5)
 }
 
+private struct TopRoundedCornersShape: Shape {
+    var radius: CGFloat = 22
+
+    func path(in rect: CGRect) -> Path {
+        let bezier = UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: [.topLeft, .topRight],
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+        return Path(bezier.cgPath)
+    }
+}
+
 private struct IOSVirtualCursorOverlay: View {
     @ObservedObject var cursor: IOSCursorPositionModel
     let shapeId: Int
@@ -1436,8 +1449,12 @@ struct IOSRemoteWorkspaceShell: View {
 
                     if !effectiveLandscape {
                         let screenH = max(480, shellSize.height)
-                        let compactH = isPad ? min(460, screenH * 0.40) : (screenH * 0.36)
-                        let expandedH = isPad ? min(760, screenH * 0.68) : (screenH * 0.68)
+                        let bottomBarVisible = !store.toolbarCollapsed && !store.viewOnly
+                        // Exact bottom action bar height (36+4+2 = 42pt on iPhone, 42+6+4 = 52pt on iPad)
+                        // so the portrait drawer docks flush onto the bar with ZERO floating gap!
+                        let bottomDockInset: CGFloat = bottomBarVisible ? (isPad ? 52 : 42) : 0
+                        let compactH = (isPad ? min(440, screenH * 0.40) : max(332, screenH * 0.41)) + bottomDockInset
+                        let expandedH = (isPad ? min(740, screenH * 0.68) : min(screenH * 0.72, screenH - 72)) + bottomDockInset
                         let effectiveExpanded = drawerCanExpand && drawerExpanded
                         let baseH = effectiveExpanded ? expandedH : compactH
                         let rawDelta = drawerDragOffset
@@ -1581,20 +1598,27 @@ struct IOSRemoteWorkspaceShell: View {
                                     },
                                     embeddedInSheet: true
                                 )
+                                .padding(.bottom, bottomDockInset)
                             }
                             .frame(maxWidth: isPad ? min(shellSize.width - 32, 560) : .infinity)
                             .frame(height: liveH, alignment: .top)
-                            .remoteFlatSurface(
-                                in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-                                fill: RemotePalette.drawerBg.opacity(0.97)
+                            .background(
+                                TopRoundedCornersShape(radius: 22)
+                                    .fill(RemotePalette.drawerBg.opacity(0.98))
+                                    .ignoresSafeArea(edges: .bottom)
                             )
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                TopRoundedCornersShape(radius: 22)
+                                    .stroke(Color.white.opacity(0.10), lineWidth: 0.6)
+                                    .ignoresSafeArea(edges: .bottom)
+                            )
+                            .clipShape(TopRoundedCornersShape(radius: 22))
                             .offset(y: dismissOffsetY)
                             .transaction { tx in
                                 if drawerDragging { tx.animation = nil }
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, (!store.toolbarCollapsed && !store.viewOnly) ? (isPad ? 64 : 58) : 8)
+                            .padding(.horizontal, isPad ? 16 : 0)
+                            .padding(.bottom, 0)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     } else {

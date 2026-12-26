@@ -617,7 +617,15 @@ struct IOSRemoteActionDrawerHost: View {
 
     // MARK: - Quality Page
     private var qualityPage: some View {
+        #if os(iOS)
+        let hwMaxFps = Int(UIScreen.main.maximumFramesPerSecond)
+        let fpsList = hwMaxFps >= 120 ? [30, 60, 90, 120] : [30, 60]
+        #else
         let fpsList = [30, 60, 90, 144]
+        #endif
+        let selectedFpsIdx = fpsList.firstIndex(of: store.targetFps)
+            ?? fpsList.lastIndex(where: { $0 <= store.targetFps })
+            ?? 0
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "画质", onBack: pop)
             ScrollView {
@@ -641,7 +649,7 @@ struct IOSRemoteActionDrawerHost: View {
                     RemoteSectionHeader(title: "帧率与画面")
                     RemoteSegmentedBarView(
                         options: fpsList.enumerated().map { .init($0.offset, "\($0.element)帧") },
-                        selectedIndex: fpsList.firstIndex(of: store.targetFps) ?? 1
+                        selectedIndex: selectedFpsIdx
                     ) { idx in
                         let chosenFps = fpsList[idx]
                         store.targetFps = chosenFps
@@ -775,10 +783,21 @@ struct IOSRemoteActionDrawerHost: View {
                             icon: "arrow.left.arrow.right.circle",
                             subtitle: store.allowPureRelay
                                 ? "借助中转优化弱网与穿透，仅本次生效"
-                                : "借助中转辅助 P2P 穿透（纯中转维护中）",
+                                : "弱网时开启中转辅助优化，支持不断线热切换",
                             isOn: $store.forceRelayBoost
                         ) { enabled in
-                            onToggleRelayReconnect(enabled)
+                            if bridge.isConnected && !telemetryStore.telemetry.isRelayOnly && !store.allowPureRelay {
+                                bridge.sendHostCommand(
+                                    action: 0,
+                                    enabled: enabled,
+                                    arg: enabled ? "assist:on" : "assist:off"
+                                )
+                                store.showTransientToast(
+                                    enabled ? "已开启中转辅助优化（不断线）" : "已关闭中转辅助优化（纯 P2P 直连）"
+                                )
+                            } else {
+                                onToggleRelayReconnect(enabled)
+                            }
                         }
                     }
                     .remoteCard()

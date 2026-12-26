@@ -238,7 +238,9 @@ impl MediaFriendlyCc {
     pub fn new(config: Arc<MediaFriendlyCcConfig>, current_mtu: u16) -> Self {
         let seen_epoch = config.bridge.as_ref().map_or(0, |b| b.epoch());
         let mtu = u64::from(current_mtu.max(1200));
-        let min_cwnd = (16 * mtu).max(64 * 1024);
+        // Keep >= 192 KiB floor so a single 1440P/4K IDR frame can enter flight in 1 RTT on
+        // 8-15ms Wi-Fi LAN without multi-RTT ACK stalling while MicroPacer shapes wire bursts.
+        let min_cwnd = (16 * mtu).max(192 * 1024);
         let init_cwnd = config.initial_window.max(min_cwnd).min(MAX_MEDIA_CWND_BYTES);
         Self {
             config,
@@ -254,7 +256,7 @@ impl MediaFriendlyCc {
 
     #[inline]
     fn min_cwnd(&self) -> u64 {
-        (16 * self.current_mtu).max(64 * 1024)
+        (16 * self.current_mtu).max(192 * 1024)
     }
 
     fn sync_epoch_if_changed(&mut self) {
@@ -801,8 +803,9 @@ mod tests {
         cc.on_end_acks(t_lan + Duration::from_millis(2), 0, false, Some(100));
         let expected_2ms = ((100_000_000.0_f64 / 8.0) * 0.002 * 1.25)
             .round()
-            .max(65_536.0) as u64;
+            .max(196_608.0) as u64;
         assert_eq!(cc.window(), expected_2ms);
+        assert!(cc.window() < 390_000, "2ms LAN RTT must not be clamped to 25ms");
 
         // Sporadic single-packet random loss does NOT reduce cwnd.
         let before_loss = cc.window();

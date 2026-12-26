@@ -122,7 +122,7 @@ pub struct BgpAssistChannel {
     tx_seq: Arc<AtomicU64>,
     replay: Arc<Mutex<ReplayWindow>>,
     active: Arc<AtomicBool>,
-    enabled: bool,
+    enabled: Arc<AtomicBool>,
     is_lan: bool,
     guard: Arc<Mutex<GuardState>>,
 }
@@ -165,7 +165,7 @@ impl BgpAssistChannel {
             tx_seq: Arc::new(AtomicU64::new(1)),
             replay: Arc::new(Mutex::new(ReplayWindow::new())),
             active: Arc::new(AtomicBool::new(false)),
-            enabled,
+            enabled: Arc::new(AtomicBool::new(enabled)),
             is_lan,
             guard: Arc::new(Mutex::new(GuardState {
                 min_rtt_ms: 0.0,
@@ -177,10 +177,36 @@ impl BgpAssistChannel {
         }
     }
 
+    /// Live hot-toggle for "使用中转改善网络" (`0x06` side-channel) with 0ms session disruption.
+    pub fn set_user_opt_in(&self, opt_in: bool) {
+        let next_enabled = opt_in && bgp_assist_enabled_by_env() && !self.is_lan;
+        self.enabled.store(next_enabled, Ordering::Release);
+        if !next_enabled {
+            let was_active = self.active.swap(false, Ordering::AcqRel);
+            if let Ok(mut g) = self.guard.lock() {
+                g.bad_streak = 0;
+                g.clean_streak = 0;
+                g.force_until = None;
+                g.peer_requested_until = None;
+            }
+            if was_active {
+                let _ = self.send_frame(ASSIST_TYPE_STATE_HINT, &[0]);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_user_opted_in(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
     /// True ONLY when BGP Assist is armed, active, and the primary session is currently on Direct P2P
     /// (never duplicates packets when already routing full QUIC over Relay or on clean LAN!).
     pub fn is_active(&self) -> bool {
-        if !self.enabled || self.is_lan || !self.active.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Acquire)
+            || self.is_lan
+            || !self.active.load(Ordering::Relaxed)
+        {
             return false;
         }
         match self.mux.alias_snapshot() {
@@ -191,7 +217,7 @@ impl BgpAssistChannel {
 
     /// Evaluates one 200ms telemetry tick (called by Viewer) and returns `Some(new_state)` on transition.
     pub fn update_telemetry(&self, transport_loss_pct: f32, rtt_ms: f32) -> Option<bool> {
-        if !self.enabled || self.is_lan {
+        if !self.enabled.load(Ordering::Acquire) || self.is_lan {
             return None;
         }
         let now = Instant::now();
@@ -246,7 +272,7 @@ impl BgpAssistChannel {
 
     /// Forces BGP Assist ON for `dur` (e.g. during Wi-Fi <-> 5G roaming transition).
     pub fn force_activate_for(&self, dur: Duration) {
-        if !self.enabled || self.is_lan {
+        if !self.enabled.load(Ordering::Acquire) || self.is_lan {
             return;
         }
         let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -261,7 +287,7 @@ impl BgpAssistChannel {
 
     /// Applies an inbound peer activation hint (so Host mirrors Opus audio when Viewer sees loss).
     pub fn apply_peer_state_hint(&self, active: bool) {
-        if !self.enabled || self.is_lan {
+        if !self.enabled.load(Ordering::Acquire) || self.is_lan {
             return;
         }
         let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +344,7 @@ impl BgpAssistChannel {
     }
 
     fn send_state_hint(&self, active: bool) -> bool {
-        if !self.enabled || self.is_lan {
+        if !self.enabled.load(Ordering::Acquire) || self.is_lan {
             return false;
         }
         self.send_frame(ASSIST_TYPE_STATE_HINT, &[if active { 1 } else { 0 }])
@@ -477,5 +503,22 @@ mod tests {
         let dec = qlink_proto::media::NackShardsDatagram::decode(bytes::Bytes::from(pt)).unwrap();
         assert!(dec.is_ltr_invalidate());
         assert_eq!(dec.frame_id, 515);
+    }
+
+    #[tokio::test]
+    async fn bgp_assist_hot_toggle_disables_and_reenables_live() {
+        let (_ms, mux, _ch) = bind_mux_socket(0).unwrap();
+        let ch = BgpAssistChannel::from_master_key([0x33u8; 32], true, mux, false, false);
+        assert!(!ch.is_user_opted_in());
+        assert_eq!(ch.update_telemetry(4.0, 60.0), None);
+        // Live hot-enable ON
+        ch.set_user_opt_in(true);
+        assert!(ch.is_user_opted_in());
+        assert_eq!(ch.update_telemetry(4.0, 60.0), None);
+        assert_eq!(ch.update_telemetry(4.0, 65.0), Some(true));
+        // Live hot-disable OFF immediately clears active state
+        ch.set_user_opt_in(false);
+        assert!(!ch.is_user_opted_in());
+        assert!(!ch.is_active());
     }
 }

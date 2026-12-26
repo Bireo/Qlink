@@ -16,7 +16,7 @@ use crate::{nic, portmap, stun, upnp};
 use anyhow::{anyhow, Result};
 use qlink_proto::signaling::{Candidate, CandidateKind, RelayGrant};
 use rand::{Rng, RngCore};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -167,14 +167,24 @@ impl Drop for BirthdayPermit {
     }
 }
 
-/// Rejects obviously invalid / abusive probe targets supplied by an untrusted remote peer.
+/// Rejects obviously invalid / abusive probe targets supplied by an untrusted remote peer,
+/// including link-local IPv6 `fe80::/10` unless explicitly scoped (`scope_id != 0`).
 pub fn is_sane_probe_target(a: &SocketAddr) -> bool {
     if a.port() == 0 {
         return false;
     }
-    match a.ip() {
-        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
-        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_multicast()),
+    match a {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip();
+            !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+        }
+        SocketAddr::V6(v6) => {
+            let ip = v6.ip();
+            if ip.is_unspecified() || ip.is_multicast() {
+                return false;
+            }
+            !(nic::is_link_local_v6(*ip) && v6.scope_id() == 0)
+        }
     }
 }
 
@@ -376,12 +386,18 @@ pub fn verify_probe(data: &[u8], probe_key: &[u8; 32]) -> Option<(u8, [u8; 8])> 
     Some((data[1], nonce))
 }
 
-/// Low-latency domestic China + global STUN pool (includes direct IP literals to bypass VPN Fake-IP DNS).
+/// Low-latency domestic China + redundant dual-stack IPv6/IPv4 STUN pool
+/// (includes direct IPv4/IPv6 literals to bypass VPN Fake-IP DNS and avoid IPv6 DNS starvation).
 pub const DEFAULT_PUBLIC_STUN_HOSTS: &[&str] = &[
     "stun.miwifi.com:3478",
     "stun.qq.com:3478",
     "stun.chat.bilibili.com:3478",
     "stun.cloudflare.com:3478",
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.nextcloud.com:3478",
+    "stun.sipgate.net:3478",
+    "stun.hot-chilli.net:3478",
     "111.206.174.2:3478",
     "114.132.197.231:3478",
     "106.12.251.193:3478",
@@ -564,32 +580,67 @@ pub async fn resolve_stun_pool_pair(
 
 async fn resolve_stun_hosts(extra_hosts: &[&str]) -> Vec<SocketAddr> {
     let mut out = Vec::new();
-    let mut handles = Vec::new();
+    let mut join_set: tokio::task::JoinSet<Vec<SocketAddr>> = tokio::task::JoinSet::new();
+
     for &host in extra_hosts {
-        let h = host.to_string();
-        handles.push(tokio::spawn(async move {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Fast-parse IPv4/IPv6 literals synchronously (0ms, zero DNS thread contention).
+        if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+            if !is_vpn_fake_ip(&sa) && !out.contains(&sa) {
+                out.push(sa);
+            }
+            continue;
+        }
+        let h = trimmed.to_string();
+        join_set.spawn(async move {
             tokio::time::timeout(Duration::from_millis(650), tokio::net::lookup_host(&h))
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .map(|iter| iter.filter(|a| !is_vpn_fake_ip(a)).collect::<Vec<_>>())
                 .unwrap_or_default()
-        }));
+        });
     }
-    for jh in handles {
-        if let Ok(addrs) = jh.await {
-            if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()).copied() {
-                if !out.contains(&v4) {
-                    out.push(v4);
+
+    let total_deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+    let mut v4_count = out.iter().filter(|a| a.is_ipv4()).count();
+    let mut v6_count = out.iter().filter(|a| a.is_ipv6()).count();
+    let started = Instant::now();
+
+    loop {
+        let rem = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, join_set.join_next()).await {
+            Ok(Some(Ok(addrs))) => {
+                if let Some(v4) = addrs.iter().find(|a| a.is_ipv4()).copied() {
+                    if !out.contains(&v4) {
+                        out.push(v4);
+                        v4_count += 1;
+                    }
+                }
+                if let Some(v6) = addrs.iter().find(|a| a.is_ipv6()).copied() {
+                    if !out.contains(&v6) {
+                        out.push(v6);
+                        v6_count += 1;
+                    }
+                }
+                // Early finish once we have redundant IPv4 + IPv6 endpoints and >250ms elapsed
+                // so a single dead DNS hostname never adds the full 650ms stall.
+                if v4_count >= 3 && v6_count >= 2 && started.elapsed() >= Duration::from_millis(250)
+                {
+                    break;
                 }
             }
-            if let Some(v6) = addrs.iter().find(|a| a.is_ipv6()).copied() {
-                if !out.contains(&v6) {
-                    out.push(v6);
-                }
-            }
+            Ok(Some(Err(_))) => continue,
+            Ok(None) | Err(_) => break,
         }
     }
+    join_set.abort_all();
     out
 }
 
@@ -714,11 +765,11 @@ pub async fn stun_discover_detailed(
     }
 
     let ranked = rank_stun_servers(stun_servers);
-    let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant)> = Vec::with_capacity(ranked.len());
+    let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant, bool)> = Vec::with_capacity(ranked.len());
     for &srv in &ranked {
         let mut tx = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut tx);
-        tx_ids.push((tx, srv, Instant::now()));
+        tx_ids.push((tx, srv, Instant::now(), false));
     }
 
     let distinct_v4_servers = stun_servers
@@ -728,13 +779,18 @@ pub async fn stun_discover_detailed(
         .collect::<HashSet<_>>()
         .len();
     let want_v4_replies = distinct_v4_servers.min(2);
+    let has_public_v6 = local_ips
+        .iter()
+        .any(|ip| matches!(ip, IpAddr::V6(v6) if nic::is_public_v6(*v6)));
+    let has_v6_stun = ranked.iter().any(SocketAddr::is_ipv6);
 
     let mut found: Vec<SocketAddr> = Vec::new();
     let mut observations: Vec<StunObservation> = Vec::new();
     let mut replied_v4_servers: HashSet<IpAddr> = HashSet::new();
-    let mut replied_v4_endpoints: HashSet<SocketAddr> = HashSet::new();
+    let mut replied_endpoints: HashSet<SocketAddr> = HashSet::new();
     let mut first_v4_at: Option<tokio::time::Instant> = None;
     let mut enough_v4_at: Option<tokio::time::Instant> = None;
+    let mut first_v6_at: Option<tokio::time::Instant> = None;
 
     let hard_deadline = tokio::time::Instant::now() + timeout;
     let mut retry = tokio::time::interval(Duration::from_millis(220));
@@ -742,11 +798,16 @@ pub async fn stun_discover_detailed(
 
     loop {
         // Dynamically tighten deadline once we have 1 or 2 distinct STUN IPv4 responses:
-        // - With 2+ distinct STUN servers replied: wait at most 40ms for any IPv6 reply then finish fast!
+        // - With 2+ distinct STUN servers replied: wait 40ms (or up to 120ms if public IPv6 STUN is in flight).
         // - With 1 STUN server replied: wait up to 220ms for a 2nd server so Cone vs Symmetric is reliable!
         let mut effective_deadline = hard_deadline;
         if let Some(t) = enough_v4_at {
-            effective_deadline = effective_deadline.min(t + Duration::from_millis(40));
+            let v6_grace = if has_public_v6 && has_v6_stun && first_v6_at.is_none() {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(40)
+            };
+            effective_deadline = effective_deadline.min(t + v6_grace);
         } else if let Some(t) = first_v4_at {
             effective_deadline = effective_deadline.min(t + Duration::from_millis(220));
         }
@@ -756,16 +817,32 @@ pub async fn stun_discover_detailed(
             _ = retry.tick() => {
                 if rounds < 3 {
                     let now = Instant::now();
-                    for (idx, (tx, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
-                        if rounds == 0 && idx >= 4 {
-                            continue;
+                    let mut v4_sent_r0 = 0usize;
+                    let mut v6_sent_r0 = 0usize;
+                    for (tx, srv, sent_at, was_sent) in tx_ids.iter_mut() {
+                        if rounds == 0 {
+                            // Round 0: blast top 4 IPv4 STUNs AND up to 3 IPv6 STUNs in parallel!
+                            if srv.is_ipv6() {
+                                if v6_sent_r0 >= 3 {
+                                    continue;
+                                }
+                                v6_sent_r0 += 1;
+                            } else {
+                                if v4_sent_r0 >= 4 {
+                                    continue;
+                                }
+                                v4_sent_r0 += 1;
+                            }
                         }
-                        if replied_v4_endpoints.contains(srv) {
+                        if replied_endpoints.contains(srv) {
                             continue;
                         }
                         let req = stun::build_binding_request(*tx);
-                        if mux.send_raw(&req, *srv).await.is_ok() && (rounds == 0 || (rounds == 1 && idx >= 4)) {
-                            *sent_at = now;
+                        if mux.send_raw(&req, *srv).await.is_ok() {
+                            if !*was_sent {
+                                *sent_at = now;
+                                *was_sent = true;
+                            }
                         }
                     }
                     rounds += 1;
@@ -774,9 +851,10 @@ pub async fn stun_discover_detailed(
             pkt = stun_rx.recv() => {
                 let Some(pkt) = pkt else { break };
                 if let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) {
-                    if let Some((_, srv, sent_at)) = tx_ids.iter().find(|(t, _, _)| *t == resp_tx) {
+                    if let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|(t, _, _, _)| *t == resp_tx) {
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                         record_stun_rtt(*srv, rtt_ms);
+                        replied_endpoints.insert(*srv);
                         if !found.contains(&mapped) {
                             found.push(mapped);
                         }
@@ -788,9 +866,6 @@ pub async fn stun_discover_detailed(
                             });
                         }
                         if mapped.is_ipv4() {
-                            replied_v4_endpoints.insert(*srv);
-                        }
-                        if mapped.is_ipv4() {
                             replied_v4_servers.insert(srv.ip());
                             if first_v4_at.is_none() {
                                 first_v4_at = Some(tokio::time::Instant::now());
@@ -798,6 +873,8 @@ pub async fn stun_discover_detailed(
                             if replied_v4_servers.len() >= want_v4_replies && enough_v4_at.is_none() {
                                 enough_v4_at = Some(tokio::time::Instant::now());
                             }
+                        } else if mapped.is_ipv6() && first_v6_at.is_none() {
+                            first_v6_at = Some(tokio::time::Instant::now());
                         }
                     }
                 }
@@ -806,9 +883,8 @@ pub async fn stun_discover_detailed(
     }
 
     if rounds > 0 {
-        for (idx, (_, srv, _)) in tx_ids.iter().enumerate() {
-            let was_sent = idx < 4 || rounds > 1;
-            if was_sent && !observations.iter().any(|o| o.server == *srv) {
+        for (_, srv, _, was_sent) in &tx_ids {
+            if *was_sent && !observations.iter().any(|o| o.server == *srv) {
                 record_stun_timeout(*srv);
             }
         }
@@ -926,12 +1002,12 @@ pub fn spawn_trickle_gatherer_with_extras(
 
         let mut nat_type = NatType::Unknown;
         if !servers.is_empty() {
-            let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant)> =
+            let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant, bool)> =
                 Vec::with_capacity(servers.len());
             for &srv in &servers {
                 let mut tid = [0u8; 12];
                 rand::thread_rng().fill_bytes(&mut tid);
-                tx_ids.push((tid, srv, Instant::now()));
+                tx_ids.push((tid, srv, Instant::now(), false));
             }
             let distinct_v4 = servers
                 .iter()
@@ -943,6 +1019,10 @@ pub fn spawn_trickle_gatherer_with_extras(
             let has_local_v4 = local_ips
                 .iter()
                 .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback()));
+            let has_public_v6 = local_ips
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V6(v6) if nic::is_public_v6(*v6)));
+            let has_v6_stun = servers.iter().any(SocketAddr::is_ipv6);
             let mut emitted: HashSet<SocketAddr> = HashSet::new();
             let mut observations: Vec<StunObservation> = Vec::new();
             let mut replied_v4: HashSet<IpAddr> = HashSet::new();
@@ -959,7 +1039,12 @@ pub fn spawn_trickle_gatherer_with_extras(
             loop {
                 let mut deadline = hard_deadline;
                 if let Some(t) = enough_v4_at {
-                    deadline = deadline.min(t + Duration::from_millis(40));
+                    let v6_grace = if has_public_v6 && has_v6_stun && first_v6_at.is_none() {
+                        Duration::from_millis(120)
+                    } else {
+                        Duration::from_millis(40)
+                    };
+                    deadline = deadline.min(t + v6_grace);
                 } else if let Some(t) = first_v4_at {
                     deadline = deadline.min(t + Duration::from_millis(220));
                 } else if !has_local_v4 || want_v4 == 0 {
@@ -974,12 +1059,12 @@ pub fn spawn_trickle_gatherer_with_extras(
                             let now = Instant::now();
                             let mut v4_sent_r0 = 0usize;
                             let mut v6_sent_r0 = 0usize;
-                            for (_idx, (tid, srv, sent_at)) in tx_ids.iter_mut().enumerate() {
+                            for (tid, srv, sent_at, was_sent) in tx_ids.iter_mut() {
                                 if rounds == 0 {
-                                    // Round 0: probe top 4 IPv4 STUNs AND up to 2 IPv6 STUNs
+                                    // Round 0: probe top 4 IPv4 STUNs AND up to 3 IPv6 STUNs
                                     // concurrently (0ms stagger for cellular IPv6 pinhole opening!).
                                     if srv.is_ipv6() {
-                                        if v6_sent_r0 >= 2 {
+                                        if v6_sent_r0 >= 3 {
                                             continue;
                                         }
                                         v6_sent_r0 += 1;
@@ -994,8 +1079,9 @@ pub fn spawn_trickle_gatherer_with_extras(
                                     continue;
                                 }
                                 let req = stun::build_binding_request(*tid);
-                                if mux.send_raw(&req, *srv).await.is_ok() && rounds <= 1 {
+                                if mux.send_raw(&req, *srv).await.is_ok() && !*was_sent {
                                     *sent_at = now;
+                                    *was_sent = true;
                                 }
                             }
                             rounds += 1;
@@ -1006,7 +1092,7 @@ pub fn spawn_trickle_gatherer_with_extras(
                         let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) else {
                             continue;
                         };
-                        let Some((_, srv, sent_at)) = tx_ids.iter().find(|(t, _, _)| *t == resp_tx) else {
+                        let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|(t, _, _, _)| *t == resp_tx) else {
                             continue;
                         };
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
@@ -1047,9 +1133,8 @@ pub fn spawn_trickle_gatherer_with_extras(
                 }
             }
             if rounds > 0 {
-                for (idx, (_, srv, _)) in tx_ids.iter().enumerate() {
-                    let was_sent = idx < 4 || rounds > 1;
-                    if was_sent && !observations.iter().any(|o| o.server == *srv) {
+                for (_, srv, _, was_sent) in &tx_ids {
+                    if *was_sent && !observations.iter().any(|o| o.server == *srv) {
                         record_stun_timeout(*srv);
                     }
                 }
@@ -2042,6 +2127,9 @@ pub async fn race_free_first_with_trickle(
         }
 
         let mut pending: HashMap<[u8; 8], (CandidateKind, SocketAddr, Instant)> = HashMap::new();
+        let mut trickle_bursts: VecDeque<(tokio::time::Instant, CandidateKind, SocketAddr)> =
+            VecDeque::new();
+        let mut last_trickle_candidate_at: Option<Instant> = None;
 
         // Lazy Birthday-Attack auxiliary socket pool (spawned only if direct/sequential hasn't won yet)
         let mut aux_sockets: Vec<Arc<UdpSocket>> = Vec::new();
@@ -2078,20 +2166,50 @@ pub async fn race_free_first_with_trickle(
             } else {
                 Duration::from_millis(360)
             };
-            let birthday_start = if relay_assist {
-                Duration::from_millis(60)
-            } else if aggressive_cgnat {
-                Duration::from_millis(220)
+            // Hold off Stage 2 Birthday slightly (>=380ms, and allow an active CandidateTrickle
+            // burst up to 550ms to finish) so native IPv6 / LAN / Cone STUN fast-win cleanly
+            // without flooding SOHO NAT conntrack tables.
+            let base_birthday_start = if relay_assist || aggressive_cgnat {
+                Duration::from_millis(380)
             } else if local_nat.is_symmetric() || sym_hint.is_symmetric {
                 Duration::from_millis(450)
             } else {
                 Duration::from_millis(800)
+            };
+            let trickle_settling = !trickle_bursts.is_empty()
+                || last_trickle_candidate_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
+            let birthday_start = if trickle_settling {
+                base_birthday_start.max(Duration::from_millis(550))
+            } else {
+                base_birthday_start
             };
             let can_birthday = !sym_hint.public_v4_targets.is_empty()
                 && (relay_assist || p2p_grace >= Duration::from_millis(900));
 
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                _ = async {
+                    match trickle_bursts.front() {
+                        Some((at, _, _)) => tokio::time::sleep_until(*at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now_tokio = tokio::time::Instant::now();
+                    while let Some(&(at, _, _)) = trickle_bursts.front() {
+                        if at > now_tokio {
+                            break;
+                        }
+                        if let Some((_, kind, addr)) = trickle_bursts.pop_front() {
+                            let mut nonce = [0u8; 8];
+                            rand::thread_rng().fill_bytes(&mut nonce);
+                            let ping = build_probe(PROBE_PING, nonce, &probe_key);
+                            if mux.send_raw(&ping, addr).await.is_ok() {
+                                pending.insert(nonce, (kind, addr, Instant::now()));
+                            }
+                        }
+                    }
+                }
                 _ = async {
                     match rtt_settle_deadline {
                         Some(dl) => tokio::time::sleep_until(dl).await,
@@ -2111,7 +2229,8 @@ pub async fn race_free_first_with_trickle(
                     }
                     rtt_settle_deadline = None;
                 }
-                // Live Trickle candidate/NAT injection (RFC 8838): probe immediately on arrival!
+                // Live Trickle candidate/NAT injection (RFC 8838): probe immediately on arrival
+                // with a 3-probe spaced burst to open cellular/SOHO IPv6/IPv4 pinholes right away!
                 maybe_upd = async {
                     match trickle_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -2141,6 +2260,7 @@ pub async fn race_free_first_with_trickle(
                         if !targets.iter().any(|(_, a, _)| *a == addr) && targets.len() < MAX_REMOTE_CANDIDATES * 2 {
                             targets.push((kind, addr, prio));
                             changed = true;
+                            last_trickle_candidate_at = Some(Instant::now());
                             if let Some(ref out) = seen_direct_out {
                                 if let Ok(mut guard) = out.lock() {
                                     if !guard.contains(&addr) {
@@ -2153,6 +2273,26 @@ pub async fn race_free_first_with_trickle(
                             let ping = build_probe(PROBE_PING, nonce, &probe_key);
                             if mux.send_raw(&ping, addr).await.is_ok() {
                                 pending.insert(nonce, (kind, addr, Instant::now()));
+                            }
+                            if matches!(
+                                kind,
+                                CandidateKind::PublicV6
+                                    | CandidateKind::LanV4
+                                    | CandidateKind::LanV6
+                                    | CandidateKind::SrflxV4
+                                    | CandidateKind::UpnpV4
+                            ) {
+                                let now_tokio = tokio::time::Instant::now();
+                                trickle_bursts.push_back((
+                                    now_tokio + Duration::from_millis(15),
+                                    kind,
+                                    addr,
+                                ));
+                                trickle_bursts.push_back((
+                                    now_tokio + Duration::from_millis(35),
+                                    kind,
+                                    addr,
+                                ));
                             }
                             // If Birthday-Attack auxiliary sockets are already live and a fresh
                             // remote public IPv4 candidate (STUN/QAD) just trickled in, blast it
@@ -3665,5 +3805,113 @@ mod tests {
 
         masque_srv.abort();
         ws_srv.abort();
+    }
+
+    #[test]
+    fn is_sane_probe_target_rejects_unscoped_fe80_and_allows_scoped_fe80() {
+        assert!(!is_sane_probe_target(&"[fe80::1]:44330".parse().unwrap()));
+        assert!(is_sane_probe_target(&"[fe80::1%12]:44330".parse().unwrap()));
+        assert!(is_sane_probe_target(&"[240e:390::1]:44330".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolve_stun_pool_includes_ipv6_without_starving_behind_slow_ipv4() {
+        let extra = [
+            "nonexistent-v4-timeout.invalid:3478",
+            "111.206.174.2:3478",
+            "[2606:4700:49::]:3478",
+        ];
+        let pool = resolve_stun_pool(None, &extra).await;
+        assert!(
+            pool.contains(&"111.206.174.2:3478".parse().unwrap()),
+            "pool missing IPv4 literal: {pool:?}"
+        );
+        assert!(
+            pool.contains(&"[2606:4700:49::]:3478".parse().unwrap()),
+            "pool missing IPv6 literal: {pool:?}"
+        );
+        assert!(
+            DEFAULT_PUBLIC_STUN_HOSTS.iter().any(|h| h.starts_with('[')),
+            "DEFAULT_PUBLIC_STUN_HOSTS must include redundant IPv6 literal"
+        );
+    }
+
+    #[tokio::test]
+    async fn trickle_ipv6_candidate_emits_immediate_probe_burst_and_wins_before_stage2() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        // Bind IPv6 loopback peer; drop the 1st probe to verify immediate follow-up burst wins!
+        let Ok(peer) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let peer_addr = peer.local_addr().unwrap();
+        let probe_key = [0x6Eu8; 32];
+        let (pings_tx, mut pings_rx) = mpsc::channel::<usize>(8);
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let mut count = 0usize;
+            while let Ok((n, from)) = peer.recv_from(&mut buf).await {
+                if let Some((PROBE_PING, nonce)) = verify_probe(&buf[..n], &probe_key) {
+                    count += 1;
+                    let _ = pings_tx.send(count).await;
+                    if count >= 2 {
+                        let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                        let _ = peer.send_to(&pong, from).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (trickle_tx, trickle_rx) = mpsc::channel::<TrickleUpdate>(4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = trickle_tx
+                .send(TrickleUpdate {
+                    candidates: vec![Candidate::new(
+                        CandidateKind::PublicV6,
+                        peer_addr.to_string(),
+                    )],
+                    nat_hint: None,
+                    end_of_candidates: true,
+                    port_mapping: None,
+                })
+                .await;
+        });
+
+        let t0 = Instant::now();
+        let won = race_free_first_with_trickle(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &[],
+            Some(trickle_rx),
+            None,
+            None,
+            false,
+            true,
+            false,
+            Duration::from_secs(2),
+            Arc::new(std::sync::atomic::AtomicU32::new(NatType::Cone.to_hint())),
+        )
+        .await
+        .expect("trickled IPv6 candidate should win quickly via immediate spaced burst");
+        let elapsed = t0.elapsed();
+        assert_eq!(won.peer_addr, peer_addr);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "trickled IPv6 burst should win before 380ms Stage 2, took {elapsed:?}"
+        );
+        assert!(pings_rx.recv().await.is_some());
+        assert!(pings_rx.recv().await.is_some());
+        let _ = responder.await;
     }
 }

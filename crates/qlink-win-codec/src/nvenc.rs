@@ -487,47 +487,37 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
     let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
     let clamped_fps = fps.clamp(5, 240);
     let avg_bps = clamped_kbps.saturating_mul(1000);
-    // Allow 1.45x VBR burst headroom on >=20M tiers and 1.35x on 10-20M HD tiers so all quality
-    // presets actively utilize their requested bitrate budget on motion & fine text!
-    let max_bps = if clamped_kbps >= 20_000 {
-        (avg_bps / 20).saturating_mul(29).min(150_000_000).max(avg_bps)
-    } else if clamped_kbps >= 10_000 {
-        (avg_bps / 20).saturating_mul(27).min(150_000_000).max(avg_bps)
+    // Keep VBR peak strictly bounded (+12% on tight wireless/WAN, +18% on clean LAN) so
+    // high-motion scenes never double target bitrate and blow out Wi-Fi/5G buffers.
+    let max_bps = if tight_vbv {
+        (avg_bps / 25).saturating_mul(28).min(150_000_000).max(avg_bps)
     } else {
-        (avg_bps / 25).saturating_mul(32).min(150_000_000).max(avg_bps)
+        (avg_bps / 50).saturating_mul(59).min(150_000_000).max(avg_bps)
     };
-    let high_tier_floor = if clamped_kbps >= 45_000 {
-        6_000_000
-    } else if clamped_kbps >= 32_000 {
-        4_500_000
-    } else if clamped_kbps >= 20_000 {
-        3_000_000
-    } else if clamped_kbps >= 10_000 {
-        1_600_000
-    } else {
-        450_000
-    };
+    let per_frame_bits = avg_bps / clamped_fps.max(30);
+    // Tight 1.25x-2.0x single-frame VBV (Sunshine/Moonlight low-latency streaming standard)
+    // eliminates 12 Mbit multi-frame bursts that trigger 100-1000ms bufferbloat spikes!
+    // Under wireless/5G `tight_vbv`, cap VBV at 1.2 Mbit (~150 KiB) so 1440P IDRs stay compact
+    // and never exceed KEYFRAME_EXPIRE (320ms) over 6-10 Mbps cellular P2P links.
     let vbv_buf = if tight_vbv {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(4)).clamp(high_tier_floor, 6_500_000)
-    } else if clamped_kbps >= 20_000 {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(7)).clamp(high_tier_floor, 12_000_000)
+        (per_frame_bits.saturating_mul(5) / 4).clamp(180_000, 1_200_000)
     } else {
-        ((avg_bps / clamped_fps.max(30)).saturating_mul(5)).clamp(high_tier_floor, 8_000_000)
+        (per_frame_bits.saturating_mul(4)).clamp(450_000, 4_000_000)
     };
     (avg_bps, max_bps, vbv_buf)
 }
 
 fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
     if bitrate_kbps >= 50_000 {
-        (1, 10)
+        (1, 30)
     } else if bitrate_kbps >= 34_000 {
-        (2, 12)
+        (2, 31)
     } else if bitrate_kbps >= 20_000 {
-        (3, 15)
+        (3, 32)
     } else if bitrate_kbps >= 11_000 {
-        (4, 18)
+        (4, 33)
     } else {
-        (10, 30)
+        (10, 34)
     }
 }
 
@@ -2172,7 +2162,7 @@ impl VideoEncoder for NvencEncoder {
             );
             self.height_fps_packed
                 .store(pack_slice_config(cur_height, clamped_fps), Ordering::Release);
-            if upgraded_clarity && !used_reset_idr {
+            if upgraded_clarity || used_reset_idr {
                 self.pending_clarity_idr.store(true, Ordering::Release);
             }
             true

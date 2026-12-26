@@ -171,30 +171,89 @@ pub fn inspect_and_cache_h264_params(
     (has_sps, has_pps, has_idr)
 }
 
-/// Guarantees every IDR keyframe carries inline Annex-B SPS + PPS parameter sets so mobile
-/// decoders (iOS VideoToolbox / Android MediaCodec) can initialize or recover instantaneously
-/// even if frame #0 was dropped or a reconnect occurred.
+/// Guarantees every IDR keyframe strictly starts with inline Annex-B `SPS + PPS` parameter sets
+/// so mobile decoders (iOS VideoToolbox / Android MediaCodec) can initialize or recover
+/// instantaneously even if frame #0 was dropped, AUD preceded SPS, or a reconfig occurred.
 pub fn ensure_idr_has_sps_pps(
     bytes: Vec<u8>,
     keyframe: bool,
     cached_sps: &mut Option<Vec<u8>>,
     cached_pps: &mut Option<Vec<u8>>,
 ) -> (Vec<u8>, bool) {
-    let (has_sps, has_pps, has_idr) = inspect_and_cache_h264_params(&bytes, cached_sps, cached_pps);
+    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if i + 4 <= bytes.len() && bytes[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i, i + 4));
+            i += 4;
+        } else if bytes[i..i + 3] == [0, 0, 1] {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+    let mut first_two_nals: [Option<u8>; 2] = [None, None];
+    let mut nal_seq_idx = 0usize;
+    for idx in 0..starts.len() {
+        let s = starts[idx].1;
+        let e = starts.get(idx + 1).map(|&(next, _)| next).unwrap_or(bytes.len());
+        if s >= e {
+            continue;
+        }
+        let nal_type = bytes[s] & 0x1F;
+        if nal_seq_idx < 2 {
+            first_two_nals[nal_seq_idx] = Some(nal_type);
+            nal_seq_idx += 1;
+        }
+        match nal_type {
+            7 => {
+                has_sps = true;
+                let nalu = &bytes[s..e];
+                if cached_sps.as_deref() != Some(nalu) {
+                    *cached_sps = Some(nalu.to_vec());
+                }
+            }
+            8 => {
+                has_pps = true;
+                let nalu = &bytes[s..e];
+                if cached_pps.as_deref() != Some(nalu) {
+                    *cached_pps = Some(nalu.to_vec());
+                }
+            }
+            5 => has_idr = true,
+            _ => {}
+        }
+    }
     let is_kf = keyframe || has_idr;
-    if is_kf && (!has_sps || !has_pps) {
+    let already_starts_with_sps_pps =
+        has_sps && has_pps && first_two_nals == [Some(7), Some(8)];
+    if is_kf && !already_starts_with_sps_pps {
         if let (Some(sps), Some(pps)) = (cached_sps.as_ref(), cached_pps.as_ref()) {
             let mut patched = Vec::with_capacity(8 + sps.len() + pps.len() + bytes.len());
-            if !has_sps {
-                patched.extend_from_slice(&[0, 0, 0, 1]);
-                patched.extend_from_slice(sps);
+            patched.extend_from_slice(&[0, 0, 0, 1]);
+            patched.extend_from_slice(sps);
+            patched.extend_from_slice(&[0, 0, 0, 1]);
+            patched.extend_from_slice(pps);
+            if !has_sps && !has_pps {
+                patched.extend_from_slice(&bytes);
+            } else {
+                for idx in 0..starts.len() {
+                    let (pos, s) = starts[idx];
+                    let e = starts.get(idx + 1).map(|&(next, _)| next).unwrap_or(bytes.len());
+                    if s < e {
+                        let nal_type = bytes[s] & 0x1F;
+                        if nal_type == 7 || nal_type == 8 {
+                            continue;
+                        }
+                    }
+                    patched.extend_from_slice(&bytes[pos..e]);
+                }
             }
-            if !has_pps {
-                patched.extend_from_slice(&[0, 0, 0, 1]);
-                patched.extend_from_slice(pps);
-            }
-            patched.extend_from_slice(&bytes);
-            return (patched, is_kf);
+            return (patched, true);
         }
     }
     (bytes, is_kf)
@@ -2693,6 +2752,37 @@ mod tests {
             "Patched IDR must carry inline SPS + PPS + IDR for iOS VideoToolbox!"
         );
         assert!(patched.ends_with(&bare_idr));
+
+        // Frame 3: Partial-param IDR ([SPS, IDR] missing PPS) and AUD-prefixed IDR must
+        // normalize strictly to `[0,0,0,1] SPS [0,0,0,1] PPS ...` (never PPS before SPS!).
+        let sps_only_idr = vec![
+            0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x28,
+            0, 0, 0, 1, 0x65, 0xBB, 0xCC,
+        ];
+        let (norm1, kf3) =
+            ensure_idr_has_sps_pps(sps_only_idr, true, &mut cached_sps, &mut cached_pps);
+        assert!(kf3);
+        assert_eq!(
+            norm1,
+            vec![
+                0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x28,
+                0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+                0, 0, 0, 1, 0x65, 0xBB, 0xCC,
+            ]
+        );
+        let aud_prefixed = vec![
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x28,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x65, 0xDD,
+        ];
+        let (norm2, kf4) =
+            ensure_idr_has_sps_pps(aud_prefixed, true, &mut cached_sps, &mut cached_pps);
+        assert!(kf4);
+        assert_eq!(&norm2[..16], &[
+            0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x28,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ]);
     }
 
     #[test]

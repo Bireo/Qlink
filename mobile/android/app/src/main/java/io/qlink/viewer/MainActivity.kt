@@ -171,6 +171,48 @@ private val TextPrimary = Color(0xFF1D1D1F)
 private val TextSecondary = Color(0xFF6E6E73)
 private val DividerGray = Color(0xFFEAECEF)
 
+internal class EarlyIdrBuffer {
+    data class Frame(
+        val sessionGen: Long,
+        val codec: Int,
+        val keyframe: Boolean,
+        val rtpTs90k: Int,
+        val data: ByteArray,
+    )
+
+    private val bufferedRef = java.util.concurrent.atomic.AtomicReference<Frame?>(null)
+
+    fun bufferIfSurfaceAbsent(
+        sessionGen: Long,
+        codec: Int,
+        keyframe: Boolean,
+        rtpTs90k: Int,
+        data: ByteArray,
+        currentSessionGen: Long,
+    ): Boolean {
+        if (sessionGen != currentSessionGen || !keyframe || data.isEmpty()) return false
+        bufferedRef.set(
+            Frame(
+                sessionGen = sessionGen,
+                codec = codec,
+                keyframe = true,
+                rtpTs90k = rtpTs90k,
+                data = data.copyOf(),
+            ),
+        )
+        return true
+    }
+
+    fun consumeForSurface(currentSessionGen: Long): Frame? {
+        val frame = bufferedRef.getAndSet(null) ?: return null
+        return if (frame.sessionGen == currentSessionGen) frame else null
+    }
+
+    fun clear() {
+        bufferedRef.set(null)
+    }
+}
+
 private data class TelemetryState(
     val routeName: String = "连接中",
     val fps: Float = 0f,
@@ -779,6 +821,7 @@ private fun QlinkAndroidRoot(
     var surfaceDecoder by remember { mutableStateOf<H264SurfaceDecoder?>(null) }
     val surfaceDecoderRef = remember { java.util.concurrent.atomic.AtomicReference<H264SurfaceDecoder?>(null) }
     val remoteSessionGenRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    val earlyIdrBuffer = remember { EarlyIdrBuffer() }
     val lastTelemetryExMs = remember { java.util.concurrent.atomic.AtomicLong(0L) }
 
     LaunchedEffect(keepScreenOn) {
@@ -1373,6 +1416,7 @@ private fun QlinkAndroidRoot(
         // Phase 2: Tear down decoder, audio & native QUIC session right after the 140ms dissolve finishes
         // so the frozen last video frame never flashes black/disconnected mid-transition.
         val exitGen = remoteSessionGenRef.incrementAndGet()
+        earlyIdrBuffer.clear()
         val oldDec = surfaceDecoderRef.getAndSet(null)
         surfaceDecoder = null
         scope.launch {
@@ -1474,7 +1518,8 @@ private fun QlinkAndroidRoot(
             remoteController.inlineToast = null
             remoteController.toolbarCollapsed = (remoteController.autoHideToolbar == AutoHideToolbarMode.ALWAYS)
             (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
-            remoteSessionGenRef.incrementAndGet()
+            val sessionGen = remoteSessionGenRef.incrementAndGet()
+            earlyIdrBuffer.clear()
             isConnected = false
             hasFirstVideoFrame = false
             surfaceDecoderRef.get()?.resetForNewSession()
@@ -1523,11 +1568,12 @@ private fun QlinkAndroidRoot(
                                 )
                                 sessionStatus = "同步桌面画面..."
                                 val decNow = surfaceDecoderRef.get()
-                                // Sync early first-frame render or reset stale decoder state if no frames arrived yet.
-                                if (decNow?.hasRenderedFirstFrame() == true) {
+                                // Sync early first-frame render or cleanly reset stalled pre-connected decoder state
+                                // even when pre-connected frames arrived (receivedAnyFrame == true) before surface/first frame.
+                                if (decNow != null && decNow.hasRenderedFirstFrame()) {
                                     hasFirstVideoFrame = true
-                                } else if (!hasFirstVideoFrame && decNow?.hasReceivedFrames() != true) {
-                                    decNow?.resetForNewSession()
+                                } else if (decNow != null && !hasFirstVideoFrame) {
+                                    decNow.resetForNewSession()
                                 }
                                 nativeClient.requestIdr()
                                 val appTarget = pendingLaunchAppTarget
@@ -1594,8 +1640,20 @@ private fun QlinkAndroidRoot(
                 }
 
                 override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {
+                    val activeGen = remoteSessionGenRef.get()
+                    if (activeGen != sessionGen) return
                     remoteController.lastVideoFrameAtMs = System.currentTimeMillis()
-                    surfaceDecoderRef.get()?.decodeFrame(data, keyframe, rtpTs90k, codec)
+                    val dec = surfaceDecoderRef.get()
+                    if (dec != null) {
+                        dec.decodeFrame(data, keyframe, rtpTs90k, codec)
+                    } else if (earlyIdrBuffer.bufferIfSurfaceAbsent(sessionGen, codec, keyframe, rtpTs90k, data, activeGen)) {
+                        val lateDec = surfaceDecoderRef.get()
+                        if (lateDec != null && remoteSessionGenRef.get() == sessionGen) {
+                            earlyIdrBuffer.consumeForSurface(sessionGen)?.let { buffered ->
+                                lateDec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                            }
+                        }
+                    }
                 }
 
                 override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
@@ -1779,9 +1837,16 @@ private fun QlinkAndroidRoot(
                         statusText = sessionStatus,
                         controller = remoteController,
                         onSurfaceReady = { dec ->
+                            val currentGen = remoteSessionGenRef.get()
+                            earlyIdrBuffer.consumeForSurface(currentGen)?.let { buffered ->
+                                dec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                            }
                             val prev = surfaceDecoderRef.getAndSet(dec)
                             if (prev !== dec) prev?.stop()
                             surfaceDecoder = dec
+                            earlyIdrBuffer.consumeForSurface(remoteSessionGenRef.get())?.let { buffered ->
+                                dec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                            }
                             nativeClient.requestIdr()
                         },
                         onSurfaceDestroyed = { dec ->
@@ -5096,7 +5161,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.7" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.8" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),

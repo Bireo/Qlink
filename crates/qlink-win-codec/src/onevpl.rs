@@ -783,6 +783,7 @@ struct OneVplSession {
     fps: u32,
     bitrate_kbps: u32,
     frame_pts_index: u64,
+    force_next_idr: bool,
     cached_vps: Option<Vec<u8>>,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
@@ -969,6 +970,7 @@ impl OneVplEncoder {
             fps: opts.fps,
             bitrate_kbps: opts.bitrate_kbps,
             frame_pts_index: 0,
+            force_next_idr: true,
             cached_vps: None,
             cached_sps: None,
             cached_pps: None,
@@ -1097,6 +1099,7 @@ impl OneVplEncoder {
 
         if matches!(sess.codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
             sess.ext_coding_opt.MaxDecFrameBuffering = 1;
+            sess.ext_coding_opt.AUDelimiter = MFX_CODINGOPTION_OFF;
             sess.ext_coding_opt.PicTimingSEI = MFX_CODINGOPTION_OFF;
             sess.ext_coding_opt.NalHrdConformance = MFX_CODINGOPTION_OFF;
         }
@@ -1179,8 +1182,10 @@ impl OneVplEncoder {
         surface.Data.TimeStamp = sess.frame_pts_index * (90_000 / u64::from(sess.fps.max(1)));
         sess.frame_pts_index += 1;
 
+        let need_idr = force_idr || sess.force_next_idr;
+        sess.force_next_idr = false;
         let mut ctrl = mfxEncodeCtrl::default();
-        let ctrl_ptr = if force_idr {
+        let ctrl_ptr = if need_idr {
             ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR;
             &mut ctrl as *mut mfxEncodeCtrl
         } else {
@@ -1532,6 +1537,7 @@ impl VideoEncoder for OneVplEncoder {
                     sess.width = w;
                     sess.height = h;
                     sess.bitrate_kbps = bitrate_kbps.clamp(400, 65_000);
+                    sess.force_next_idr = true;
                     sess.cached_vps = None;
                     sess.cached_sps = None;
                     sess.cached_pps = None;
@@ -1790,6 +1796,7 @@ mod tests {
                 fps: 60,
                 bitrate_kbps: 8000,
                 frame_pts_index: 0,
+                force_next_idr: false,
                 cached_vps: None,
                 cached_sps: None,
                 cached_pps: None,

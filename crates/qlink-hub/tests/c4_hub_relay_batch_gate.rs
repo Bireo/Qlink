@@ -489,3 +489,241 @@ async fn c4_gate_legacy_loop_kill_switch_dynamic_toggle_and_static_no_cache() {
 
     hub_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c4_gate_assist_only_bootstrap_cap_preserves_counter_on_reject_and_allows_qad_and_assist() {
+    let _env_lock = ENV_TEST_LOCK.lock().await;
+    let _g_secs = EnvGuard::set("QLINK_ASSIST_BOOTSTRAP_SECS", None);
+    let _g_kib = EnvGuard::set("QLINK_ASSIST_BOOTSTRAP_KIB", None);
+    let _g_legacy = EnvGuard::set("QLINK_HUB_RELAY_LEGACY_LOOP", None);
+
+    assert_eq!(qlink_hub::assist_bootstrap_window_ms(), 12_000);
+    assert_eq!(qlink_hub::assist_bootstrap_max_bytes(), 128 * 1024);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "qlink_c4_assist_only_{}_{}.json",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
+    store.set_allow_pure_relay(false).unwrap();
+    drop(store);
+
+    let (bound, hub_task) = start_hub_with_security(
+        HubArgs {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            stun_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            relay_max_mbps: 1000,
+        },
+        Some(tmp_path.clone()),
+        permissive_local_security(),
+    )
+    .await
+    .expect("start_hub_with_security must succeed");
+
+    let ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+
+    let (host_tx, mut host_rx) = connect_signaling(&ws_url).await.unwrap();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let host_sig = host_id.sign(format!("REGISTER:{}:{ts}", host_id.device_id).as_bytes());
+    host_tx
+        .send(SignalEnvelope::wrap(SignalBody::RegisterHost(RegisterHost {
+            device_id: host_id.device_id.clone(),
+            public_key: host_id.public_key_bytes().to_vec(),
+            hostname: "C4-ASSIST-HOST".into(),
+            os_name: "windows".into(),
+            timestamp_unix: ts,
+            signature: host_sig.to_vec(),
+            protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
+        })))
+        .await
+        .unwrap();
+    while let Ok(Some(SignalClientEvent::Message(env))) =
+        tokio::time::timeout(Duration::from_millis(500), host_rx.recv()).await
+    {
+        if matches!(env.body, Some(SignalBody::RegisterAck(ref a)) if a.ok) {
+            break;
+        }
+    }
+
+    let (viewer_tx, mut viewer_rx) = connect_signaling(&ws_url).await.unwrap();
+    // 1. force_relay=true MUST be rejected when allow_pure_relay=false
+    viewer_tx
+        .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
+            ConnectRequest {
+                session_id: "c4-force-reject".into(),
+                target_device_id: host_id.device_id.clone(),
+                viewer_device_id: viewer_id.device_id.clone(),
+                viewer_public_key: viewer_id.public_key_bytes().to_vec(),
+                candidates: vec![],
+                force_relay: true,
+                same_account: false,
+                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
+                assist_code_hash: String::new(),
+                probe_key: vec![0u8; 32],
+                relay_assist: false,
+                tools_only: false,
+            },
+        )))
+        .await
+        .unwrap();
+    let reject_resp = tokio::time::timeout(Duration::from_secs(2), viewer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match reject_resp {
+        SignalClientEvent::Message(env) => match env.body {
+            Some(SignalBody::ConnectResponse(r)) => {
+                assert!(!r.accepted);
+                assert!(r.error.contains("维护中"));
+            }
+            other => panic!("unexpected signaling body: {other:?}"),
+        },
+        _ => panic!("unexpected non-message signaling event"),
+    }
+
+    // 2. Normal request receives assist_only=true RelayGrant
+    viewer_tx
+        .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
+            ConnectRequest {
+                session_id: "c4-assist-budget".into(),
+                target_device_id: host_id.device_id.clone(),
+                viewer_device_id: viewer_id.device_id.clone(),
+                viewer_public_key: viewer_id.public_key_bytes().to_vec(),
+                candidates: vec![],
+                force_relay: false,
+                same_account: false,
+                protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
+                assist_code_hash: String::new(),
+                probe_key: vec![0u8; 32],
+                relay_assist: true,
+                tools_only: false,
+            },
+        )))
+        .await
+        .unwrap();
+    while let Ok(Some(SignalClientEvent::Message(env))) =
+        tokio::time::timeout(Duration::from_millis(500), host_rx.recv()).await
+    {
+        if let Some(SignalBody::ConnectRequest(req)) = env.body {
+            host_tx
+                .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                    ConnectResponse {
+                        session_id: req.session_id,
+                        accepted: true,
+                        error: String::new(),
+                        host_public_key: host_id.public_key_bytes().to_vec(),
+                        candidates: vec![],
+                        relay_grant: None,
+                    },
+                )))
+                .await
+                .unwrap();
+            break;
+        }
+    }
+    let grant = loop {
+        if let Ok(Some(SignalClientEvent::Message(env))) =
+            tokio::time::timeout(Duration::from_secs(2), viewer_rx.recv()).await
+        {
+            if let Some(SignalBody::ConnectResponse(resp)) = env.body {
+                let g = resp.relay_grant.expect("assist_only grant must be issued");
+                assert!(g.assist_only, "grant must mark assist_only = true");
+                break g;
+            }
+        }
+    };
+    let tok: [u8; 16] = grant.session_token.try_into().unwrap();
+
+    let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    register_udp_peer_and_expect_qad(&sock_a, bound.relay_addr, &tok).await;
+    register_udp_peer_and_expect_qad(&sock_b, bound.relay_addr, &tok).await;
+
+    // 3. Send 130 * (17 + 983) = 130,000 bytes (< 131,072 cap, leaving 1,072 bytes headroom)
+    let mut pkt = vec![0u8; RELAY_HEADER_LEN + 983];
+    pkt[0] = MAGIC_RELAY;
+    pkt[1..RELAY_HEADER_LEN].copy_from_slice(&tok);
+    for seq in 0..130u32 {
+        pkt[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 4].copy_from_slice(&seq.to_be_bytes());
+        sock_a.send_to(&pkt, bound.relay_addr).await.unwrap();
+        if seq % 16 == 15 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    let mut rbuf = [0u8; 2048];
+    let mut got_initial = 0usize;
+    let dl = Instant::now() + Duration::from_secs(2);
+    while got_initial < 130 && Instant::now() < dl {
+        if tokio::time::timeout(Duration::from_millis(300), sock_b.recv_from(&mut rbuf))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            got_initial += 1;
+        }
+    }
+    assert_eq!(got_initial, 130);
+
+    // 4. Send a 1,400-byte payload packet (1,417B wire -> 130,000 + 1,417 = 131,417 > 131,072).
+    //    It MUST be rejected WITHOUT mutating bootstrap_bytes!
+    let mut oversize_pkt = vec![0u8; RELAY_HEADER_LEN + 1_400];
+    oversize_pkt[0] = MAGIC_RELAY;
+    oversize_pkt[1..RELAY_HEADER_LEN].copy_from_slice(&tok);
+    oversize_pkt[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 4].copy_from_slice(&999u32.to_be_bytes());
+    sock_a.send_to(&oversize_pkt, bound.relay_addr).await.unwrap();
+    let rejected = tokio::time::timeout(Duration::from_millis(80), sock_b.recv_from(&mut rbuf)).await;
+    assert!(rejected.is_err(), "packet exceeding 128 KiB must be dropped");
+
+    // 5. Immediately follow with a 900-byte payload packet (130,000 + 917 = 130,917 <= 131,072):
+    //    Because CAS did not corrupt bootstrap_bytes on rejection, this packet MUST pass!
+    let mut fit_pkt = vec![0u8; RELAY_HEADER_LEN + 900];
+    fit_pkt[0] = MAGIC_RELAY;
+    fit_pkt[1..RELAY_HEADER_LEN].copy_from_slice(&tok);
+    fit_pkt[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 4].copy_from_slice(&777u32.to_be_bytes());
+    sock_a.send_to(&fit_pkt, bound.relay_addr).await.unwrap();
+    let (n_fit, _) = tokio::time::timeout(Duration::from_secs(1), sock_b.recv_from(&mut rbuf))
+        .await
+        .expect("packet still inside 128 KiB budget must succeed after oversized reject")
+        .unwrap();
+    assert_eq!(n_fit, RELAY_HEADER_LEN + 900);
+
+    // 6. Exhaust remaining budget (155 bytes left) with another 900-byte packet -> dropped;
+    //    then confirm 0x05 QAD and 0x06 MAGIC_ASSIST still work unaffected!
+    sock_a.send_to(&fit_pkt, bound.relay_addr).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sock_b.recv_from(&mut rbuf))
+            .await
+            .is_err()
+    );
+    register_udp_peer_and_expect_qad(&sock_a, bound.relay_addr, &tok).await;
+
+    let mut assist_pkt = vec![0u8; RELAY_HEADER_LEN + 64];
+    assist_pkt[0] = MAGIC_ASSIST;
+    assist_pkt[1..RELAY_HEADER_LEN].copy_from_slice(&tok);
+    assist_pkt[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 8].copy_from_slice(b"ASSIST06");
+    sock_a.send_to(&assist_pkt, bound.relay_addr).await.unwrap();
+    let (n_assist, _) = tokio::time::timeout(Duration::from_secs(1), sock_b.recv_from(&mut rbuf))
+        .await
+        .expect("0x06 BGP Assist must stay unaffected after bootstrap cap exhaustion")
+        .unwrap();
+    assert_eq!(rbuf[0], MAGIC_ASSIST);
+    assert_eq!(&rbuf[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 8], b"ASSIST06");
+    assert_eq!(n_assist, RELAY_HEADER_LEN + 64);
+
+    let health = fetch_health_json(bound.ws_addr).await;
+    assert_eq!(health["allow_pure_relay"], false);
+    assert_eq!(health["relay_bytes_total"].as_u64(), Some(0));
+
+    hub_task.abort();
+    let _ = std::fs::remove_file(&tmp_path);
+}

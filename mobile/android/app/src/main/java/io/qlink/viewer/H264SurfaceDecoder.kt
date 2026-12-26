@@ -1,6 +1,7 @@
 package io.qlink.viewer
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -46,13 +47,22 @@ class H264SurfaceDecoder(
     )
 
     private var codec: MediaCodec? = null
-    private var activeCodecType: Int = CODEC_H264
-    private var codecProfile: Int = PROFILE_HW_LOW_LATENCY
-    @Volatile
-    private var firstIdrSubmittedMs: Long = 0L
-    @Volatile
-    private var hevcFallbackRequested: Boolean = false
-    private var lastHevcFallbackReqMs: Long = 0L
+    private val fallbackState = DecoderFallbackStateMachine()
+    private var activeCodecType: Int
+        get() = fallbackState.activeCodecType
+        set(value) { fallbackState.activeCodecType = value }
+    private var codecProfile: Int
+        get() = fallbackState.codecProfile
+        set(value) { fallbackState.codecProfile = value }
+    private var firstIdrSubmittedMs: Long
+        get() = fallbackState.firstIdrSubmittedMs
+        set(value) { fallbackState.firstIdrSubmittedMs = value }
+    private var hevcFallbackRequested: Boolean
+        get() = fallbackState.hevcFallbackRequested
+        set(value) { fallbackState.hevcFallbackRequested = value }
+    private var lastHevcFallbackReqMs: Long
+        get() = fallbackState.lastHevcFallbackReqMs
+        set(value) { fallbackState.lastHevcFallbackReqMs = value }
     private var consecutiveSubmitFailures: Int = 0
     private var consecutiveInitFailures: Int = 0
     @Volatile
@@ -111,11 +121,7 @@ class H264SurfaceDecoder(
         if (workerThread?.isAlive == true || outputThread?.isAlive == true || !surface.isValid) return
         synchronized(queueLock) {
             codec = null
-            activeCodecType = CODEC_H264
-            codecProfile = PROFILE_HW_LOW_LATENCY
-            firstIdrSubmittedMs = 0L
-            hevcFallbackRequested = false
-            lastHevcFallbackReqMs = 0L
+            fallbackState.reset()
             consecutiveSubmitFailures = 0
             consecutiveInitFailures = 0
             receivedAnyFrame = false
@@ -228,15 +234,49 @@ class H264SurfaceDecoder(
             try {
                 val w = width.coerceIn(320, 4096)
                 val h = height.coerceIn(240, 4096)
+                val mc = if (profile == PROFILE_SW_COMPAT) {
+                    val swName = findSoftwareAvcName() ?: continue
+                    MediaCodec.createByCodecName(swName)
+                } else if (isHevc) {
+                    val hwHevc = CodecCapabilityProbe.findHardwareHevcDecoderName() ?: continue
+                    MediaCodec.createByCodecName(hwHevc)
+                } else {
+                    MediaCodec.createDecoderByType(mime)
+                }
+                candidate = mc
                 val format = MediaFormat.createVideoFormat(mime, w, h)
                 val maxInput = maxOf(w * h, minInputBytes * 2, 4 * 1024 * 1024)
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInput)
-                // Only declare 4K adaptive max bounds on the primary HW low-latency profile;
-                // compatibility & software AVC fallback profiles use exact coded dimensions so
-                // devices with 1080p/2K decoder limits never reject configure() or stall on frame 0!
-                if (profile == PROFILE_HW_LOW_LATENCY) {
-                    format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(w, 3840))
-                    format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(h, 2160))
+                // Probe FEATURE_AdaptivePlayback and apply KEY_MAX_WIDTH/HEIGHT on BOTH
+                // PROFILE_HW_LOW_LATENCY and PROFILE_HW_COMPAT when supported; use exact (w, h) otherwise.
+                val adaptiveCaps = if (profile == PROFILE_SW_COMPAT) {
+                    CodecCapabilityProbe.AdaptivePlaybackCaps(false, w, h)
+                } else {
+                    runCatching {
+                        val caps = mc.codecInfo.getCapabilitiesForType(mime)
+                        val supported = caps?.isFeatureSupported(
+                            MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback,
+                        ) == true
+                        val vc = caps?.videoCapabilities
+                        CodecCapabilityProbe.AdaptivePlaybackCaps(
+                            supported = supported,
+                            maxWidth = vc?.supportedWidths?.upper ?: 3840,
+                            maxHeight = vc?.supportedHeights?.upper ?: 2160,
+                        )
+                    }.getOrElse {
+                        CodecCapabilityProbe.probeAdaptivePlayback(mime, runCatching { mc.name }.getOrNull())
+                    }
+                }
+                computeAdaptiveFormatBounds(
+                    width = w,
+                    height = h,
+                    profile = profile,
+                    adaptiveSupported = adaptiveCaps.supported,
+                    capMaxWidth = adaptiveCaps.maxWidth,
+                    capMaxHeight = adaptiveCaps.maxHeight,
+                )?.let { bounds ->
+                    format.setInteger(MediaFormat.KEY_MAX_WIDTH, bounds.maxWidth)
+                    format.setInteger(MediaFormat.KEY_MAX_HEIGHT, bounds.maxHeight)
                 }
                 if (isHevc) {
                     // Android MediaCodec HEVC spec requires combined VPS+SPS+PPS in single "csd-0"
@@ -267,19 +307,9 @@ class H264SurfaceDecoder(
                     format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
                     format.setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
-                val mc = if (profile == PROFILE_SW_COMPAT) {
-                    val swName = findSoftwareAvcName() ?: continue
-                    MediaCodec.createByCodecName(swName)
-                } else if (isHevc) {
-                    val hwHevc = CodecCapabilityProbe.findHardwareHevcDecoderName() ?: continue
-                    MediaCodec.createByCodecName(hwHevc)
-                } else {
-                    MediaCodec.createDecoderByType(mime)
-                }
-                candidate = mc
                 mc.configure(format, surface, null, 0)
                 mc.start()
-                Log.i("QlinkDecoder", "Started decoder mime=$mime profile=$profile ${w}x${h}")
+                Log.i("QlinkDecoder", "Started decoder mime=$mime profile=$profile ${w}x${h} adaptive=${adaptiveCaps.supported}")
                 return mc to profile
             } catch (e: Exception) {
                 Log.w("QlinkDecoder", "Decoder profile=$profile mime=$mime failed: ${e.message}")
@@ -328,56 +358,50 @@ class H264SurfaceDecoder(
             // HW_HEVC_LL -> HW_HEVC_STD -> CodecFallback(H264) -> HW_AVC_LL -> HW_AVC_STD -> SW_AVC
             val activeMc = synchronized(queueLock) { codec }
             val nowMs = SystemClock.elapsedRealtime()
-            if (activeMc != null && !notifiedFirstFrame && firstIdrSubmittedMs > 0L) {
-                val stalledMs = nowMs - firstIdrSubmittedMs
-                if (stalledMs >= 900L) {
-                    if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT) {
-                        if (!hevcFallbackRequested || nowMs - lastHevcFallbackReqMs >= 1000L) {
-                            hevcFallbackRequested = true
-                            lastHevcFallbackReqMs = nowMs
-                            firstIdrSubmittedMs = 0L
-                            waitingKeyframe = true
-                            teardownCodec()
-                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_watchdog_900ms")
-                            triggerIdrThrottled(force = true)
-                        }
-                    } else if (codecProfile < PROFILE_SW_COMPAT) {
-                        codecProfile += 1
-                        firstIdrSubmittedMs = 0L
-                        waitingKeyframe = true
-                        teardownCodec()
-                        triggerIdrThrottled(force = true)
-                    }
+            when (val action = fallbackState.onTick(nowMs, activeMc != null, notifiedFirstFrame)) {
+                is DecoderFallbackStateMachine.WatchdogAction.RequestHevcFallback -> {
+                    waitingKeyframe = true
+                    if (activeMc != null) teardownCodec()
+                    onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, action.reason)
+                    triggerIdrThrottled(force = true)
                 }
-            } else if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 6 && lastFrameSubmittedMs > 0L) {
-                // Mid-session 0-FPS / static-screen self-heal watchdog: catches driver stalls after first frame rendered!
-                val sinceOutMs = nowMs - maxOf(lastOutputRenderedMs, firstIdrSubmittedMs)
-                val activeInputRecent = (nowMs - lastFrameSubmittedMs) < 1500L
-                if (activeInputRecent && sinceOutMs >= 1000L) {
-                    framesSubmittedSinceOutput = 0
-                    lastOutputRenderedMs = nowMs
-                    midSessionStallCount += 1
-                    if (midSessionStallCount >= 2) {
-                        midSessionStallCount = 0
-                        if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT && !hevcFallbackRequested) {
-                            hevcFallbackRequested = true
-                            lastHevcFallbackReqMs = nowMs
-                            teardownCodec()
-                            waitingKeyframe = true
-                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_midsession_stall")
-                            triggerIdrThrottled(force = true)
-                        } else {
-                            if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
-                            teardownCodec()
-                            waitingKeyframe = true
-                            triggerIdrThrottled(force = true)
+                is DecoderFallbackStateMachine.WatchdogAction.AdvanceProfile -> {
+                    waitingKeyframe = true
+                    teardownCodec()
+                    triggerIdrThrottled(force = true)
+                }
+                DecoderFallbackStateMachine.WatchdogAction.None -> {
+                    if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 6 && lastFrameSubmittedMs > 0L) {
+                        // Mid-session 0-FPS / static-screen self-heal watchdog: catches driver stalls after first frame rendered!
+                        val sinceOutMs = nowMs - maxOf(lastOutputRenderedMs, firstIdrSubmittedMs)
+                        val activeInputRecent = (nowMs - lastFrameSubmittedMs) < 1500L
+                        if (activeInputRecent && sinceOutMs >= 1000L) {
+                            framesSubmittedSinceOutput = 0
+                            lastOutputRenderedMs = nowMs
+                            midSessionStallCount += 1
+                            if (midSessionStallCount >= 2) {
+                                midSessionStallCount = 0
+                                if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT) {
+                                    if (fallbackState.onHevcConfigureFailed(nowMs)) {
+                                        teardownCodec()
+                                        waitingKeyframe = true
+                                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_midsession_stall")
+                                        triggerIdrThrottled(force = true)
+                                    }
+                                } else {
+                                    if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
+                                    teardownCodec()
+                                    waitingKeyframe = true
+                                    triggerIdrThrottled(force = true)
+                                }
+                            } else {
+                                synchronized(codecFlushLock) {
+                                    runCatching { activeMc.flush() }
+                                }
+                                waitingKeyframe = true
+                                triggerIdrThrottled(force = true)
+                            }
                         }
-                    } else {
-                        synchronized(codecFlushLock) {
-                            runCatching { activeMc.flush() }
-                        }
-                        waitingKeyframe = true
-                        triggerIdrThrottled(force = true)
                     }
                 }
             }
@@ -455,6 +479,7 @@ class H264SurfaceDecoder(
                 lastOutputRenderedMs = SystemClock.elapsedRealtime()
                 framesSubmittedSinceOutput = 0
                 midSessionStallCount = 0
+                fallbackState.onFirstFrameRendered(activeCodecType)
                 if (!notifiedFirstFrame) {
                     notifiedFirstFrame = true
                     Log.i("QlinkDecoder", "First video frame rendered (${configuredWidth}x${configuredHeight}, codec=$activeCodecType, profile=$codecProfile)")
@@ -657,7 +682,7 @@ class H264SurfaceDecoder(
         if (!scan.hasIdr || sps == null || pps == null || (isHevc && scan.vps == null)) {
             return null
         }
-        val parsedDims = if (isHevc) null else parseSpsDimensions(sps)
+        val parsedDims = if (isHevc) parseHevcSpsDimensions(sps) else parseSpsDimensions(sps)
         val (w, h) = parsedDims ?: (configuredWidth.coerceAtLeast(1920) to configuredHeight.coerceAtLeast(1080))
         configuredWidth = w
         configuredHeight = h
@@ -677,10 +702,12 @@ class H264SurfaceDecoder(
             startProfile = codecProfile,
         )
         if (created == null) {
-            if (isHevc && !hevcFallbackRequested) {
-                hevcFallbackRequested = true
-                lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
-                onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_failed")
+            if (isHevc) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (fallbackState.onHevcConfigureFailed(nowMs)) {
+                    onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_failed")
+                    triggerIdrThrottled(force = true)
+                }
             }
             return null
         }
@@ -701,146 +728,45 @@ class H264SurfaceDecoder(
         return mc
     }
 
-    private fun queueBufferChunks(
-        mc: MediaCodec,
-        bytes: ByteArray,
-        offset: Int,
-        len: Int,
-        pts: Long,
-        flags: Int,
-        preIdx: Int = -1,
-        preBuf: ByteBuffer? = null,
-        moreSlicesInFrame: Boolean = false,
-    ): Boolean {
-        var pos = offset
-        val end = offset + len
-        var nextIdx = preIdx
-        var nextBuf = preBuf
-        while (pos < end && running.get()) {
-            val inIdx: Int
-            val buf: ByteBuffer
-            if (nextIdx >= 0 && nextBuf != null) {
-                inIdx = nextIdx
-                buf = nextBuf
-                nextIdx = -1
-                nextBuf = null
-            } else {
-                inIdx = mc.dequeueInputBuffer(12_000)
-                if (inIdx < 0) return false
-                buf = mc.getInputBuffer(inIdx) ?: return false
-                buf.clear()
-            }
-            val cap = buf.capacity()
-            if (cap <= 0) return false
-            val remaining = end - pos
-            val chunk = minOf(remaining, cap)
-            buf.put(bytes, pos, chunk)
-            pos += chunk
-            val isPartial = (pos < end) || moreSlicesInFrame
-            val chunkFlags = if (isPartial) {
-                flags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
-            } else {
-                flags
-            }
-            mc.queueInputBuffer(inIdx, 0, chunk, pts, chunkFlags)
-        }
-        return pos >= end
-    }
-
     private fun submitPayloadToCodec(mc: MediaCodec, payload: ByteArray, isIdr: Boolean, isHevc: Boolean): Boolean {
-        val inIdx = mc.dequeueInputBuffer(12_000)
-        if (inIdx < 0) return false
-        val buf = mc.getInputBuffer(inIdx) ?: return false
-        buf.clear()
-        val cap = buf.capacity()
+        if (payload.isEmpty() || !running.get()) return payload.isEmpty()
         val framePts = nextMonotonicPtsUs()
-        synchronized(queueLock) {
-            val slot = submitRingPos and 63
-            submitPtsUsRing[slot] = framePts
-            submitTimeNsRing[slot] = System.nanoTime()
-            submitRingPos++
-        }
-        if (payload.size <= cap) {
-            buf.put(payload)
-            val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            mc.queueInputBuffer(inIdx, 0, payload.size, framePts, flags)
-            return true
-        }
-        val scan = scanAnnexB(payload, isHevc)
-        if (scan.nalRanges.isEmpty()) {
-            val flags = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            return queueBufferChunks(mc, payload, 0, payload.size, framePts, flags, preIdx = inIdx, preBuf = buf)
-        }
-        var reusedIdx = inIdx
-        var reusedBuf: ByteBuffer? = buf
-        val lastPictureIdx = scan.nalRanges.indexOfLast { (s, _) ->
-            if (isHevc) {
-                val t = (payload[s].toInt() shr 1) and 0x3F
-                t != 32 && t != 33 && t != 34
-            } else {
-                val t = payload[s].toInt() and 0x1F
-                t != 7 && t != 8
-            }
-        }
-        for (idx in scan.nalRanges.indices) {
-            val (s, e) = scan.nalRanges[idx]
-            val nalBytes = withStartCode(payload.copyOfRange(s, e))
-            val isConfig: Boolean
-            val flags: Int
-            if (isHevc) {
-                val nalType = (payload[s].toInt() shr 1) and 0x3F
-                isConfig = (nalType == 32 || nalType == 33 || nalType == 34)
-                flags = when (nalType) {
-                    32, 33, 34 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                    in 16..21 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    else -> 0
+        return submitPayloadWithSink(
+            payload = payload,
+            isIdr = isIdr,
+            isHevc = isHevc,
+            ptsUs = framePts,
+            isRunning = { running.get() },
+            dequeueBuffer = {
+                val idx = mc.dequeueInputBuffer(12_000)
+                if (idx < 0) -1 to null else idx to mc.getInputBuffer(idx)
+            },
+            queueBuffer = { idx, len, pts, flags ->
+                mc.queueInputBuffer(idx, 0, len, pts, flags)
+            },
+            onDequeuedFirst = {
+                synchronized(queueLock) {
+                    val slot = submitRingPos and 63
+                    submitPtsUsRing[slot] = framePts
+                    submitTimeNsRing[slot] = System.nanoTime()
+                    submitRingPos++
                 }
-            } else {
-                val nalType = payload[s].toInt() and 0x1F
-                isConfig = (nalType == 7 || nalType == 8)
-                flags = when (nalType) {
-                    7, 8 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                    5 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    else -> 0
-                }
-            }
-            val moreInFrame = !isConfig && lastPictureIdx >= 0 && idx < lastPictureIdx
-            val ok = queueBufferChunks(
-                mc = mc,
-                bytes = nalBytes,
-                offset = 0,
-                len = nalBytes.size,
-                pts = framePts,
-                flags = flags,
-                preIdx = reusedIdx,
-                preBuf = reusedBuf,
-                moreSlicesInFrame = moreInFrame,
-            )
-            reusedIdx = -1
-            reusedBuf = null
-            if (!ok) return false
-        }
-        return true
+            },
+        )
     }
 
     private fun processFrame(item: QueuedFrame) {
         val isHevc = (item.codecType == CODEC_HEVC)
-        // Once HEVC has failed and H.264 fallback was requested, NEVER re-instantiate the broken
-        // HEVC decoder on trailing in-flight HEVC frames; keep nudging Host until H.264 arrives!
-        if (isHevc && hevcFallbackRequested) {
-            val nowMs = SystemClock.elapsedRealtime()
-            if (nowMs - lastHevcFallbackReqMs >= 1000L) {
-                lastHevcFallbackReqMs = nowMs
+        val scan = scanAnnexB(item.annexB, isHevc)
+        val nowMs = SystemClock.elapsedRealtime()
+        when (fallbackState.onIncomingFrame(item.codecType, scan.hasIdr, nowMs)) {
+            DecoderFallbackStateMachine.IncomingAction.DropAndRetryFallback -> {
                 onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_fallback_retry")
                 triggerIdrThrottled(force = true)
+                return
             }
-            return
-        }
-        if (!isHevc && hevcFallbackRequested) {
-            hevcFallbackRequested = false
-            lastHevcFallbackReqMs = 0L
-            consecutiveInitFailures = 0
-            consecutiveSubmitFailures = 0
+            DecoderFallbackStateMachine.IncomingAction.Drop -> return
+            DecoderFallbackStateMachine.IncomingAction.Process -> Unit
         }
         // Clean mid-session codec switch (e.g. HEVC -> H.264 fallback, even after teardownCodec() set codec = null).
         if (item.codecType != activeCodecType) {
@@ -856,7 +782,6 @@ class H264SurfaceDecoder(
             consecutiveInitFailures = 0
             consecutiveSubmitFailures = 0
         }
-        val scan = scanAnnexB(item.annexB, isHevc)
         if (waitingKeyframe) {
             if (!scan.hasIdr) {
                 triggerIdrThrottled()
@@ -879,6 +804,10 @@ class H264SurfaceDecoder(
             } else {
                 val prevHevcSps = configuredHevcSps
                 if (prevHevcSps != null && !scan.sps.contentEquals(prevHevcSps)) {
+                    parseHevcSpsDimensions(scan.sps)?.let { (w, h) ->
+                        configuredWidth = w
+                        configuredHeight = h
+                    }
                     configuredHevcSps = null
                     teardownCodec()
                 }
@@ -893,16 +822,16 @@ class H264SurfaceDecoder(
                 if (consecutiveInitFailures >= 2) {
                     consecutiveInitFailures = 0
                     if (isHevc) {
-                        hevcFallbackRequested = true
-                        lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
-                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_retry_failed")
+                        if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
+                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_init_retry_failed")
+                        }
                     } else if (codecProfile < PROFILE_SW_COMPAT) {
                         codecProfile += 1
                     }
                 }
             }
             waitingKeyframe = true
-            triggerIdrThrottled()
+            triggerIdrThrottled(force = isHevc && hevcFallbackRequested)
             return
         }
         consecutiveInitFailures = 0
@@ -922,10 +851,10 @@ class H264SurfaceDecoder(
                 if (consecutiveSubmitFailures >= 3) {
                     consecutiveSubmitFailures = 0
                     if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
-                        hevcFallbackRequested = true
-                        lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
                         teardownCodec()
-                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_failed")
+                        if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
+                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_failed")
+                        }
                     } else {
                         if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
                         teardownCodec()
@@ -943,10 +872,10 @@ class H264SurfaceDecoder(
             if (consecutiveSubmitFailures >= 3) {
                 consecutiveSubmitFailures = 0
                 if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
-                    hevcFallbackRequested = true
-                    lastHevcFallbackReqMs = SystemClock.elapsedRealtime()
                     teardownCodec()
-                    onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_exception")
+                    if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
+                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_exception")
+                    }
                 } else {
                     if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
                     teardownCodec()
@@ -969,11 +898,9 @@ class H264SurfaceDecoder(
             pendingQueue.clear()
             waitingKeyframe = true
             notifiedFirstFrame = false
-            firstIdrSubmittedMs = 0L
+            fallbackState.reset()
             framesSubmittedSinceOutput = 0
             midSessionStallCount = 0
-            hevcFallbackRequested = false
-            lastHevcFallbackReqMs = 0L
             consecutiveSubmitFailures = 0
             consecutiveInitFailures = 0
             receivedAnyFrame = false
@@ -1021,12 +948,395 @@ class H264SurfaceDecoder(
     }
 }
 
+internal data class AdaptiveBounds(
+    val maxWidth: Int,
+    val maxHeight: Int,
+)
+
+internal fun computeAdaptiveFormatBounds(
+    width: Int,
+    height: Int,
+    profile: Int,
+    adaptiveSupported: Boolean,
+    capMaxWidth: Int = 3840,
+    capMaxHeight: Int = 2160,
+): AdaptiveBounds? {
+    if (!adaptiveSupported) return null
+    if (profile != PROFILE_HW_LOW_LATENCY && profile != PROFILE_HW_COMPAT) return null
+    val w = width.coerceIn(320, 4096)
+    val h = height.coerceIn(240, 4096)
+    val boundedW = if (capMaxWidth > 0) minOf(3840, maxOf(w, capMaxWidth)) else 3840
+    val boundedH = if (capMaxHeight > 0) minOf(2160, maxOf(h, capMaxHeight)) else 2160
+    return AdaptiveBounds(
+        maxWidth = maxOf(w, boundedW),
+        maxHeight = maxOf(h, boundedH),
+    )
+}
+
+internal data class CodecChunk(
+    val bytes: ByteArray,
+    val flags: Int,
+)
+
+internal fun planAnnexBSubmissions(
+    payload: ByteArray,
+    maxChunkBytes: Int,
+    isIdr: Boolean,
+    isHevc: Boolean,
+): List<CodecChunk> {
+    if (payload.isEmpty() || maxChunkBytes <= 0) return emptyList()
+    if (payload.size <= maxChunkBytes) {
+        return listOf(CodecChunk(payload, if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0))
+    }
+
+    val nalRanges = ArrayList<Pair<Int, Int>>(8)
+    var i = 0
+    val starts = ArrayList<Pair<Int, Int>>(8)
+    while (i + 3 <= payload.size) {
+        if (payload[i].toInt() == 0 && payload[i + 1].toInt() == 0) {
+            if (i + 4 <= payload.size && payload[i + 2].toInt() == 0 && payload[i + 3].toInt() == 1) {
+                starts.add(i to (i + 4))
+                i += 4
+                continue
+            } else if (payload[i + 2].toInt() == 1) {
+                starts.add(i to (i + 3))
+                i += 3
+                continue
+            }
+        }
+        i += 1
+    }
+    for (idx in starts.indices) {
+        val s = starts[idx].second
+        val e = if (idx + 1 < starts.size) starts[idx + 1].first else payload.size
+        if (s < e) nalRanges.add(s to e)
+    }
+
+    val frameFlag = if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+    if (nalRanges.isEmpty()) {
+        val out = ArrayList<CodecChunk>((payload.size + maxChunkBytes - 1) / maxChunkBytes)
+        var pos = 0
+        while (pos < payload.size) {
+            val end = minOf(payload.size, pos + maxChunkBytes)
+            val f = if (end < payload.size) frameFlag or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME else frameFlag
+            out.add(CodecChunk(payload.copyOfRange(pos, end), f))
+            pos = end
+        }
+        return out
+    }
+
+    val configNals = ArrayList<ByteArray>(4)
+    val pictureNals = ArrayList<ByteArray>(8)
+    var totalConfigLen = 0
+    var totalPictureLen = 0
+    for ((s, e) in nalRanges) {
+        val isConfig = if (isHevc) {
+            val t = (payload[s].toInt() shr 1) and 0x3F
+            t == 32 || t == 33 || t == 34
+        } else {
+            val t = payload[s].toInt() and 0x1F
+            t == 7 || t == 8
+        }
+        val nalWithSc = ByteArray(4 + (e - s))
+        nalWithSc[0] = 0; nalWithSc[1] = 0; nalWithSc[2] = 0; nalWithSc[3] = 1
+        System.arraycopy(payload, s, nalWithSc, 4, e - s)
+        if (isConfig) {
+            configNals.add(nalWithSc)
+            totalConfigLen += nalWithSc.size
+        } else {
+            pictureNals.add(nalWithSc)
+            totalPictureLen += nalWithSc.size
+        }
+    }
+
+    val out = ArrayList<CodecChunk>(4)
+    if (totalConfigLen > 0) {
+        val mergedConfig = ByteArray(totalConfigLen)
+        var pos = 0
+        for (c in configNals) {
+            System.arraycopy(c, 0, mergedConfig, pos, c.size)
+            pos += c.size
+        }
+        var off = 0
+        while (off < mergedConfig.size) {
+            val end = minOf(mergedConfig.size, off + maxChunkBytes)
+            out.add(CodecChunk(mergedConfig.copyOfRange(off, end), MediaCodec.BUFFER_FLAG_CODEC_CONFIG))
+            off = end
+        }
+    }
+
+    if (totalPictureLen == 0) {
+        return out
+    }
+    if (totalPictureLen <= maxChunkBytes) {
+        val mergedPic = ByteArray(totalPictureLen)
+        var pos = 0
+        for (p in pictureNals) {
+            System.arraycopy(p, 0, mergedPic, pos, p.size)
+            pos += p.size
+        }
+        out.add(CodecChunk(mergedPic, frameFlag))
+        return out
+    }
+
+    // Greedily pack picture NALs into `maxChunkBytes` chunks to minimize PARTIAL_FRAME splits.
+    val rawPicChunks = ArrayList<ByteArray>(4)
+    var curLen = 0
+    val curGroup = ArrayList<ByteArray>(4)
+    fun flushGroup() {
+        if (curGroup.isEmpty()) return
+        val buf = ByteArray(curLen)
+        var pos = 0
+        for (g in curGroup) {
+            System.arraycopy(g, 0, buf, pos, g.size)
+            pos += g.size
+        }
+        rawPicChunks.add(buf)
+        curGroup.clear()
+        curLen = 0
+    }
+    for (p in pictureNals) {
+        if (p.size > maxChunkBytes) {
+            flushGroup()
+            var off = 0
+            while (off < p.size) {
+                val end = minOf(p.size, off + maxChunkBytes)
+                rawPicChunks.add(p.copyOfRange(off, end))
+                off = end
+            }
+        } else {
+            if (curLen + p.size > maxChunkBytes) {
+                flushGroup()
+            }
+            curGroup.add(p)
+            curLen += p.size
+        }
+    }
+    flushGroup()
+
+    for (idx in rawPicChunks.indices) {
+        val isLast = (idx == rawPicChunks.lastIndex)
+        val flags = if (isLast) frameFlag else (frameFlag or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)
+        out.add(CodecChunk(rawPicChunks[idx], flags))
+    }
+    return out
+}
+
+internal fun queueBufferChunksWithSink(
+    bytes: ByteArray,
+    offset: Int,
+    len: Int,
+    ptsUs: Long,
+    flags: Int,
+    preIdx: Int = -1,
+    preBuf: ByteBuffer? = null,
+    moreSlicesInFrame: Boolean = false,
+    isConfigChunk: Boolean = false,
+    isRunning: () -> Boolean,
+    dequeueBuffer: () -> Pair<Int, ByteBuffer?>,
+    queueBuffer: (index: Int, len: Int, ptsUs: Long, flags: Int) -> Unit,
+): Boolean {
+    var pos = offset
+    val end = offset + len
+    var nextIdx = preIdx
+    var nextBuf = preBuf
+    while (pos < end && isRunning()) {
+        val inIdx: Int
+        val buf: ByteBuffer
+        if (nextIdx >= 0 && nextBuf != null) {
+            inIdx = nextIdx
+            buf = nextBuf
+            nextIdx = -1
+            nextBuf = null
+        } else {
+            val (dqIdx, dqBuf) = dequeueBuffer()
+            if (dqIdx < 0 || dqBuf == null) return false
+            dqBuf.clear()
+            inIdx = dqIdx
+            buf = dqBuf
+        }
+        val cap = buf.capacity()
+        if (cap <= 0) return false
+        val remaining = end - pos
+        val chunk = minOf(remaining, cap)
+        buf.put(bytes, pos, chunk)
+        pos += chunk
+        val isPartial = !isConfigChunk && ((pos < end) || moreSlicesInFrame)
+        val chunkFlags = if (isPartial) {
+            flags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+        } else {
+            flags
+        }
+        queueBuffer(inIdx, chunk, ptsUs, chunkFlags)
+    }
+    return pos >= end
+}
+
+internal fun submitPayloadWithSink(
+    payload: ByteArray,
+    isIdr: Boolean,
+    isHevc: Boolean,
+    ptsUs: Long,
+    isRunning: () -> Boolean,
+    dequeueBuffer: () -> Pair<Int, ByteBuffer?>,
+    queueBuffer: (index: Int, len: Int, ptsUs: Long, flags: Int) -> Unit,
+    onDequeuedFirst: (() -> Unit)? = null,
+): Boolean {
+    if (payload.isEmpty()) return true
+    if (!isRunning()) return false
+    val (firstIdx, firstBuf) = dequeueBuffer()
+    if (firstIdx < 0 || firstBuf == null) return false
+    firstBuf.clear()
+    val cap = firstBuf.capacity()
+    if (cap <= 0) return false
+
+    val chunks = planAnnexBSubmissions(payload, cap, isIdr, isHevc)
+    if (chunks.isEmpty()) {
+        queueBuffer(firstIdx, 0, ptsUs, 0)
+        return true
+    }
+    onDequeuedFirst?.invoke()
+
+    val lastPictureIdx = chunks.indexOfLast {
+        (it.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+    }
+    for (idx in chunks.indices) {
+        val chunk = chunks[idx]
+        val targetIdx: Int
+        val targetBuf: ByteBuffer
+        if (idx == 0) {
+            targetIdx = firstIdx
+            targetBuf = firstBuf
+        } else {
+            val (nextIdx, nextBuf) = dequeueBuffer()
+            if (nextIdx < 0 || nextBuf == null) return false
+            nextBuf.clear()
+            targetIdx = nextIdx
+            targetBuf = nextBuf
+        }
+        val isConfigChunk = (chunk.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+        val moreSlicesInFrame = !isConfigChunk && lastPictureIdx >= 0 && idx < lastPictureIdx
+        if (chunk.bytes.size > targetBuf.capacity()) {
+            val ok = queueBufferChunksWithSink(
+                bytes = chunk.bytes,
+                offset = 0,
+                len = chunk.bytes.size,
+                ptsUs = ptsUs,
+                flags = chunk.flags,
+                preIdx = targetIdx,
+                preBuf = targetBuf,
+                moreSlicesInFrame = moreSlicesInFrame,
+                isConfigChunk = isConfigChunk,
+                isRunning = isRunning,
+                dequeueBuffer = dequeueBuffer,
+                queueBuffer = queueBuffer,
+            )
+            if (!ok) return false
+        } else {
+            targetBuf.put(chunk.bytes)
+            queueBuffer(targetIdx, chunk.bytes.size, ptsUs, chunk.flags)
+        }
+    }
+    return true
+}
+
+internal class DecoderFallbackStateMachine {
+    sealed interface WatchdogAction {
+        data object None : WatchdogAction
+        data class AdvanceProfile(val nextProfile: Int) : WatchdogAction
+        data class RequestHevcFallback(val reason: String) : WatchdogAction
+    }
+
+    enum class IncomingAction {
+        Process,
+        Drop,
+        DropAndRetryFallback,
+    }
+
+    @Volatile var activeCodecType: Int = CODEC_H264
+    @Volatile var codecProfile: Int = PROFILE_HW_LOW_LATENCY
+    @Volatile var firstIdrSubmittedMs: Long = 0L
+    @Volatile var hevcFallbackRequested: Boolean = false
+    @Volatile var lastHevcFallbackReqMs: Long = 0L
+
+    fun reset() {
+        activeCodecType = CODEC_H264
+        codecProfile = PROFILE_HW_LOW_LATENCY
+        firstIdrSubmittedMs = 0L
+        hevcFallbackRequested = false
+        lastHevcFallbackReqMs = 0L
+    }
+
+    fun onTick(nowMs: Long, hasActiveCodec: Boolean, notifiedFirstFrame: Boolean): WatchdogAction {
+        if (notifiedFirstFrame) return WatchdogAction.None
+        if (hevcFallbackRequested) {
+            if (nowMs - lastHevcFallbackReqMs >= 1000L) {
+                lastHevcFallbackReqMs = nowMs
+                firstIdrSubmittedMs = 0L
+                return WatchdogAction.RequestHevcFallback("android_hevc_fallback_retry")
+            }
+            return WatchdogAction.None
+        }
+        if (hasActiveCodec && firstIdrSubmittedMs > 0L && (nowMs - firstIdrSubmittedMs) >= 900L) {
+            if (activeCodecType == CODEC_HEVC) {
+                if (codecProfile < PROFILE_HW_COMPAT) {
+                    codecProfile = PROFILE_HW_COMPAT
+                    firstIdrSubmittedMs = 0L
+                    return WatchdogAction.AdvanceProfile(codecProfile)
+                }
+                hevcFallbackRequested = true
+                lastHevcFallbackReqMs = nowMs
+                firstIdrSubmittedMs = 0L
+                return WatchdogAction.RequestHevcFallback("android_hevc_watchdog_900ms")
+            } else if (codecProfile < PROFILE_SW_COMPAT) {
+                codecProfile += 1
+                firstIdrSubmittedMs = 0L
+                return WatchdogAction.AdvanceProfile(codecProfile)
+            }
+        }
+        return WatchdogAction.None
+    }
+
+    fun onHevcConfigureFailed(nowMs: Long): Boolean {
+        val shouldEmit = !hevcFallbackRequested || (nowMs - lastHevcFallbackReqMs >= 1000L)
+        hevcFallbackRequested = true
+        if (shouldEmit) {
+            lastHevcFallbackReqMs = nowMs
+        }
+        firstIdrSubmittedMs = 0L
+        return shouldEmit
+    }
+
+    fun onIncomingFrame(codecType: Int, hasIdr: Boolean, nowMs: Long): IncomingAction {
+        val isHevc = (codecType == CODEC_HEVC)
+        if (isHevc && hevcFallbackRequested) {
+            if (nowMs - lastHevcFallbackReqMs >= 1000L) {
+                lastHevcFallbackReqMs = nowMs
+                return IncomingAction.DropAndRetryFallback
+            }
+            return IncomingAction.Drop
+        }
+        if (!isHevc && hevcFallbackRequested && hasIdr) {
+            hevcFallbackRequested = false
+            lastHevcFallbackReqMs = 0L
+        }
+        return IncomingAction.Process
+    }
+
+    fun onFirstFrameRendered(codecType: Int) {
+        if (codecType == CODEC_H264) {
+            hevcFallbackRequested = false
+            lastHevcFallbackReqMs = 0L
+        }
+    }
+}
+
 /**
  * Minimal H.264 Annex-B RBSP Exp-Golomb parser for SPS (NAL 7) width/height.
  * Ensures Android configures MediaCodec with actual Host desktop resolution (e.g. 2560x1440)
  * instead of hardcoding 1920x1080.
  */
-private fun parseSpsDimensions(spsRaw: ByteArray?): Pair<Int, Int>? {
+internal fun parseSpsDimensions(spsRaw: ByteArray?): Pair<Int, Int>? {
     if (spsRaw == null || spsRaw.size < 4) return null
     if ((spsRaw[0].toInt() and 0x1F) != 7) return null
 
@@ -1184,8 +1494,117 @@ private fun containsAnnexBIrapHevc(data: ByteArray): Boolean {
     return false
 }
 
-private const val CODEC_H264 = 1
-private const val CODEC_HEVC = 2
-private const val PROFILE_HW_LOW_LATENCY = 0
-private const val PROFILE_HW_COMPAT = 1
-private const val PROFILE_SW_COMPAT = 2
+/**
+ * ITU-T H.265 / HEVC Annex-B RBSP Exp-Golomb parser for SPS (NAL 33) width/height.
+ * Ensures 2K/2.5K/4K HEVC streams configure MediaCodec with exact desktop dimensions.
+ */
+internal fun parseHevcSpsDimensions(spsRaw: ByteArray?): Pair<Int, Int>? {
+    if (spsRaw == null || spsRaw.size < 8) return null
+    val forbidden = (spsRaw[0].toInt() ushr 7) and 1
+    val nalType = (spsRaw[0].toInt() ushr 1) and 0x3F
+    if (forbidden != 0 || nalType != 33) return null
+
+    // Strip 2-byte HEVC NAL header and emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00)
+    val rbsp = ByteArray(spsRaw.size)
+    var rbspLen = 0
+    var zeros = 0
+    for (i in 2 until spsRaw.size) {
+        val b = spsRaw[i].toInt() and 0xFF
+        if (zeros >= 2 && b == 3) {
+            zeros = 0
+            continue
+        }
+        zeros = if (b == 0) zeros + 1 else 0
+        rbsp[rbspLen++] = b.toByte()
+    }
+    if (rbspLen < 12) return null
+
+    var bitPos = 0
+    fun readBit(): Int {
+        if (bitPos >= rbspLen * 8) throw IndexOutOfBoundsException()
+        val byteIdx = bitPos ushr 3
+        val bitIdx = 7 - (bitPos and 7)
+        bitPos += 1
+        return (rbsp[byteIdx].toInt() ushr bitIdx) and 1
+    }
+
+    fun skipBits(n: Int) {
+        if (n < 0 || bitPos + n > rbspLen * 8) throw IndexOutOfBoundsException()
+        bitPos += n
+    }
+
+    fun readBits(n: Int): Int {
+        var v = 0
+        repeat(n) { v = (v shl 1) or readBit() }
+        return v
+    }
+
+    fun readUe(): Int {
+        var leadingZeros = 0
+        while (readBit() == 0) {
+            leadingZeros += 1
+            if (leadingZeros > 24) throw IllegalStateException()
+        }
+        if (leadingZeros == 0) return 0
+        return ((1 shl leadingZeros) - 1) + readBits(leadingZeros)
+    }
+
+    return runCatching {
+        readBits(4) // sps_video_parameter_set_id
+        val maxSubLayersMinus1 = readBits(3)
+        if (maxSubLayersMinus1 > 6) return null
+        readBit() // sps_temporal_id_nesting_flag
+
+        // profile_tier_level(1, maxSubLayersMinus1): 88 bits profile/constraints + 8 bits general_level_idc
+        skipBits(96)
+        if (maxSubLayersMinus1 > 0) {
+            val subLayerProfilePresent = BooleanArray(maxSubLayersMinus1)
+            val subLayerLevelPresent = BooleanArray(maxSubLayersMinus1)
+            for (i in 0 until maxSubLayersMinus1) {
+                subLayerProfilePresent[i] = readBit() == 1
+                subLayerLevelPresent[i] = readBit() == 1
+            }
+            for (i in maxSubLayersMinus1 until 8) {
+                skipBits(2)
+            }
+            for (i in 0 until maxSubLayersMinus1) {
+                if (subLayerProfilePresent[i]) skipBits(88)
+                if (subLayerLevelPresent[i]) skipBits(8)
+            }
+        }
+
+        readUe() // sps_seq_parameter_set_id
+        val chromaFormatIdc = readUe()
+        val separateColourPlane = if (chromaFormatIdc == 3) readBit() else 0
+        val picWidth = readUe()
+        val picHeight = readUe()
+
+        var confLeft = 0
+        var confRight = 0
+        var confTop = 0
+        var confBottom = 0
+        if (readBit() == 1) {
+            confLeft = readUe()
+            confRight = readUe()
+            confTop = readUe()
+            confBottom = readUe()
+        }
+
+        val chromaArrayType = if (separateColourPlane == 0) chromaFormatIdc else 0
+        val subWidthC = if (chromaArrayType == 1 || chromaArrayType == 2) 2 else 1
+        val subHeightC = if (chromaArrayType == 1) 2 else 1
+        val width = picWidth - (confLeft + confRight) * subWidthC
+        val height = picHeight - (confTop + confBottom) * subHeightC
+        if (width in 320..4096 && height in 240..4096) {
+            width to height
+        } else {
+            null
+        }
+    }.getOrNull()
+}
+
+internal const val CODEC_H264 = 1
+internal const val CODEC_HEVC = 2
+internal const val PROFILE_HW_LOW_LATENCY = 0
+internal const val PROFILE_HW_COMPAT = 1
+internal const val PROFILE_SW_COMPAT = 2

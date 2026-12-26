@@ -147,7 +147,8 @@ pub fn is_av1_keyframe(obu: &[u8]) -> bool {
 }
 
 /// Caches HEVC VPS (32) / SPS (33) / PPS (34) NAL units and guarantees every HEVC IRAP/IDR
-/// access unit begins with VPS+SPS+PPS so mid-stream joins and packet-loss recoveries never fail!
+/// access unit strictly starts with `VPS+SPS+PPS` in Annex-B so mid-stream joins, `force_reconfig`,
+/// and packet-loss recoveries never stall strict decoders!
 pub fn ensure_hevc_idr_has_param_sets(
     bytes: Vec<u8>,
     raw_keyframe: bool,
@@ -159,6 +160,8 @@ pub fn ensure_hevc_idr_has_param_sets(
     let mut has_sps = false;
     let mut has_pps = false;
     let mut has_irap = false;
+    let mut first_three_nals: [Option<u8>; 3] = [None, None, None];
+    let mut nal_seq_idx = 0usize;
 
     // Locate Annex-B start codes
     let mut starts: Vec<(usize, usize)> = Vec::new();
@@ -181,6 +184,10 @@ pub fn ensure_hevc_idr_has_param_sets(
             continue;
         }
         let nal_type = (bytes[pos + sc] >> 1) & 0x3F;
+        if nal_seq_idx < 3 {
+            first_three_nals[nal_seq_idx] = Some(nal_type);
+            nal_seq_idx += 1;
+        }
         match nal_type {
             32 => {
                 has_vps = true;
@@ -202,19 +209,28 @@ pub fn ensure_hevc_idr_has_param_sets(
     }
 
     let is_kf = raw_keyframe || has_irap;
-    if is_kf && !(has_vps && has_sps && has_pps) {
+    let already_starts_with_vsp =
+        has_vps && has_sps && has_pps && first_three_nals == [Some(32), Some(33), Some(34)];
+    if is_kf && !already_starts_with_vsp {
         if let (Some(vps), Some(sps), Some(pps)) = (cached_vps.as_ref(), cached_sps.as_ref(), cached_pps.as_ref()) {
             let mut out = Vec::with_capacity(vps.len() + sps.len() + pps.len() + bytes.len());
-            if !has_vps {
-                out.extend_from_slice(vps);
+            out.extend_from_slice(vps);
+            out.extend_from_slice(sps);
+            out.extend_from_slice(pps);
+            if !has_vps && !has_sps && !has_pps {
+                out.extend_from_slice(&bytes);
+            } else {
+                for (idx, &(pos, sc)) in starts.iter().enumerate() {
+                    let end = starts.get(idx + 1).map(|&(next, _)| next).unwrap_or(bytes.len());
+                    if pos + sc < end {
+                        let nal_type = (bytes[pos + sc] >> 1) & 0x3F;
+                        if matches!(nal_type, 32..=34) {
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(&bytes[pos..end]);
+                }
             }
-            if !has_sps {
-                out.extend_from_slice(sps);
-            }
-            if !has_pps {
-                out.extend_from_slice(pps);
-            }
-            out.extend_from_slice(&bytes);
             return (out, true);
         }
     }
@@ -1162,6 +1178,21 @@ mod tests {
         assert!(kf2);
         assert_eq!(out2.len(), 28);
         assert_eq!(&out2[..7], &[0, 0, 0, 1, 0x40, 0x01, 0xAA]);
+
+        // Partial-param or AUD-prefixed IRAP must be normalized to strictly start with VPS+SPS+PPS!
+        let aud_prefixed = vec![
+            0, 0, 0, 1, 0x46, 0x01, 0x10, // AUD (type 35)
+            0, 0, 0, 1, 0x40, 0x01, 0xAA, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0xBB, // SPS
+            0, 0, 0, 1, 0x26, 0x01, 0xFF, // IDR (missing PPS)
+        ];
+        let (out3, kf3) = ensure_hevc_idr_has_param_sets(aud_prefixed, true, &mut vps, &mut sps, &mut pps);
+        assert!(kf3);
+        assert_eq!(&out3[..21], &[
+            0, 0, 0, 1, 0x40, 0x01, 0xAA,
+            0, 0, 0, 1, 0x42, 0x01, 0xBB,
+            0, 0, 0, 1, 0x44, 0x01, 0xCC,
+        ]);
 
         // AV1 OBU_SEQUENCE_HEADER (type=1 -> 0x0A with has_size=1)
         let av1_kf = [0x0Au8, 0x02, 0x11, 0x22, 0x32, 0x01, 0x33];

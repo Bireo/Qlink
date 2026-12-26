@@ -911,6 +911,7 @@ struct AmfSession {
     fps: u32,
     bitrate_kbps: u32,
     frame_pts_index: i64,
+    force_next_idr: bool,
     cached_vps: Option<Vec<u8>>,
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
@@ -1052,6 +1053,7 @@ impl AmfEncoder {
             fps: opts.fps,
             bitrate_kbps: opts.bitrate_kbps,
             frame_pts_index: 0,
+            force_next_idr: true,
             cached_vps: None,
             cached_sps: None,
             cached_pps: None,
@@ -1406,9 +1408,11 @@ impl AmfEncoder {
 
         let pts = sess.frame_pts_index * (10_000_000 / i64::from(sess.fps.max(1)));
         sess.frame_pts_index += 1;
+        let need_idr = force_idr || sess.force_next_idr;
+        sess.force_next_idr = false;
         unsafe {
             ((*(*surf_guard.0).pVtbl).base.SetPts)(surf_guard.0 as *mut AMFData, pts);
-            if force_idr {
+            if need_idr {
                 let key = match sess.codec {
                     VideoCodecKind::H264 => "ForcePictureType",
                     VideoCodecKind::Hevc => "HevcForcePictureType",
@@ -1810,6 +1814,7 @@ impl VideoEncoder for AmfEncoder {
                         sess.width = w;
                         sess.height = h;
                         sess.bitrate_kbps = bitrate_kbps.clamp(400, 100_000);
+                        sess.force_next_idr = true;
                         sess.cached_vps = None;
                         sess.cached_sps = None;
                         sess.cached_pps = None;

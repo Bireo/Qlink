@@ -2,6 +2,7 @@ package io.qlink.viewer
 
 import android.content.Context
 import android.hardware.display.DisplayManager
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -51,6 +52,39 @@ object CodecCapabilityProbe {
             maxFps = maxFps.coerceIn(60, 165),
             hwHevcDecoderName = hwHevcName,
         )
+    }
+
+    data class AdaptivePlaybackCaps(
+        val supported: Boolean,
+        val maxWidth: Int,
+        val maxHeight: Int,
+    )
+
+    fun probeAdaptivePlayback(mime: String, codecName: String? = null): AdaptivePlaybackCaps {
+        return runCatching {
+            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val match = infos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                if (codecName != null) {
+                    info.name.equals(codecName, ignoreCase = true)
+                } else {
+                    val name = info.name
+                    val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
+                        name.startsWith("OMX.google.", ignoreCase = true) ||
+                        name.contains(".sw.", ignoreCase = true) ||
+                        name.endsWith(".secure", ignoreCase = true) ||
+                        name.contains(".secure.", ignoreCase = true)
+                    !isKnownSw && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                }
+            } ?: return AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0)
+            val caps = match.getCapabilitiesForType(mime)
+                ?: return AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0)
+            val adaptive = caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)
+            val vc = caps.videoCapabilities
+            val maxW = vc?.supportedWidths?.upper ?: 3840
+            val maxH = vc?.supportedHeights?.upper ?: 2160
+            AdaptivePlaybackCaps(supported = adaptive, maxWidth = maxW, maxHeight = maxH)
+        }.getOrDefault(AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0))
     }
 
     fun supportsHardware4kDecode(hwHevcName: String? = findHardwareHevcDecoderName()): Boolean {

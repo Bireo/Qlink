@@ -25,10 +25,10 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.2.7"
-  RELEASE_FILE_TAG: "2.2.7"
-  DEV_RELEASE_VER: "2.2.7"
-  DEV_FILE_TAG: "2.2.7-dev"
+  RELEASE_VER: "2.2.8"
+  RELEASE_FILE_TAG: "2.2.8"
+  DEV_RELEASE_VER: "2.2.8"
+  DEV_FILE_TAG: "2.2.8-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:

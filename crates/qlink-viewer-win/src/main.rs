@@ -1320,7 +1320,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-            client_version: "2.2.7".into(),
+            client_version: "2.2.8".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,

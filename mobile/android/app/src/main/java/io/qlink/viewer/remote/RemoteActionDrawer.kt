@@ -1126,11 +1126,21 @@ private fun QualitySubPage(
             RemoteCardGroup {
                 RemoteSwitchRow(
                     title = "使用中转改善网络",
-                    subtitle = if (controller.allowPureRelay) "弱网时借中转加速，仅本次连接生效" else "弱网时辅助打洞提速，仅本次连接生效",
+                    subtitle = if (controller.allowPureRelay) "弱网时借中转加速，仅本次连接生效" else "弱网时开启中转辅助优化，支持不断线热切换",
                     checked = controller.forceRelayBoost,
-                    onCheckedChange = {
-                        controller.forceRelayBoost = it
-                        onToggleRelayReconnect(it)
+                    onCheckedChange = { enabled ->
+                        controller.forceRelayBoost = enabled
+                        if (controller.telemetry.connectedSecs > 0L && !controller.telemetry.isRelayOnly && !controller.allowPureRelay) {
+                            controller.nativeClient.sendHostCommand(
+                                io.qlink.viewer.QlinkNative.HOST_ACTION_QUALITY,
+                                enabled,
+                                if (enabled) "assist:on" else "assist:off",
+                            )
+                            controller.inlineToast =
+                                if (enabled) "已开启中转辅助优化（不断线）" else "已关闭中转辅助优化（纯 P2P 直连）"
+                        } else {
+                            onToggleRelayReconnect(enabled)
+                        }
                     },
                 )
             }

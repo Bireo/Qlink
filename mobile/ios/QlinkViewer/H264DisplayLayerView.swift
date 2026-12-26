@@ -36,6 +36,8 @@ final class H264DisplayLayerController {
     private var hevcLayerFailWindowStart = Date.distantPast
     private var notReadyBackpressureStreak: Int = 0
     private var lastIdrRecovery = Date.distantPast
+    private var lastRtpTs90k: UInt32?
+    private var monotonicPts90k: Int64 = 0
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var _videoWidth: Int = 0
     private var _videoHeight: Int = 0
@@ -67,6 +69,7 @@ final class H264DisplayLayerController {
     var onVideoAspectChanged: ((CGFloat) -> Void)?
     var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
     var onDecodePresent: ((Float, Float) -> Void)?
+    var onLocalFrameDropped: ((UInt32) -> Void)?
     private var lastPresentAt: CFAbsoluteTime = 0
 
     init() {
@@ -308,6 +311,7 @@ final class H264DisplayLayerController {
         // Trust Rust `ReconstructedFrame.keyframe` directly (eliminates duplicate O(N) byte-by-byte Annex-B scan on every P-frame!).
         let independent = keyframe
         stateLock.lock()
+        var droppedLocally = false
         if independent {
             generation &+= 1
             pendingUnits.removeAll(keepingCapacity: true)
@@ -316,6 +320,7 @@ final class H264DisplayLayerController {
             if !admissionNeedsKeyframe {
                 generation &+= 1
                 pendingUnits.removeAll(keepingCapacity: true)
+                droppedLocally = true
             }
             admissionNeedsKeyframe = true
             recoveryRequested = true
@@ -326,6 +331,9 @@ final class H264DisplayLayerController {
         let schedule = !pumpScheduled
         pumpScheduled = true
         stateLock.unlock()
+        if droppedLocally {
+            onLocalFrameDropped?(1)
+        }
         // Exactly one dispatch block owns the bounded mailbox, including during an IDR flood.
         if schedule {
             queue.async { [weak self] in self?.drainPendingUnits() }
@@ -360,6 +368,8 @@ final class H264DisplayLayerController {
                 hevcLayerFailWindowStart = .distantPast
                 notReadyBackpressureStreak = 0
                 lastIdrRecovery = .distantPast
+                lastRtpTs90k = nil
+                monotonicPts90k = 0
                 displayLayer.flushAndRemoveImage()
             } else if interrupted {
                 waitingForKeyframe = true
@@ -607,13 +617,15 @@ final class H264DisplayLayerController {
                 notReadyBackpressureStreak = 0
                 needDecoderReset = true
             } else {
-                notReadyBackpressureStreak += 1
-                // Tolerate brief 1-2 frame VSync backpressure at 60-120fps high bitrates without
-                // nuking the entire GOP into an IDR storm; recover only on sustained backpressure.
-                if notReadyBackpressureStreak >= 3 {
+                // Brief 1.5ms yield for VSync handoff, then NEVER force-enqueue a P-frame into
+                // a non-ready AVSampleBufferDisplayLayer (which causes silent HW slice/frame skips
+                // and persistent HEVC DPB macroblock corruption!). Flush cleanly and request IDR.
+                usleep(1500)
+                if !displayLayer.isReadyForMoreMediaData {
                     notReadyBackpressureStreak = 0
                     displayLayer.flush()
                     waitingForKeyframe = true
+                    onLocalFrameDropped?(1)
                     requestIdrThrottled(force: false)
                     return
                 }
@@ -649,8 +661,23 @@ final class H264DisplayLayerController {
         }
         guard status == noErr, let blockBuf else { return }
 
-        // Immediate-display timing (`DisplayImmediately = true` ignores PTS scheduling)
-        let pts = CMTime.zero
+        // Monotonic 90kHz PTS derived from RTP timestamps prevents CoreMedia/VideoToolbox
+        // HEVC inter-frame reordering artifacts caused by feeding duplicate `CMTime.zero` PTS
+        // on burst-clumped P-frames, while keeping `DisplayImmediately = true` for 0-queue latency.
+        if isIdr || needDecoderReset || lastRtpTs90k == nil {
+            lastRtpTs90k = rtpTs90k
+            if monotonicPts90k <= 0 {
+                monotonicPts90k = 1000
+            } else {
+                monotonicPts90k += 1500
+            }
+        } else if let prevRtp = lastRtpTs90k {
+            let delta = Int32(bitPattern: rtpTs90k &- prevRtp)
+            lastRtpTs90k = rtpTs90k
+            let step = (delta > 0 && delta <= 90_000) ? Int64(delta) : 1000
+            monotonicPts90k += step
+        }
+        let pts = CMTime(value: monotonicPts90k, timescale: 90_000)
 
         var sampleBuf: CMSampleBuffer?
         var sampleSize = avcc.count

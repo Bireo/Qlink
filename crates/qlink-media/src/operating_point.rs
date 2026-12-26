@@ -197,21 +197,22 @@ impl OperatingPointSelector {
     }
 
     pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, _intent: QualityIntentMode) -> (u32, u32) {
-        let is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
-        // Unlocked crisp QP ladder: strictly decreasing `minQP` and tight `maxQP` ceilings so NVENC
-        // VBR actively spends the user's selected bitrate budget across Smooth/HD/UHD/Original/4K!
+        let _is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
+        // Balanced QP ladder: strictly decreasing `minQP` preserves crisp detail across tiers,
+        // while keeping `maxQP` in [30, 34] so NVENC VBR/CBR NEVER overrides `maxBitRate`/VBV
+        // and overshoots 14M -> 28M or bloats 40M/60M into 250 KiB single-frame Wi-Fi stalls!
         if bitrate_kbps >= 50_000 {
-            (1, 10)
+            (1, 30)
         } else if bitrate_kbps >= 34_000 {
-            (2, 12)
+            (2, 31)
         } else if bitrate_kbps >= 20_000 {
-            (3, 15)
+            (3, 32)
         } else if bitrate_kbps >= 11_000 {
-            (4, 18)
+            (4, 33)
         } else if bitrate_kbps >= 5_000 {
-            (10, 30)
+            (10, 34)
         } else {
-            (10, if is_hevc_or_av1 { 30 } else { 32 })
+            (12, 34)
         }
     }
 
@@ -433,12 +434,19 @@ mod tests {
 
     #[test]
     fn high_presets_differentiate_qp_and_legacy_intents_normalize_to_auto() {
-        let (q_smooth, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 6_000, QualityIntentMode::Auto);
-        let (q_hd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 14_000, QualityIntentMode::Auto);
-        let (q_uhd, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto);
-        let (q_orig, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 40_000, QualityIntentMode::Auto);
-        let (q_4k, _) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 60_000, QualityIntentMode::Auto);
+        let (q_smooth, max_smooth) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 6_000, QualityIntentMode::Auto);
+        let (q_hd, max_hd) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 14_000, QualityIntentMode::Auto);
+        let (q_uhd, max_uhd) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Auto);
+        let (q_orig, max_orig) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 40_000, QualityIntentMode::Auto);
+        let (q_4k, max_4k) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 60_000, QualityIntentMode::Auto);
         assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig && q_orig > q_4k);
+        // Guard against aggressive low maxQP (10-18) overriding NVENC maxBitRate/VBV on high motion!
+        for max_q in [max_smooth, max_hd, max_uhd, max_orig, max_4k] {
+            assert!(
+                (30..=34).contains(&max_q),
+                "max_qp must stay in [30, 34] to prevent NVENC bitrate overshoot while keeping text crisp, got {max_q}"
+            );
+        }
         // Legacy intent modes normalize cleanly to Auto with zero hidden FPS/QP clamps.
         assert_eq!(
             OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 24_000, QualityIntentMode::Gaming),

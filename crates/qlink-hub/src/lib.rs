@@ -242,9 +242,22 @@ impl RelaySession {
         if now_ms.saturating_sub(started_ms) > max_win {
             return false;
         }
-        let prev = self.bootstrap_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        if prev.saturating_add(n as u64) > max_bytes {
-            return false;
+        let add = n as u64;
+        let mut cur = self.bootstrap_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(add) {
+                Some(v) if v <= max_bytes => v,
+                _ => return false,
+            };
+            match self.bootstrap_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         self.last_active_ms.store(now_ms, Ordering::Relaxed);
         true
@@ -3220,7 +3233,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.2.7";
+pub const LATEST_CLIENT_VERSION: &str = "2.2.8";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
 const GITHUB_ICON_URL: &str =

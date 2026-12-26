@@ -1633,3 +1633,443 @@ async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_
     host_agent.abort();
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+async fn fetch_hub_health_json(ws_addr: std::net::SocketAddr) -> serde_json::Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(ws_addr).await.unwrap();
+    sock.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let body = text.split("\r\n\r\n").nth(1).expect("HTTP body in /health");
+    serde_json::from_str(body).expect("valid JSON in /health")
+}
+
+#[tokio::test]
+async fn e2e_assist_bootstrap_only_stays_under_40kib_promotes_via_switch_path_ack_and_delivers_video() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "qlink_e2e_boot_ack_{}_{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
+    store.set_allow_pure_relay(false).unwrap();
+    drop(store);
+
+    let (bound, _hub_task) = qlink_hub::start_hub_with_store(
+        HubArgs {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            stun_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            relay_max_mbps: 100,
+        },
+        Some(tmp_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_agent = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "BootstrapHost".into(),
+            os_name: "windows".into(),
+            // Force Phase 0 into RelayBackup (`assist_bootstrap_only = true`) so the test
+            // exercises the real PunchSync -> SwitchPath -> SwitchPathAck promotion path!
+            p2p_grace: Duration::ZERO,
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // While Host is in `assist_bootstrap_only`, immediately try sending a huge CursorShape (16 KiB),
+    // ClipboardSync (8 KiB), and a 20 KiB video frame: Host MUST suppress/drop ALL of them over Hub!
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if let Ok(Some(hp)) = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv()).await {
+            if hp.path.route == RouteKind::RelayBackup {
+                let _ = hp
+                    .send_control(qlink_proto::control::ControlMessage {
+                        seq: 1,
+                        ts_ms: 0,
+                        payload: Some(ControlPayload::Cursor(qlink_proto::control::CursorShape {
+                            shape_id: 77,
+                            width: 64,
+                            height: 64,
+                            hot_x: 0,
+                            hot_y: 0,
+                            visible: true,
+                            rgba_or_png: vec![0xAAu8; 16 * 1024],
+                        })),
+                    })
+                    .await;
+                let _ = hp
+                    .send_control(qlink_proto::control::ControlMessage {
+                        seq: 2,
+                        ts_ms: 0,
+                        payload: Some(ControlPayload::Clipboard(
+                            qlink_proto::control::ClipboardSync {
+                                text: "B".repeat(8 * 1024),
+                                seq: 1,
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .await;
+                let pre_sent = hp
+                    .video_sender()
+                    .send_video_frame_paced(
+                        &vec![0x11u8; 20 * 1024],
+                        FrameMeta {
+                            codec: 2,
+                            display_index: 0,
+                            frame_id: 999,
+                            rtp_ts_90k: 0,
+                            keyframe: true,
+                            new_frame: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    pre_sent, 0,
+                    "Host must drop all video frames while assist_bootstrap_only == true on Relay"
+                );
+            }
+            let _ = ready_tx.send(hp);
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    let mut viewer = ViewerSession::connect_with_policy_and_stage(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url,
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: false,
+            p2p_grace: Duration::ZERO,
+        },
+        false,
+        false,
+        false,
+        None,
+    )
+    .await
+    .expect("assist_bootstrap_only must promote via SwitchPath + SwitchPathAck");
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "assist_bootstrap_only promotion must complete < 6s, took {elapsed:?}"
+    );
+    assert_ne!(viewer.path.route, RouteKind::RelayBackup);
+    assert!(
+        viewer.mux_handle().relay_route().is_none(),
+        "Viewer must release Hub relay_route after SwitchPathAck confirmation"
+    );
+
+    let host_peer = tokio::time::timeout(Duration::from_secs(3), ready_rx)
+        .await
+        .unwrap()
+        .expect("HostPeer must be ready");
+
+    // Wait briefly for Host's post-overlap relay release (overlap 120ms + 250ms)
+    let rel_dl = std::time::Instant::now() + Duration::from_millis(800);
+    while std::time::Instant::now() < rel_dl {
+        if host_peer.mux_handle().relay_route().is_none()
+            && host_peer.current_route() != RouteKind::RelayBackup
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(host_peer.current_route(), RouteKind::RelayBackup);
+    assert!(
+        host_peer.mux_handle().relay_route().is_none(),
+        "Host must release Hub relay_route after SwitchPath promotion"
+    );
+    assert!(
+        host_peer.take_idr_request(),
+        "Host must set idr_flag = true upon SwitchPath promotion"
+    );
+
+    // Inspect Hub /health: zero media relayed, bootstrap bytes <= 40 KiB!
+    let health = fetch_hub_health_json(bound.ws_addr).await;
+    assert_eq!(health["allow_pure_relay"], false);
+    assert_eq!(health["relay_bytes_total"].as_u64(), Some(0));
+    let assist_bytes = health["assist_bytes_total"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        assist_bytes <= 40 * 1024,
+        "assist_bootstrap_only control traffic must stay <= 40 KiB (got {assist_bytes} bytes)"
+    );
+
+    // Verify real video frame + CursorShape (now unblocked!) + Input all work over Direct P2P,
+    // and that internal SwitchPathAck did NOT leak into `viewer.recv_control()`.
+    let mut video_rx = viewer.take_video_rx();
+    let payload = vec![0x7Du8; 16 * 1024];
+    host_peer
+        .video_sender()
+        .send_video_frame_paced(
+            &payload,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 90_000,
+                keyframe: true,
+                new_frame: true,
+            },
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+        .await
+        .unwrap()
+        .expect("promoted Direct P2P video frame must arrive");
+    assert_eq!(got.frame_id, 1);
+    assert_eq!(got.data.as_ref(), payload.as_slice());
+
+    host_peer
+        .send_control(qlink_proto::control::ControlMessage {
+            seq: 10,
+            ts_ms: 0,
+            payload: Some(ControlPayload::Cursor(qlink_proto::control::CursorShape {
+                shape_id: 88,
+                width: 8,
+                height: 8,
+                hot_x: 1,
+                hot_y: 1,
+                visible: true,
+                rgba_or_png: vec![0xCCu8; 8 * 8 * 4],
+            })),
+        })
+        .await
+        .unwrap();
+    let ctrl_msg = tokio::time::timeout(Duration::from_secs(3), viewer.recv_control())
+        .await
+        .unwrap()
+        .expect("viewer must receive post-promotion CursorShape");
+    match ctrl_msg.payload {
+        Some(ControlPayload::Cursor(c)) => assert_eq!(c.shape_id, 88),
+        other => panic!("SwitchPathAck must not leak into control_rx; got {other:?}"),
+    }
+
+    viewer.close();
+    host_peer.close();
+    host_agent.abort();
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[tokio::test]
+async fn e2e_out_of_order_switch_path_waits_and_converges_without_skip() {
+    use qlink_net::mux::PhysicalTarget;
+    use std::net::SocketAddr;
+
+    let (bound, _hub_task) = start_hub(HubArgs {
+        ws_bind: "127.0.0.1:0".parse().unwrap(),
+        stun_bind: "127.0.0.1:0".parse().unwrap(),
+        relay_bind: "127.0.0.1:0".parse().unwrap(),
+        public_host: "127.0.0.1".into(),
+        relay_max_mbps: 100,
+    })
+    .await
+    .unwrap();
+    let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+
+    let (peer_tx, mut peer_rx) = mpsc::channel(4);
+    let host_agent = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: hub_ws_url.clone(),
+            hostname: "OooSwitchHost".into(),
+            os_name: "windows".into(),
+            p2p_grace: Duration::from_millis(400),
+        },
+        peer_tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Force RelayBackup so ZERO UDP probes have been exchanged yet (`known_direct_for_family` is None!).
+    let mut viewer = ViewerSession::connect(
+        &viewer_id,
+        ViewerConnectOptions {
+            hub_ws_url,
+            stun_addr: Some(bound.stun_addr),
+            target_device_id: host_id.device_id.clone(),
+            force_relay: true,
+            p2p_grace: Duration::from_millis(400),
+        },
+    )
+    .await
+    .expect("relay connect must succeed");
+
+    let host_peer = tokio::time::timeout(Duration::from_secs(5), peer_rx.recv())
+        .await
+        .unwrap()
+        .expect("host must accept peer");
+    assert_eq!(host_peer.current_route(), RouteKind::RelayBackup);
+    assert!(
+        host_peer.mux_handle().known_direct_for_family(false).is_none(),
+        "Host must start with no known_direct_for_family before direct probes"
+    );
+
+    let host_direct_addr = SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        host_peer.mux_handle().local_addr().port(),
+    );
+
+    // 1. Send out-of-order SwitchPath FIRST (before any UDP probe populates `known_direct` on Host!)
+    let ep = viewer
+        .mux_handle()
+        .switch_alias_with_dual_send(PhysicalTarget::Direct(host_direct_addr), Duration::from_millis(150));
+    viewer
+        .send_switch_path(ep, 0, host_direct_addr, 150)
+        .await
+        .unwrap();
+
+    // 2. 50ms LATER (while Host is inside its <=200ms SwitchPath wait+burst window), drive Viewer's
+    //    real HMAC probe burst so Host's `spawn_probe_responder` receives PROBE_PING and populates
+    //    `known_direct_for_family(false)` before the 200ms window expires!
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let promoted = viewer
+        .try_promote_relay_to_p2p_now(&[host_direct_addr], Duration::from_millis(120))
+        .await
+        .expect("probe burst after out-of-order SwitchPath must succeed");
+    assert!(promoted.is_some(), "Viewer HMAC probes must win");
+
+    // Host must NOT skip SwitchPath: it waits <=200ms, registers known_direct, switches to Direct,
+    // and delivers video frames cleanly!
+    let wait_dl = std::time::Instant::now() + Duration::from_millis(600);
+    while std::time::Instant::now() < wait_dl {
+        if host_peer.current_route() == RouteKind::LanDirect {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        host_peer.current_route(),
+        RouteKind::LanDirect,
+        "Host must wait <=200ms for known_direct and converge on out-of-order SwitchPath"
+    );
+
+    let mut video_rx = viewer.take_video_rx();
+    let payload = vec![0x3Eu8; 12 * 1024];
+    host_peer
+        .video_sender()
+        .send_video_frame_paced(
+            &payload,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 42,
+                rtp_ts_90k: 90_000,
+                keyframe: true,
+                new_frame: true,
+            },
+        )
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), video_rx.recv())
+        .await
+        .unwrap()
+        .expect("video frame after out-of-order SwitchPath must arrive");
+    assert_eq!(got.frame_id, 42);
+    assert_eq!(got.data.as_ref(), payload.as_slice());
+
+    viewer.close();
+    host_peer.close();
+    host_agent.abort();
+}
+
+#[tokio::test]
+async fn e2e_v227_compat_direct_confirmation_without_switch_path_ack() {
+    use qlink_net::mux::{bind_mux_socket, PhysicalTarget, RelayRoute, RELAY_VIRTUAL_PEER_V4};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // Verifies the <= v2.2.7 Host backward-compatibility contract:
+    // even when an older Host does NOT echo SwitchPathAck on Stream 0, inbound direct
+    // PROBE_PONG or QUIC traffic on the active Direct socket confirms direct connectivity
+    // and permits `clear_relay_route_if_direct_confirmed()` to release Hub relay cleanly.
+    let (_sock_v, mux_v, _ch_v) = bind_mux_socket(0).unwrap();
+    let (_sock_h, mux_h, mut ch_h) = bind_mux_socket(0).unwrap();
+
+    let h_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mux_h.local_addr().port());
+    let relay = RelayRoute {
+        server_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44399),
+        session_token: [0x55; 16],
+        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+    };
+    mux_v.set_relay_route(Some(relay.clone()));
+    mux_v.set_logical_peer_alias(
+        RELAY_VIRTUAL_PEER_V4,
+        PhysicalTarget::UdpRelay(relay),
+        None,
+    );
+
+    // Viewer switches alias to Direct(h_addr) without any SwitchPathAck yet:
+    // `clear_relay_route_if_direct_confirmed()` MUST refuse while unconfirmed!
+    mux_v.switch_alias_with_dual_send(PhysicalTarget::Direct(h_addr), Duration::from_millis(120));
+    assert!(!mux_v.is_direct_confirmed());
+    assert!(
+        !mux_v.clear_relay_route_if_direct_confirmed(),
+        "must NOT clear relay_route before inbound direct traffic / PROBE_PONG arrives"
+    );
+    assert!(mux_v.relay_route().is_some());
+
+    // Drive MuxUdpSocket::poll_recv on both endpoints via quinn::Endpoint.
+    let runtime = std::sync::Arc::new(quinn::TokioRuntime);
+    let ep_v = quinn::Endpoint::new_with_abstract_socket(
+        qlink_net::mux::mux_endpoint_config(),
+        None,
+        std::sync::Arc::new(_sock_v),
+        runtime.clone(),
+    )
+    .unwrap();
+    let ep_h = quinn::Endpoint::new_with_abstract_socket(
+        qlink_net::mux::mux_endpoint_config(),
+        None,
+        std::sync::Arc::new(_sock_h),
+        runtime,
+    )
+    .unwrap();
+
+    // Simulate <= v2.2.7 Host replying direct PROBE_PONG (no SwitchPathAck on Stream 0):
+    let probe_key = [0x42u8; 32];
+    let ping = qlink_net::connector::build_probe(0x01, [9u8; 8], &probe_key);
+    mux_v.send_raw(&ping, h_addr).await.unwrap();
+    let pkt = tokio::time::timeout(Duration::from_secs(1), ch_h.probe_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (kind, nonce) = qlink_net::connector::verify_probe(&pkt.data, &probe_key).unwrap();
+    assert_eq!(kind, 0x01);
+    let pong = qlink_net::connector::build_probe(0x02, nonce, &probe_key);
+    mux_h.send_raw(&pong, pkt.from).await.unwrap();
+
+    let dl = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < dl && !mux_v.is_direct_confirmed() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        mux_v.is_direct_confirmed(),
+        "inbound PROBE_PONG from <= v2.2.7 Host must confirm direct connectivity"
+    );
+    assert!(mux_v.clear_relay_route_if_direct_confirmed());
+    assert!(mux_v.relay_route().is_none());
+    drop(ep_v);
+    drop(ep_h);
+}

@@ -42,7 +42,8 @@ pub const BG_BIRTHDAY_EASY_SPRAY_ROUND2: usize = 1024;
 pub const BG_BIRTHDAY_PACING_PPS: u32 = 256;
 pub const BG_BIRTHDAY_CONFIRM_WINS: u32 = 3;
 const MAX_CONCURRENT_BG_BIRTHDAY: usize = 1;
-const COOLDOWN_DURATION: Duration = Duration::from_secs(15 * 60);
+const COOLDOWN_SCHEDULE_SECS: [u64; 3] = [20, 60, 300];
+const COOLDOWN_FAILURE_DECAY_WINDOW: Duration = Duration::from_secs(600);
 
 static ACTIVE_BG_BIRTHDAY: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,28 +83,66 @@ impl Drop for BgBirthdayPermit {
 pub fn is_sym_birthday_disabled() -> bool {
     std::env::var("QLINK_DISABLE_SYM_BIRTHDAY")
         .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"))
 }
 
-static COOLDOWN_MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug)]
+struct CooldownEntry {
+    failures: u32,
+    until: Instant,
+}
 
-fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
+static COOLDOWN_MAP: OnceLock<Mutex<HashMap<String, CooldownEntry>>> = OnceLock::new();
+
+fn cooldown_map() -> &'static Mutex<HashMap<String, CooldownEntry>> {
     COOLDOWN_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn is_peer_in_birthday_cooldown(peer_key: &str) -> bool {
-    let now = Instant::now();
+    is_peer_in_birthday_cooldown_at(peer_key, Instant::now())
+}
+
+pub fn is_peer_in_birthday_cooldown_at(peer_key: &str, now: Instant) -> bool {
     let guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.get(peer_key).is_some_and(|until| *until > now)
+    guard.get(peer_key).is_some_and(|e| e.until > now)
 }
 
 pub fn record_peer_birthday_cooldown(peer_key: &str) {
-    let now = Instant::now();
+    record_peer_birthday_cooldown_at(peer_key, Instant::now());
+}
+
+pub fn record_peer_birthday_cooldown_at(peer_key: &str, now: Instant) {
     let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 256 {
-        guard.retain(|_, until| *until > now);
+    if guard.len() > 256 && !guard.contains_key(peer_key) {
+        guard.retain(|_, e| e.until + COOLDOWN_FAILURE_DECAY_WINDOW > now);
     }
-    guard.insert(peer_key.to_string(), now + COOLDOWN_DURATION);
+    let failures = match guard.get(peer_key) {
+        Some(prev) if now <= prev.until + COOLDOWN_FAILURE_DECAY_WINDOW => {
+            prev.failures.saturating_add(1)
+        }
+        _ => 1,
+    };
+    let idx = (failures as usize).saturating_sub(1).min(COOLDOWN_SCHEDULE_SECS.len() - 1);
+    let wait = Duration::from_secs(COOLDOWN_SCHEDULE_SECS[idx]);
+    guard.insert(
+        peer_key.to_string(),
+        CooldownEntry {
+            failures,
+            until: now + wait,
+        },
+    );
+}
+
+/// Clears any active birthday cooldown for `peer_key` (e.g. on `CandidateUpdate` / network change).
+pub fn clear_peer_birthday_cooldown(peer_key: &str) {
+    let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(peer_key);
+}
+
+/// Clears all peer birthday cooldowns (e.g. on global interface / network change).
+pub fn clear_all_birthday_cooldowns() {
+    let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +286,7 @@ pub async fn run_bg_birthday_hard_opener(
     let deadline = tokio::time::Instant::now() + cfg.timeout;
     let bypass_if = mux.tun_bypass_if_index();
     let (ev_tx, mut ev_rx) = mpsc::channel::<HardAuxEvent>(256);
+    let target_ips: Arc<Vec<IpAddr>> = Arc::new(targets.iter().map(SocketAddr::ip).collect());
 
     let mut sockets: Vec<Arc<UdpSocket>> = Vec::with_capacity(cfg.hard_sockets);
     let mut reader_handles = Vec::with_capacity(cfg.hard_sockets);
@@ -284,8 +324,10 @@ pub async fn run_bg_birthday_hard_opener(
 
             let r_sock = sock.clone();
             let r_tx = ev_tx.clone();
+            let r_mux = mux.clone();
+            let r_target_ips = target_ips.clone();
             reader_handles.push(tokio::spawn(async move {
-                let mut buf = [0u8; 256];
+                let mut buf = [0u8; 2048];
                 loop {
                     match r_sock.recv_from(&mut buf).await {
                         Ok((n, from_raw)) => {
@@ -297,6 +339,12 @@ pub async fn run_bg_birthday_hard_opener(
                                     kind,
                                     nonce,
                                 });
+                            } else if n > 0
+                                && (buf[0] & 0x40) != 0
+                                && !crate::stun::is_stun_packet(&buf[..n])
+                                && r_target_ips.contains(&from.ip())
+                            {
+                                r_mux.inject_direct_datagram(from, buf[..n].to_vec());
                             }
                         }
                         Err(e) => {
@@ -423,9 +471,10 @@ pub async fn run_bg_birthday_hard_opener(
         }
     }
 
-    // Courtesy 60ms drain on the winning socket so the remote EasySprayer receives PONGs
-    // for its in-flight confirmation PINGs before we swap the socket into `mux`.
-    if let Some((win_idx, _, _)) = confirmed_winner {
+    // Register `known_direct` BEFORE the 60ms courtesy drain so `known_direct_for_family`
+    // is already populated when the remote EasySprayer receives courtesy PONGs and sends `SwitchPath`!
+    if let Some((win_idx, peer_addr, _)) = confirmed_winner {
+        mux.register_known_direct(peer_addr);
         if let Some(win_sock) = sockets.get(win_idx) {
             let win_local = win_sock.local_addr().unwrap_or_else(|_| mux.local_addr());
             let drain_until = tokio::time::Instant::now() + Duration::from_millis(60);
@@ -973,5 +1022,123 @@ mod tests {
         assert!(win.is_some(), "Mobile HardOpener must win against Host EasySprayer + responder");
         assert!(sent > 0);
         assert!(v_mux.has_dedicated_direct_socket());
+    }
+
+    #[test]
+    fn exponential_cooldown_decays_resets_on_clear_and_kill_switch_is_dynamic() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("QLINK_DISABLE_SYM_BIRTHDAY");
+        std::env::remove_var("QLINK_DISABLE_SYM_BIRTHDAY");
+        assert!(!is_sym_birthday_disabled());
+        std::env::set_var("QLINK_DISABLE_SYM_BIRTHDAY", "1");
+        assert!(is_sym_birthday_disabled());
+        assert!(BgBirthdayPermit::try_acquire().is_none());
+        std::env::remove_var("QLINK_DISABLE_SYM_BIRTHDAY");
+        assert!(!is_sym_birthday_disabled());
+        if let Some(v) = prev {
+            std::env::set_var("QLINK_DISABLE_SYM_BIRTHDAY", v);
+        }
+
+        let peer = "cooldown-test-peer";
+        clear_peer_birthday_cooldown(peer);
+        let t0 = Instant::now();
+        assert!(!is_peer_in_birthday_cooldown_at(peer, t0));
+
+        // 1st failure -> 20s
+        record_peer_birthday_cooldown_at(peer, t0);
+        assert!(is_peer_in_birthday_cooldown_at(peer, t0 + Duration::from_secs(19)));
+        assert!(!is_peer_in_birthday_cooldown_at(peer, t0 + Duration::from_secs(21)));
+
+        // 2nd failure -> 60s
+        let t1 = t0 + Duration::from_secs(25);
+        record_peer_birthday_cooldown_at(peer, t1);
+        assert!(is_peer_in_birthday_cooldown_at(peer, t1 + Duration::from_secs(59)));
+        assert!(!is_peer_in_birthday_cooldown_at(peer, t1 + Duration::from_secs(61)));
+
+        // 3rd failure -> 300s (never 15 min)
+        let t2 = t1 + Duration::from_secs(65);
+        record_peer_birthday_cooldown_at(peer, t2);
+        assert!(is_peer_in_birthday_cooldown_at(peer, t2 + Duration::from_secs(299)));
+        assert!(!is_peer_in_birthday_cooldown_at(peer, t2 + Duration::from_secs(301)));
+
+        // Clear on CandidateUpdate / network change immediately resets cooldown
+        record_peer_birthday_cooldown_at(peer, t2 + Duration::from_secs(310));
+        assert!(is_peer_in_birthday_cooldown_at(peer, t2 + Duration::from_secs(311)));
+        clear_peer_birthday_cooldown(peer);
+        assert!(!is_peer_in_birthday_cooldown_at(peer, t2 + Duration::from_secs(311)));
+    }
+
+    #[tokio::test]
+    async fn hard_opener_registers_known_direct_before_courtesy_drain() {
+        let (_h_sock, h_mux, _h_ch) = bind_mux_socket(0).unwrap();
+        let (v_sock, v_mux, mut v_ch) = bind_mux_socket(0).unwrap();
+        let _v_ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(v_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let dummy_relay = RelayRoute {
+            server_addr: "127.0.0.1:3479".parse().unwrap(),
+            session_token: [0x61; 16],
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        };
+        h_mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(dummy_relay.clone()),
+            Some(dummy_relay.clone()),
+        );
+        v_mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::UdpRelay(dummy_relay.clone()),
+            Some(dummy_relay),
+        );
+
+        let probe_key = [0x88u8; 32];
+        let v_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v_mux.local_addr().port());
+        let cfg = BgBirthdayConfig {
+            hard_sockets: 8,
+            easy_spray_ports: 16,
+            pacing_pps: 1000,
+            confirm_wins: 1,
+            timeout: Duration::from_secs(2),
+            round_seed: 1,
+            port_min: 1024,
+            port_max: 65535,
+        };
+        let h_mux_obs = h_mux.clone();
+        let obs_task = tokio::spawn(async move {
+            let mut saw_known_before_direct_slot = false;
+            for _ in 0..200 {
+                if h_mux_obs.known_direct_for_family(false).is_some()
+                    && !h_mux_obs.has_dedicated_direct_socket()
+                {
+                    saw_known_before_direct_slot = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            saw_known_before_direct_slot
+        });
+
+        let hard_fut = run_bg_birthday_hard_opener(h_mux.clone(), probe_key, vec![v_addr], cfg.clone(), None);
+        let easy_fut = run_bg_birthday_easy_sprayer(
+            v_mux,
+            &mut v_ch.probe_rx,
+            probe_key,
+            Ipv4Addr::LOCALHOST,
+            &[],
+            None,
+            cfg,
+            None,
+        );
+        let (hard_win, easy_win, saw_pre_drain) = tokio::join!(hard_fut, easy_fut, obs_task);
+        assert!(hard_win.is_some());
+        assert!(easy_win.is_some());
+        assert!(
+            saw_pre_drain.unwrap(),
+            "known_direct_for_family must be populated BEFORE courtesy drain & socket promotion"
+        );
     }
 }

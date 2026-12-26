@@ -53,7 +53,7 @@ enum IOSQualityPreset: Int, CaseIterable, Identifiable {
         case .hd: return "高清"
         case .uhd: return "超清"
         case .original: return "原画"
-        case .ultra4k: return "4K"
+        case .ultra4k: return "极清"
         }
     }
     var subLabel: String {

@@ -484,46 +484,46 @@ impl FecDecoder {
 
     /// R9 time-budget gated selective `0x24` NACK builder for incomplete `0x12` RLNC frames
     /// (especially large startup/recovery IDR keyframes whose shards exceed `MAX_RLNC_WINDOW`).
-    fn maybe_build_rlnc_nack(
+    fn maybe_build_rlnc_nacks(
         meta: &mut RlncFrameMeta,
         pivots: &BTreeMap<u32, PivotRow>,
         now: Instant,
         rtt_ms: f64,
         reorder_grace: Duration,
         force_tail_check: bool,
-    ) -> Option<NackShardsDatagram> {
+    ) -> Vec<NackShardsDatagram> {
         let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
-        if !rtt_ms.is_finite() || rtt_ms <= 0.0 || meta.nack_rounds >= max_rounds {
-            return None;
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+            return Vec::new();
         }
         let k = usize::from(meta.data_shards);
         if k == 0 || meta.received_source_shards.len() >= k {
-            return None;
+            return Vec::new();
         }
         let is_kf = meta.is_keyframe();
         let cooldown = Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0);
-        if meta
+        let in_cooldown = meta
             .nack_sent_at
-            .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
-        {
-            return None;
+            .is_some_and(|t| now.saturating_duration_since(t) < cooldown);
+        if !in_cooldown && meta.nack_rounds >= max_rounds {
+            return Vec::new();
         }
         let age_ms = now.saturating_duration_since(meta.created_at).as_secs_f64() * 1000.0;
         let predicted_arrival_ms = age_ms + rtt_ms * 1.2;
         if is_kf {
             let kf_budget_ms = (rtt_ms * 2.5).max(KEYFRAME_EXPIRE.as_millis() as f64);
             if predicted_arrival_ms >= kf_budget_ms {
-                return None;
+                return Vec::new();
             }
         } else {
             if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
-                return None;
+                return Vec::new();
             }
             let p_budget_ms = (rtt_ms * 1.85 + 22.0)
                 .max(reorder_grace.as_millis() as f64 + 22.0)
                 .clamp(45.0, 250.0);
             if predicted_arrival_ms >= p_budget_ms {
-                return None;
+                return Vec::new();
             }
         }
 
@@ -537,7 +537,7 @@ impl FecDecoder {
             && now.saturating_duration_since(meta.last_packet_at)
                 >= Duration::from_millis(stall_threshold_ms);
         if !(tail_arrived || holes_detected || tail_stalled) {
-            return None;
+            return Vec::new();
         }
 
         let scan_end = if tail_arrived || tail_stalled {
@@ -545,25 +545,55 @@ impl FecDecoder {
         } else {
             k.min(meta.highest_shard_seen)
         };
-        let mut missing = Vec::with_capacity(48);
-        for idx in 0..scan_end {
+        let scan_start = if in_cooldown {
+            // Within an active NACK round cooldown, only emit newly exposed tail shards
+            // beyond `nack_max_scanned` so late tail loss doesn't wait a full extra RTT.
+            if (tail_arrived || tail_stalled) && scan_end > meta.nack_max_scanned {
+                meta.nack_max_scanned
+            } else {
+                return Vec::new();
+            }
+        } else {
+            0
+        };
+        let mut missing = Vec::with_capacity(64);
+        for idx in scan_start..scan_end {
             let sym = meta.base_symbol_seq.wrapping_add(idx as u32);
             if !meta.received_source_shards.contains(&(idx as u16))
                 && !pivots.get(&sym).is_some_and(PivotRow::is_unit)
             {
                 missing.push(idx as u16);
-                if missing.len() >= 48 {
+                if missing.len() >= 144 {
                     break;
                 }
             }
         }
         if missing.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let nack = NackShardsDatagram::from_missing_indices(meta.frame_id, is_kf, &missing)?;
-        meta.nack_sent_at = Some(now);
-        meta.nack_rounds = meta.nack_rounds.saturating_add(1);
-        Some(nack)
+        let mut nacks = Vec::with_capacity(3);
+        let mut pos = 0usize;
+        while pos < missing.len() && nacks.len() < 3 {
+            let base = missing[pos];
+            let mut end = pos + 1;
+            while end < missing.len() && missing[end].saturating_sub(base) < 48 {
+                end += 1;
+            }
+            if let Some(nack) =
+                NackShardsDatagram::from_missing_indices(meta.frame_id, is_kf, &missing[pos..end])
+            {
+                nacks.push(nack);
+            }
+            pos = end;
+        }
+        if !nacks.is_empty() {
+            meta.nack_max_scanned = meta.nack_max_scanned.max(scan_end);
+            if !in_cooldown {
+                meta.nack_sent_at = Some(now);
+                meta.nack_rounds = meta.nack_rounds.saturating_add(1);
+            }
+        }
+        nacks
     }
 
     fn oldest_deferred_id(&self) -> Option<u32> {
@@ -1122,11 +1152,9 @@ impl FecDecoder {
             let pivots = &self.rlnc.pivots;
             for meta in self.rlnc.frames.values_mut() {
                 if meta.is_keyframe() {
-                    if let Some(nack) =
-                        Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, true)
-                    {
-                        out.nack_requests.push(nack);
-                    }
+                    out.nack_requests.extend(Self::maybe_build_rlnc_nacks(
+                        meta, pivots, now, rtt_ms, grace, true,
+                    ));
                 }
             }
             return out;
@@ -1141,9 +1169,9 @@ impl FecDecoder {
         }
         let pivots = &self.rlnc.pivots;
         for meta in self.rlnc.frames.values_mut() {
-            if let Some(nack) = Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, true) {
-                out.nack_requests.push(nack);
-            }
+            out.nack_requests.extend(Self::maybe_build_rlnc_nacks(
+                meta, pivots, now, rtt_ms, grace, true,
+            ));
         }
 
         // Also catch total-loss frame_id gaps (all shards of frame N lost in flight so N never entered `pending`/`rlnc`):
@@ -1593,12 +1621,19 @@ impl FecDecoder {
         // Proactively NACK incomplete RLNC frames (e.g. startup/recovery large IDRs with lost shards).
         let rtt_ms = self.rtt_ms;
         let grace = self.reorder_grace;
+        let highest_fid = self.highest_frame_id_seen;
         let pivots = &self.rlnc.pivots;
         for meta in self.rlnc.frames.values_mut() {
-            if let Some(nack) = Self::maybe_build_rlnc_nack(meta, pivots, now, rtt_ms, grace, false)
-            {
-                out.nack_requests.push(nack);
-            }
+            let newer_frame_arrived = meta.is_keyframe()
+                && highest_fid.is_some_and(|hf| Self::is_frame_id_newer(hf, meta.frame_id));
+            out.nack_requests.extend(Self::maybe_build_rlnc_nacks(
+                meta,
+                pivots,
+                now,
+                rtt_ms,
+                grace,
+                newer_frame_arrived,
+            ));
         }
 
         out
@@ -2015,16 +2050,25 @@ impl SlidingRlncEncoder {
         }
 
         if ratio > 0.001 {
+            let mut tail_repairs_emitted = 0usize;
             while self.parity_credit >= 1.0 - 1e-5 {
                 self.emit_repair_packet(meta, v2, &mut out)?;
                 self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+                tail_repairs_emitted += 1;
             }
-            // Keyframe tail/ceil protection: guarantee full-frame parity coverage on IDR keyframes.
+            // Keyframe tail/ceil protection: guarantee full-frame parity coverage on IDR keyframes,
+            // and provide >=2 tail repair packets for multi-window IDRs (> MAX_RLNC_WINDOW shards)
+            // whose final shards have no trailing sliding window behind them.
             if meta.keyframe {
                 let covered = self.covered_through_seq.is_some_and(|cov| {
                     cov == last_frame_sym_seq || is_seq_newer(cov, last_frame_sym_seq)
                 });
                 if !covered || self.parity_credit >= 0.25 {
+                    self.emit_repair_packet(meta, v2, &mut out)?;
+                    self.parity_credit = (self.parity_credit - 1.0).max(0.0);
+                    tail_repairs_emitted += 1;
+                }
+                if data_shards > MAX_RLNC_WINDOW && ratio >= 0.08 && tail_repairs_emitted < 2 {
                     self.emit_repair_packet(meta, v2, &mut out)?;
                     self.parity_credit = (self.parity_credit - 1.0).max(0.0);
                 }
@@ -2146,6 +2190,7 @@ pub struct RlncFrameMeta {
     pub received_source_shards: BTreeSet<u16>,
     pub nack_sent_at: Option<Instant>,
     pub nack_rounds: u8,
+    pub nack_max_scanned: usize,
 }
 
 impl RlncFrameMeta {
@@ -2441,6 +2486,7 @@ impl SlidingRlncDecoder {
                 received_source_shards: BTreeSet::new(),
                 nack_sent_at: None,
                 nack_rounds: 0,
+                nack_max_scanned: 0,
             });
             entry.flags |= hdr.flags & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME);
             entry.cap_delta_10us = hdr.cap_delta_10us;
@@ -2539,8 +2585,15 @@ impl SlidingRlncDecoder {
                 received_source_shards: BTreeSet::new(),
                 nack_sent_at: None,
                 nack_rounds: 0,
+                nack_max_scanned: 0,
             });
             entry.last_packet_at = now;
+            let boundary_end = usize::from(b.first_shard_idx)
+                .saturating_add(usize::from(b.sym_count))
+                .saturating_sub(1);
+            if boundary_end > entry.highest_shard_seen {
+                entry.highest_shard_seen = boundary_end;
+            }
         }
 
         // 若修复包涉及的所有帧均已结束且其窗口尾端已早于 `h - MAX_RLNC_WINDOW`，避免重新写入陈旧非单位行
@@ -4433,5 +4486,104 @@ mod tests {
         assert_eq!(rescued.completed.len(), 1);
         assert!(rescued.completed[0].keyframe);
         assert_eq!(rescued.completed[0].data.as_ref(), kf_data.as_slice());
+    }
+
+    #[test]
+    fn rlnc_large_idr_gt48_shards_tail_loss_recovers_via_tail_parity_and_0x24_nack() {
+        let mut enc = SlidingRlncEncoder::new();
+        let t0 = Instant::now();
+        // ~72 KiB IDR -> ~68 data shards (> 48 and > 4x MAX_RLNC_WINDOW)
+        let large_idr: Vec<u8> = (0..72_000).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        let pkts = enc
+            .encode_frame(
+                &large_idr,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 10,
+                    rtp_ts_90k: 90_000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                FrameTelemetryV2 {
+                    protocol_v2: true,
+                    ..Default::default()
+                },
+                0.15,
+                1200,
+                t0,
+            )
+            .unwrap();
+
+        let source_indices: Vec<usize> = pkts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                if (p[2] & FLAG_RLNC_REPAIR) == 0 {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let k = source_indices.len();
+        assert!(k > 48, "expected >48 data shards for large IDR, got {k}");
+
+        // Case A: Drop the last 2 tail data shards (k-2, k-1); multi-window tail repair packets
+        // must recover the entire large IDR in 0-RTT without needing a NACK.
+        let mut dec_zero_rtt = FecDecoder::new();
+        dec_zero_rtt.set_rtt_ms(30.0);
+        let drop_a = source_indices[k - 2];
+        let drop_b = source_indices[k - 1];
+        let mut completed_a = None;
+        for (i, p) in pkts.iter().enumerate() {
+            if i == drop_a || i == drop_b {
+                continue;
+            }
+            let out = dec_zero_rtt.push_datagram(p.clone(), t0 + Duration::from_millis(2));
+            if let Some(f) = out.completed.into_iter().next() {
+                completed_a = Some(f);
+            }
+        }
+        let frame_a = completed_a.expect("2-shard tail loss on >48-shard IDR must recover via tail parity");
+        assert_eq!(frame_a.data.as_ref(), large_idr.as_slice());
+
+        // Case B: Drop 3 shards in window 0 (exceeding its 2 repair packets) AND last 3 tail shards
+        // (exceeding tail parity) -> unsolved shards span >48 shards!
+        // Decoder must emit timely 0x24 NACKs covering both head & tail without waiting for expire limit.
+        let mut dec_nack = FecDecoder::new();
+        dec_nack.set_rtt_ms(30.0);
+        let drop_h1 = source_indices[1];
+        let drop_h2 = source_indices[2];
+        let drop_h3 = source_indices[3];
+        let drop_t1 = source_indices[k - 3];
+        let drop_t2 = source_indices[k - 2];
+        let drop_t3 = source_indices[k - 1];
+        let dropped_set = [drop_h1, drop_h2, drop_h3, drop_t1, drop_t2, drop_t3];
+        let mut nacks = Vec::new();
+        for (i, p) in pkts.iter().enumerate() {
+            if dropped_set.contains(&i) {
+                continue;
+            }
+            let out = dec_nack.push_datagram(p.clone(), t0 + Duration::from_millis(2));
+            nacks.extend(out.nack_requests);
+        }
+        let mut missing_requested: Vec<u16> = nacks.iter().flat_map(|n| n.missing_indices()).collect();
+        missing_requested.sort_unstable();
+        missing_requested.dedup();
+        assert_eq!(
+            missing_requested,
+            vec![1, 2, 3, (k - 3) as u16, (k - 2) as u16, (k - 1) as u16],
+            "must emit multi-window 0x24 selective NACKs covering >48-shard span immediately on tail repair"
+        );
+        let mut completed_b = None;
+        for idx in dropped_set {
+            let out = dec_nack.push_datagram(pkts[idx].clone(), t0 + Duration::from_millis(34));
+            if let Some(f) = out.completed.into_iter().next() {
+                completed_b = Some(f);
+            }
+        }
+        let frame_b = completed_b.expect("NACKed >48-shard IDR must complete cleanly");
+        assert_eq!(frame_b.data.as_ref(), large_idr.as_slice());
     }
 }

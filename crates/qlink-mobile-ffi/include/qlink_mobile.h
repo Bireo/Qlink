@@ -337,6 +337,12 @@ void qlink_client_record_decode_present(
     float present_ms
 );
 
+/* Reports a local mobile decoder/displayLayer queue drop into 3-domain telemetry (`local_drop_frames`). */
+void qlink_client_record_local_drop(
+    QlinkClient *client,
+    uint32_t count
+);
+
 /* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */
 void qlink_client_notify_network_changed(void);
 

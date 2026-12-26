@@ -120,10 +120,16 @@ pub fn parse_direct_lan_target(raw_addr: &str, assist_code: &str) -> Result<Dire
     if code.len() < 4 {
         return Err(anyhow!("assist code must be at least 4 characters"));
     }
-    let is_local_or_lan = match addr.ip() {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || nic::is_ula_v6(v6) || (v6.segments()[0] & 0xffc0) == 0xfe80
+    let is_local_or_lan = match addr {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip();
+            ip.is_private() || ip.is_loopback() || ip.is_link_local()
+        }
+        SocketAddr::V6(v6) => {
+            let ip = *v6.ip();
+            ip.is_loopback()
+                || nic::is_ula_v6(ip)
+                || (nic::is_link_local_v6(ip) && v6.scope_id() != 0)
         }
     };
     if !is_local_or_lan {
@@ -339,6 +345,15 @@ mod tests {
         assert!(parse_direct_lan_target("8.8.8.8:44330", "A9B2C3").is_err());
         assert!(parse_direct_lan_target("192.168.1.50:0", "A9B2C3").is_err());
         assert!(parse_direct_lan_target("192.168.1.50:44330", "12").is_err());
+        assert!(
+            parse_direct_lan_target("[fe80::1]:44330", "A9B2C3").is_err(),
+            "unscoped link-local fe80:: must be rejected"
+        );
+        let scoped = parse_direct_lan_target("[fe80::1%12]:44330", "A9B2C3").unwrap();
+        assert_eq!(
+            scoped.addr,
+            "[fe80::1%12]:44330".parse::<SocketAddr>().unwrap()
+        );
     }
 
     #[tokio::test]

@@ -2044,10 +2044,13 @@ private struct IOSLoginView: View {
     }
 }
 
-// MARK: - Unified Swipe-to-Delete Container (ScrollView / LazyVGrid safe)
+// MARK: - Unified Swipe-to-Delete Container (ScrollView / LazyVGrid safe, zero tap-through)
 private struct IOSSwipeToDeleteCard<Content: View>: View {
+    let itemId: String
+    @Binding var openItemId: String?
     let enabled: Bool
     var cornerRadius: CGFloat = 16
+    var onTap: (() -> Void)? = nil
     let onDelete: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -2059,9 +2062,14 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
     @State private var cardWidth: CGFloat = 320
     @State private var horizontalLock: Bool? = nil
     @State private var fullSwipeHapticFired = false
+    @State private var lastSwipeEndedAt: CFAbsoluteTime = 0
 
     private var fullSwipeThreshold: CGFloat {
         max(actionWidth + 44, cardWidth * 0.55)
+    }
+
+    private var isSwipeActiveOrOpen: Bool {
+        dragActive || horizontalLock == true || offset < -2 || baseOffset < 0
     }
 
     private func snapClosed() {
@@ -2069,13 +2077,31 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
             offset = 0
             baseOffset = 0
         }
+        if openItemId == itemId {
+            openItemId = nil
+        }
     }
 
     private func snapOpen() {
+        openItemId = itemId
         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
             offset = -actionWidth
             baseOffset = -actionWidth
         }
+    }
+
+    private func handleCardTap() {
+        // 1. If this or any other card is currently swiped open, tapping only closes it — never navigates!
+        if openItemId != nil || abs(offset) > 2 || baseOffset < 0 {
+            snapClosed()
+            openItemId = nil
+            return
+        }
+        // 2. Ignore taps during or immediately after a horizontal drag to guarantee zero swipe-to-open misfires.
+        if dragActive || horizontalLock == true || (CFAbsoluteTimeGetCurrent() - lastSwipeEndedAt) < 0.35 {
+            return
+        }
+        onTap?()
     }
 
     var body: some View {
@@ -2085,6 +2111,8 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
                     HStack(spacing: 0) {
                         Spacer(minLength: 0)
                         Button {
+                            guard horizontalLock != true else { return }
+                            lastSwipeEndedAt = CFAbsoluteTimeGetCurrent()
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             snapClosed()
                             onDelete()
@@ -2101,17 +2129,26 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
                             .background(Color.red, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .allowsHitTesting(offset <= -actionWidth * 0.5 && horizontalLock != true)
                     }
                     .padding(.leading, 8)
                 }
 
                 content()
-                    .allowsHitTesting(offset > -4 && horizontalLock != true)
+                    .contentShape(Rectangle())
+                    .allowsHitTesting(!isSwipeActiveOrOpen && openItemId == nil)
+                    .onTapGesture {
+                        handleCardTap()
+                    }
                     .overlay {
-                        if baseOffset < 0 && offset <= -actionWidth * 0.5 {
+                        // Intercept taps anywhere on the foreground card while swiped open or another card is open
+                        // so inner buttons / labels never fire accidental navigation when closing a swipe row.
+                        if isSwipeActiveOrOpen || openItemId != nil {
                             Color.clear
                                 .contentShape(Rectangle())
-                                .onTapGesture { snapClosed() }
+                                .onTapGesture {
+                                    handleCardTap()
+                                }
                         }
                     }
                     .offset(x: offset)
@@ -2126,7 +2163,7 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                DragGesture(minimumDistance: 10, coordinateSpace: .global)
                     .updating($dragActive) { _, state, _ in
                         state = true
                     }
@@ -2134,8 +2171,25 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
                         let dx = val.translation.width
                         let dy = val.translation.height
                         if horizontalLock == nil {
-                            if max(abs(dx), abs(dy)) < 12 { return }
-                            horizontalLock = abs(dx) > abs(dy) * 1.4
+                            if max(abs(dx), abs(dy)) < 10 { return }
+                            let isHoriz = abs(dx) > abs(dy) * 1.25
+                            horizontalLock = isHoriz
+                            if isHoriz {
+                                // Only start horizontal swipe when swiping left, or swiping right to close an open row.
+                                if baseOffset == 0 && dx > 0 {
+                                    horizontalLock = false
+                                    return
+                                }
+                                if openItemId != nil && openItemId != itemId {
+                                    openItemId = nil
+                                }
+                            } else if openItemId != nil {
+                                // Vertical scrolling automatically closes any open swipe row.
+                                openItemId = nil
+                                if baseOffset < 0 {
+                                    snapClosed()
+                                }
+                            }
                         }
                         guard horizontalLock == true else { return }
                         let raw = baseOffset + dx
@@ -2164,6 +2218,7 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
                         horizontalLock = nil
                         fullSwipeHapticFired = false
                         guard wasHorizontal else { return }
+                        lastSwipeEndedAt = CFAbsoluteTimeGetCurrent()
                         let current = offset
                         let predicted = baseOffset + val.predictedEndTranslation.width
                         if (-current) >= fullSwipeThreshold {
@@ -2181,8 +2236,12 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
             )
             .onChange(of: dragActive) { active in
                 if !active && horizontalLock != nil {
+                    let wasHorizontal = (horizontalLock == true)
                     horizontalLock = nil
                     fullSwipeHapticFired = false
+                    if wasHorizontal {
+                        lastSwipeEndedAt = CFAbsoluteTimeGetCurrent()
+                    }
                     if offset < -actionWidth * 0.45 {
                         snapOpen()
                     } else {
@@ -2190,8 +2249,14 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
                     }
                 }
             }
+            .onChange(of: openItemId) { newOpen in
+                if newOpen != itemId && (offset != 0 || baseOffset != 0) && !dragActive {
+                    snapClosed()
+                }
+            }
             .contextMenu {
                 Button(role: .destructive) {
+                    snapClosed()
                     onDelete()
                 } label: {
                     Label("移除设备", systemImage: "trash")
@@ -2199,6 +2264,14 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
             }
         } else {
             content()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if openItemId != nil {
+                        openItemId = nil
+                    } else {
+                        onTap?()
+                    }
+                }
         }
     }
 }
@@ -2221,6 +2294,7 @@ private struct IOSControllableDevicesTab: View {
     @State private var offlineExpanded = false
     @State private var showAll = false
     @State private var pendingDeleteDevice: AccountDevice? = nil
+    @State private var openSwipeDeviceId: String? = nil
 
     private var visibleDevices: [AccountDevice] {
         showAll ? devices : devices.filter { $0.device_id != localDeviceId }
@@ -2325,8 +2399,11 @@ private struct IOSControllableDevicesTab: View {
                             if let hero = heroDesktop {
                                 let busyHero = hero.isControlledByOther(localDeviceId: localDeviceId)
                                 IOSSwipeToDeleteCard(
+                                    itemId: hero.device_id,
+                                    openItemId: $openSwipeDeviceId,
                                     enabled: hero.device_id != localDeviceId && onDelete != nil,
                                     cornerRadius: 20,
+                                    onTap: { onSelect(hero) },
                                     onDelete: { pendingDeleteDevice = hero }
                                 ) {
                                     HStack(spacing: 0) {
@@ -2352,8 +2429,6 @@ private struct IOSControllableDevicesTab: View {
                                         }
                                         .frame(width: isLandscape ? 320 : 240, height: isLandscape ? 168 : 150)
                                         .clipShape(SelectiveCornerShape(corners: [.topLeft, .bottomLeft], radius: 20))
-                                        .contentShape(Rectangle())
-                                        .onTapGesture { onSelect(hero) }
 
                                         VStack(alignment: .leading, spacing: 8) {
                                             HStack(spacing: 8) {
@@ -2436,8 +2511,11 @@ private struct IOSControllableDevicesTab: View {
                                         ForEach(remainingOnline) { dev in
                                             let isSelfDev = dev.device_id == localDeviceId
                                             IOSSwipeToDeleteCard(
+                                                itemId: dev.device_id,
+                                                openItemId: $openSwipeDeviceId,
                                                 enabled: !isSelfDev && onDelete != nil,
                                                 cornerRadius: 16,
+                                                onTap: { onSelect(dev) },
                                                 onDelete: { pendingDeleteDevice = dev }
                                             ) {
                                                 IOSDeviceCard(
@@ -2445,7 +2523,8 @@ private struct IOSControllableDevicesTab: View {
                                                     isSelf: isSelfDev,
                                                     localDeviceId: localDeviceId,
                                                     isNudging: nudgingDeviceId == dev.device_id,
-                                                    onNudge: onNudge.map { fn in { fn(dev) } }
+                                                    onNudge: onNudge.map { fn in { fn(dev) } },
+                                                    embedInSwipeCard: true
                                                 ) { onSelect(dev) }
                                             }
                                         }
@@ -2454,8 +2533,11 @@ private struct IOSControllableDevicesTab: View {
                                     ForEach(remainingOnline) { dev in
                                         let isSelfDev = dev.device_id == localDeviceId
                                         IOSSwipeToDeleteCard(
+                                            itemId: dev.device_id,
+                                            openItemId: $openSwipeDeviceId,
                                             enabled: !isSelfDev && onDelete != nil,
                                             cornerRadius: 16,
+                                            onTap: { onSelect(dev) },
                                             onDelete: { pendingDeleteDevice = dev }
                                         ) {
                                             IOSDeviceCard(
@@ -2463,7 +2545,8 @@ private struct IOSControllableDevicesTab: View {
                                                 isSelf: isSelfDev,
                                                 localDeviceId: localDeviceId,
                                                 isNudging: nudgingDeviceId == dev.device_id,
-                                                onNudge: onNudge.map { fn in { fn(dev) } }
+                                                onNudge: onNudge.map { fn in { fn(dev) } },
+                                                embedInSwipeCard: true
                                             ) { onSelect(dev) }
                                         }
                                     }
@@ -2480,14 +2563,18 @@ private struct IOSControllableDevicesTab: View {
                                         ForEach(offlineList) { dev in
                                             let isSelfDev = dev.device_id == localDeviceId
                                             IOSSwipeToDeleteCard(
+                                                itemId: dev.device_id,
+                                                openItemId: $openSwipeDeviceId,
                                                 enabled: !isSelfDev && onDelete != nil,
                                                 cornerRadius: 16,
+                                                onTap: { onSelect(dev) },
                                                 onDelete: { pendingDeleteDevice = dev }
                                             ) {
                                                 IOSDeviceCard(
                                                     device: dev,
                                                     isSelf: isSelfDev,
-                                                    localDeviceId: localDeviceId
+                                                    localDeviceId: localDeviceId,
+                                                    embedInSwipeCard: true
                                                 ) { onSelect(dev) }
                                             }
                                         }
@@ -2496,14 +2583,18 @@ private struct IOSControllableDevicesTab: View {
                                     ForEach(offlineList) { dev in
                                         let isSelfDev = dev.device_id == localDeviceId
                                         IOSSwipeToDeleteCard(
+                                            itemId: dev.device_id,
+                                            openItemId: $openSwipeDeviceId,
                                             enabled: !isSelfDev && onDelete != nil,
                                             cornerRadius: 16,
+                                            onTap: { onSelect(dev) },
                                             onDelete: { pendingDeleteDevice = dev }
                                         ) {
                                             IOSDeviceCard(
                                                 device: dev,
                                                 isSelf: isSelfDev,
-                                                localDeviceId: localDeviceId
+                                                localDeviceId: localDeviceId,
+                                                embedInSwipeCard: true
                                             ) { onSelect(dev) }
                                         }
                                     }
@@ -2582,6 +2673,7 @@ private struct IOSDeviceCard: View {
     var localDeviceId: String = ""
     var isNudging: Bool = false
     var onNudge: (() -> Void)? = nil
+    var embedInSwipeCard: Bool = false
     let onTap: () -> Void
 
     private var effectiveOnline: Bool {
@@ -2593,8 +2685,18 @@ private struct IOSDeviceCard: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 0) {
+        if embedInSwipeCard {
+            cardContent
+        } else {
+            Button(action: onTap) {
+                cardContent
+            }
+            .buttonStyle(AppleSpringButtonStyle())
+        }
+    }
+
+    private var cardContent: some View {
+        HStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     DeviceRealWallpaperView(
                         wallpaperB64: device.wallpaper_b64,
@@ -2696,8 +2798,6 @@ private struct IOSDeviceCard: View {
                     .fill(Color.white)
                     .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
             )
-        }
-        .buttonStyle(AppleSpringButtonStyle())
     }
 }
 
@@ -4734,7 +4834,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.7")"
+                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.8")"
                     ) { activeSubPage = .about }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))

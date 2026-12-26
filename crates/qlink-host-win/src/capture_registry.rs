@@ -80,6 +80,9 @@ pub struct VideoProducerControl {
     pub hw_cursor_omitted_active: Arc<AtomicBool>,
     pub resend_cursor: Arc<AtomicBool>,
     pub negotiated_codec: Arc<AtomicU8>,
+    /// Monotonic epoch bumped whenever `negotiated_codec` changes (`Hello` / `CodecFallback`),
+    /// allowing `video_tx_task` to flush stale pre-negotiation queued frames and wait for IDR.
+    pub codec_epoch: Arc<AtomicU64>,
     pub peer_protocol_v2: Arc<AtomicBool>,
     pub peer_hevc_444_decode: Arc<AtomicBool>,
     pub stream_state_tx: watch::Sender<ActiveStreamState>,
@@ -146,6 +149,7 @@ impl VideoProducerControl {
             hw_cursor_omitted_active: Arc::new(AtomicBool::new(false)),
             resend_cursor: Arc::new(AtomicBool::new(false)),
             negotiated_codec: Arc::new(AtomicU8::new(init_codec as u8)),
+            codec_epoch: Arc::new(AtomicU64::new(0)),
             peer_protocol_v2: Arc::new(AtomicBool::new(true)),
             peer_hevc_444_decode: Arc::new(AtomicBool::new(false)),
             stream_state_tx,
@@ -547,7 +551,16 @@ impl CaptureRegistry {
             .get_mut(&display_index)
             .and_then(|d| d.renditions.get_mut(&tier))
         {
-            rend.codec = codec;
+            if rend.codec != codec {
+                rend.codec = codec;
+                for sub in rend.subscribers.values() {
+                    sub.needs_idr.store(true, Ordering::Release);
+                }
+                if let Some(prod) = rend.producer.as_ref() {
+                    prod.codec_epoch.fetch_add(1, Ordering::AcqRel);
+                    prod.force_idr.store(true, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -858,5 +871,72 @@ mod tests {
         assert_eq!(reg.total_subscriber_count(), 1);
         drop(s1);
         assert_eq!(reg.total_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn update_rendition_codec_bumps_epoch_and_gates_subscribers_until_idr() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let (mut sub, ctrl, _) = reg
+            .subscribe_with_producer(
+                0,
+                RenditionTier::High,
+                VideoCodec::H264,
+                "v1".into(),
+                true,
+                || VideoProducerControl::new(60, 12_000, 1920, 1080, true, true, VideoCodec::H264),
+            )
+            .unwrap();
+        // Deliver initial H264 IDR so subscriber clears initial `needs_idr`
+        let h264_idr = Arc::new(SharedEncodedFrame {
+            frame_id: 1,
+            codec: VideoCodec::H264 as u8,
+            keyframe: true,
+            data: Arc::from(b"h264-idr".as_slice()),
+            encoded_at: Instant::now(),
+            capture_started: Instant::now(),
+            cap_delta_10us: 5,
+            enc_delta_10us: 5,
+            extra_flags: 0,
+            encode_timestamp: 0,
+        });
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, h264_idr), (1, 0));
+        let _ = sub.rx.try_recv().unwrap();
+        ctrl.force_idr.store(false, Ordering::Release);
+
+        // Switch rendition codec H264 -> H265
+        reg.update_rendition_codec(0, RenditionTier::High, VideoCodec::H265);
+        assert_eq!(ctrl.codec_epoch.load(Ordering::Acquire), 1);
+        assert!(ctrl.force_idr.load(Ordering::Acquire));
+
+        // Any trailing P-frame must be dropped by CaptureRegistry until new IDR arrives
+        let trailing_p = Arc::new(SharedEncodedFrame {
+            frame_id: 2,
+            codec: VideoCodec::H264 as u8,
+            keyframe: false,
+            data: Arc::from(b"h264-p".as_slice()),
+            encoded_at: Instant::now(),
+            capture_started: Instant::now(),
+            cap_delta_10us: 5,
+            enc_delta_10us: 5,
+            extra_flags: 0,
+            encode_timestamp: 0,
+        });
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, trailing_p), (0, 0));
+        assert!(sub.rx.try_recv().is_err());
+
+        let h265_idr = Arc::new(SharedEncodedFrame {
+            frame_id: 3,
+            codec: VideoCodec::H265 as u8,
+            keyframe: true,
+            data: Arc::from(b"h265-idr".as_slice()),
+            encoded_at: Instant::now(),
+            capture_started: Instant::now(),
+            cap_delta_10us: 5,
+            enc_delta_10us: 5,
+            extra_flags: 0,
+            encode_timestamp: 0,
+        });
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, h265_idr), (1, 0));
+        assert_eq!(sub.rx.try_recv().unwrap().codec, VideoCodec::H265 as u8);
     }
 }
