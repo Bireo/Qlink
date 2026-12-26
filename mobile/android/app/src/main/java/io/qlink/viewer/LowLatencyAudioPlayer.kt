@@ -141,7 +141,7 @@ class LowLatencyAudioPlayer {
                         primed = false
                         needsFadeIn = true
                     }
-                    continue
+                    return@runCatching
                 }
                 if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     t.play()
