@@ -24,6 +24,63 @@ impl Drop for DisplayAwakeGuard {
     }
 }
 
+/// Applies legacy GDI AND-mask to an alpha-less color cursor, preserving XOR inverted pixels
+/// (`AND != 0 && RGB != 0`) as high-contrast opaque pixels with a 1px dark outline on adjacent
+/// transparent pixels so cursors never turn invisible over IDEs, CAD, or light/dark UIs.
+fn apply_legacy_color_mask(bgra: &mut [u8], mask: &[u8], w: u32, h: u32) {
+    let mut xor_flags = vec![false; (w as usize).saturating_mul(h as usize)];
+    for (idx, (px, mp)) in bgra
+        .chunks_exact_mut(4)
+        .zip(mask.chunks_exact(4))
+        .enumerate()
+    {
+        if mp[0] == 0 {
+            px[3] = 255;
+        } else if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+            // Legacy GDI XOR pixel: render bright crisp foreground so it stays visible everywhere.
+            px[0] = 240;
+            px[1] = 240;
+            px[2] = 240;
+            px[3] = 255;
+            if idx < xor_flags.len() {
+                xor_flags[idx] = true;
+            }
+        } else {
+            px[3] = 0;
+        }
+    }
+    add_dark_outline_around_xor(bgra, &xor_flags, w, h);
+}
+
+/// Adds a subtle 1px dark halo on transparent 4-neighbors of XOR pixels (e.g. white I-Beam caret)
+/// so text cursors stay high-contrast on pure white documents as well as dark editors.
+fn add_dark_outline_around_xor(bgra: &mut [u8], xor_flags: &[bool], w: u32, h: u32) {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || xor_flags.len() < wu * hu || bgra.len() < wu * hu * 4 {
+        return;
+    }
+    for y in 0..hu {
+        for x in 0..wu {
+            let idx = y * wu + x;
+            if bgra[idx * 4 + 3] != 0 {
+                continue;
+            }
+            let near_xor = (x > 0 && xor_flags[idx - 1])
+                || (x + 1 < wu && xor_flags[idx + 1])
+                || (y > 0 && xor_flags[idx - wu])
+                || (y + 1 < hu && xor_flags[idx + wu]);
+            if near_xor {
+                bgra[idx * 4..idx * 4 + 4].copy_from_slice(&[24, 24, 24, 220]);
+            }
+        }
+    }
+}
+
+fn bgra_has_visible_pixel(bgra: &[u8]) -> bool {
+    bgra.chunks_exact(4).any(|p| p[3] > 0)
+}
+
 #[cfg(windows)]
 unsafe fn extract_cursor_bgra(
     ii: &windows::Win32::UI::WindowsAndMessaging::ICONINFO,
@@ -88,13 +145,14 @@ unsafe fn extract_cursor_bgra(
                 DIB_RGB_COLORS,
             ) != 0
             {
-                for (px, mp) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
-                    // AND mask 0 = opaque, 255 = transparent
-                    px[3] = if mp[0] == 0 { 255 } else { 0 };
-                }
+                apply_legacy_color_mask(&mut bgra, &mask, w, h);
             }
         }
-        Some((w, h, bgra))
+        if bgra_has_visible_pixel(&bgra) {
+            Some((w, h, bgra))
+        } else {
+            None
+        }
     } else if !ii.hbmMask.is_invalid() {
         // Monochrome cursor (e.g., I-Beam text caret / Crosshair):
         // hbmMask height is 2*H: top H rows = AND mask, bottom H rows = XOR mask
@@ -141,6 +199,7 @@ unsafe fn extract_cursor_bgra(
         let and_plane = &raw[..plane_bytes];
         let xor_plane = &raw[plane_bytes..plane_bytes * 2];
         let mut bgra = vec![0u8; plane_bytes];
+        let mut xor_flags = vec![false; (w * h) as usize];
         for i in 0..(w * h) as usize {
             let p = i * 4;
             let and_white = and_plane[p] > 127;
@@ -156,8 +215,9 @@ unsafe fn extract_cursor_bgra(
                 }
                 (true, true) => {
                     // Inverted/XOR pixel (e.g. I-Beam text caret): render crisp light-gray/white
-                    // so text cursors stay clearly visible on dark IDEs & terminals as well as light UIs.
+                    // plus 1px dark outline so text cursors stay visible on both dark & white UIs.
                     bgra[p..p + 4].copy_from_slice(&[240, 240, 240, 255]);
+                    xor_flags[i] = true;
                 }
                 (true, false) => {
                     // Transparent
@@ -165,7 +225,12 @@ unsafe fn extract_cursor_bgra(
                 }
             }
         }
-        Some((w, h, bgra))
+        add_dark_outline_around_xor(&mut bgra, &xor_flags, w, h);
+        if bgra_has_visible_pixel(&bgra) {
+            Some((w, h, bgra))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -249,6 +314,7 @@ pub struct FrameCursorOverlay {
     cur_visible: bool,
     has_seen_visible_cursor: bool,
     deliberately_hidden: bool,
+    hidden_since: Option<std::time::Instant>,
     pending_shape: Option<qlink_proto::control::CursorShape>,
 }
 
@@ -371,13 +437,15 @@ impl FrameCursorOverlay {
             let hcursor_valid = !ci.hCursor.is_invalid();
             let raw_handle = ci.hCursor.0 as isize;
             let hcursor = ci.hCursor;
-            self.apply_poll_sample(
+            self.apply_poll_sample_at(
                 cursor_showing,
                 hcursor_valid,
                 raw_handle,
                 ci.ptScreenPos.x,
                 ci.ptScreenPos.y,
                 fallback_allowed,
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(200),
                 || {
                     let kind = identify_standard_cursor_kind(hcursor);
                     let mut ii = ICONINFO::default();
@@ -417,6 +485,7 @@ impl FrameCursorOverlay {
         }
     }
 
+    #[allow(dead_code)]
     fn apply_poll_sample(
         &mut self,
         cursor_showing: bool,
@@ -428,6 +497,34 @@ impl FrameCursorOverlay {
         load_genuine: impl FnOnce() -> Option<(u64, u32, u32, i32, i32, Vec<u8>)>,
         load_fallback: impl FnOnce() -> (u32, u32, i32, i32, Vec<u8>),
     ) -> bool {
+        self.apply_poll_sample_at(
+            cursor_showing,
+            hcursor_valid,
+            raw_handle,
+            x,
+            y,
+            fallback_allowed,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+            load_genuine,
+            load_fallback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_poll_sample_at(
+        &mut self,
+        cursor_showing: bool,
+        hcursor_valid: bool,
+        raw_handle: isize,
+        x: i32,
+        y: i32,
+        fallback_allowed: bool,
+        now: std::time::Instant,
+        hide_debounce: std::time::Duration,
+        load_genuine: impl FnOnce() -> Option<(u64, u32, u32, i32, i32, Vec<u8>)>,
+        load_fallback: impl FnOnce() -> (u32, u32, i32, i32, Vec<u8>),
+    ) -> bool {
         let genuine_visible = cursor_showing && hcursor_valid;
         self.cur_x = x;
         self.cur_y = y;
@@ -436,6 +533,7 @@ impl FrameCursorOverlay {
         if genuine_visible {
             self.has_seen_visible_cursor = true;
             self.deliberately_hidden = false;
+            self.hidden_since = None;
             self.cur_visible = true;
             let vis_changed = self.cur_visible != self.last_visible;
             if raw_handle != self.cached_handle || self.cached_w == 0 || self.cached_bgra.is_empty()
@@ -468,12 +566,25 @@ impl FrameCursorOverlay {
                     hot_x: self.cached_hot_x,
                     hot_y: self.cached_hot_y,
                     visible: true,
-                    rgba_or_png: Vec::new(),
+                    rgba_or_png: self.cached_bgra.clone(),
                 });
             }
         } else {
             if self.has_seen_visible_cursor && !cursor_showing {
+                let first_hidden = *self.hidden_since.get_or_insert(now);
+                if now.saturating_duration_since(first_hidden) < hide_debounce
+                    && self.last_visible
+                    && !self.cached_bgra.is_empty()
+                {
+                    // Debounce transient OS pointer vanish flickers (e.g. typing vanish / UWP hover)
+                    self.cur_visible = true;
+                    self.last_x = self.cur_x;
+                    self.last_y = self.cur_y;
+                    return changed;
+                }
                 self.deliberately_hidden = true;
+            } else {
+                self.hidden_since = None;
             }
             let use_fallback =
                 fallback_allowed && !self.deliberately_hidden && !cursor_showing && !hcursor_valid;
@@ -700,5 +811,37 @@ mod tests {
         // 5. Genuine cursor returns -> clears deliberately_hidden
         assert!(ov.apply_poll_sample(true, true, 0x1234, 210, 310, true, genuine, fallback));
         assert!(ov.current_cursor_for_monitor(0, 0).is_some());
+    }
+
+    #[test]
+    fn legacy_xor_color_cursor_and_transient_hide_debounce_stay_visible() {
+        let mut bgra = vec![0u8; 3 * 3 * 4];
+        let mut mask = vec![255u8; 3 * 3 * 4]; // AND=1 everywhere
+        // Center pixel (1,1) is legacy XOR white (AND=1, RGB!=0)
+        let c = (1 * 3 + 1) * 4;
+        bgra[c..c + 3].copy_from_slice(&[255, 255, 255]);
+        mask[c] = 255;
+        super::apply_legacy_color_mask(&mut bgra, &mask, 3, 3);
+        assert_eq!(bgra[c + 3], 255, "XOR pixel must remain opaque");
+        // Neighbor (1,0) gets 1px dark outline
+        assert_eq!(bgra[4 + 3], 220, "XOR neighbor must get dark outline");
+        assert!(super::bgra_has_visible_pixel(&bgra));
+
+        let mut ov = FrameCursorOverlay::default();
+        let genuine = || Some((qlink_proto::control::standard_cursor::IBEAM, 4, 4, 1, 1, vec![255; 64]));
+        let fallback = FrameCursorOverlay::synthesize_fallback_arrow_bgra;
+        let t0 = std::time::Instant::now();
+        let db = std::time::Duration::from_millis(200);
+        assert!(ov.apply_poll_sample_at(true, true, 0x99, 100, 100, true, t0, db, genuine, fallback));
+        let _ = ov.take_shape_update();
+        // Transient hide at +80ms must NOT emit visible=false
+        ov.apply_poll_sample_at(false, false, 0, 100, 100, true, t0 + std::time::Duration::from_millis(80), db, genuine, fallback);
+        assert!(ov.current_cursor_for_monitor(0, 0).is_some());
+        assert!(ov.take_shape_update().is_none());
+        // Sustained hide at +290ms (>= 200ms after first hide) DOES emit visible=false
+        assert!(ov.apply_poll_sample_at(false, false, 0, 100, 100, true, t0 + std::time::Duration::from_millis(290), db, genuine, fallback));
+        assert!(ov.current_cursor_for_monitor(0, 0).is_none());
+        let sh = ov.take_shape_update().expect("sustained hide must broadcast");
+        assert!(!sh.visible);
     }
 }

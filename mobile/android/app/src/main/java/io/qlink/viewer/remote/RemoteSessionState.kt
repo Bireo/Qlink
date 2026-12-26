@@ -160,6 +160,11 @@ class RemoteSessionController(
     var showMouseButtons by mutableStateOf(prefs.getBoolean("show_mouse_buttons", true))
     var mouseButtonsOpacity by mutableFloatStateOf(prefs.getFloat("mouse_buttons_opacity", 0.78f).coerceIn(0.15f, 1.0f))
     var mouseButtonPosVersion by mutableIntStateOf(0)
+    var mouseButtonsEditMode by mutableStateOf(false)
+    var externalLeftButtonHeld by mutableStateOf(false)
+    var externalMiddleButtonHeld by mutableStateOf(false)
+    var externalRightButtonHeld by mutableStateOf(false)
+    var precisionPointerMode by mutableStateOf(false)
     val canvasExtraTouchActive = mutableStateOf(false)
     var tabletTouchMode by mutableStateOf(prefs.getBoolean("tablet_touch_mode", false))
     var virtualMouseInTouch by mutableStateOf(prefs.getBoolean("virtual_mouse_in_touch", false))
@@ -373,8 +378,8 @@ class RemoteSessionController(
 
     fun getMouseButtonNormPos(controlId: String, landscape: Boolean): Pair<Float, Float>? {
         val orient = if (landscape) "l" else "p"
-        val kx = "mouse_pos_${orient}_${controlId}_x"
-        val ky = "mouse_pos_${orient}_${controlId}_y"
+        val kx = "android_mouse_pos_v3_${orient}_${controlId}_x"
+        val ky = "android_mouse_pos_v3_${orient}_${controlId}_y"
         if (!prefs.contains(kx) || !prefs.contains(ky)) return null
         return prefs.getFloat(kx, 0.5f).coerceIn(0f, 1f) to prefs.getFloat(ky, 0.5f).coerceIn(0f, 1f)
     }
@@ -382,15 +387,18 @@ class RemoteSessionController(
     fun setMouseButtonNormPos(controlId: String, landscape: Boolean, normX: Float, normY: Float) {
         val orient = if (landscape) "l" else "p"
         prefs.edit()
-            .putFloat("mouse_pos_${orient}_${controlId}_x", normX.coerceIn(0f, 1f))
-            .putFloat("mouse_pos_${orient}_${controlId}_y", normY.coerceIn(0f, 1f))
+            .putFloat("android_mouse_pos_v3_${orient}_${controlId}_x", normX.coerceIn(0f, 1f))
+            .putFloat("android_mouse_pos_v3_${orient}_${controlId}_y", normY.coerceIn(0f, 1f))
             .apply()
+        mouseButtonPosVersion += 1
     }
 
     fun resetMouseButtonPositions() {
         val ed = prefs.edit()
         for (orient in listOf("p", "l")) {
             for (ctrl in listOf("left", "right", "middle", "scroll")) {
+                ed.remove("android_mouse_pos_v3_${orient}_${ctrl}_x")
+                ed.remove("android_mouse_pos_v3_${orient}_${ctrl}_y")
                 ed.remove("mouse_pos_${orient}_${ctrl}_x")
                 ed.remove("mouse_pos_${orient}_${ctrl}_y")
             }
@@ -732,9 +740,17 @@ class RemoteSessionController(
     }
 
     fun syncHostCursorVisibility() {
-        // Req 8b & 14: Hide Windows native cursor when using virtual mouse; show native cursor in Watch-Only or direct touch
-        val useVirtualCursor = !viewOnly && (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch)
+        // Hide Windows native cursor whenever virtual cursor is active (pointer mode, touch virtual mouse, or 2-finger precision arrow)
+        val useVirtualCursor = !viewOnly &&
+            (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch || precisionPointerMode)
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_CURSOR_VISIBLE, !useVirtualCursor, "")
+    }
+
+    fun releaseAllRemoteInput() {
+        externalLeftButtonHeld = false
+        externalMiddleButtonHeld = false
+        externalRightButtonHeld = false
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_RELEASE_ALL_INPUT, false, "")
     }
 
     fun sendChord(vararg vks: Int) {

@@ -26,6 +26,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -151,8 +152,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.URL
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -180,6 +186,104 @@ private fun isCellularNetworkActive(context: Context): Boolean {
         val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
     }.getOrDefault(false)
+}
+
+private fun parseWolMacBytes(raw: String): ByteArray? {
+    val clean = raw.trim().replace(":", "").replace("-", "").replace(".", "").replace(" ", "")
+    if (clean.length != 12) return null
+    val out = ByteArray(6)
+    for (i in 0 until 6) {
+        val byteVal = clean.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return null
+        out[i] = byteVal.toByte()
+    }
+    if (out.all { it == 0.toByte() } || out.all { it == 0xFF.toByte() }) return null
+    return out
+}
+
+private fun formatWolMac(bytes: ByteArray): String =
+    bytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
+
+private suspend fun fetchDeviceMacAddressFromHub(
+    hubHttp: String,
+    token: String,
+    deviceId: String,
+): String? = withContext(Dispatchers.IO) {
+    if (hubHttp.isBlank() || token.isBlank() || deviceId.isBlank()) return@withContext null
+    runCatching {
+        val base = hubHttp.trimEnd('/')
+        val conn = (URL("$base/api/devices").openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 5000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val arr = JSONObject(body).optJSONArray("devices") ?: return@runCatching null
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("device_id") == deviceId) {
+                    val topMac = obj.optString("mac_address", "").trim()
+                    if (topMac.isNotEmpty()) return@runCatching topMac
+                    val hwMac = obj.optJSONObject("hardware")?.optString("mac_address", "").orEmpty().trim()
+                    if (hwMac.isNotEmpty()) return@runCatching hwMac
+                }
+            }
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+}
+
+/**
+ * Constructs a standard 102-byte IEEE 802.3 Wake-on-LAN Magic Packet (6x 0xFF + 16x MAC)
+ * and broadcasts it over UDP port 9 to all active LAN interface directed subnet broadcasts
+ * as well as 255.255.255.255.
+ */
+private suspend fun sendWolMagicPacket(macBytes: ByteArray): Result<Int> = withContext(Dispatchers.IO) {
+    runCatching {
+        require(macBytes.size == 6) { "MAC 地址长度无效" }
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (rep in 0 until 16) {
+            System.arraycopy(macBytes, 0, packet, 6 + rep * 6, 6)
+        }
+
+        val targets = LinkedHashSet<InetAddress>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val bcast = ia.broadcast ?: continue
+                    if (bcast is Inet4Address) {
+                        targets.add(bcast)
+                    }
+                }
+            }
+        }
+        targets.add(InetAddress.getByName("255.255.255.255"))
+
+        var sentCount = 0
+        var lastErr: Throwable? = null
+        DatagramSocket().use { socket ->
+            socket.broadcast = true
+            for (addr in targets) {
+                runCatching {
+                    socket.send(DatagramPacket(packet, packet.size, addr, 9))
+                    sentCount++
+                }.onFailure { lastErr = it }
+            }
+        }
+        if (sentCount == 0) {
+            throw (lastErr ?: IllegalStateException("未找到可用的局域网广播接口"))
+        }
+        sentCount
+    }
 }
 
 private fun collectLocalAndroidHardware(context: Context): DeviceHardware {
@@ -372,8 +476,28 @@ class MainActivity : FragmentActivity() {
     private val audioPlayer = LowLatencyAudioPlayer()
     @Volatile
     internal var remoteInputPassthroughActive: Boolean = false
+    @Volatile
+    internal var remoteLocalInputBlocked: Boolean = false
     internal var isInPipModeState by mutableStateOf(false)
     private var gamepadButtonsMask: Int = 0
+    private var gamepadHatMask: Int = 0
+    private var gpLt: Int = 0
+    private var gpRt: Int = 0
+    private var gpLx: Int = 0
+    private var gpLy: Int = 0
+    private var gpRx: Int = 0
+    private var gpRy: Int = 0
+
+    internal fun resetGamepadState() {
+        gamepadButtonsMask = 0
+        gamepadHatMask = 0
+        gpLt = 0
+        gpRt = 0
+        gpLx = 0
+        gpLy = 0
+        gpRx = 0
+        gpRy = 0
+    }
 
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
@@ -385,6 +509,15 @@ class MainActivity : FragmentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (remoteInputPassthroughActive && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            // Prevent hijacking hardware keyboard / key events when a local dialog, overlay,
+            // AppleTextField, or local non-remote EditText currently holds input focus.
+            val focused = currentFocus
+            val isLocalNonRemoteEditText = focused is EditText &&
+                !focused.javaClass.simpleName.contains("SentinelIme", ignoreCase = true)
+            if (isLocalNonRemoteEditText || remoteLocalInputBlocked || !hasWindowFocus() || LocalTextInputFocusGuard.isFocused()) {
+                return super.dispatchKeyEvent(event)
+            }
+
             val src = event.source
             val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                 (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
@@ -408,7 +541,16 @@ class MainActivity : FragmentActivity() {
                 }
                 if (bit != 0) {
                     gamepadButtonsMask = if (event.action == KeyEvent.ACTION_DOWN) (gamepadButtonsMask or bit) else (gamepadButtonsMask and bit.inv())
-                    nativeClient.sendGamepad(0, gamepadButtonsMask, 0, 0, 0, 0, 0, 0)
+                    nativeClient.sendGamepad(
+                        0,
+                        gamepadButtonsMask or gamepadHatMask,
+                        gpLt,
+                        gpRt,
+                        gpLx,
+                        gpLy,
+                        gpRx,
+                        gpRy,
+                    )
                     return true
                 }
             } else if (event.device?.isVirtual == false) {
@@ -423,7 +565,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (remoteInputPassthroughActive && event.action == MotionEvent.ACTION_MOVE) {
+        if (remoteInputPassthroughActive && !remoteLocalInputBlocked && hasWindowFocus() && event.action == MotionEvent.ACTION_MOVE) {
             val src = event.source
             if ((src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
                 val lx = (event.getAxisValue(MotionEvent.AXIS_X) * 32767f).toInt().coerceIn(-32768, 32767)
@@ -432,7 +574,30 @@ class MainActivity : FragmentActivity() {
                 val ry = (-event.getAxisValue(MotionEvent.AXIS_RZ) * 32767f).toInt().coerceIn(-32768, 32767)
                 val lt = (maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)) * 255f).toInt().coerceIn(0, 255)
                 val rt = (maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)) * 255f).toInt().coerceIn(0, 255)
-                nativeClient.sendGamepad(0, gamepadButtonsMask, lt, rt, lx, ly, rx, ry)
+                val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+                val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+                var hatMask = 0
+                if (hatY <= -0.5f) hatMask = hatMask or 0x0001
+                if (hatY >= 0.5f) hatMask = hatMask or 0x0002
+                if (hatX <= -0.5f) hatMask = hatMask or 0x0004
+                if (hatX >= 0.5f) hatMask = hatMask or 0x0008
+                gpLt = lt
+                gpRt = rt
+                gpLx = lx
+                gpLy = ly
+                gpRx = rx
+                gpRy = ry
+                gamepadHatMask = hatMask
+                nativeClient.sendGamepad(
+                    0,
+                    gamepadButtonsMask or gamepadHatMask,
+                    gpLt,
+                    gpRt,
+                    gpLx,
+                    gpLy,
+                    gpRx,
+                    gpRy,
+                )
                 return true
             }
         }
@@ -1113,8 +1278,56 @@ private fun QlinkAndroidRoot(
     var detailFileTransferTarget by remember { mutableStateOf<AccountDevice?>(null) }
     var detailTerminalTarget by remember { mutableStateOf<AccountDevice?>(null) }
     var detailMoreToolsTarget by remember { mutableStateOf<AccountDevice?>(null) }
+    var pendingWolMacDevice by remember { mutableStateOf<AccountDevice?>(null) }
+    var wolMacInput by remember { mutableStateOf("") }
     val detailToolOrder = remember {
         mutableStateListOf("files", "viewOnly", "terminal", "wol", "reboot", "shutdown")
+    }
+
+    fun removeDevice(dev: AccountDevice, clearSelected: Boolean = false) {
+        val targetId = dev.deviceId
+        if (targetId == localDeviceId) {
+            showToast("本机设备不可移除")
+            return
+        }
+        showToast("正在移除设备...")
+        scope.launch {
+            runCatching {
+                HubAccountClient.unbindDevice(hubHttp, authToken, targetId)
+            }.onSuccess {
+                recentlyRemovedIds[targetId] = System.currentTimeMillis() + 15_000L
+                devices = devices.filterNot { it.deviceId == targetId }
+                if (clearSelected || selectedDevice?.deviceId == targetId) {
+                    selectedDevice = null
+                }
+                showToast("已从账号中移除设备")
+                refreshDevices(silent = true)
+            }.onFailure {
+                showToast("移除失败：${it.message ?: "请稍后重试"}")
+            }
+        }
+    }
+
+    fun triggerWolForDevice(dev: AccountDevice) {
+        scope.launch {
+            val savedMac = prefs.getString("wol_mac_${dev.deviceId}", "").orEmpty().trim()
+            val resolvedRaw = savedMac.ifBlank {
+                fetchDeviceMacAddressFromHub(hubHttp, authToken, dev.deviceId).orEmpty().trim()
+            }
+            val macBytes = parseWolMacBytes(resolvedRaw)
+            if (macBytes == null) {
+                wolMacInput = resolvedRaw
+                pendingWolMacDevice = dev
+                return@launch
+            }
+            val formatted = formatWolMac(macBytes)
+            if (savedMac.isBlank()) {
+                prefs.edit().putString("wol_mac_${dev.deviceId}", formatted).apply()
+            }
+            sendWolMagicPacket(macBytes)
+                .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
+                .onFailure { err -> showToast("WoL 发送失败：${err.message ?: "请检查局域网连接"}") }
+        }
     }
 
     fun exitRemoteSession() {
@@ -1132,7 +1345,10 @@ private fun QlinkAndroidRoot(
                 refreshDevices(silent = true)
             }
         }
-        (activity as? MainActivity)?.remoteInputPassthroughActive = false
+        (activity as? MainActivity)?.apply {
+            remoteInputPassthroughActive = false
+            resetGamepadState()
+        }
         // Phase 1: Suppress connecting overlay & overlays, restore portrait upfront, and dissolve
         // remote layer cleanly over solid Home screen (zero cross-fade ghosting / double-rotation flash!).
         val pendingExitToast = remoteController.inlineToast
@@ -1449,6 +1665,38 @@ private fun QlinkAndroidRoot(
         (activity as? MainActivity)?.remoteInputPassthroughActive = (activeRemoteTargetId != null && !remoteController.viewOnly)
     }
 
+    LaunchedEffect(
+        remoteController.showDrawer,
+        remoteController.showFileTransferModal,
+        remoteController.showTerminalModal,
+        remoteController.showPortForwardModal,
+        remoteController.showKeymapEditor,
+        remoteController.authChallengeRequired,
+        remoteController.showGuideOverlay,
+        detailFileTransferTarget,
+        detailTerminalTarget,
+        detailMoreToolsTarget,
+        pendingTakeoverDevice,
+        pendingPowerConfirm,
+        pendingWolMacDevice,
+    ) {
+        (activity as? MainActivity)?.remoteLocalInputBlocked = (
+            remoteController.showDrawer ||
+                remoteController.showFileTransferModal ||
+                remoteController.showTerminalModal ||
+                remoteController.showPortForwardModal ||
+                remoteController.showKeymapEditor ||
+                remoteController.authChallengeRequired ||
+                remoteController.showGuideOverlay ||
+                detailFileTransferTarget != null ||
+                detailTerminalTarget != null ||
+                detailMoreToolsTarget != null ||
+                pendingTakeoverDevice != null ||
+                pendingPowerConfirm != null ||
+                pendingWolMacDevice != null
+            )
+    }
+
     BackHandler(
         enabled = activeRemoteTargetId == null && (
             detailMoreToolsTarget != null ||
@@ -1674,23 +1922,7 @@ private fun QlinkAndroidRoot(
                                     }.onFailure { showToast(it.message ?: "更新失败") }
                                 }
                             },
-                            onRemove = {
-                                val targetId = dev.deviceId
-                                showToast("正在移除设备...")
-                                scope.launch {
-                                    runCatching {
-                                        HubAccountClient.unbindDevice(hubHttp, authToken, targetId)
-                                    }.onSuccess {
-                                        recentlyRemovedIds[targetId] = System.currentTimeMillis() + 15_000L
-                                        devices = devices.filterNot { it.deviceId == targetId }
-                                        selectedDevice = null
-                                        showToast("已从账号中移除设备")
-                                        refreshDevices(silent = true)
-                                    }.onFailure {
-                                        showToast("移除失败：${it.message ?: "请稍后重试"}")
-                                    }
-                                }
-                            },
+                            onRemove = { removeDevice(dev, clearSelected = true) },
                             onQuickAction = { msg ->
                                 when (msg) {
                                     "ACTION_FILES" -> detailFileTransferTarget = dev
@@ -1757,7 +1989,7 @@ private fun QlinkAndroidRoot(
                                     "files" -> detailFileTransferTarget = mtDev
                                     "viewOnly" -> if (mtDev.online) startRemoteSession(mtDev.deviceId, mtDev.label, viewOnly = true) else showToast("设备当前离线")
                                     "terminal" -> detailTerminalTarget = mtDev
-                                    "wol" -> showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
+                                    "wol" -> triggerWolForDevice(mtDev)
                                     "reboot" -> {
                                         if (!mtDev.online) {
                                             showToast("设备当前离线，无法执行重启")
@@ -1818,6 +2050,49 @@ private fun QlinkAndroidRoot(
                             },
                         )
                     }
+                    pendingWolMacDevice?.let { wolDev ->
+                        AlertDialog(
+                            onDismissRequest = { pendingWolMacDevice = null },
+                            title = { Text("远程开机 (WoL)") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        "未获取到「${wolDev.label}」的网卡 MAC 地址，请输入局域网网卡 MAC（例如 AA:BB:CC:DD:EE:FF）并发送 102 字节魔术包：",
+                                        fontSize = 13.5.sp,
+                                        color = TextSecondary,
+                                    )
+                                    AppleTextField(
+                                        value = wolMacInput,
+                                        onValueChange = { wolMacInput = it },
+                                        placeholder = "AA:BB:CC:DD:EE:FF",
+                                        singleLine = true,
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val macBytes = parseWolMacBytes(wolMacInput)
+                                        if (macBytes == null) {
+                                            showToast("MAC 地址格式无效，请输入 12 位十六进制字符")
+                                            return@TextButton
+                                        }
+                                        val formatted = formatWolMac(macBytes)
+                                        prefs.edit().putString("wol_mac_${wolDev.deviceId}", formatted).apply()
+                                        pendingWolMacDevice = null
+                                        scope.launch {
+                                            sendWolMagicPacket(macBytes)
+                                                .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
+                                                .onFailure { err -> showToast("WoL 发送失败：${err.message ?: "请检查局域网连接"}") }
+                                        }
+                                    }
+                                ) { Text("保存并唤醒", color = BrandBlue, fontWeight = FontWeight.SemiBold) }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { pendingWolMacDevice = null }) { Text("取消") }
+                            },
+                        )
+                    }
                 }
 
                 else -> {
@@ -1848,6 +2123,7 @@ private fun QlinkAndroidRoot(
                                         onRefresh = { refreshDevices(false) },
                                         onSelectDevice = { selectedDevice = it },
                                         onNudge = { nudgeDevice(it) },
+                                        onRemoveDevice = { removeDevice(it) },
                                         onScanQr = { showQrScanner = true }
                                     )
                                     1 -> RemoteAssistTab(
@@ -2292,12 +2568,11 @@ private fun AndroidLoginScreen(
                                 )
                             }
                             IconButton(onClick = { showPassword = !showPassword }) {
-                                Icon(
-                                    if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = null,
-                                    tint = TextSecondary,
-                                    modifier = Modifier.size(19.dp)
-                                )
+                                if (showPassword) {
+                                    QlinkIconEyeOff(tint = TextSecondary, size = 19.dp)
+                                } else {
+                                    QlinkIconEye(tint = TextSecondary, size = 19.dp)
+                                }
                             }
                         }
                     }
@@ -2316,11 +2591,9 @@ private fun AndroidLoginScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(
-                                Icons.Rounded.VerifiedUser,
-                                contentDescription = null,
+                            QlinkIconShieldCheck(
                                 tint = BrandBlue,
-                                modifier = Modifier.size(18.dp),
+                                size = 18.dp,
                             )
                             Box(
                                 modifier = Modifier.weight(1f),
@@ -2589,6 +2862,7 @@ private fun AndroidLoginScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ControllableDevicesTab(
     devices: List<AccountDevice>,
@@ -2599,11 +2873,13 @@ private fun ControllableDevicesTab(
     onRefresh: () -> Unit,
     onSelectDevice: (AccountDevice) -> Unit,
     onNudge: ((AccountDevice) -> Unit)? = null,
+    onRemoveDevice: (AccountDevice) -> Unit = {},
     onScanQr: () -> Unit,
 ) {
     var onlineExpanded by remember { mutableStateOf(true) }
     var offlineExpanded by remember { mutableStateOf(false) }
     var showAllIncludingSelf by remember { mutableStateOf(false) }
+    var pendingRemoveDevice by remember { mutableStateOf<AccountDevice?>(null) }
 
     val filtered = remember(devices, showAllIncludingSelf, localDeviceId) {
         if (showAllIncludingSelf) devices else devices.filter { it.deviceId != localDeviceId }
@@ -2687,7 +2963,7 @@ private fun ControllableDevicesTab(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, modifier = Modifier.size(40.dp), tint = BrandBlue)
+                            QlinkIconDesktopDevice(tint = BrandBlue, size = 40.dp)
                             Text("暂无设备", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
                             AppleCapsuleButton(
                                 text = "扫码登录电脑",
@@ -2696,7 +2972,7 @@ private fun ControllableDevicesTab(
                                 height = 44.dp,
                                 horizontalPadding = 20.dp,
                                 leadingIcon = {
-                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
+                                    QlinkScanQrIcon(tint = Color.White, size = 17.dp)
                                 },
                             )
                         }
@@ -2709,13 +2985,15 @@ private fun ControllableDevicesTab(
                 }
                 if (onlineExpanded) {
                     items(onlineList, key = { it.deviceId }) { dev ->
-                        DeviceWallpaperCard(
+                        SwipeableDeviceRow(
                             device = dev,
                             isSelf = dev.deviceId == localDeviceId,
                             localDeviceId = localDeviceId,
                             isNudging = nudgingDeviceId == dev.deviceId,
+                            isPendingRemove = pendingRemoveDevice?.deviceId == dev.deviceId,
                             onNudge = onNudge?.let { fn -> { fn(dev) } },
                             onClick = { onSelectDevice(dev) },
+                            onRequestRemove = { pendingRemoveDevice = dev },
                         )
                     }
                 }
@@ -2728,11 +3006,13 @@ private fun ControllableDevicesTab(
                     }
                     if (offlineExpanded) {
                         items(offlineList, key = { it.deviceId }) { dev ->
-                            DeviceWallpaperCard(
+                            SwipeableDeviceRow(
                                 device = dev,
                                 isSelf = dev.deviceId == localDeviceId,
                                 localDeviceId = localDeviceId,
+                                isPendingRemove = pendingRemoveDevice?.deviceId == dev.deviceId,
                                 onClick = { onSelectDevice(dev) },
+                                onRequestRemove = { pendingRemoveDevice = dev },
                             )
                         }
                     }
@@ -2740,6 +3020,110 @@ private fun ControllableDevicesTab(
             }
         }
     }
+
+    pendingRemoveDevice?.let { targetDev ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveDevice = null },
+            title = { Text("确认移除设备") },
+            text = { Text("确定要从账号中移除「${targetDev.label}」吗？移除后需重新登录绑定才可再次控制。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemoveDevice = null
+                        onRemoveDevice(targetDev)
+                    }
+                ) {
+                    Text("确认移除", color = Color(0xFFFF3B30), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveDevice = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeableDeviceRow(
+    device: AccountDevice,
+    isSelf: Boolean,
+    localDeviceId: String,
+    isNudging: Boolean = false,
+    isPendingRemove: Boolean = false,
+    onNudge: (() -> Unit)? = null,
+    onClick: () -> Unit,
+    onRequestRemove: () -> Unit,
+) {
+    if (isSelf) {
+        DeviceWallpaperCard(
+            device = device,
+            isSelf = true,
+            localDeviceId = localDeviceId,
+            isNudging = isNudging,
+            onNudge = onNudge,
+            onClick = onClick,
+        )
+        return
+    }
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            if (value == SwipeToDismissBoxValue.EndToStart) {
+                onRequestRemove()
+                true
+            } else {
+                false
+            }
+        }
+    )
+    LaunchedEffect(isPendingRemove, dismissState.currentValue) {
+        if (!isPendingRemove && dismissState.currentValue != SwipeToDismissBoxValue.Settled) {
+            dismissState.reset()
+        }
+    }
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = false,
+        enableDismissFromEndToStart = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp)),
+        backgroundContent = {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFFFF3B30))
+                    .padding(horizontal = 22.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    QlinkIconTrash(tint = Color.White, size = 18.dp)
+                    Text(
+                        "删除",
+                        color = Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        },
+        content = {
+            DeviceWallpaperCard(
+                device = device,
+                isSelf = false,
+                localDeviceId = localDeviceId,
+                isNudging = isNudging,
+                onNudge = onNudge,
+                onClick = onClick,
+            )
+        },
+    )
 }
 
 @Composable
@@ -2916,12 +3300,11 @@ private fun DeviceWallpaperCard(
                                     .background(if (effectiveOnline) BrandBlue else Color(0xFFB5BDCB)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    if (isPc) Icons.Rounded.Window else Icons.Rounded.Smartphone,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                if (isPc) {
+                                    QlinkIconDesktopDevice(tint = Color.White, size = 14.dp)
+                                } else {
+                                    QlinkIconMobileDevice(tint = Color.White, size = 14.dp)
+                                }
                             }
                             if (device.shortId.isNotBlank()) {
                                 Text(device.formattedShortId, fontSize = 12.sp, color = TextSecondary, fontFamily = FontFamily.Monospace, maxLines = 1)
@@ -3187,66 +3570,6 @@ private fun UuOrbitalLoader(
     }
 }
 
-private enum class UuMouseZone { LEFT, MIDDLE, RIGHT }
-
-@Composable
-private fun UuMouseButtonIcon(zone: UuMouseZone, sizeDp: Int = 24) {
-    val accent = Color(0xFF38BDFF)
-    Canvas(modifier = Modifier.size(sizeDp.dp)) {
-        val w = size.width * 0.72f
-        val h = size.height
-        val left = (size.width - w) / 2f
-        val cr = CornerRadius(w * 0.48f, w * 0.48f)
-
-        // Base sculpted mouse silhouette
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.14f),
-            topLeft = Offset(left, 0f),
-            size = Size(w, h),
-            cornerRadius = cr
-        )
-        // Left & Right top halves
-        val halfW = (w - 2.4f) / 2f
-        val topH = h * 0.42f
-        drawRoundRect(
-            color = if (zone == UuMouseZone.LEFT) accent else Color.White.copy(alpha = 0.22f),
-            topLeft = Offset(left + 1f, 1f),
-            size = Size(halfW, topH),
-            cornerRadius = CornerRadius(w * 0.42f, w * 0.42f)
-        )
-        drawRoundRect(
-            color = if (zone == UuMouseZone.RIGHT) accent else Color.White.copy(alpha = 0.22f),
-            topLeft = Offset(left + halfW + 1.4f, 1f),
-            size = Size(halfW, topH),
-            cornerRadius = CornerRadius(w * 0.42f, w * 0.42f)
-        )
-        // Horizontal waist divider
-        drawLine(
-            color = Color.Black.copy(alpha = 0.35f),
-            start = Offset(left + 1.5f, h * 0.44f),
-            end = Offset(left + w - 1.5f, h * 0.44f),
-            strokeWidth = 2f
-        )
-        // Scroll wheel pill (bright when MIDDLE)
-        val wheelW = (w * 0.20f).coerceAtLeast(3.5f)
-        val wheelH = h * 0.22f
-        drawRoundRect(
-            color = if (zone == UuMouseZone.MIDDLE) accent else Color.White.copy(alpha = 0.88f),
-            topLeft = Offset(left + (w - wheelW) / 2f, h * 0.15f),
-            size = Size(wheelW, wheelH),
-            cornerRadius = CornerRadius(wheelW / 2f, wheelW / 2f)
-        )
-        // Crisp outer rim
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.72f),
-            topLeft = Offset(left, 0f),
-            size = Size(w, h),
-            cornerRadius = cr,
-            style = Stroke(width = 2.4f)
-        )
-    }
-}
-
 @Composable
 private fun NetworkSignalBars(connected: Boolean, rttMs: Float) {
     val activeBars = when {
@@ -3277,26 +3600,6 @@ private fun NetworkSignalBars(connected: Boolean, rttMs: Float) {
                     .background(if (i <= activeBars) barColor else Color.White.copy(alpha = 0.26f))
             )
         }
-    }
-}
-
-@Composable
-private fun RemoteCursorArrow(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.size(width = 13.dp, height = 16.dp)) {
-        val sx = size.width / 13f
-        val sy = size.height / 16f
-        val path = Path().apply {
-            moveTo(0.8f * sx, 0.8f * sy)
-            lineTo(0.8f * sx, 13.0f * sy)
-            lineTo(3.9f * sx, 10.1f * sy)
-            lineTo(6.4f * sx, 14.8f * sy)
-            lineTo(8.2f * sx, 13.8f * sy)
-            lineTo(5.7f * sx, 9.2f * sy)
-            lineTo(10.1f * sx, 9.2f * sy)
-            close()
-        }
-        drawPath(path, color = Color.White)
-        drawPath(path, color = Color.Black.copy(alpha = 0.88f), style = Stroke(width = 1.9f))
     }
 }
 
@@ -3632,7 +3935,11 @@ private fun DeviceDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Icon(if (isPc) Icons.Rounded.DesktopWindows else Icons.Rounded.Smartphone, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                            if (isPc) {
+                                QlinkIconDesktopDevice(tint = Color.White, size = 12.dp)
+                            } else {
+                                QlinkIconMobileDevice(tint = Color.White, size = 12.dp)
+                            }
                             Text(hw!!.screen, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         }
                     }
@@ -3643,20 +3950,36 @@ private fun DeviceDetailScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        DetailStripAction(Icons.Rounded.FolderCopy, "文件传输", Modifier.weight(1f)) {
+                        DetailStripAction(
+                            iconContent = { QlinkTabFolderIcon(tint = it, size = 20.dp) },
+                            label = "文件传输",
+                            modifier = Modifier.weight(1f),
+                        ) {
                             if (device.online) onQuickAction("ACTION_FILES") else onQuickAction("设备当前离线")
                         }
-                        DetailStripAction(Icons.Rounded.PlayCircleOutline, "观看模式", Modifier.weight(1f)) {
+                        DetailStripAction(
+                            iconContent = { QlinkIconEye(tint = it, size = 20.dp) },
+                            label = "观看模式",
+                            modifier = Modifier.weight(1f),
+                        ) {
                             when {
                                 busyByOther -> onQuickAction("该设备正在被「${device.controllerLabel}」控制中，可点击提醒对方")
                                 device.online -> onEnterDesktop(true, null, null, null)
                                 else -> onQuickAction("设备当前离线")
                             }
                         }
-                        DetailStripAction(Icons.Rounded.Terminal, "终端", Modifier.weight(1f)) {
+                        DetailStripAction(
+                            iconContent = { QlinkIconTerminal(tint = it, size = 20.dp) },
+                            label = "终端",
+                            modifier = Modifier.weight(1f),
+                        ) {
                             if (device.online) onQuickAction("ACTION_TERMINAL") else onQuickAction("设备当前离线")
                         }
-                        DetailStripAction(Icons.Rounded.GridView, "更多", Modifier.weight(1f)) {
+                        DetailStripAction(
+                            iconContent = { QlinkIconTools(tint = it, size = 20.dp) },
+                            label = "更多",
+                            modifier = Modifier.weight(1f),
+                        ) {
                             onQuickAction("ACTION_MORE_TOOLS")
                         }
                     }
@@ -3923,13 +4246,10 @@ private fun DeviceDetailScreen(
                                     )
                                 }
                                 if (appSearchQuery.isNotEmpty()) {
-                                    Icon(
-                                        Icons.Rounded.Close,
-                                        contentDescription = "清除",
+                                    QlinkIconClose(
                                         tint = TextSecondary,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .clickable { appSearchQuery = "" }
+                                        size = 16.dp,
+                                        modifier = Modifier.clickable { appSearchQuery = "" },
                                     )
                                 }
                             }
@@ -4041,7 +4361,7 @@ private fun DeviceDetailScreen(
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", tint = Color(0xFFDC2626), modifier = Modifier.size(17.dp))
+                                        QlinkIconTrash(tint = Color(0xFFDC2626), size = 16.dp)
                                     }
                                 }
                             }
@@ -4072,7 +4392,7 @@ private fun DeviceDetailScreen(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text("ID ${device.formattedShortId}", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = BrandBlue, fontWeight = FontWeight.Medium)
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(12.dp))
+                QlinkIconClipboard(tint = BrandBlue, size = 13.dp)
             }
         }
 
@@ -4153,7 +4473,7 @@ private fun DeviceDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = BrandBlue, modifier = Modifier.size(18.dp))
+                        QlinkIconClipboard(tint = BrandBlue, size = 18.dp)
                         Text("复制设备编号 (${device.formattedShortId})", fontSize = 14.sp, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
@@ -4192,7 +4512,7 @@ private fun DeviceDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(18.dp))
+                            QlinkIconTrash(tint = Color(0xFFDC2626), size = 18.dp)
                             Text("从账号中移除设备", fontSize = 14.sp, color = Color(0xFFDC2626), fontWeight = FontWeight.Medium)
                         }
                     }
@@ -4204,7 +4524,7 @@ private fun DeviceDetailScreen(
 
 @Composable
 private fun DetailStripAction(
-    icon: ImageVector,
+    iconContent: @Composable (Color) -> Unit,
     label: String,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
@@ -4224,7 +4544,7 @@ private fun DetailStripAction(
                 .background(Color(0xFFF2F5FA)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = label, tint = TextPrimary, modifier = Modifier.size(20.dp))
+            iconContent(TextPrimary)
         }
         Text(
             label,
@@ -4495,7 +4815,7 @@ private fun RemoteAssistTab(
                                     modifier = Modifier.size(30.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = Color(0xFFDC2626), modifier = Modifier.size(16.dp))
+                                        QlinkIconTrash(tint = Color(0xFFDC2626), size = 15.dp)
                                     }
                                 }
                             }
@@ -4945,7 +5265,7 @@ private fun ProfileTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     ProfileNavRow(
-                        icon = Icons.Rounded.VerifiedUser,
+                        iconContent = { QlinkIconShieldCheck(tint = it, size = 19.dp) },
                         title = "账号与安全",
                         subtitle = if (user?.totpEnabled == true) "两步验证已开启" else "资料、密码与两步验证",
                         trailingValue = "安全等级：$securityLevelLabel",
@@ -4963,13 +5283,13 @@ private fun ProfileTab(
                 ) {
                     Column {
                         ProfileNavRow(
-                            icon = Icons.Rounded.Tune,
+                            iconContent = { QlinkRemoteControlsIcon(tint = it, size = 19.dp) },
                             title = "远控偏好",
                             onClick = { onChangeSubPage("prefs") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
-                            icon = Icons.Rounded.TouchApp,
+                            iconContent = { QlinkIconTouchHand(tint = it, size = 19.dp) },
                             title = "操控与手势指南",
                             onClick = { onChangeSubPage("gestures") },
                         )
@@ -4985,7 +5305,7 @@ private fun ProfileTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     ProfileNavRow(
-                        icon = Icons.Rounded.Public,
+                        iconContent = { QlinkIconDisplays(tint = it, size = 19.dp) },
                         title = "网络与本机",
                         subtitle = "服务器节点、中转与本机标识",
                         trailingValue = healthInfo?.let { "${it.latencyMs} ms" },
@@ -5003,20 +5323,20 @@ private fun ProfileTab(
                 ) {
                     Column {
                         ProfileNavRow(
-                            icon = Icons.Rounded.QrCodeScanner,
+                            iconContent = { QlinkScanQrIcon(tint = it, size = 19.dp) },
                             title = "扫码授权登录",
                             onClick = onScanQr,
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
-                            icon = Icons.Rounded.CleaningServices,
+                            iconContent = { QlinkIconTrash(tint = it, size = 19.dp) },
                             title = "缓存与存储管理",
                             trailingValue = cacheSizeText,
                             onClick = { onChangeSubPage("storage") },
                         )
                         HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
                         ProfileNavRow(
-                            icon = Icons.Rounded.Info,
+                            iconContent = { QlinkIconSettings(tint = it, size = 19.dp) },
                             title = "关于 Qlink",
                             trailingValue = "v$appVersionName",
                             onClick = { onChangeSubPage("about") },
@@ -6436,7 +6756,7 @@ private fun ProfileTab(
 
 @Composable
 private fun ProfileNavRow(
-    icon: ImageVector,
+    iconContent: @Composable (Color) -> Unit,
     title: String,
     subtitle: String? = null,
     trailingValue: String? = null,
@@ -6457,7 +6777,7 @@ private fun ProfileNavRow(
                 .background(Color(0xFFF0F2F6)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(19.dp))
+            iconContent(TextPrimary)
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(title, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)

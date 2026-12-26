@@ -745,7 +745,7 @@ fun AndroidFileTransferScreen(
                         modifier = Modifier.size(36.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = FtTextPrimary, modifier = Modifier.size(18.dp))
+                            QlinkIconClose(tint = FtTextPrimary, size = 18.dp)
                         }
                     }
                 } else {
@@ -757,7 +757,7 @@ fun AndroidFileTransferScreen(
                         modifier = Modifier.size(36.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = FtTextPrimary, modifier = Modifier.size(18.dp))
+                            QlinkRefreshIcon(tint = FtTextPrimary, size = 18.dp)
                         }
                     }
                 }
@@ -943,7 +943,7 @@ fun AndroidFileTransferScreen(
                             },
                             modifier = Modifier.size(26.dp),
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "取消", tint = FtTextSecondary, modifier = Modifier.size(16.dp))
+                            QlinkIconClose(tint = FtTextSecondary, size = 15.dp)
                         }
                     }
                     LinearProgressIndicator(
@@ -987,7 +987,7 @@ fun AndroidFileTransferScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color(0xFF34C759), modifier = Modifier.size(17.dp))
+                    QlinkIconCheck(tint = Color(0xFF34C759), size = 17.dp)
                     Text(
                         text = "已下载 $doneName",
                         color = FtTextPrimary,
@@ -1042,7 +1042,7 @@ fun AndroidFileTransferScreen(
                                 .background(Color(0x14007AFF)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(19.dp))
+                            QlinkTabFolderIcon(tint = FtBrandBlue, size = 19.dp)
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -1217,12 +1217,16 @@ fun AndroidFileTransferScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Icon(
-                                        if (f.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
-                                        contentDescription = null,
-                                        tint = if (f.isDirectory) FtBrandBlue else FtTextSecondary,
-                                        modifier = Modifier.size(22.dp),
-                                    )
+                                    if (f.isDirectory) {
+                                        QlinkTabFolderIcon(tint = FtBrandBlue, size = 21.dp)
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.InsertDriveFile,
+                                            contentDescription = null,
+                                            tint = FtTextSecondary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             f.name,
@@ -1364,7 +1368,7 @@ fun AndroidFileTransferScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             ) {
-                                                Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = Color.White, modifier = Modifier.size(18.dp))
+                                                QlinkIconTrash(tint = Color.White, size = 18.dp)
                                                 Text("删除", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                             }
                                         }
@@ -1475,12 +1479,11 @@ fun AndroidFileTransferScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(
-                                    if (devMobile) Icons.Rounded.Smartphone else Icons.Rounded.Computer,
-                                    contentDescription = null,
-                                    tint = if (sel) Color.White else FtBrandBlue,
-                                    modifier = Modifier.size(13.dp),
-                                )
+                                if (devMobile) {
+                                    QlinkIconMobileDevice(tint = if (sel) Color.White else FtBrandBlue, size = 14.dp)
+                                } else {
+                                    QlinkIconDesktopDevice(tint = if (sel) Color.White else FtBrandBlue, size = 14.dp)
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
@@ -1507,7 +1510,7 @@ fun AndroidFileTransferScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.Computer, contentDescription = null, tint = FtBrandBlue, modifier = Modifier.size(34.dp))
+                        QlinkIconDesktopDevice(tint = FtBrandBlue, size = 34.dp)
                         Text("请选择一台在线设备", color = FtTextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                         Text("点击上方电脑或手机名称选中查看文件，再次点击可取消选择", color = FtTextSecondary, fontSize = 12.5.sp)
                     }
@@ -1579,12 +1582,7 @@ fun AndroidFileTransferScreen(
                                 onClick = { searchQuery = "" },
                                 modifier = Modifier.size(24.dp),
                             ) {
-                                Icon(
-                                    Icons.Rounded.Cancel,
-                                    contentDescription = "清除",
-                                    tint = Color(0x886E6E73),
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                QlinkIconClose(tint = Color(0x886E6E73), size = 15.dp)
                             }
                         }
                     }
@@ -1796,12 +1794,16 @@ fun AndroidFileTransferScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                                         ) {
-                                            Icon(
-                                                if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
-                                                contentDescription = null,
-                                                tint = if (entry.isDir) FtBrandBlue else FtTextSecondary,
-                                                modifier = Modifier.size(22.dp)
-                                            )
+                                            if (entry.isDir) {
+                                                QlinkTabFolderIcon(tint = FtBrandBlue, size = 21.dp)
+                                            } else {
+                                                Icon(
+                                                    Icons.Rounded.InsertDriveFile,
+                                                    contentDescription = null,
+                                                    tint = FtTextSecondary,
+                                                    modifier = Modifier.size(22.dp),
+                                                )
+                                            }
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(entry.name, color = FtTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 if (!entry.isDir) {
@@ -1813,12 +1815,7 @@ fun AndroidFileTransferScreen(
                                                     onClick = { if (busyText == null) pendingDeleteRemote = entry },
                                                     modifier = Modifier.size(28.dp),
                                                 ) {
-                                                    Icon(
-                                                        Icons.Rounded.DeleteOutline,
-                                                        contentDescription = "删除",
-                                                        tint = Color(0x99FF3B30),
-                                                        modifier = Modifier.size(17.dp),
-                                                    )
+                                                    QlinkIconTrash(tint = Color(0x99FF3B30), size = 17.dp)
                                                 }
                                             }
                                             Icon(

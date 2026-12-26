@@ -946,7 +946,13 @@ impl MultiVoiceMixer {
                                 player = qlink_win_codec::audio::WasapiPlayer::open().ok();
                             }
                             if let Some(ref p) = player {
-                                let _ = p.write_samples(&frame);
+                                if let Err(e) = p.write_samples(&frame) {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Host voice playback WASAPI device invalidated; reopening on next frame"
+                                    );
+                                    player = None;
+                                }
                             }
                         }
                     })

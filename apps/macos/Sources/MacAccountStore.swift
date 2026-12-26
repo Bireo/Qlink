@@ -218,6 +218,14 @@ final class MacAccountStore: ObservableObject {
     @Published var autoCheckUpdate: Bool {
         didSet { UserDefaults.standard.set(autoCheckUpdate, forKey: "qlink.mac.autoUpdate") }
     }
+    @Published var preventSleepEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(preventSleepEnabled, forKey: "qlink.mac.preventSleep")
+            if let hostManager = hostManagerRef, hostManager.preventSleepEnabled != preventSleepEnabled {
+                hostManager.setPreventSleep(preventSleepEnabled)
+            }
+        }
+    }
     @Published var defaultDownloadDir: String {
         didSet { UserDefaults.standard.set(defaultDownloadDir, forKey: "qlink.mac.downloadDir") }
     }
@@ -367,6 +375,7 @@ final class MacAccountStore: ObservableObject {
         self.boundMacAddress = ud.string(forKey: "qlink.mac.boundMac") ?? ""
         self.wolEnabled = ud.bool(forKey: "qlink.mac.wolEnabled")
         self.autoCheckUpdate = ud.object(forKey: "qlink.mac.autoUpdate") as? Bool ?? true
+        self.preventSleepEnabled = ud.object(forKey: "qlink.mac.preventSleep") as? Bool ?? true
 
         let defaultDl = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Qlink", isDirectory: true).path
@@ -446,6 +455,7 @@ final class MacAccountStore: ObservableObject {
         applyProxyConfiguration()
         if let hostManager {
             syncHostPolicyFlags(to: hostManager)
+            hostManager.setPreventSleep(preventSleepEnabled)
         }
         guard !skipNetwork else { return }
         // Start hosting/polling immediately when cached session is already valid at t=0.
@@ -467,6 +477,7 @@ final class MacAccountStore: ObservableObject {
     func attachHostManager(_ hostManager: MacHostManager) {
         self.hostManagerRef = hostManager
         syncHostPolicyFlags(to: hostManager)
+        hostManager.setPreventSleep(preventSleepEnabled)
     }
 
     func syncHostPolicyFlags(to hostManager: MacHostManager) {
@@ -1203,6 +1214,7 @@ final class MacAccountStore: ObservableObject {
         hostManager.allowRemoteAssist = true
         hostManager.allowFileTransfer = true
         hostManager.clipboardMode = QlinkHostClipboardMode.bidirectional
+        preventSleepEnabled = true
         hostManager.setPreventSleep(true)
         hostManager.applyPolicyFlags()
         showToast("已恢复所有默认设置")

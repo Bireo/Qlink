@@ -98,6 +98,8 @@ struct MacVideoDisplayView: NSViewRepresentable {
         private var cursorHiddenByLock: Bool = false
         private var remoteShapeId: Int = 0
         private var remoteCursorVisible: Bool = true
+        nonisolated(unsafe) private var pendingHideCursorTask: Task<Void, Never>?
+        private let transientHideDebounceNs: UInt64 = 250_000_000
         private var activeStrokePoints: [CGPoint] = []
         private let annotationHostLayer = CALayer()
 
@@ -142,6 +144,8 @@ struct MacVideoDisplayView: NSViewRepresentable {
         }
 
         deinit {
+            pendingHideCursorTask?.cancel()
+            pendingHideCursorTask = nil
             if let obs = resignKeyObserver {
                 NotificationCenter.default.removeObserver(obs)
             }
@@ -233,12 +237,52 @@ struct MacVideoDisplayView: NSViewRepresentable {
         }
 
         func updateCursorState(shapeId: Int, visible: Bool) {
-            let changed = (remoteShapeId != shapeId) || (remoteCursorVisible != visible)
+            let shapeChanged = (remoteShapeId != shapeId)
             remoteShapeId = shapeId
-            remoteCursorVisible = visible
-            if changed {
+
+            if visible {
+                pendingHideCursorTask?.cancel()
+                pendingHideCursorTask = nil
+                let visibilityChanged = !remoteCursorVisible
+                remoteCursorVisible = true
+                if shapeChanged || visibilityChanged {
+                    window?.invalidateCursorRects(for: self)
+                    if window?.isKeyWindow == true && !isMouseLocked {
+                        effectiveCursor().set()
+                    }
+                }
+                return
+            }
+
+            if isMouseLocked {
+                pendingHideCursorTask?.cancel()
+                pendingHideCursorTask = nil
+                let visibilityChanged = remoteCursorVisible
+                remoteCursorVisible = false
+                if shapeChanged || visibilityChanged {
+                    window?.invalidateCursorRects(for: self)
+                }
+                return
+            }
+
+            // Debounce transient `visible == false` packets in non-locked mode to avoid cursor flicker.
+            if remoteCursorVisible && pendingHideCursorTask == nil {
+                let delayNs = transientHideDebounceNs
+                pendingHideCursorTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, let self else { return }
+                    self.pendingHideCursorTask = nil
+                    guard !self.isMouseLocked, self.remoteCursorVisible else { return }
+                    self.remoteCursorVisible = false
+                    self.window?.invalidateCursorRects(for: self)
+                    if self.window?.isKeyWindow == true {
+                        self.effectiveCursor().set()
+                    }
+                }
+            }
+            if shapeChanged && remoteCursorVisible {
                 window?.invalidateCursorRects(for: self)
-                if window?.isKeyWindow == true && !isMouseLocked {
+                if window?.isKeyWindow == true {
                     effectiveCursor().set()
                 }
             }

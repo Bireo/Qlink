@@ -1375,7 +1375,7 @@ struct IOSRemoteActionDrawerHost: View {
                     RemoteSwitchRowView(
                         title: "智能鼠标",
                         icon: "computermouse",
-                        subtitle: "自动适配指针曲线，游戏漂移时可关闭",
+                        subtitle: "开启触控板指针加速曲线，关闭后为 1:1 线性映射",
                         isOn: $store.smartMouseEnabled
                     ) { _ in store.persist() }
                     RemoteRowDividerView()

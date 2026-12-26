@@ -140,8 +140,21 @@ pub mod win {
             h ^ (bytes.len() as u64)
         }
 
-        pub fn update_shape(&mut self, shape: CursorShape) {
+        pub fn update_shape(&mut self, mut shape: CursorShape) {
             self.visible = shape.visible;
+            if shape.visible && shape.rgba_or_png.is_empty() {
+                if let Some(prev) = self.last_shape.as_ref() {
+                    if prev.shape_id == shape.shape_id && !prev.rgba_or_png.is_empty() {
+                        shape.rgba_or_png = prev.rgba_or_png.clone();
+                        if shape.width == 0 || shape.height == 0 {
+                            shape.width = prev.width;
+                            shape.height = prev.height;
+                            shape.hot_x = prev.hot_x;
+                            shape.hot_y = prev.hot_y;
+                        }
+                    }
+                }
+            }
             self.last_shape = Some(shape);
         }
 
@@ -196,11 +209,17 @@ pub mod win {
                 1.0
             };
 
-            // If pixel bitmap is present and <= 64x64, build/cache exact scaled HCURSOR via CreateIconIndirect!
+            // If pixel bitmap is present, <= 64x64, and has at least one visible (alpha > 0) pixel,
+            // build/cache exact scaled HCURSOR via CreateIconIndirect; otherwise fall back cleanly!
             let expected_len = (shape.width as usize)
                 .saturating_mul(shape.height as usize)
                 .saturating_mul(4);
-            if expected_len > 0 && shape.rgba_or_png.len() >= expected_len {
+            let has_visible_pixels = expected_len > 0
+                && shape.rgba_or_png.len() >= expected_len
+                && shape.rgba_or_png[..expected_len]
+                    .chunks_exact(4)
+                    .any(|p| p[3] > 0);
+            if has_visible_pixels {
                 let (dw, dh, hot_x, hot_y) = compute_scaled_cursor_dims(
                     shape.width,
                     shape.height,
@@ -448,6 +467,40 @@ mod tests {
                 let hc = cache.resolve_hcursor(1920.0, 1080.0, 2560, 1440);
                 assert!(matches!(hc, Some(Some(_))), "must build native HCURSOR #{id}");
             }
+            // Empty bitmap update on same shape_id must preserve cached pixels (not wipe custom cursor)
+            cache.update_shape(qlink_proto::control::CursorShape {
+                shape_id: 100,
+                width: 32,
+                height: 32,
+                hot_x: 2,
+                hot_y: 2,
+                visible: true,
+                rgba_or_png: Vec::new(),
+            });
+            assert!(matches!(
+                cache.resolve_hcursor(1920.0, 1080.0, 2560, 1440),
+                Some(Some(_))
+            ));
+            // Fully transparent bitmap (alpha==0 everywhere) must fall back to standard IDC_IBEAM, never invisible!
+            let transparent = vec![0u8; 32 * 32 * 4];
+            cache.update_shape(qlink_proto::control::CursorShape {
+                shape_id: qlink_proto::control::standard_cursor::IBEAM,
+                width: 32,
+                height: 32,
+                hot_x: 16,
+                hot_y: 16,
+                visible: true,
+                rgba_or_png: transparent,
+            });
+            let resolved_ibeam = cache.resolve_hcursor(1920.0, 1080.0, 2560, 1440);
+            let expected_ibeam = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDC_IBEAM,
+                )
+                .ok()
+            };
+            assert_eq!(resolved_ibeam, Some(expected_ibeam));
             // Verify every canonical standard cursor ID resolves to the exact matching Win32 system cursor!
             use qlink_proto::control::standard_cursor as sc;
             use windows::Win32::UI::WindowsAndMessaging::{

@@ -145,6 +145,7 @@ final class MacSystemServices {
     private let lock = NSLock()
     private var sleepAssertionID: IOPMAssertionID = 0
     private var hasSleepAssertion: Bool = false
+    private var sleepActivityToken: NSObjectProtocol?
 
     private static let keychainService = "io.qlink.macos.unlock-credentials"
 
@@ -565,21 +566,36 @@ final class MacSystemServices {
         lock.lock()
         defer { lock.unlock() }
         if enabled {
-            if hasSleepAssertion { return true }
-            var id: IOPMAssertionID = 0
-            let status = IOPMAssertionCreateWithName(
-                kIOPMAssertionTypeNoDisplaySleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Qlink 阻止系统休眠以保持远程连接在线" as CFString,
-                &id
-            )
-            if status == kIOReturnSuccess {
+            if !hasSleepAssertion {
+                var id: IOPMAssertionID = 0
+                let status = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "Qlink 阻止系统休眠以保持远程连接在线" as CFString,
+                    &id
+                )
+                guard status == kIOReturnSuccess else {
+                    return false
+                }
                 sleepAssertionID = id
                 hasSleepAssertion = true
-                return true
             }
-            return false
+            if sleepActivityToken == nil {
+                sleepActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [
+                        .idleSystemSleepDisabled,
+                        .suddenTerminationDisabled,
+                        .automaticTerminationDisabled,
+                    ],
+                    reason: "Qlink 阻止系统休眠与 App Nap 以保持远程连接在线"
+                )
+            }
+            return true
         } else {
+            if let token = sleepActivityToken {
+                ProcessInfo.processInfo.endActivity(token)
+                sleepActivityToken = nil
+            }
             if hasSleepAssertion {
                 let status = IOPMAssertionRelease(sleepAssertionID)
                 sleepAssertionID = 0

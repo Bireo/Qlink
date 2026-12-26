@@ -94,6 +94,12 @@ struct MacViewerControlHub: View {
         return low.contains("mac") || low.contains("darwin")
     }
 
+    private func sendCtrlAltDel() {
+        guard !session.viewOnly else { return }
+        bridge.sendHostCommand(action: 0, enabled: true, arg: "sys:cad")
+        session.showFeedback("已发送 Ctrl+Alt+Del 安全组合键指令")
+    }
+
     private var currentTab: MacHubTab {
         if case .controlHub(let t) = session.activePopup {
             return t
@@ -340,7 +346,7 @@ struct MacViewerControlHub: View {
                             actions.onOpenTaskManager()
                         }
                         quickCmdPill("CAD") {
-                            actions.onSendShortcutChord([0xA2, 0xA4, 0x2E])
+                            sendCtrlAltDel()
                         }
                         quickCmdPill("锁屏") {
                             actions.onLockHost()
@@ -887,7 +893,7 @@ struct MacViewerControlHub: View {
                         }
                         cardDivider
                         navRow(icon: "shield.lefthalf.filled", title: "安全组合键", hint: "Ctrl+Alt+Del") {
-                            actions.onSendShortcutChord([0xA2, 0xA4, 0x2E])
+                            sendCtrlAltDel()
                         }
                         cardDivider
                         navRow(icon: "square.grid.2x2", title: "多任务视图", hint: "Win+Tab") {

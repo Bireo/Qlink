@@ -404,6 +404,8 @@ mod win_impl {
     const WM_APP_TOGGLE_LOCK: u32 = WM_APP + 5;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
+    const WM_IME_STARTCOMPOSITION_MSG: u32 = 0x010D;
+    const WM_IME_ENDCOMPOSITION_MSG: u32 = 0x010E;
     const WM_IME_CHAR_MSG: u32 = 0x0286;
     const TIMER_ANIM: usize = 1;
 
@@ -730,6 +732,8 @@ mod win_impl {
         middle_down: bool,
         remote_capture_active: bool,
         last_cursor_paint: Instant,
+        cursor_paint_pending: bool,
+        ime_composing: bool,
         pending_power_confirm: Option<(UiHitId, Instant)>,
     }
 
@@ -1038,6 +1042,8 @@ mod win_impl {
                 middle_down: false,
                 remote_capture_active: false,
                 last_cursor_paint: now - Duration::from_secs(1),
+                cursor_paint_pending: false,
+                ime_composing: false,
                 pending_power_confirm: None,
             }
         }
@@ -5305,6 +5311,26 @@ mod win_impl {
     /// Phase 1.2 + R7: Applies native Win32 hardware `HCURSOR` (0ms visual lag) ONLY when
     /// pointer is inside `video_rect`, not over UI, not view-only, not RawInput-locked, and
     /// Host confirmed cursor omission (`FLAG_CURSOR_OMITTED`). Returns `true` if HW cursor active.
+    unsafe fn is_point_in_video_rect(hwnd: HWND, state: &SharedState, x: f32, y: f32) -> bool {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let cw = (rc.right - rc.left).max(1) as f32;
+        let ch = (rc.bottom - rc.top).max(1) as f32;
+        let (fw, fh) = state
+            .frame
+            .lock()
+            .map(|fb| (fb.width, fb.height))
+            .unwrap_or((0, 0));
+        if fw == 0 || fh == 0 {
+            return false;
+        }
+        let fill = state.interact.lock().map(|ov| ov.scale_fill).unwrap_or(false);
+        let vr = compute_video_rect(cw, ch, fw, fh, fill);
+        pt_in_d2d(vr, x, y)
+    }
+
     unsafe fn apply_native_hw_cursor(hwnd: HWND, state: &SharedState, x: f32, y: f32) -> bool {
         if !state.host_cursor_omitted.load(Ordering::Acquire)
             || state.mouse_locked.load(Ordering::Acquire)
@@ -5459,6 +5485,14 @@ mod win_impl {
                             return LRESULT(1);
                         }
                         if has_frame && !view_only && in_client && !over_ui {
+                            if !is_point_in_video_rect(hwnd, state, mx, my) {
+                                // Letterbox/black-bar margin outside remote desktop: show crisp local arrow.
+                                state.hw_cursor_active.store(false, Ordering::Release);
+                                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                                    SetCursor(arrow);
+                                    return LRESULT(1);
+                                }
+                            }
                             // Phase 1.2 + R7: Prefer 0ms native Win32 hardware cursor when gated!
                             if apply_native_hw_cursor(hwnd, state, mx, my) {
                                 return LRESULT(1);
@@ -5491,7 +5525,7 @@ mod win_impl {
                         let shape_id = state.cursor_shape_id.lock().map(|g| *g).unwrap_or(0);
                         let hw_cur = state.hw_cursor_active.load(Ordering::Acquire);
                         let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
-                        let (animating, should_close_now) = state
+                        let (animating, should_close_now, flush_cursor_tail) = state
                             .interact
                             .lock()
                             .map(|mut ov| {
@@ -5501,9 +5535,15 @@ mod win_impl {
                                 if ready_close {
                                     ov.close_posted = true;
                                 }
-                                (ov.is_animating(view_only), ready_close)
+                                let tail = ov.cursor_paint_pending
+                                    && ov.last_cursor_paint.elapsed() >= Duration::from_millis(16);
+                                if tail {
+                                    ov.cursor_paint_pending = false;
+                                    ov.last_cursor_paint = Instant::now();
+                                }
+                                (ov.is_animating(view_only), ready_close, tail)
                             })
-                            .unwrap_or((false, false));
+                            .unwrap_or((false, false, false));
                         if should_close_now {
                             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                             return LRESULT(0);
@@ -5530,6 +5570,7 @@ mod win_impl {
                         if !has_frame
                             || animating
                             || ann_pruned
+                            || flush_cursor_tail
                             || (!hw_cur && (shape_id == 3 || shape_id == 11))
                         {
                             let _ = InvalidateRect(hwnd, None, false);
@@ -5557,11 +5598,15 @@ mod win_impl {
                         })
                         .unwrap_or((false, false, 0.0, 0.0));
                     let was_hw = state.hw_cursor_active.load(Ordering::Acquire);
-                    let now_hw = if in_client && !over_ui {
+                    let in_video = in_client && !over_ui && is_point_in_video_rect(hwnd, state, mx, my);
+                    let now_hw = if in_video {
                         apply_native_hw_cursor(hwnd, state, mx, my)
                     } else {
                         false
                     };
+                    if was_hw && !now_hw && in_video {
+                        SetCursor(None);
+                    }
                     // Repaint UI only when virtual cursor fallback is active or transitioning modes!
                     if !now_hw || !was_hw {
                         let _ = InvalidateRect(hwnd, None, false);
@@ -5966,12 +6011,20 @@ mod win_impl {
                         // RawInput WM_INPUT handles relative deltas while locked; keep local cursor hidden.
                         SetCursor(None);
                     } else if !handled_by_ui && !view_only && state.has_frame.load(Ordering::Relaxed) {
-                        if !apply_native_hw_cursor(hwnd, state, x, y) {
+                        if !is_point_in_video_rect(hwnd, state, x, y) {
+                            state.hw_cursor_active.store(false, Ordering::Release);
+                            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                                SetCursor(arrow);
+                            }
+                        } else if !apply_native_hw_cursor(hwnd, state, x, y) {
                             SetCursor(None);
                             if let Ok(mut ov) = state.interact.lock() {
                                 if ov.last_cursor_paint.elapsed() >= Duration::from_millis(16) {
                                     ov.last_cursor_paint = Instant::now();
+                                    ov.cursor_paint_pending = false;
                                     need_repaint = true;
+                                } else {
+                                    ov.cursor_paint_pending = true;
                                 }
                             }
                         }
@@ -6513,12 +6566,24 @@ mod win_impl {
                     }
 
                     let view_only = state.ui_state.lock().map(|u| u.view_only).unwrap_or(false);
-                    // Skip IME composition sentinel VK_PROCESSKEY (0xE5) and unassigned 0xFF;
-                    // committed Unicode / CJK characters arrive via WM_CHAR / WM_IME_CHAR below.
+                    if pressed && raw_vk == 0xE5 {
+                        if let Ok(mut ov) = state.interact.lock() {
+                            ov.ime_composing = true;
+                        }
+                    }
+                    let in_ime = state
+                        .interact
+                        .lock()
+                        .map(|ov| ov.ime_composing)
+                        .unwrap_or(false);
+                    // Skip IME composition sentinel VK_PROCESSKEY (0xE5), unassigned 0xFF, and
+                    // stray WM_KEYUP events emitted while Windows IME composition is active
+                    // so system Chinese/CJK/voice IME sessions are never interrupted.
                     if !view_only
                         && state.has_frame.load(Ordering::Relaxed)
                         && raw_vk != 0xE5
                         && raw_vk != 0xFF
+                        && !(in_ime && !pressed)
                     {
                         let vk = remap_modifier_vk(raw_vk, &state.keymap);
                         let _ = state.input_tx.try_send(InputEvent {
@@ -6533,6 +6598,22 @@ mod win_impl {
                     }
                 }
                 return LRESULT(0);
+            }
+            WM_IME_STARTCOMPOSITION_MSG => {
+                if let Some(state) = get_state(hwnd) {
+                    if let Ok(mut ov) = state.interact.lock() {
+                        ov.ime_composing = true;
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_IME_ENDCOMPOSITION_MSG => {
+                if let Some(state) = get_state(hwnd) {
+                    if let Ok(mut ov) = state.interact.lock() {
+                        ov.ime_composing = false;
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_CHAR | WM_IME_CHAR_MSG => {
                 if let Some(state) = get_state(hwnd) {

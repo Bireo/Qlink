@@ -4,9 +4,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color as AndroidColor
 import android.text.InputType
+import android.text.Selection
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
@@ -60,7 +62,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.qlink.viewer.QlinkIconClipboard
+import io.qlink.viewer.QlinkIconClose
 import io.qlink.viewer.QlinkNative
+import io.qlink.viewer.QlinkRemoteKeyboardIcon
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -179,12 +184,18 @@ private fun orderedChordVks(vks: List<Int>): List<Int> =
 fun TriModalKeyboardPanel(
     controller: RemoteSessionController,
     onClose: () -> Unit,
+    onActiveTabChanged: (Int) -> Unit = {},
+    onInteraction: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var activeTab by remember { mutableIntStateOf(0) } // 0=输入法 1=快捷键 2=电脑键盘
-    var imeDraft by remember { mutableStateOf("") }
+    LaunchedEffect(activeTab) {
+        onActiveTabChanged(activeTab)
+    }
+    var composingPreview by remember { mutableStateOf("") }
+    var sentinelRef by remember { mutableStateOf<SentinelImeEditText?>(null) }
     var editingShortcuts by remember { mutableStateOf(false) }
     var showAddShortcut by remember { mutableStateOf(false) }
     val shortcuts = remember { mutableStateListOf<ShortcutTileDef>().apply { addAll(loadPersistedShortcuts(context)) } }
@@ -213,6 +224,7 @@ fun TriModalKeyboardPanel(
 
     fun toggleModifier(vk: Int, currentlyHeld: Boolean, setHeld: (Boolean) -> Unit) {
         if (!ensureControllable()) return
+        onInteraction()
         val next = !currentlyHeld
         setHeld(next)
         controller.nativeClient.sendKey(vk, 0, next)
@@ -272,6 +284,7 @@ fun TriModalKeyboardPanel(
 
     fun executeShortcutTile(tile: ShortcutTileDef) {
         if (!ensureControllable()) return
+        onInteraction()
         val vkSet = tile.vks.toSet()
         if (vkSet == setOf(0x11, 0x12, 0x2E)) {
             controller.nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, "sys:cad")
@@ -288,6 +301,7 @@ fun TriModalKeyboardPanel(
 
     fun tapPcKey(vk: Int) {
         if (!ensureControllable()) return
+        onInteraction()
         controller.nativeClient.sendKey(vk, 0, true)
         controller.nativeClient.sendKey(vk, 0, false)
         if (!lockModifiers && (ctrlHeld || shiftHeld || altHeld || winHeld)) {
@@ -313,69 +327,134 @@ fun TriModalKeyboardPanel(
     }
 
     if (activeTab == 0) {
-        // Zero-Obstruction IME Dock: invisible 1dp Sentinel EditText captures system typing/Backspace/Enter
-        // while a slim right-aligned translucent mini pill stays completely out of the viewing area.
+        // Android IME Dock: hidden 1dp SentinelImeEditText with full Chinese Pinyin/swipe support,
+        // live local composing preview chip, and explicit "唤起输入法 / 快捷键 / 电脑键盘 / 收起" bar.
         val isLand = controller.isLandscape
         val kbCtrl = LocalSoftwareKeyboardController.current
-        var dockCollapsed by remember { mutableStateOf(false) }
         val pillH = 30.dp
-        Box(
+
+        fun showSystemIme() {
+            onInteraction()
+            val v = sentinelRef ?: return
+            v.post {
+                v.requestFocus()
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                kbCtrl?.show()
+            }
+        }
+
+        Column(
             modifier = modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(horizontal = if (isLand) 10.dp else 6.dp, vertical = 2.dp),
-            contentAlignment = Alignment.CenterEnd,
+                .padding(horizontal = if (isLand) 10.dp else 6.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    SentinelImeEditText(
-                        context = ctx,
-                        hintText = "",
-                        textSizeSp = 12f,
-                        onCommitText = { text ->
-                            if (ensureControllable() && text.isNotEmpty()) {
-                                controller.nativeClient.sendText(text)
-                            }
-                        },
-                        onBackspace = { tapPcKey(0x08) },
-                        onEnter = { tapPcKey(0x0D) },
-                    ).apply {
-                        alpha = 0.01f
-                        post {
-                            requestFocus()
-                            val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            // Fixed-slot preview container so AndroidView's tree position NEVER shifts when composing starts/stops
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (composingPreview.isNotEmpty()) {
+                    Surface(
+                        color = Color(0xEC161B26),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.8.dp, RemoteColors.PrimaryBlue.copy(alpha = 0.75f)),
+                        shadowElevation = 6.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(RemoteColors.PrimaryBlue),
+                            )
+                            Text(
+                                text = composingPreview,
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
-                },
-                modifier = Modifier.size(1.dp),
-            )
-            Surface(
-                color = RemoteColors.DrawerBg.copy(alpha = if (dockCollapsed) 0.65f else 0.84f),
-                shape = CircleShape,
-                border = BorderStroke(0.7.dp, RemoteColors.Divider),
-                shadowElevation = 6.dp,
+                }
+            }
+
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterEnd,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = if (dockCollapsed) 4.dp else 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (dockCollapsed) {
-                        Surface(
-                            onClick = { dockCollapsed = false },
-                            shape = CircleShape,
-                            color = Color.Transparent,
-                            modifier = Modifier.size(pillH),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Keyboard, contentDescription = "展开", tint = Color.White, modifier = Modifier.size(14.dp))
+                AndroidView(
+                    factory = { ctx ->
+                        SentinelImeEditText(
+                            context = ctx,
+                            hintText = "",
+                            textSizeSp = 12f,
+                            onCommitText = { text ->
+                                if (ensureControllable() && text.isNotEmpty()) {
+                                    onInteraction()
+                                    controller.nativeClient.sendText(text)
+                                }
+                            },
+                            onComposingTextChanged = { comp ->
+                                composingPreview = comp
+                            },
+                            onBackspace = { tapPcKey(0x08) },
+                            onEnter = { tapPcKey(0x0D) },
+                        ).apply {
+                            alpha = 0.01f
+                            sentinelRef = this
+                            post {
+                                requestFocus()
+                                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
                             }
                         }
-                    } else {
+                    },
+                    onRelease = { sentinelRef = null },
+                    // Valid non-zero frame so OEM Android IMEs & Voice Dictation never reject focus
+                    modifier = Modifier.size(48.dp, 32.dp),
+                )
+                Surface(
+                    color = RemoteColors.DrawerBg.copy(alpha = 0.90f),
+                    shape = CircleShape,
+                    border = BorderStroke(0.7.dp, RemoteColors.Divider),
+                    shadowElevation = 6.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Surface(
+                            onClick = { showSystemIme() },
+                            shape = CircleShape,
+                            color = RemoteColors.PrimaryBlue.copy(alpha = 0.24f),
+                            modifier = Modifier.height(pillH),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                QlinkRemoteKeyboardIcon(tint = RemoteColors.PrimaryBlue, size = 13.dp)
+                                Text("唤起输入法", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
                         Surface(
                             onClick = {
                                 if (!ensureControllable()) return@Surface
+                                onInteraction()
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                                 if (clip.isNotEmpty()) {
@@ -390,7 +469,7 @@ fun TriModalKeyboardPanel(
                             modifier = Modifier.size(pillH),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.ContentPaste, contentDescription = "粘贴", tint = Color.White, modifier = Modifier.size(14.dp))
+                                QlinkIconClipboard(tint = Color.White, size = 14.dp)
                             }
                         }
                         Surface(
@@ -405,39 +484,53 @@ fun TriModalKeyboardPanel(
                         }
                         Surface(
                             onClick = {
+                                onInteraction()
+                                composingPreview = ""
+                                kbCtrl?.hide()
+                                activeTab = 1
+                            },
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.height(pillH),
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                Text("快捷键", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                onInteraction()
+                                composingPreview = ""
                                 kbCtrl?.hide()
                                 activeTab = 2
                             },
                             shape = CircleShape,
                             color = Color.White.copy(alpha = 0.10f),
-                            modifier = Modifier.size(pillH),
+                            modifier = Modifier.height(pillH),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Keyboard, contentDescription = "电脑键盘", tint = Color.White, modifier = Modifier.size(14.dp))
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                Text("电脑键盘", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                             }
                         }
                         Surface(
                             onClick = {
+                                onInteraction()
+                                composingPreview = ""
                                 kbCtrl?.hide()
                                 releaseStickyModifiers()
                                 onClose()
                             },
                             shape = CircleShape,
-                            color = Color.White.copy(alpha = 0.10f),
-                            modifier = Modifier.size(pillH),
+                            color = Color.White.copy(alpha = 0.12f),
+                            modifier = Modifier.height(pillH),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "收起", tint = Color.White, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                        Surface(
-                            onClick = { dockCollapsed = true },
-                            shape = CircleShape,
-                            color = Color.Transparent,
-                            modifier = Modifier.size(22.dp, pillH),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text("›", color = Color.White.copy(alpha = 0.7f), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "收起", tint = Color.White, modifier = Modifier.size(14.dp))
+                                Text("收起", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                             }
                         }
                     }
@@ -1169,20 +1262,34 @@ internal fun PcKeyCap(
 }
 
 /**
- * Real-time Android IME proxy backed by a custom [InputConnectionWrapper]:
- * - Preserves Chinese Pinyin / Gboard / Sogou composing text in the system candidate bar.
- * - Forwards committed text immediately to Host PC via `FastInputV2`.
- * - Intercepts native Backspace (`deleteSurroundingText` / `KEYCODE_DEL`) even when empty -> `VK_BACK (0x08)`.
- * - Intercepts native Return/Enter (`KEYCODE_ENTER` / `"\n"`) -> `VK_RETURN (0x0D)` without dismissing IME.
+ * Delta-Diff Streaming Android IME proxy backed by a native [EditText] + [InputConnectionWrapper]:
+ * - Lets `super.setComposingText` / `super.commitText` / `super.finishComposingText` run natively
+ *   on the real [Editable] buffer WITHOUT clearing mid-sentence, so system voice dictation,
+ *   Chinese/Japanese/Korean continuous Pinyin, swipe typing, and OEM IMEs (Gboard, Sogou, Baidu,
+ *   WeType, Huawei, Xiaomi, Samsung) NEVER abort or lose state after the first character.
+ * - Computes minimal common-prefix delta diffs against [syncedText], cleanly forwarding both
+ *   appends and live dictation/autocorrect revisions (`VK_BACK` + replacement) to Host PC.
+ * - Reliably forwards `VK_BACK (0x08)` even when empty and `VK_RETURN (0x0D)` without closing IME.
  */
 private class SentinelImeEditText(
     context: Context,
     hintText: String,
     textSizeSp: Float,
     private val onCommitText: (String) -> Unit,
+    private val onComposingTextChanged: (String) -> Unit,
     private val onBackspace: () -> Unit,
     private val onEnter: () -> Unit,
 ) : EditText(context) {
+
+    private var syncedText: String = ""
+    private var batchDepth: Int = 0
+    private var compacting: Boolean = false
+
+    private val idleCompactRunnable = Runnable {
+        if (batchDepth == 0 && !isComposingNow() && syncedText.length >= 160) {
+            resetBufferCleanly()
+        }
+    }
 
     init {
         background = null
@@ -1192,18 +1299,114 @@ private class SentinelImeEditText(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
         gravity = Gravity.CENTER_VERTICAL
         setPadding(0, 0, 0, 0)
-        isSingleLine = true
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        isSingleLine = false
+        maxLines = 4
+        // Full system language, Chinese Pinyin candidates, glide typing & voice dictation support
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
     }
 
+    override fun onDetachedFromWindow() {
+        removeCallbacks(idleCompactRunnable)
+        super.onDetachedFromWindow()
+    }
+
+    private fun isComposingNow(): Boolean {
+        val ed = editableText ?: return false
+        val cs = BaseInputConnection.getComposingSpanStart(ed)
+        val ce = BaseInputConnection.getComposingSpanEnd(ed)
+        return cs >= 0 && ce > cs
+    }
+
+    private fun emitTextWithNewlines(raw: String) {
+        if (raw.isEmpty()) return
+        val parts = raw.split('\n')
+        parts.forEachIndexed { idx, part ->
+            if (part.isNotEmpty()) onCommitText(part)
+            if (idx + 1 < parts.size) onEnter()
+        }
+    }
+
+    private fun diffAndSync(target: String, allowDeletes: Boolean) {
+        if (target == syncedText) return
+        val minLen = minOf(syncedText.length, target.length)
+        var common = 0
+        while (common < minLen) {
+            val c1 = Character.codePointAt(syncedText, common)
+            val c2 = Character.codePointAt(target, common)
+            if (c1 != c2) break
+            common += Character.charCount(c1)
+        }
+        val deleteCount = if (common < syncedText.length) {
+            Character.codePointCount(syncedText, common, syncedText.length)
+        } else {
+            0
+        }
+        if (deleteCount > 0 && !allowDeletes) {
+            return
+        }
+        if (deleteCount > 0) {
+            repeat(deleteCount.coerceAtMost(64)) { onBackspace() }
+        }
+        if (common < target.length) {
+            emitTextWithNewlines(target.substring(common))
+        }
+        syncedText = target
+    }
+
+    private fun syncFromEditable() {
+        if (compacting) return
+        val ed = editableText ?: return
+        val full = ed.toString()
+        val cs = BaseInputConnection.getComposingSpanStart(ed)
+        val ce = BaseInputConnection.getComposingSpanEnd(ed)
+        if (cs >= 0 && ce > cs && ce <= full.length) {
+            val comp = full.substring(cs, ce)
+            onComposingTextChanged(comp)
+            // Stream any finalized prefix committed before the active composing span without interrupting IME!
+            val committedPrefix = full.substring(0, cs.coerceAtMost(full.length))
+            if (committedPrefix.length > syncedText.length && committedPrefix.startsWith(syncedText)) {
+                diffAndSync(committedPrefix, allowDeletes = false)
+            }
+            removeCallbacks(idleCompactRunnable)
+        } else {
+            onComposingTextChanged("")
+            diffAndSync(full, allowDeletes = true)
+            removeCallbacks(idleCompactRunnable)
+            if (syncedText.length >= 160) {
+                postDelayed(idleCompactRunnable, 1800L)
+            }
+        }
+    }
+
+    private fun resetBufferCleanly() {
+        compacting = true
+        try {
+            syncedText = ""
+            onComposingTextChanged("")
+            editableText?.let { ed ->
+                BaseInputConnection.removeComposingSpans(ed)
+                ed.clear()
+                Selection.setSelection(ed, 0)
+            }
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.updateSelection(this, 0, 0, -1, -1)
+        } finally {
+            compacting = false
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_DEL && text.isNullOrEmpty()) {
+        if (keyCode == KeyEvent.KEYCODE_DEL && !isComposingNow() && editableText.isNullOrEmpty()) {
             onBackspace()
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            syncFromEditable()
             onEnter()
+            post {
+                if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
+            }
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -1214,48 +1417,86 @@ private class SentinelImeEditText(
         outAttrs.imeOptions = outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv()
         outAttrs.imeOptions = outAttrs.imeOptions or EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : InputConnectionWrapper(base, true) {
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val s = text?.toString().orEmpty()
-                if (s.isNotEmpty()) {
-                    val parts = s.split('\n')
-                    parts.forEachIndexed { idx, part ->
-                        if (part.isNotEmpty()) onCommitText(part)
-                        if (idx + 1 < parts.size) onEnter()
-                    }
-                    setText("")
-                    return true
+            override fun beginBatchEdit(): Boolean {
+                batchDepth += 1
+                return super.beginBatchEdit()
+            }
+
+            override fun endBatchEdit(): Boolean {
+                val res = super.endBatchEdit()
+                if (batchDepth > 0) batchDepth -= 1
+                if (batchDepth == 0) {
+                    syncFromEditable()
                 }
-                return super.commitText(text, newCursorPosition)
+                return res
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val res = super.setComposingText(text, newCursorPosition)
+                if (batchDepth == 0) syncFromEditable()
+                return res
+            }
+
+            override fun setComposingRegion(start: Int, end: Int): Boolean {
+                val res = super.setComposingRegion(start, end)
+                if (batchDepth == 0) syncFromEditable()
+                return res
+            }
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val res = super.commitText(text, newCursorPosition)
+                if (batchDepth == 0) syncFromEditable()
+                return res
+            }
+
+            override fun finishComposingText(): Boolean {
+                val res = super.finishComposingText()
+                if (batchDepth == 0) syncFromEditable()
+                return res
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (this@SentinelImeEditText.text.isNullOrEmpty()) {
+                if (!isComposingNow() && this@SentinelImeEditText.editableText.isNullOrEmpty()) {
                     if (beforeLength > 0) {
                         repeat(beforeLength.coerceAtMost(8)) { onBackspace() }
                     }
                     return true
                 }
-                return super.deleteSurroundingText(beforeLength, afterLength)
+                val res = super.deleteSurroundingText(beforeLength, afterLength)
+                if (batchDepth == 0) syncFromEditable()
+                return res
             }
 
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                if (this@SentinelImeEditText.text.isNullOrEmpty()) {
+                if (!isComposingNow() && this@SentinelImeEditText.editableText.isNullOrEmpty()) {
                     if (beforeLength > 0) {
                         repeat(beforeLength.coerceAtMost(8)) { onBackspace() }
                     }
                     return true
                 }
-                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                val res = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                if (batchDepth == 0) syncFromEditable()
+                return res
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    if (event.keyCode == KeyEvent.KEYCODE_DEL && this@SentinelImeEditText.text.isNullOrEmpty()) {
-                        onBackspace()
-                        return true
+                    if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+                        if (!isComposingNow() && this@SentinelImeEditText.editableText.isNullOrEmpty()) {
+                            onBackspace()
+                            return true
+                        }
+                        val res = super.sendKeyEvent(event)
+                        post { syncFromEditable() }
+                        return res
                     }
                     if (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        super.finishComposingText()
+                        syncFromEditable()
                         onEnter()
+                        post {
+                            if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
+                        }
                         return true
                     }
                 }
@@ -1263,7 +1504,12 @@ private class SentinelImeEditText(
             }
 
             override fun performEditorAction(editorAction: Int): Boolean {
+                super.finishComposingText()
+                syncFromEditable()
                 onEnter()
+                post {
+                    if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
+                }
                 return true
             }
         }

@@ -1369,6 +1369,8 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         var lastFocusTrigger = 0
         var suppressEndEditingCallback = false
         private var resetting = false
+        private var lastSyncedText: String = ""
+        private var idleCompactTask: Task<Void, Never>? = nil
         private var lastBackspaceAt: CFAbsoluteTime = 0
         private var lastPasteText: String = ""
         private var lastPasteAt: CFAbsoluteTime = 0
@@ -1395,17 +1397,70 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         }
 
         func scheduleSafeReset(_ tv: SentinelImeTextView) {
+            idleCompactTask?.cancel()
+            idleCompactTask = nil
+            lastSyncedText = ""
             resetting = true
             tv.resetToSentinel()
             resetting = false
             DispatchQueue.main.async { [weak self, weak tv] in
                 guard let self, let tv, tv.markedTextRange == nil else { return }
-                if (tv.text ?? "") != SentinelImeTextView.sentinel {
+                if tv.textInputMode?.primaryLanguage == "dictation" { return }
+                if (tv.text ?? "") != SentinelImeTextView.sentinel && self.lastSyncedText.isEmpty {
                     self.resetting = true
                     tv.resetToSentinel()
                     self.resetting = false
                 }
             }
+        }
+
+        private func scheduleIdleCompaction(_ tv: SentinelImeTextView) {
+            idleCompactTask?.cancel()
+            idleCompactTask = Task { @MainActor [weak self, weak tv] in
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled, let self, let tv else { return }
+                // Never overwrite tv.text while iOS Dictation or Pinyin marked-text composition is active!
+                if tv.markedTextRange != nil || tv.textInputMode?.primaryLanguage == "dictation" {
+                    return
+                }
+                if self.lastSyncedText.count >= 64 {
+                    self.scheduleSafeReset(tv)
+                }
+            }
+        }
+
+        private func emitTextWithNewlines(_ text: String) {
+            let parts = text.split(separator: "\n", omittingEmptySubsequences: false)
+            for (idx, part) in parts.enumerated() {
+                if !part.isEmpty {
+                    onCommitText(String(part))
+                }
+                if idx + 1 < parts.count {
+                    onEnter()
+                }
+            }
+        }
+
+        private func syncDeltaText(_ target: String) {
+            if target == lastSyncedText { return }
+            let oldScalars = Array(lastSyncedText.unicodeScalars)
+            let newScalars = Array(target.unicodeScalars)
+            var common = 0
+            let minLen = min(oldScalars.count, newScalars.count)
+            while common < minLen && oldScalars[common] == newScalars[common] {
+                common += 1
+            }
+            let deleteCount = min(oldScalars.count - common, 64)
+            if deleteCount > 0 {
+                for _ in 0..<deleteCount {
+                    onBackspace()
+                }
+            }
+            if common < newScalars.count {
+                let inserted = String(String.UnicodeScalarView(newScalars[common...]))
+                emitTextWithNewlines(inserted)
+            }
+            lastSyncedText = target
         }
 
         func handleInterceptPaste(_ raw: String, tv: SentinelImeTextView) {
@@ -1451,19 +1506,21 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 return true
             }
             if text == "\n" {
-                // Flush any stray text first, then send native VK_RETURN while keeping keyboard open!
-                let pending = (tv.text ?? "").replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
-                if !pending.isEmpty {
-                    onCommitText(IOSClipboardHistoryStore.normalize(pending))
+                // Flush any delta first, then send native VK_RETURN while keeping keyboard open!
+                let current = IOSClipboardHistoryStore.normalize(
+                    (tv.text ?? "").replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
+                )
+                syncDeltaText(current)
+                onEnter()
+                if tv.textInputMode?.primaryLanguage != "dictation" {
                     scheduleSafeReset(tv)
                 }
-                onEnter()
                 return false
             }
             if text.isEmpty && range.length > 0 {
                 // Deleting sentinel directly via delegate path (some third-party iOS keyboards like WeType)
                 let current = tv.text ?? ""
-                if current == SentinelImeTextView.sentinel || range.location == 0 {
+                if current == SentinelImeTextView.sentinel || (lastSyncedText.isEmpty && range.location == 0) {
                     fireBackspaceDedup()
                     scheduleSafeReset(tv)
                     return false
@@ -1475,28 +1532,24 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         func textViewDidChange(_ textView: UITextView) {
             guard !resetting, let tv = textView as? SentinelImeTextView else { return }
             tv.updatePlaceholderVisibility()
-            // Wait while user is composing Pinyin/Bopomofo/Kana candidates!
+            // Wait while user is composing Pinyin/Bopomofo/Kana/Voice pre-edit candidates!
             if tv.markedTextRange != nil {
                 return
             }
             let raw = tv.text ?? ""
             let committed = raw.replacingOccurrences(of: SentinelImeTextView.sentinel, with: "")
-            if !committed.isEmpty {
-                let normalized = IOSClipboardHistoryStore.normalize(committed)
-                let now = CFAbsoluteTimeGetCurrent()
-                if !(normalized == lastPasteText && (now - lastPasteAt) < 0.40) {
-                    let parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
-                    for (idx, part) in parts.enumerated() {
-                        if !part.isEmpty {
-                            onCommitText(String(part))
-                        }
-                        if idx + 1 < parts.count {
-                            onEnter()
-                        }
-                    }
-                }
+            let normalized = IOSClipboardHistoryStore.normalize(committed)
+            let now = CFAbsoluteTimeGetCurrent()
+            if !(normalized == lastPasteText && (now - lastPasteAt) < 0.40) {
+                syncDeltaText(normalized)
             }
-            scheduleSafeReset(tv)
+            // Stream delta without mutating tv.text so iOS System Dictation & continuous CJK IME
+            // NEVER abort after the first character! Compact only after idle pause when not dictating.
+            if normalized.isEmpty && raw != SentinelImeTextView.sentinel && tv.textInputMode?.primaryLanguage != "dictation" {
+                scheduleSafeReset(tv)
+            } else {
+                scheduleIdleCompaction(tv)
+            }
         }
     }
 }

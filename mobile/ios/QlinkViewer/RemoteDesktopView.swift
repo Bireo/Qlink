@@ -341,22 +341,7 @@ struct RemoteDesktopView: View {
                                 }
                             },
                             onRemove: { @MainActor in
-                                let targetId = dev.device_id
-                                do {
-                                    try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: targetId)
-                                    recentlyRemovedDeviceIds[targetId] = Date().addingTimeInterval(15)
-                                    devices.removeAll { $0.device_id == targetId }
-                                    withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                                        selectedDevice = nil
-                                    }
-                                    showToast("已从账号中移除设备")
-                                    Task { await refreshDevices(silent: true) }
-                                    return nil
-                                } catch {
-                                    let msg = error.localizedDescription
-                                    showToast("移除失败：\(msg)")
-                                    return msg
-                                }
+                                await removeAccountDevice(dev)
                             },
                             onToast: { msg in
                                 switch msg {
@@ -474,7 +459,21 @@ struct RemoteDesktopView: View {
                                     else { showToast("设备当前离线") }
                                 case "terminal":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = mDev }
-                                case "wol": showToast("请在电脑端绑定 MAC 后发送 WoL 魔术包")
+                                case "wol":
+                                    let mac = (mDev.mac_address ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if mac.isEmpty {
+                                        showToast("该设备未上报 MAC 地址，请先在电脑端上线一次以自动同步")
+                                    } else {
+                                        showToast("正在发送 WoL 唤醒包...")
+                                        Task {
+                                            do {
+                                                try await QlinkBridge.sendWol(mac: mac)
+                                                showToast("已向 \(mDev.displayLabel) 发送 WoL 魔术包")
+                                            } catch {
+                                                showToast("唤醒失败：\(error.localizedDescription)")
+                                            }
+                                        }
+                                    }
                                 case "reboot":
                                     if !mDev.online {
                                         showToast("设备当前离线，无法执行重启")
@@ -903,6 +902,34 @@ struct RemoteDesktopView: View {
         }
     }
 
+    @MainActor
+    private func removeAccountDevice(_ dev: AccountDevice) async -> String? {
+        let targetId = dev.device_id
+        guard targetId != bridge.localDeviceId else {
+            let msg = "无法移除当前本机设备"
+            showToast(msg)
+            return msg
+        }
+        do {
+            try await HubAccountClient.unbindDevice(hubHttp: hubHttp, token: authToken, deviceId: targetId)
+            recentlyRemovedDeviceIds[targetId] = Date().addingTimeInterval(15)
+            IOSRecentConnectionStore.remove(deviceId: targetId)
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                devices.removeAll { $0.device_id == targetId }
+                if selectedDevice?.device_id == targetId {
+                    selectedDevice = nil
+                }
+            }
+            showToast("已从账号中移除设备")
+            Task { await refreshDevices(silent: true) }
+            return nil
+        } catch {
+            let msg = error.localizedDescription
+            showToast("移除失败：\(msg)")
+            return msg
+        }
+    }
+
     private func executeOutsideRemotePower(device: AccountDevice, action: String) {
         let verb = action == "reboot" ? "重启" : "关机"
         if bridge.isConnected && activeTargetId == device.device_id {
@@ -1166,6 +1193,9 @@ struct RemoteDesktopView: View {
                             startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
                         },
                         onNudge: { dev in nudgeDevice(dev) },
+                        onDelete: { dev in
+                            Task { _ = await removeAccountDevice(dev) }
+                        },
                         onScanQr: {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                 showQrScanner = true
@@ -1282,6 +1312,9 @@ struct RemoteDesktopView: View {
                             startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
                         },
                         onNudge: { dev in nudgeDevice(dev) },
+                        onDelete: { dev in
+                            Task { _ = await removeAccountDevice(dev) }
+                        },
                         onScanQr: {
                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                 showQrScanner = true
@@ -2011,6 +2044,165 @@ private struct IOSLoginView: View {
     }
 }
 
+// MARK: - Unified Swipe-to-Delete Container (ScrollView / LazyVGrid safe)
+private struct IOSSwipeToDeleteCard<Content: View>: View {
+    let enabled: Bool
+    var cornerRadius: CGFloat = 16
+    let onDelete: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    private let actionWidth: CGFloat = 82
+
+    @GestureState private var dragActive = false
+    @State private var offset: CGFloat = 0
+    @State private var baseOffset: CGFloat = 0
+    @State private var cardWidth: CGFloat = 320
+    @State private var horizontalLock: Bool? = nil
+    @State private var fullSwipeHapticFired = false
+
+    private var fullSwipeThreshold: CGFloat {
+        max(actionWidth + 44, cardWidth * 0.55)
+    }
+
+    private func snapClosed() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            offset = 0
+            baseOffset = 0
+        }
+    }
+
+    private func snapOpen() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+            offset = -actionWidth
+            baseOffset = -actionWidth
+        }
+    }
+
+    var body: some View {
+        if enabled {
+            ZStack(alignment: .trailing) {
+                if offset < -1 || baseOffset < 0 {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            snapClosed()
+                            onDelete()
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                Text("删除")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .frame(width: max(actionWidth, -offset - 6))
+                            .frame(maxHeight: .infinity)
+                            .background(Color.red, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 8)
+                }
+
+                content()
+                    .allowsHitTesting(offset > -4 && horizontalLock != true)
+                    .overlay {
+                        if baseOffset < 0 && offset <= -actionWidth * 0.5 {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { snapClosed() }
+                        }
+                    }
+                    .offset(x: offset)
+            }
+            .background(
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear { cardWidth = max(120, g.size.width) }
+                        .onChange(of: g.size.width) { newW in cardWidth = max(120, newW) }
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .shadow(color: Color.black.opacity(0.04), radius: 8, y: 2)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                    .updating($dragActive) { _, state, _ in
+                        state = true
+                    }
+                    .onChanged { val in
+                        let dx = val.translation.width
+                        let dy = val.translation.height
+                        if horizontalLock == nil {
+                            if max(abs(dx), abs(dy)) < 12 { return }
+                            horizontalLock = abs(dx) > abs(dy) * 1.4
+                        }
+                        guard horizontalLock == true else { return }
+                        let raw = baseOffset + dx
+                        let maxLeft = -min(cardWidth * 0.78, fullSwipeThreshold + 56)
+                        let clamped: CGFloat
+                        if raw > 0 {
+                            clamped = 0
+                        } else if raw < -actionWidth {
+                            let extra = (-raw) - actionWidth
+                            clamped = max(maxLeft, -(actionWidth + extra * 0.85))
+                        } else {
+                            clamped = raw
+                        }
+                        offset = clamped
+                        let pastFull = (-clamped) >= fullSwipeThreshold
+                        if pastFull && !fullSwipeHapticFired {
+                            fullSwipeHapticFired = true
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        } else if !pastFull && fullSwipeHapticFired {
+                            fullSwipeHapticFired = false
+                        }
+                    }
+                    .onEnded { val in
+                        let wasHorizontal = (horizontalLock == true)
+                        let triggeredHaptic = fullSwipeHapticFired
+                        horizontalLock = nil
+                        fullSwipeHapticFired = false
+                        guard wasHorizontal else { return }
+                        let current = offset
+                        let predicted = baseOffset + val.predictedEndTranslation.width
+                        if (-current) >= fullSwipeThreshold {
+                            if !triggeredHaptic {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            }
+                            snapClosed()
+                            onDelete()
+                        } else if current < -actionWidth * 0.45 || (val.translation.width < -24 && predicted < -actionWidth) {
+                            snapOpen()
+                        } else {
+                            snapClosed()
+                        }
+                    }
+            )
+            .onChange(of: dragActive) { active in
+                if !active && horizontalLock != nil {
+                    horizontalLock = nil
+                    fullSwipeHapticFired = false
+                    if offset < -actionWidth * 0.45 {
+                        snapOpen()
+                    } else {
+                        snapClosed()
+                    }
+                }
+            }
+            .contextMenu {
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("移除设备", systemImage: "trash")
+                }
+            }
+        } else {
+            content()
+        }
+    }
+}
+
 // MARK: - 2. Controllable Devices Tab (matches Screenshot 3!)
 private struct IOSControllableDevicesTab: View {
     let devices: [AccountDevice]
@@ -2022,11 +2214,13 @@ private struct IOSControllableDevicesTab: View {
     let onSelect: (AccountDevice) -> Void
     var onQuickConnect: ((AccountDevice) -> Void)? = nil
     var onNudge: ((AccountDevice) -> Void)? = nil
+    var onDelete: ((AccountDevice) -> Void)? = nil
     let onScanQr: () -> Void
 
     @State private var onlineExpanded = true
     @State private var offlineExpanded = false
     @State private var showAll = false
+    @State private var pendingDeleteDevice: AccountDevice? = nil
 
     private var visibleDevices: [AccountDevice] {
         showAll ? devices : devices.filter { $0.device_id != localDeviceId }
@@ -2130,128 +2324,148 @@ private struct IOSControllableDevicesTab: View {
                             // Native iPad Hero Spotlight Card for primary online desktop host (1-tap Enter Desktop)
                             if let hero = heroDesktop {
                                 let busyHero = hero.isControlledByOther(localDeviceId: localDeviceId)
-                                HStack(spacing: 0) {
-                                    ZStack(alignment: .topLeading) {
-                                        DeviceRealWallpaperView(
-                                            wallpaperB64: hero.wallpaper_b64,
-                                            isDesktop: true,
-                                            online: true
-                                        )
-                                        HStack(spacing: 5) {
-                                            if busyHero {
-                                                Circle().fill(Color.orange).frame(width: 6, height: 6)
-                                                Text("被控中").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-                                            } else {
-                                                OnlinePulseDot(online: true, size: 6)
-                                                Text("在线 · 推荐直连").font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                                IOSSwipeToDeleteCard(
+                                    enabled: hero.device_id != localDeviceId && onDelete != nil,
+                                    cornerRadius: 20,
+                                    onDelete: { pendingDeleteDevice = hero }
+                                ) {
+                                    HStack(spacing: 0) {
+                                        ZStack(alignment: .topLeading) {
+                                            DeviceRealWallpaperView(
+                                                wallpaperB64: hero.wallpaper_b64,
+                                                isDesktop: true,
+                                                online: true
+                                            )
+                                            HStack(spacing: 5) {
+                                                if busyHero {
+                                                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                                    Text("被控中").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                                                } else {
+                                                    OnlinePulseDot(online: true, size: 6)
+                                                    Text("在线 · 推荐直连").font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                                                }
                                             }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(Color.black.opacity(0.62), in: Capsule())
+                                            .padding(12)
                                         }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
-                                        .background(Color.black.opacity(0.62), in: Capsule())
-                                        .padding(12)
-                                    }
-                                    .frame(width: isLandscape ? 320 : 240, height: isLandscape ? 168 : 150)
-                                    .clipShape(SelectiveCornerShape(corners: [.topLeft, .bottomLeft], radius: 20))
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { onSelect(hero) }
+                                        .frame(width: isLandscape ? 320 : 240, height: isLandscape ? 168 : 150)
+                                        .clipShape(SelectiveCornerShape(corners: [.topLeft, .bottomLeft], radius: 20))
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { onSelect(hero) }
 
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(spacing: 8) {
-                                            Text(hero.displayLabel)
-                                                .font(.system(size: 20, weight: .bold))
-                                                .foregroundStyle(qTextPrimary)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text("ID \(hero.formattedShortId)")
-                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                                .foregroundStyle(qTextSecondary)
-                                        }
-                                        if let hw = hero.hardware {
-                                            let specSummary = [hw.cpu, hw.gpu, hw.screen]
-                                                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                                .filter { !$0.isEmpty }
-                                                .prefix(2)
-                                                .joined(separator: " · ")
-                                            if !specSummary.isEmpty {
-                                                Text(specSummary)
-                                                    .font(.system(size: 12.5))
-                                                    .foregroundStyle(qTextSecondary)
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        Spacer(minLength: 4)
-                                        HStack(spacing: 10) {
-                                            if busyHero, let onNudge {
-                                                Button { onNudge(hero) } label: {
-                                                    Label(nudgingDeviceId == hero.device_id ? "已提醒" : "提醒对方", systemImage: "bell.badge.fill")
-                                                        .font(.subheadline.weight(.semibold))
-                                                        .foregroundStyle(.white)
-                                                        .padding(.horizontal, 16)
-                                                        .padding(.vertical, 9)
-                                                        .background(Color.orange, in: Capsule())
-                                                }
-                                                .buttonStyle(AppleSpringButtonStyle())
-                                            } else {
-                                                Button {
-                                                    if let onQuickConnect {
-                                                        onQuickConnect(hero)
-                                                    } else {
-                                                        onSelect(hero)
-                                                    }
-                                                } label: {
-                                                    Label("进入桌面", systemImage: "display")
-                                                        .font(.subheadline.weight(.semibold))
-                                                        .foregroundStyle(.white)
-                                                        .padding(.horizontal, 18)
-                                                        .padding(.vertical, 9)
-                                                        .background(qBrandBlue, in: Capsule())
-                                                }
-                                                .buttonStyle(AppleSpringButtonStyle())
-                                            }
-                                            Button { onSelect(hero) } label: {
-                                                Text("设备详情")
-                                                    .font(.subheadline.weight(.medium))
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HStack(spacing: 8) {
+                                                Text(hero.displayLabel)
+                                                    .font(.system(size: 20, weight: .bold))
                                                     .foregroundStyle(qTextPrimary)
-                                                    .padding(.horizontal, 14)
-                                                    .padding(.vertical, 9)
-                                                    .background(qBgCanvas, in: Capsule())
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                Text("ID \(hero.formattedShortId)")
+                                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                    .foregroundStyle(qTextSecondary)
                                             }
-                                            .buttonStyle(AppleSpringButtonStyle())
+                                            if let hw = hero.hardware {
+                                                let specSummary = [hw.cpu, hw.gpu, hw.screen]
+                                                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                                    .filter { !$0.isEmpty }
+                                                    .prefix(2)
+                                                    .joined(separator: " · ")
+                                                if !specSummary.isEmpty {
+                                                    Text(specSummary)
+                                                        .font(.system(size: 12.5))
+                                                        .foregroundStyle(qTextSecondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer(minLength: 4)
+                                            HStack(spacing: 10) {
+                                                if busyHero, let onNudge {
+                                                    Button { onNudge(hero) } label: {
+                                                        Label(nudgingDeviceId == hero.device_id ? "已提醒" : "提醒对方", systemImage: "bell.badge.fill")
+                                                            .font(.subheadline.weight(.semibold))
+                                                            .foregroundStyle(.white)
+                                                            .padding(.horizontal, 16)
+                                                            .padding(.vertical, 9)
+                                                            .background(Color.orange, in: Capsule())
+                                                    }
+                                                    .buttonStyle(AppleSpringButtonStyle())
+                                                } else {
+                                                    Button {
+                                                        if let onQuickConnect {
+                                                            onQuickConnect(hero)
+                                                        } else {
+                                                            onSelect(hero)
+                                                        }
+                                                    } label: {
+                                                        Label("进入桌面", systemImage: "display")
+                                                            .font(.subheadline.weight(.semibold))
+                                                            .foregroundStyle(.white)
+                                                            .padding(.horizontal, 18)
+                                                            .padding(.vertical, 9)
+                                                            .background(qBrandBlue, in: Capsule())
+                                                    }
+                                                    .buttonStyle(AppleSpringButtonStyle())
+                                                }
+                                                Button { onSelect(hero) } label: {
+                                                    Text("设备详情")
+                                                        .font(.subheadline.weight(.medium))
+                                                        .foregroundStyle(qTextPrimary)
+                                                        .padding(.horizontal, 14)
+                                                        .padding(.vertical, 9)
+                                                        .background(qBgCanvas, in: Capsule())
+                                                }
+                                                .buttonStyle(AppleSpringButtonStyle())
+                                            }
                                         }
+                                        .padding(18)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .padding(18)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(height: isLandscape ? 168 : 150)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                            .fill(Color.white)
+                                            .shadow(color: Color.black.opacity(0.045), radius: 12, y: 3)
+                                    )
                                 }
-                                .frame(height: isLandscape ? 168 : 150)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                        .fill(Color.white)
-                                        .shadow(color: Color.black.opacity(0.045), radius: 12, y: 3)
-                                )
                             }
                             if !remainingOnline.isEmpty {
                                 if colCount > 1 {
                                     LazyVGrid(columns: gridColumns, spacing: 14) {
                                         ForEach(remainingOnline) { dev in
+                                            let isSelfDev = dev.device_id == localDeviceId
+                                            IOSSwipeToDeleteCard(
+                                                enabled: !isSelfDev && onDelete != nil,
+                                                cornerRadius: 16,
+                                                onDelete: { pendingDeleteDevice = dev }
+                                            ) {
+                                                IOSDeviceCard(
+                                                    device: dev,
+                                                    isSelf: isSelfDev,
+                                                    localDeviceId: localDeviceId,
+                                                    isNudging: nudgingDeviceId == dev.device_id,
+                                                    onNudge: onNudge.map { fn in { fn(dev) } }
+                                                ) { onSelect(dev) }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ForEach(remainingOnline) { dev in
+                                        let isSelfDev = dev.device_id == localDeviceId
+                                        IOSSwipeToDeleteCard(
+                                            enabled: !isSelfDev && onDelete != nil,
+                                            cornerRadius: 16,
+                                            onDelete: { pendingDeleteDevice = dev }
+                                        ) {
                                             IOSDeviceCard(
                                                 device: dev,
-                                                isSelf: dev.device_id == localDeviceId,
+                                                isSelf: isSelfDev,
                                                 localDeviceId: localDeviceId,
                                                 isNudging: nudgingDeviceId == dev.device_id,
                                                 onNudge: onNudge.map { fn in { fn(dev) } }
                                             ) { onSelect(dev) }
                                         }
-                                    }
-                                } else {
-                                    ForEach(remainingOnline) { dev in
-                                        IOSDeviceCard(
-                                            device: dev,
-                                            isSelf: dev.device_id == localDeviceId,
-                                            localDeviceId: localDeviceId,
-                                            isNudging: nudgingDeviceId == dev.device_id,
-                                            onNudge: onNudge.map { fn in { fn(dev) } }
-                                        ) { onSelect(dev) }
                                     }
                                 }
                             }
@@ -2264,20 +2478,34 @@ private struct IOSControllableDevicesTab: View {
                                 if colCount > 1 {
                                     LazyVGrid(columns: gridColumns, spacing: 14) {
                                         ForEach(offlineList) { dev in
-                                            IOSDeviceCard(
-                                                device: dev,
-                                                isSelf: dev.device_id == localDeviceId,
-                                                localDeviceId: localDeviceId
-                                            ) { onSelect(dev) }
+                                            let isSelfDev = dev.device_id == localDeviceId
+                                            IOSSwipeToDeleteCard(
+                                                enabled: !isSelfDev && onDelete != nil,
+                                                cornerRadius: 16,
+                                                onDelete: { pendingDeleteDevice = dev }
+                                            ) {
+                                                IOSDeviceCard(
+                                                    device: dev,
+                                                    isSelf: isSelfDev,
+                                                    localDeviceId: localDeviceId
+                                                ) { onSelect(dev) }
+                                            }
                                         }
                                     }
                                 } else {
                                     ForEach(offlineList) { dev in
-                                        IOSDeviceCard(
-                                            device: dev,
-                                            isSelf: dev.device_id == localDeviceId,
-                                            localDeviceId: localDeviceId
-                                        ) { onSelect(dev) }
+                                        let isSelfDev = dev.device_id == localDeviceId
+                                        IOSSwipeToDeleteCard(
+                                            enabled: !isSelfDev && onDelete != nil,
+                                            cornerRadius: 16,
+                                            onDelete: { pendingDeleteDevice = dev }
+                                        ) {
+                                            IOSDeviceCard(
+                                                device: dev,
+                                                isSelf: isSelfDev,
+                                                localDeviceId: localDeviceId
+                                            ) { onSelect(dev) }
+                                        }
                                     }
                                 }
                             }
@@ -2291,6 +2519,23 @@ private struct IOSControllableDevicesTab: View {
             }
             .refreshable { onRefresh() }
             }
+        }
+        .alert(
+            "确认移除设备",
+            isPresented: Binding(
+                get: { pendingDeleteDevice != nil },
+                set: { if !$0 { pendingDeleteDevice = nil } }
+            ),
+            presenting: pendingDeleteDevice
+        ) { dev in
+            Button("取消", role: .cancel) { pendingDeleteDevice = nil }
+            Button("移除设备", role: .destructive) {
+                let target = dev
+                pendingDeleteDevice = nil
+                onDelete?(target)
+            }
+        } message: { dev in
+            Text("确定将「\(dev.displayLabel)」从账号中移除吗？移除后如需控制需重新登录绑定。")
         }
     }
 

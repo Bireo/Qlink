@@ -2,15 +2,23 @@ package io.qlink.viewer.remote
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,11 +26,39 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.qlink.viewer.QlinkIconCheck
+import io.qlink.viewer.QlinkIconDisplays
+import io.qlink.viewer.QlinkIconEdit
+import io.qlink.viewer.QlinkIconEye
+import io.qlink.viewer.QlinkIconEyeOff
+import io.qlink.viewer.QlinkIconFullscreen
+import io.qlink.viewer.QlinkIconGamepad
+import io.qlink.viewer.QlinkIconKeymap
+import io.qlink.viewer.QlinkIconLock
+import io.qlink.viewer.QlinkIconMicOff
+import io.qlink.viewer.QlinkIconMicOn
+import io.qlink.viewer.QlinkIconMouse
+import io.qlink.viewer.QlinkIconPip
+import io.qlink.viewer.QlinkIconPointerArrow
+import io.qlink.viewer.QlinkIconPower
+import io.qlink.viewer.QlinkIconQuality
+import io.qlink.viewer.QlinkIconRefreshReset
+import io.qlink.viewer.QlinkIconRotateScreen
+import io.qlink.viewer.QlinkIconSettings
+import io.qlink.viewer.QlinkIconShieldCheck
+import io.qlink.viewer.QlinkIconTerminal
+import io.qlink.viewer.QlinkIconTools
+import io.qlink.viewer.QlinkIconTouchHand
+import io.qlink.viewer.QlinkIconVolumeOff
+import io.qlink.viewer.QlinkIconVolumeOn
+import io.qlink.viewer.QlinkRemoteWindowsIcon
 
 enum class DrawerRoute(val allowsExpandedHeight: Boolean) {
     MAIN(true),
@@ -58,6 +94,7 @@ fun RemoteActionDrawerHost(
     onExitRemote: () -> Unit,
     onCloseDrawer: () -> Unit,
     modifier: Modifier = Modifier,
+    topDragModifier: Modifier = Modifier,
     onRequestExpand: () -> Unit = {},
     onRouteCanExpandChanged: (Boolean) -> Unit = {},
     onAuthenticateSystemUnlock: (
@@ -108,6 +145,7 @@ fun RemoteActionDrawerHost(
                 keymapStore = keymapStore,
                 scrollState = scrollStates.getValue(DrawerRoute.MAIN),
                 quickRowScrollState = mainQuickRowScrollState,
+                topDragModifier = topDragModifier,
                 onPush = ::push,
                 onRotateScreen = onRotateScreen,
                 onToggleSound = onToggleSound,
@@ -307,11 +345,177 @@ fun RemoteActionDrawerHost(
 }
 
 @Composable
+private fun DrawerQuickTile(
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+    iconContent: @Composable (Color) -> Unit,
+) {
+    val context = LocalContext.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "drawer_tile_scale",
+    )
+    val bg by animateColorAsState(
+        targetValue = if (active) RemoteColors.PrimaryBlue else RemoteColors.CardSurfaceAlt,
+        label = "drawer_tile_bg",
+    )
+    Surface(
+        onClick = {
+            RemoteHaptics.tick(context)
+            onClick()
+        },
+        interactionSource = interactionSource,
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = BorderStroke(0.7.dp, if (active) Color(0x40FFFFFF) else RemoteColors.Divider),
+        modifier = Modifier
+            .size(width = 64.dp, height = 58.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            iconContent(Color.White)
+            Spacer(Modifier.height(5.dp))
+            Text(
+                text = label,
+                color = if (active) Color.White else Color(0xE6FFFFFF),
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerNavRow(
+    title: String,
+    subtitle: String? = null,
+    valueText: String? = null,
+    highlightColor: Color? = null,
+    iconContent: (@Composable (Color) -> Unit)? = null,
+    onClick: () -> Unit,
+) {
+    val fg = highlightColor ?: RemoteColors.TextPrimary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (iconContent != null) {
+            iconContent(fg)
+            Spacer(Modifier.width(11.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = fg,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = RemoteColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                )
+            }
+        }
+        if (!valueText.isNullOrBlank()) {
+            Text(
+                text = valueText,
+                color = RemoteColors.TextSecondary,
+                fontSize = 13.sp,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(4.dp))
+        }
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = RemoteColors.TextSecondary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun DrawerSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    subtitle: String? = null,
+    iconContent: (@Composable (Color) -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                RemoteHaptics.tick(context)
+                onCheckedChange(!checked)
+            }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (iconContent != null) {
+            iconContent(RemoteColors.TextPrimary)
+            Spacer(Modifier.width(11.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = RemoteColors.TextPrimary,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    color = RemoteColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.5.sp,
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        AppleCupertinoSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            activeColor = RemoteColors.PrimaryBlue,
+            inactiveTrackColor = Color(0xFF2D313B),
+        )
+    }
+}
+
+@Composable
 private fun MainDrawerPage(
     controller: RemoteSessionController,
     keymapStore: KeymapProfileStore,
     scrollState: ScrollState,
     quickRowScrollState: ScrollState,
+    topDragModifier: Modifier = Modifier,
     onPush: (DrawerRoute) -> Unit,
     onRotateScreen: () -> Unit,
     onToggleSound: () -> Unit,
@@ -328,8 +532,13 @@ private fun MainDrawerPage(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // 1. Top Data Usage & Privacy Security Warning
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        // 1. Top Data Usage & Privacy Security Warning (participates in Portrait pull-down/expand drag hotzone)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(topDragModifier),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -350,45 +559,50 @@ private fun MainDrawerPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = RemoteColors.WarningOrange, modifier = Modifier.size(14.dp))
+                    QlinkIconShieldCheck(tint = RemoteColors.WarningOrange, size = 14.dp)
                     Text("隐私安全状态需关注", color = RemoteColors.WarningOrange, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
 
-        // 2. Horizontal Refined Quick Tiles Row (Item 2: sleek circular-halo icons & balanced layout)
+        // 2. Horizontal Refined Quick Tiles Row using unified QlinkIcons
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(quickRowScrollState),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            RemoteQuickTile(Icons.Rounded.PowerSettingsNew, "退出远控") { onExitRemote() }
+            DrawerQuickTile("退出远控", onClick = onExitRemote) { tint -> QlinkIconPower(tint = tint, size = 19.dp) }
             if (!controller.viewOnly) {
-                RemoteQuickTile(Icons.Rounded.VisibilityOff, "隐藏底栏") {
+                DrawerQuickTile("隐藏底栏", onClick = {
                     onCloseDrawer()
                     controller.toolbarCollapsed = true
-                }
+                }) { tint -> QlinkIconEyeOff(tint = tint, size = 19.dp) }
             }
-            RemoteQuickTile(Icons.Rounded.ScreenRotation, "旋转屏幕") { onRotateScreen() }
-            RemoteQuickTile(
-                icon = if (controller.soundEnabled) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeOff,
+            DrawerQuickTile("旋转屏幕", onClick = onRotateScreen) { tint -> QlinkIconRotateScreen(tint = tint, size = 19.dp) }
+            DrawerQuickTile(
                 label = "声音",
                 active = controller.soundEnabled,
-            ) { onToggleSound() }
-            RemoteQuickTile(
-                icon = Icons.Rounded.Visibility,
+                onClick = onToggleSound,
+            ) { tint ->
+                if (controller.soundEnabled) QlinkIconVolumeOn(tint = tint, size = 19.dp)
+                else QlinkIconVolumeOff(tint = tint, size = 19.dp)
+            }
+            DrawerQuickTile(
                 label = "仅观看",
                 active = controller.viewOnly,
-            ) {
-                controller.viewOnly = !controller.viewOnly
-            }
-            RemoteQuickTile(Icons.Rounded.PictureInPictureAlt, "小窗模式", active = controller.isPipMode) {
+                onClick = {
+                    val next = !controller.viewOnly
+                    controller.viewOnly = next
+                    if (next) controller.releaseAllRemoteInput()
+                },
+            ) { tint -> QlinkIconEye(tint = tint, size = 19.dp) }
+            DrawerQuickTile("小窗模式", active = controller.isPipMode, onClick = {
                 onCloseDrawer()
                 onEnterPip()
-            }
+            }) { tint -> QlinkIconPip(tint = tint, size = 19.dp) }
             if (!controller.viewOnly) {
-                RemoteQuickTile(Icons.Rounded.Fullscreen, "全屏窗口", active = controller.fullscreenWindowGuideActive) {
+                DrawerQuickTile("全屏窗口", active = controller.fullscreenWindowGuideActive, onClick = {
                     controller.fullscreenWindowGuideActive = !controller.fullscreenWindowGuideActive
                     onCloseDrawer()
                     controller.inlineToast = if (controller.fullscreenWindowGuideActive) {
@@ -396,24 +610,29 @@ private fun MainDrawerPage(
                     } else {
                         "已退出全屏窗口引导"
                     }
-                }
+                }) { tint -> QlinkIconFullscreen(tint = tint, size = 19.dp) }
                 if (controller.quickSwitchScreenInTopBar) {
-                    RemoteQuickTile(Icons.Rounded.Monitor, "切换屏幕") { controller.cycleNextDisplay() }
+                    DrawerQuickTile("切换屏幕", onClick = { controller.cycleNextDisplay() }) { tint ->
+                        QlinkIconDisplays(tint = tint, size = 19.dp)
+                    }
                 }
                 if (controller.micQuickBarVisible) {
-                    RemoteQuickTile(Icons.Rounded.Mic, "麦克风", active = controller.micActive) {
+                    DrawerQuickTile("麦克风", active = controller.micActive, onClick = {
                         controller.micActive = !controller.micActive
+                    }) { tint ->
+                        if (controller.micActive) QlinkIconMicOn(tint = tint, size = 19.dp)
+                        else QlinkIconMicOff(tint = tint, size = 19.dp)
                     }
                 }
             }
         }
 
-        // 3. Req 14 & Item 2: Removed redundant "操作" title; hide control sections in Watch-Only Mode
+        // 3. Control sections (hidden in Watch-Only Mode)
         if (!controller.viewOnly) {
             RemoteCardGroup {
-                RemoteSwitchRow(
+                DrawerSwitchRow(
                     title = "启用按键映射",
-                    icon = Icons.Rounded.KeyboardCommandKey,
+                    iconContent = { tint -> QlinkIconKeymap(tint = tint, size = 20.dp) },
                     checked = controller.keymapEnabled,
                     onCheckedChange = {
                         controller.keymapEnabled = it
@@ -446,20 +665,43 @@ private fun MainDrawerPage(
                         selectedIndex = if (controller.inputMode == ControlInputMode.TOUCH) 0 else 1,
                         onSelect = { idx ->
                             controller.inputMode = if (idx == 0) ControlInputMode.TOUCH else ControlInputMode.MOUSE_POINTER
+                            if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
+                                controller.precisionPointerMode = false
+                            } else {
+                                controller.mouseButtonsEditMode = false
+                            }
                             controller.persist()
                         },
                     )
                 }
                 RemoteRowDivider()
                 if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
-                    RemoteSwitchRow(
+                    DrawerSwitchRow(
                         title = "显示鼠标按键",
+                        iconContent = { tint -> QlinkIconMouse(tint = tint, size = 19.dp) },
                         checked = controller.showMouseButtons,
                         onCheckedChange = {
                             controller.showMouseButtons = it
+                            if (!it) controller.mouseButtonsEditMode = false
                             controller.persist()
                         },
                     )
+                    if (controller.showMouseButtons) {
+                        RemoteRowDivider()
+                        DrawerSwitchRow(
+                            title = "调整鼠标按键位置",
+                            subtitle = "开启后可在画布自由拖动左/中/右键及滚轮条",
+                            iconContent = { tint -> QlinkIconEdit(tint = tint, size = 18.dp) },
+                            checked = controller.mouseButtonsEditMode,
+                            onCheckedChange = { enabled ->
+                                controller.mouseButtonsEditMode = enabled
+                                if (enabled) {
+                                    onCloseDrawer()
+                                    controller.inlineToast = "拖动蓝框内鼠标按键调整位置，完成后点击顶部「完成」"
+                                }
+                            },
+                        )
+                    }
                     RemoteRowDivider()
                     var sliderMode by remember { mutableIntStateOf(if (controller.showMouseButtons) 0 else 1) }
                     LaunchedEffect(controller.showMouseButtons) {
@@ -567,12 +809,7 @@ private fun MainDrawerPage(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.RestartAlt,
-                                    contentDescription = "重置按键位置",
-                                    tint = RemoteColors.PrimaryBlue,
-                                    modifier = Modifier.size(14.dp),
-                                )
+                                QlinkIconRefreshReset(tint = RemoteColors.PrimaryBlue, size = 14.dp)
                                 Text(
                                     text = "重置位置",
                                     color = RemoteColors.TextPrimary,
@@ -585,9 +822,10 @@ private fun MainDrawerPage(
                         }
                     }
                 } else {
-                    RemoteSwitchRow(
+                    DrawerSwitchRow(
                         title = "平板触控模式",
                         subtitle = "支持多点触屏直控",
+                        iconContent = { tint -> QlinkIconTouchHand(tint = tint, size = 19.dp) },
                         checked = controller.tabletTouchMode,
                         onCheckedChange = {
                             controller.tabletTouchMode = it
@@ -595,8 +833,10 @@ private fun MainDrawerPage(
                         },
                     )
                     RemoteRowDivider()
-                    RemoteSwitchRow(
+                    DrawerSwitchRow(
                         title = "显示虚拟光标",
+                        subtitle = "双指轻点画面亦可随时呼出/收起精准虚拟箭头",
+                        iconContent = { tint -> QlinkIconPointerArrow(tint = tint, size = 19.dp) },
                         checked = controller.virtualMouseInTouch,
                         onCheckedChange = {
                             controller.virtualMouseInTouch = it
@@ -607,31 +847,44 @@ private fun MainDrawerPage(
             }
         }
 
-        // 4. Secondary Settings Entries
+        // 4. Secondary Settings Entries using unified QlinkIcons
         RemoteCardGroup {
-            RemoteNavRow("画质", icon = Icons.Rounded.HighQuality) { onPush(DrawerRoute.QUALITY) }
-            RemoteRowDivider()
-            RemoteNavRow("屏幕", icon = Icons.Rounded.DesktopWindows) { onPush(DrawerRoute.SCREEN) }
-            if (!controller.viewOnly) {
-                RemoteRowDivider()
-                RemoteNavRow("外设", icon = Icons.Rounded.Usb) { onPush(DrawerRoute.PERIPHERALS) }
-                RemoteRowDivider()
-                RemoteNavRow(
-                    title = "安全",
-                    icon = Icons.Rounded.Shield,
-                    highlightColor = if (controller.privacyAttentionNeeded) RemoteColors.WarningOrange else null,
-                ) { onPush(DrawerRoute.SECURITY) }
-                RemoteRowDivider()
-                RemoteNavRow("工具", icon = Icons.Rounded.Build) { onPush(DrawerRoute.TOOLS) }
+            DrawerNavRow("画质", iconContent = { tint -> QlinkIconQuality(tint = tint, size = 20.dp) }) {
+                onPush(DrawerRoute.QUALITY)
             }
             RemoteRowDivider()
-            RemoteNavRow("更多", icon = Icons.Rounded.GridView) { onPush(DrawerRoute.MORE) }
+            DrawerNavRow("屏幕", iconContent = { tint -> QlinkIconDisplays(tint = tint, size = 20.dp) }) {
+                onPush(DrawerRoute.SCREEN)
+            }
+            if (!controller.viewOnly) {
+                RemoteRowDivider()
+                DrawerNavRow("外设", iconContent = { tint -> QlinkIconGamepad(tint = tint, size = 20.dp) }) {
+                    onPush(DrawerRoute.PERIPHERALS)
+                }
+                RemoteRowDivider()
+                DrawerNavRow(
+                    title = "安全",
+                    highlightColor = if (controller.privacyAttentionNeeded) RemoteColors.WarningOrange else null,
+                    iconContent = { tint -> QlinkIconShieldCheck(tint = tint, size = 20.dp) },
+                ) { onPush(DrawerRoute.SECURITY) }
+                RemoteRowDivider()
+                DrawerNavRow("工具", iconContent = { tint -> QlinkIconTools(tint = tint, size = 20.dp) }) {
+                    onPush(DrawerRoute.TOOLS)
+                }
+            }
+            RemoteRowDivider()
+            DrawerNavRow("更多", iconContent = { tint -> QlinkIconSettings(tint = tint, size = 20.dp) }) {
+                onPush(DrawerRoute.MORE)
+            }
         }
 
         // 5. System Quick Actions Card (hidden in Watch-Only mode)
         if (!controller.viewOnly) {
             RemoteCardGroup {
-                RemoteNavRow("系统快捷操作", icon = Icons.Rounded.Window) { onPush(DrawerRoute.SYSTEM_ACTIONS) }
+                DrawerNavRow(
+                    title = "系统快捷操作",
+                    iconContent = { tint -> QlinkRemoteWindowsIcon(tint = tint, size = 19.dp) },
+                ) { onPush(DrawerRoute.SYSTEM_ACTIONS) }
             }
         }
 
@@ -1413,9 +1666,9 @@ private fun ToolsSubPage(
                     controller.showFileTransferModal = true
                 }
                 RemoteRowDivider()
-                RemoteNavRow(
+                DrawerNavRow(
                     title = "远程终端",
-                    icon = Icons.Rounded.Terminal,
+                    iconContent = { tint -> QlinkIconTerminal(tint = tint, size = 20.dp) },
                     subtitle = "直连电脑命令行",
                 ) {
                     onCloseDrawer()
@@ -1478,8 +1731,8 @@ private fun MoreSubPage(
                 ) { onPush(DrawerRoute.MORE_AUTOHIDE) }
                 RemoteRowDivider()
                 RemoteSwitchRow(
-                    title = "智能鼠标",
-                    subtitle = "光标漂移时可关闭",
+                    title = "智能指针加速",
+                    subtitle = "开启触控板指针加速曲线：慢移精准微调、快滑大幅提速；关闭则 1:1 线性移动",
                     checked = controller.smartMouseEnabled,
                     onCheckedChange = {
                         controller.smartMouseEnabled = it
@@ -1582,7 +1835,7 @@ private fun AutoHideToolbarSubPage(controller: RemoteSessionController, scrollSt
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(m.label, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                        if (sel) Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White)
+                        if (sel) QlinkIconCheck(tint = Color.White, size = 18.dp)
                     }
                     if (idx < AutoHideToolbarMode.entries.lastIndex) RemoteRowDivider()
                 }
@@ -1603,14 +1856,14 @@ private fun SystemActionsSubPage(
         RemoteDrawerHeader("系统快捷操作", onBack)
         Column(modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             RemoteCardGroup {
-                RemoteNavRow("锁定桌面", icon = Icons.Rounded.Lock) {
+                DrawerNavRow("锁定桌面", iconContent = { tint -> QlinkIconLock(tint = tint, size = 20.dp) }) {
                     controller.triggerLockWorkstation()
                     controller.inlineToast = "已发送锁屏指令"
                 }
                 RemoteRowDivider()
-                RemoteNavRow("重启电脑", icon = Icons.Rounded.RestartAlt) { onRequestPowerConfirm("重启电脑") }
+                DrawerNavRow("重启电脑", iconContent = { tint -> QlinkIconRefreshReset(tint = tint, size = 20.dp) }) { onRequestPowerConfirm("重启电脑") }
                 RemoteRowDivider()
-                RemoteNavRow("关机", icon = Icons.Rounded.PowerSettingsNew) { onRequestPowerConfirm("关机") }
+                DrawerNavRow("关机", iconContent = { tint -> QlinkIconPower(tint = tint, size = 20.dp) }) { onRequestPowerConfirm("关机") }
             }
             RemoteCardGroup {
                 RemoteNavRow("任务管理器", icon = Icons.Rounded.DeveloperBoard) {

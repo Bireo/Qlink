@@ -1059,6 +1059,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let outbound_task = rt_handle.spawn(async move {
                 let mut rx = tx_cmd_rx.lock().await;
                 let mut mic_seq = 1u32;
+                let mut mic_ts_48k = 0u32;
+                let mut mic_pcm_buf: Vec<i16> = Vec::with_capacity(960 * 2 * 4);
                 let mut mic_adpcm = StereoAdpcmEncoder::new();
                 let mut clip_seq = 1u64;
                 let mut last_clip_sent_at = Instant::now() - Duration::from_secs(2);
@@ -1143,10 +1145,25 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     })).await;
                                 }
                                 Some(OutboundCmd::MicPcm(pcm)) => {
-                                    let adpcm = mic_adpcm.encode_packet(&pcm);
-                                    let ts_48k = mic_seq.wrapping_mul(960);
-                                    let _ = tx_session.send_mic_packet(mic_seq, ts_48k, &adpcm);
-                                    mic_seq = mic_seq.wrapping_add(1);
+                                    // Slice arbitrary OS capture buffers (e.g. iOS 4096-4800 frames)
+                                    // into fixed 20ms (960 stereo frames = 1920 i16 samples) chunks
+                                    // so every ADPCM packet stays <= 977B (safely below QUIC MTU).
+                                    const MIC_CHUNK_SAMPLES: usize = 960 * 2;
+                                    const MIC_MAX_BACKLOG_SAMPLES: usize = MIC_CHUNK_SAMPLES * 6;
+                                    mic_pcm_buf.extend_from_slice(&pcm);
+                                    if mic_pcm_buf.len() > MIC_MAX_BACKLOG_SAMPLES {
+                                        let drop_n = mic_pcm_buf.len() - MIC_MAX_BACKLOG_SAMPLES;
+                                        let aligned = drop_n - (drop_n % 2);
+                                        mic_pcm_buf.drain(..aligned);
+                                    }
+                                    while mic_pcm_buf.len() >= MIC_CHUNK_SAMPLES {
+                                        let chunk: Vec<i16> =
+                                            mic_pcm_buf.drain(..MIC_CHUNK_SAMPLES).collect();
+                                        let adpcm = mic_adpcm.encode_packet(&chunk);
+                                        let _ = tx_session.send_mic_packet(mic_seq, mic_ts_48k, &adpcm);
+                                        mic_seq = mic_seq.wrapping_add(1);
+                                        mic_ts_48k = mic_ts_48k.wrapping_add(960);
+                                    }
                                 }
                                 Some(OutboundCmd::RequestIdr) => {
                                     if last_idr_sent.elapsed() >= Duration::from_millis(350) {

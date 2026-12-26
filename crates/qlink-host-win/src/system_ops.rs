@@ -953,6 +953,7 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         // 2. Attach thread to Winlogon / active input desktop when permitted (SYSTEM service).
         let mut original_desk: Option<HDESK> = None;
         let mut attached_desk: Option<HDESK> = None;
+        let mut open_input_denied = false;
         unsafe {
             let orig = GetThreadDesktop(GetCurrentThreadId()).ok();
             match OpenInputDesktop(
@@ -966,6 +967,7 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                             error = %e,
                             "UnlockSession SetThreadDesktop failed; attempting SendInput fallback on current desktop"
                         );
+                        open_input_denied = true;
                         let _ = CloseDesktop(hdesk);
                     } else {
                         original_desk = orig;
@@ -973,46 +975,49 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                     }
                 }
                 Err(e) => {
+                    open_input_denied = true;
                     tracing::warn!(
                         error = %e,
-                        "UnlockSession OpenInputDesktop(GENERIC_ALL) denied (non-SYSTEM host cannot inject into Winlogon Secure Desktop); attempting SendInput fallback on current desktop"
+                        "UnlockSession OpenInputDesktop(GENERIC_ALL) denied (non-SYSTEM host cannot inject into Winlogon Secure Desktop)"
                     );
                 }
             }
         }
 
-        let send_vk = |vk: VIRTUAL_KEY| unsafe {
-            let pair = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: KEYBD_EVENT_FLAGS(0),
-                            time: 0,
-                            dwExtraInfo: 0,
+        let send_vk = |vk: VIRTUAL_KEY| -> u32 {
+            unsafe {
+                let pair = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                wScan: 0,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
                         },
                     },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
                         },
                     },
-                },
-            ];
-            let _ = SendInput(&pair, std::mem::size_of::<INPUT>() as i32);
+                ];
+                SendInput(&pair, std::mem::size_of::<INPUT>() as i32)
+            }
         };
 
         // 3. Dismiss Windows Lock Screen curtain and wait for password/PIN field focus.
-        send_vk(VK_SPACE);
+        let mut total_sent = send_vk(VK_SPACE);
         std::thread::sleep(Duration::from_millis(550));
 
         // 4. Type each UTF-16 code unit via KEYEVENTF_UNICODE with 12ms spacing, then Enter.
@@ -1044,13 +1049,16 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                         },
                     },
                 ];
-                let _ = SendInput(&pair, std::mem::size_of::<INPUT>() as i32);
+                total_sent = total_sent.saturating_add(SendInput(
+                    &pair,
+                    std::mem::size_of::<INPUT>() as i32,
+                ));
             }
             std::thread::sleep(Duration::from_millis(12));
         }
 
         std::thread::sleep(Duration::from_millis(80));
-        send_vk(VK_RETURN);
+        total_sent = total_sent.saturating_add(send_vk(VK_RETURN));
 
         // 5. Restore original thread desktop & close handle cleanly.
         unsafe {
@@ -1060,6 +1068,16 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                 }
                 let _ = CloseDesktop(hdesk);
             }
+        }
+        if open_input_denied && total_sent == 0 {
+            return Err(anyhow!(
+                "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Windows denied input injection to Winlogon lock screen (requires SYSTEM service mode)"
+            ));
+        }
+        if open_input_denied {
+            return Err(anyhow!(
+                "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Host is running without SYSTEM desktop access; lock-screen unlock keystrokes were not delivered to Winlogon"
+            ));
         }
         Ok(())
     })();
@@ -1073,6 +1091,177 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
     zeroize_string(&mut password);
     Ok(())
 }
+
+/// Real-time kill-switch check (no `OnceLock`) for Host Modern Standby power keepalive.
+fn power_keepalive_disabled() -> bool {
+    std::env::var("QLINK_DISABLE_POWER_KEEPALIVE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+        })
+}
+
+/// Spawns a permanent OS thread that keeps `qlink-host-win` awake and reachable across Windows
+/// 10/11 Lock Screen & Modern Standby (S0ix) using `PowerCreateRequest`
+/// (`PowerRequestExecutionRequired` + `PowerRequestSystemRequired`), `SetThreadExecutionState`,
+/// and a hidden Win32 message window listening for `WM_POWERBROADCAST` & `WM_WTSSESSION_CHANGE`
+/// to trigger instant Hub signaling reconnects on resume/unlock.
+#[cfg(windows)]
+pub fn spawn_host_power_keepalive() {
+    if power_keepalive_disabled() {
+        tracing::info!("Host power keepalive disabled via QLINK_DISABLE_POWER_KEEPALIVE");
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("qlink-power-keepalive".into())
+        .spawn(|| {
+            use windows::core::{PCWSTR, PWSTR};
+            use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::System::Power::{
+                PowerClearRequest, PowerCreateRequest, PowerRequestExecutionRequired,
+                PowerRequestSystemRequired, PowerSetRequest, SetThreadExecutionState,
+                ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+            };
+            use windows::Win32::System::RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            };
+            use windows::Win32::System::Threading::{
+                POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC,
+                PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST,
+                WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_UNLOCK,
+            };
+
+            unsafe extern "system" fn power_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                match msg {
+                    WM_POWERBROADCAST => {
+                        let ev = wparam.0 as u32;
+                        if ev == PBT_APMRESUMEAUTOMATIC
+                            || ev == PBT_APMRESUMESUSPEND
+                            || ev == PBT_POWERSETTINGCHANGE
+                        {
+                            if !power_keepalive_disabled() {
+                                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                            }
+                            tracing::info!(
+                                power_event = ev,
+                                "Host received WM_POWERBROADCAST wake/power event; notifying netmon for instant Hub reconnect"
+                            );
+                            qlink_net::netmon::notify_network_changed(
+                                qlink_net::netmon::NetworkChangeSource::OsCallback,
+                            );
+                        }
+                        LRESULT(1)
+                    }
+                    WM_WTSSESSION_CHANGE => {
+                        let ev = wparam.0 as u32;
+                        if ev == WTS_SESSION_UNLOCK {
+                            tracing::info!(
+                                "Host received WTS_SESSION_UNLOCK; triggering netmon connectivity refresh"
+                            );
+                            qlink_net::netmon::notify_network_changed(
+                                qlink_net::netmon::NetworkChangeSource::OsCallback,
+                            );
+                        }
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+
+            unsafe {
+                // 1. Classic thread execution state (held permanently on this dedicated OS thread).
+                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+
+                // 2. Modern Standby (S0ix) PowerRequest: prevents DAM from freezing Host on screen-off/lock.
+                let mut reason_w: Vec<u16> = "Qlink Remote Host online keepalive\0"
+                    .encode_utf16()
+                    .collect();
+                let ctx = REASON_CONTEXT {
+                    Version: 0, // POWER_REQUEST_CONTEXT_VERSION
+                    Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                    Reason: REASON_CONTEXT_0 {
+                        SimpleReasonString: PWSTR(reason_w.as_mut_ptr()),
+                    },
+                };
+                let power_req = PowerCreateRequest(&ctx).ok();
+                if let Some(req) = power_req {
+                    let sys_ok = PowerSetRequest(req, PowerRequestSystemRequired).is_ok();
+                    let exec_ok = PowerSetRequest(req, PowerRequestExecutionRequired).is_ok();
+                    tracing::info!(
+                        system_required = sys_ok,
+                        execution_required = exec_ok,
+                        "Host Modern Standby PowerRequest active"
+                    );
+                } else {
+                    tracing::warn!("PowerCreateRequest unavailable; relying on SetThreadExecutionState");
+                }
+
+                // 3. Hidden message-only window to catch WM_POWERBROADCAST & WTS_SESSION_UNLOCK.
+                let class_w: Vec<u16> = "QlinkHostPowerKeepAliveWnd\0".encode_utf16().collect();
+                let hinst = GetModuleHandleW(None).unwrap_or_default();
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(power_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: PCWSTR(class_w.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let hwnd = CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(class_w.as_ptr()),
+                    PCWSTR::null(),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    hinst,
+                    None,
+                )
+                .ok();
+                if let Some(h) = hwnd {
+                    let wts_reg = WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION).is_ok();
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    if wts_reg {
+                        let _ = WTSUnRegisterSessionNotification(h);
+                    }
+                    let _ = DestroyWindow(h);
+                } else {
+                    // Fallback keepalive park so PowerRequest & ES_CONTINUOUS remain active.
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                }
+                if let Some(req) = power_req {
+                    let _ = PowerClearRequest(req, PowerRequestExecutionRequired);
+                    let _ = PowerClearRequest(req, PowerRequestSystemRequired);
+                    let _ = windows::Win32::Foundation::CloseHandle(req);
+                }
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_host_power_keepalive() {}
 
 #[cfg(test)]
 mod tests {

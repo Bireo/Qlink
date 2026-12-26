@@ -830,7 +830,9 @@ mod wasapi {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+                let device = enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let fmt = pcm_48k_stereo_format();
                 let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM

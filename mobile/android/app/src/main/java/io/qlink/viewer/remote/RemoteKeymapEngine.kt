@@ -32,12 +32,20 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.qlink.viewer.QlinkIconClose
+import io.qlink.viewer.QlinkIconEdit
+import io.qlink.viewer.QlinkIconEye
+import io.qlink.viewer.QlinkIconEyeOff
+import io.qlink.viewer.QlinkRemoteKeyboardIcon
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.PI
@@ -71,16 +79,72 @@ data class KeymapWidget(
     val vks: List<Int> = emptyList(),
     val mouseButton: Int = 1, // 1=left, 2=right, 3=middle
     val sectors: List<RadialSectorItem> = emptyList(),
-    val portraitXNorm: Float? = null, // Independent Portrait 0..1 (Req 7)
+    val portraitXNorm: Float? = null, // Independent Portrait 0..1
     val portraitYNorm: Float? = null,
 ) {
     fun posX(isLandscape: Boolean): Float = if (isLandscape) xNorm else (portraitXNorm ?: xNorm.coerceIn(0.10f, 0.90f))
     fun posY(isLandscape: Boolean): Float = if (isLandscape) yNorm else (portraitYNorm ?: yNorm.coerceIn(0.14f, 0.86f))
     fun withPosition(nx: Float, ny: Float, isLandscape: Boolean): KeymapWidget {
-        val cx = nx.coerceIn(0.06f, 0.94f)
-        val cy = ny.coerceIn(0.12f, 0.90f)
+        val cx = nx.coerceIn(0.03f, 0.97f)
+        val cy = ny.coerceIn(0.04f, 0.96f)
         return if (isLandscape) copy(xNorm = cx, yNorm = cy) else copy(portraitXNorm = cx, portraitYNorm = cy)
     }
+}
+
+internal data class KeymapWidgetLayout(
+    val widthDp: Float,
+    val heightDp: Float,
+    val leftPx: Int,
+    val topPx: Int,
+    val centerXPx: Float,
+    val centerYPx: Float,
+)
+
+/**
+ * Single source of truth for Keymap widget geometry & safe-area clamping,
+ * shared 100% identically by both [KeymapEditorScreen] and [KeymapRuntimeOverlay]
+ * to guarantee pixel-exact 0-drift parity between editing and runtime.
+ */
+internal fun computeKeymapWidgetLayout(
+    widget: KeymapWidget,
+    keymapScale: Float,
+    isLandscape: Boolean,
+    containerWidthPx: Float,
+    containerHeightPx: Float,
+    density: Density,
+    safeLeftPx: Float,
+    safeTopPx: Float,
+    safeRightPx: Float,
+    safeBottomPx: Float,
+): KeymapWidgetLayout {
+    val scaledSize = (widget.sizeDp * keymapScale).coerceIn(32f, 220f)
+    val widthDp = if (widget.type == KeymapWidgetType.SCROLL_WHEEL) {
+        (scaledSize * 0.54f).coerceAtLeast(32f)
+    } else {
+        scaledSize
+    }
+    val heightDp = if (widget.type == KeymapWidgetType.SCROLL_WHEEL) {
+        (scaledSize * 1.45f).coerceAtLeast(112f)
+    } else {
+        scaledSize
+    }
+    val widthPx = with(density) { widthDp.dp.toPx() }
+    val heightPx = with(density) { heightDp.dp.toPx() }
+    val padPx = with(density) { 8.dp.toPx() }
+    val minCx = safeLeftPx + padPx + widthPx * 0.5f
+    val maxCx = (containerWidthPx - safeRightPx - padPx - widthPx * 0.5f).coerceAtLeast(minCx)
+    val minCy = safeTopPx + padPx + heightPx * 0.5f
+    val maxCy = (containerHeightPx - safeBottomPx - padPx - heightPx * 0.5f).coerceAtLeast(minCy)
+    val cx = (widget.posX(isLandscape) * containerWidthPx).coerceIn(minCx, maxCx)
+    val cy = (widget.posY(isLandscape) * containerHeightPx).coerceIn(minCy, maxCy)
+    return KeymapWidgetLayout(
+        widthDp = widthDp,
+        heightDp = heightDp,
+        leftPx = (cx - widthPx * 0.5f).roundToInt(),
+        topPx = (cy - heightPx * 0.5f).roundToInt(),
+        centerXPx = cx,
+        centerYPx = cy,
+    )
 }
 
 data class Camera3DConfig(
@@ -156,6 +220,25 @@ class KeymapProfileStore(context: Context) {
     }
 
     companion object {
+        private val defaultPortraitAnchors: Map<String, Pair<Float, Float>> = mapOf(
+            "wheel_edit" to (0.20f to 0.58f),
+            "wheel_confirm" to (0.20f to 0.74f),
+            "m_left" to (0.22f to 0.85f),
+            "m_mid" to (0.50f to 0.85f),
+            "m_right" to (0.78f to 0.85f),
+            "k_back" to (0.82f to 0.50f),
+            "k_kb" to (0.82f to 0.60f),
+            "k_scroll" to (0.86f to 0.73f),
+            "w" to (0.24f to 0.66f),
+            "a" to (0.11f to 0.74f),
+            "s" to (0.24f to 0.82f),
+            "d" to (0.37f to 0.74f),
+            "space" to (0.84f to 0.82f),
+            "shift" to (0.64f to 0.83f),
+            "fire" to (0.84f to 0.66f),
+            "aim" to (0.66f to 0.68f),
+        )
+
         fun defaultProfiles(): List<KeymapProfile> = listOf(
             KeymapProfile(
                 id = "codex",
@@ -165,8 +248,8 @@ class KeymapProfileStore(context: Context) {
                         id = "wheel_edit",
                         type = KeymapWidgetType.RADIAL_WHEEL,
                         label = "效率轮盘",
-                        xNorm = 0.19f,
-                        yNorm = 0.41f,
+                        xNorm = 0.16f,
+                        yNorm = 0.40f,
                         sizeDp = 156f,
                         sectors = listOf(
                             RadialSectorItem("复制", listOf(0x11, 0x43)),
@@ -175,25 +258,29 @@ class KeymapProfileStore(context: Context) {
                             RadialSectorItem("撤回", listOf(0x11, 0x5A)),
                             RadialSectorItem("粘贴", listOf(0x11, 0x56)),
                         ),
+                        portraitXNorm = 0.20f,
+                        portraitYNorm = 0.58f,
                     ),
                     KeymapWidget(
                         id = "wheel_confirm",
                         type = KeymapWidgetType.RADIAL_WHEEL,
                         label = "确认轮盘",
-                        xNorm = 0.17f,
+                        xNorm = 0.16f,
                         yNorm = 0.68f,
                         sizeDp = 122f,
                         sectors = listOf(
                             RadialSectorItem("Enter", listOf(0x0D)),
                             RadialSectorItem("Esc", listOf(0x1B)),
                         ),
+                        portraitXNorm = 0.20f,
+                        portraitYNorm = 0.74f,
                     ),
-                    KeymapWidget("m_left", KeymapWidgetType.MOUSE_BUTTON, "左键", 0.35f, 0.80f, 54f, mouseButton = 1),
-                    KeymapWidget("m_mid", KeymapWidgetType.MOUSE_BUTTON, "中键", 0.43f, 0.80f, 54f, mouseButton = 3),
-                    KeymapWidget("m_right", KeymapWidgetType.MOUSE_BUTTON, "右键", 0.55f, 0.82f, 54f, mouseButton = 2),
-                    KeymapWidget("k_back", KeymapWidgetType.SINGLE_KEY, "Back", 0.79f, 0.32f, 54f, vks = listOf(0x08)),
-                    KeymapWidget("k_kb", KeymapWidgetType.KEYBOARD_TRIGGER, "键盘", 0.86f, 0.32f, 54f),
-                    KeymapWidget("k_scroll", KeymapWidgetType.SCROLL_WHEEL, "滚轮", 0.84f, 0.54f, 64f),
+                    KeymapWidget("m_left", KeymapWidgetType.MOUSE_BUTTON, "左键", 0.34f, 0.80f, 54f, mouseButton = 1, portraitXNorm = 0.22f, portraitYNorm = 0.85f),
+                    KeymapWidget("m_mid", KeymapWidgetType.MOUSE_BUTTON, "中键", 0.44f, 0.80f, 54f, mouseButton = 3, portraitXNorm = 0.50f, portraitYNorm = 0.85f),
+                    KeymapWidget("m_right", KeymapWidgetType.MOUSE_BUTTON, "右键", 0.56f, 0.80f, 54f, mouseButton = 2, portraitXNorm = 0.78f, portraitYNorm = 0.85f),
+                    KeymapWidget("k_back", KeymapWidgetType.SINGLE_KEY, "Back", 0.76f, 0.30f, 54f, vks = listOf(0x08), portraitXNorm = 0.82f, portraitYNorm = 0.50f),
+                    KeymapWidget("k_kb", KeymapWidgetType.KEYBOARD_TRIGGER, "键盘", 0.84f, 0.30f, 54f, portraitXNorm = 0.82f, portraitYNorm = 0.60f),
+                    KeymapWidget("k_scroll", KeymapWidgetType.SCROLL_WHEEL, "滚轮", 0.84f, 0.56f, 64f, portraitXNorm = 0.86f, portraitYNorm = 0.73f),
                 ),
                 camera3D = Camera3DConfig(enabled = false),
             ),
@@ -201,14 +288,14 @@ class KeymapProfileStore(context: Context) {
                 id = "fps_default",
                 name = "FPS / 3D 通用",
                 widgets = listOf(
-                    KeymapWidget("w", KeymapWidgetType.SINGLE_KEY, "W", 0.16f, 0.56f, 50f, vks = listOf(0x57)),
-                    KeymapWidget("a", KeymapWidgetType.SINGLE_KEY, "A", 0.09f, 0.68f, 50f, vks = listOf(0x41)),
-                    KeymapWidget("s", KeymapWidgetType.SINGLE_KEY, "S", 0.16f, 0.80f, 50f, vks = listOf(0x53)),
-                    KeymapWidget("d", KeymapWidgetType.SINGLE_KEY, "D", 0.23f, 0.68f, 50f, vks = listOf(0x44)),
-                    KeymapWidget("space", KeymapWidgetType.SINGLE_KEY, "跳", 0.86f, 0.74f, 58f, vks = listOf(0x20)),
-                    KeymapWidget("shift", KeymapWidgetType.SINGLE_KEY, "跑", 0.78f, 0.80f, 50f, vks = listOf(0x10)),
-                    KeymapWidget("fire", KeymapWidgetType.MOUSE_BUTTON, "开火", 0.84f, 0.54f, 58f, mouseButton = 1),
-                    KeymapWidget("aim", KeymapWidgetType.MOUSE_BUTTON, "瞄准", 0.75f, 0.58f, 52f, mouseButton = 2),
+                    KeymapWidget("w", KeymapWidgetType.SINGLE_KEY, "W", 0.16f, 0.56f, 50f, vks = listOf(0x57), portraitXNorm = 0.24f, portraitYNorm = 0.66f),
+                    KeymapWidget("a", KeymapWidgetType.SINGLE_KEY, "A", 0.09f, 0.68f, 50f, vks = listOf(0x41), portraitXNorm = 0.11f, portraitYNorm = 0.74f),
+                    KeymapWidget("s", KeymapWidgetType.SINGLE_KEY, "S", 0.16f, 0.80f, 50f, vks = listOf(0x53), portraitXNorm = 0.24f, portraitYNorm = 0.82f),
+                    KeymapWidget("d", KeymapWidgetType.SINGLE_KEY, "D", 0.23f, 0.68f, 50f, vks = listOf(0x44), portraitXNorm = 0.37f, portraitYNorm = 0.74f),
+                    KeymapWidget("space", KeymapWidgetType.SINGLE_KEY, "跳", 0.84f, 0.76f, 58f, vks = listOf(0x20), portraitXNorm = 0.84f, portraitYNorm = 0.82f),
+                    KeymapWidget("shift", KeymapWidgetType.SINGLE_KEY, "跑", 0.74f, 0.80f, 50f, vks = listOf(0x10), portraitXNorm = 0.64f, portraitYNorm = 0.83f),
+                    KeymapWidget("fire", KeymapWidgetType.MOUSE_BUTTON, "开火", 0.84f, 0.52f, 58f, mouseButton = 1, portraitXNorm = 0.84f, portraitYNorm = 0.66f),
+                    KeymapWidget("aim", KeymapWidgetType.MOUSE_BUTTON, "瞄准", 0.73f, 0.56f, 52f, mouseButton = 2, portraitXNorm = 0.66f, portraitYNorm = 0.68f),
                 ),
                 camera3D = Camera3DConfig(enabled = true, triggerMode = Camera3DTriggerMode.FOLLOW_MOUSE, zone = Camera3DZone.RIGHT_HALF),
             ),
@@ -273,19 +360,21 @@ class KeymapProfileStore(context: Context) {
                     for (k in 0 until svArr.length()) sv.add(svArr.getInt(k))
                     sectors.add(RadialSectorItem(so.optString("label"), sv))
                 }
+                val wid = wo.optString("id", "w_$i")
+                val fallbackPort = defaultPortraitAnchors[wid]
                 widgets.add(
                     KeymapWidget(
-                        id = wo.optString("id", "w_$i"),
+                        id = wid,
                         type = runCatching { KeymapWidgetType.valueOf(wo.optString("type")) }.getOrDefault(KeymapWidgetType.SINGLE_KEY),
                         label = wo.optString("label", "K"),
-                        xNorm = wo.optDouble("x", 0.5).toFloat().coerceIn(0.05f, 0.95f),
-                        yNorm = wo.optDouble("y", 0.5).toFloat().coerceIn(0.08f, 0.92f),
-                        sizeDp = wo.optDouble("size", 54.0).toFloat().coerceIn(40f, 180f),
+                        xNorm = wo.optDouble("x", 0.5).toFloat().coerceIn(0.03f, 0.97f),
+                        yNorm = wo.optDouble("y", 0.5).toFloat().coerceIn(0.04f, 0.96f),
+                        sizeDp = wo.optDouble("size", 54.0).toFloat().coerceIn(38f, 186f),
                         vks = vks,
                         mouseButton = wo.optInt("mouse", 1),
                         sectors = sectors,
-                        portraitXNorm = if (wo.has("px")) wo.optDouble("px", 0.5).toFloat().coerceIn(0.05f, 0.95f) else null,
-                        portraitYNorm = if (wo.has("py")) wo.optDouble("py", 0.5).toFloat().coerceIn(0.08f, 0.92f) else null,
+                        portraitXNorm = if (wo.has("px")) wo.optDouble("px", 0.5).toFloat().coerceIn(0.03f, 0.97f) else fallbackPort?.first,
+                        portraitYNorm = if (wo.has("py")) wo.optDouble("py", 0.5).toFloat().coerceIn(0.04f, 0.96f) else fallbackPort?.second,
                     )
                 )
             }
@@ -325,9 +414,18 @@ fun KeymapRuntimeOverlay(
     controller: RemoteSessionController,
     profile: KeymapProfile,
     onOpenKeyboard: () -> Unit,
+    onInteraction: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val safeLeftPx = safeInsets.getLeft(density, layoutDirection).toFloat()
+    val safeRightPx = safeInsets.getRight(density, layoutDirection).toFloat()
+    val safeTopPx = safeInsets.getTop(density).toFloat()
+    val safeBottomPx = safeInsets.getBottom(density).toFloat()
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val heightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -344,6 +442,7 @@ fun KeymapRuntimeOverlay(
                         var holdBtn = 0
                         detectDragGestures(
                             onDragStart = {
+                                onInteraction()
                                 holdBtn = when (cam.triggerMode) {
                                     Camera3DTriggerMode.HOLD_LEFT -> 1
                                     Camera3DTriggerMode.HOLD_RIGHT -> 2
@@ -373,38 +472,47 @@ fun KeymapRuntimeOverlay(
             )
         }
 
-        // Virtual key widgets with independent Portrait/Landscape coordinates (Req 7)
+        // Virtual key widgets with 100% shared layout computation (exact parity with KeymapEditorScreen)
         val isLandscapeLayout = widthPx > heightPx
         var keysHidden by remember { mutableStateOf(false) }
 
         if (!keysHidden) {
             profile.widgets.forEach { w ->
-                val scaledSize = (w.sizeDp * controller.keymapScale).dp
-                val xPx = (w.posX(isLandscapeLayout) * widthPx).roundToInt()
-                val yPx = (w.posY(isLandscapeLayout) * heightPx).roundToInt()
+                val layout = computeKeymapWidgetLayout(
+                    widget = w,
+                    keymapScale = controller.keymapScale,
+                    isLandscape = isLandscapeLayout,
+                    containerWidthPx = widthPx,
+                    containerHeightPx = heightPx,
+                    density = density,
+                    safeLeftPx = safeLeftPx,
+                    safeTopPx = safeTopPx,
+                    safeRightPx = safeRightPx,
+                    safeBottomPx = safeBottomPx,
+                )
                 Box(
                     modifier = Modifier
-                        .offset {
-                            val sizePx = scaledSize.toPx()
-                            IntOffset(
-                                x = (xPx - (sizePx / 2f).roundToInt()).coerceIn(0, (widthPx - sizePx).roundToInt().coerceAtLeast(0)),
-                                y = (yPx - (sizePx / 2f).roundToInt()).coerceIn(0, (heightPx - sizePx).roundToInt().coerceAtLeast(0)),
-                            )
-                        }
+                        .offset { IntOffset(layout.leftPx, layout.topPx) }
                         .alpha(controller.keymapOpacity.coerceIn(0.25f, 1f)),
                 ) {
                     KeymapWidgetRuntimeItem(
                         widget = w,
-                        sizeDp = scaledSize.value,
-                        onClickHaptic = { triggerLightHaptic(context, controller.keyClickHaptic) },
+                        layout = layout,
+                        onClickHaptic = {
+                            onInteraction()
+                            triggerLightHaptic(context, controller.keyClickHaptic)
+                        },
                         controller = controller,
-                        onOpenKeyboard = onOpenKeyboard,
+                        onOpenKeyboard = {
+                            onInteraction()
+                            onOpenKeyboard()
+                        },
                     )
                 }
             }
         }
 
-        // Req 7: Quick Hide/Show keys toggle — ONLY eye icon, NO text!
+        // Quick Hide/Show keys toggle — ONLY eye icon, NO text!
         if (profile.camera3D.autoHideVirtualKeys) {
             Surface(
                 onClick = { keysHidden = !keysHidden },
@@ -413,16 +521,16 @@ fun KeymapRuntimeOverlay(
                 border = BorderStroke(0.8.dp, Color(0x28FFFFFF)),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .statusBarsPadding()
                     .padding(top = 8.dp, end = 10.dp)
                     .size(34.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        if (keysHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-                        contentDescription = if (keysHidden) "显示键位" else "隐藏键位",
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    if (keysHidden) {
+                        QlinkIconEye(tint = Color.White, size = 16.dp)
+                    } else {
+                        QlinkIconEyeOff(tint = Color.White, size = 16.dp)
+                    }
                 }
             }
         }
@@ -432,11 +540,12 @@ fun KeymapRuntimeOverlay(
 @Composable
 private fun KeymapWidgetRuntimeItem(
     widget: KeymapWidget,
-    sizeDp: Float,
+    layout: KeymapWidgetLayout,
     onClickHaptic: () -> Unit,
     controller: RemoteSessionController,
     onOpenKeyboard: () -> Unit,
 ) {
+    val sizeDp = layout.widthDp
     when (widget.type) {
         KeymapWidgetType.RADIAL_WHEEL -> {
             // Req 7: Collapsed compact circular button at rest; press & hold expands radial wheel,
@@ -551,12 +660,13 @@ private fun KeymapWidgetRuntimeItem(
         }
 
         KeymapWidgetType.SCROLL_WHEEL -> {
-            // Req 6: Visible movable slider thumb inside vertical track (NO arrow buttons!)
+            // Visible movable slider thumb inside vertical track using DPI-independent 8.dp step
             val density = LocalDensity.current
-            val trackW = (sizeDp * 0.54f).coerceAtLeast(32f).dp
-            val trackH = (sizeDp * 1.45f).coerceAtLeast(112f).dp
-            val thumbH = (trackH.value * 0.36f).coerceAtLeast(38f).dp
+            val trackW = layout.widthDp.dp
+            val trackH = layout.heightDp.dp
+            val thumbH = (trackH.value * 0.36f).coerceAtLeast(36f).dp
             val maxTravelPx = with(density) { ((trackH - thumbH) * 0.5f - 4.dp).toPx() }
+            val stepPx = with(density) { 8.dp.toPx() }
             var thumbY by remember { mutableFloatStateOf(0f) }
 
             Box(
@@ -568,7 +678,10 @@ private fun KeymapWidgetRuntimeItem(
                     .pointerInput(widget, controller.viewOnly) {
                         var accum = 0f
                         detectDragGestures(
-                            onDragStart = { accum = 0f },
+                            onDragStart = {
+                                onClickHaptic()
+                                accum = 0f
+                            },
                             onDragEnd = { thumbY = 0f; accum = 0f },
                             onDragCancel = { thumbY = 0f; accum = 0f },
                         ) { change, drag ->
@@ -576,10 +689,10 @@ private fun KeymapWidgetRuntimeItem(
                             if (controller.viewOnly) return@detectDragGestures
                             thumbY = (thumbY + drag.y).coerceIn(-maxTravelPx, maxTravelPx)
                             accum += drag.y
-                            if (kotlin.math.abs(accum) >= 12f) {
-                                val step = if (accum > 0) -120 else 120
-                                controller.nativeClient.sendMouseWheel(0, step)
-                                accum = 0f
+                            if (kotlin.math.abs(accum) >= stepPx) {
+                                val ticks = (accum / stepPx).toInt()
+                                controller.nativeClient.sendMouseWheel(0, -ticks * 120)
+                                accum -= ticks * stepPx
                             }
                         }
                     },
@@ -615,7 +728,7 @@ private fun KeymapWidgetRuntimeItem(
                 modifier = Modifier.size(sizeDp.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Keyboard, contentDescription = "键盘", tint = Color.White, modifier = Modifier.size((sizeDp * 0.45f).dp))
+                    QlinkRemoteKeyboardIcon(tint = Color.White, size = (sizeDp * 0.45f).dp)
                 }
             }
         }
@@ -735,9 +848,18 @@ private enum class EditorSubModal { NONE, ADD_SINGLE, ADD_COMBO, CAMERA_3D }
 @Composable
 fun KeymapEditorScreen(
     store: KeymapProfileStore,
+    keymapScale: Float = 1.0f,
     onDismiss: () -> Unit,
 ) {
     val initial = store.activeProfile
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val safeLeftPx = safeInsets.getLeft(density, layoutDirection).toFloat()
+    val safeRightPx = safeInsets.getRight(density, layoutDirection).toFloat()
+    val safeTopPx = safeInsets.getTop(density).toFloat()
+    val safeBottomPx = safeInsets.getBottom(density).toFloat()
+
     var profileName by remember(initial.id) { mutableStateOf(initial.name) }
     val draftWidgets = remember(initial.id) { mutableStateListOf<KeymapWidget>().apply { addAll(initial.widgets) } }
     var draftCam by remember(initial.id) { mutableStateOf(initial.camera3D) }
@@ -759,56 +881,141 @@ fun KeymapEditorScreen(
         val wPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val hPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val editorIsLandscape = wPx > hPx
+        val curWPx by rememberUpdatedState(wPx)
+        val curHPx by rememberUpdatedState(hPx)
+        val curIsLandscape by rememberUpdatedState(editorIsLandscape)
+        val curKeymapScale by rememberUpdatedState(keymapScale)
+        val curSafeLeft by rememberUpdatedState(safeLeftPx)
+        val curSafeTop by rememberUpdatedState(safeTopPx)
+        val curSafeRight by rememberUpdatedState(safeRightPx)
+        val curSafeBottom by rememberUpdatedState(safeBottomPx)
+        val dragSlopPx = with(density) { 4.dp.toPx() }
+        val padPx = with(density) { 8.dp.toPx() }
 
-        // Editable draggable widgets
+        // Editable draggable widgets using 100% shared computeKeymapWidgetLayout + positionChange() (0 drift, 0 jitter)
         draftWidgets.forEach { w ->
-            val sz = w.sizeDp.dp
+            val layout = computeKeymapWidgetLayout(
+                widget = w,
+                keymapScale = keymapScale,
+                isLandscape = editorIsLandscape,
+                containerWidthPx = wPx,
+                containerHeightPx = hPx,
+                density = density,
+                safeLeftPx = safeLeftPx,
+                safeTopPx = safeTopPx,
+                safeRightPx = safeRightPx,
+                safeBottomPx = safeBottomPx,
+            )
             val isSelected = selectedWidgetId == w.id
             Box(
                 modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            (w.posX(editorIsLandscape) * wPx - sz.toPx() / 2f).roundToInt(),
-                            (w.posY(editorIsLandscape) * hPx - sz.toPx() / 2f).roundToInt(),
-                        )
-                    }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { selectedWidgetId = w.id }
-                    .pointerInput(w.id, editorIsLandscape) {
-                        detectDragGestures(
-                            onDragStart = {
-                                selectedWidgetId = w.id
-                                draggingWidgetId = w.id
-                            },
-                            onDragEnd = { draggingWidgetId = null },
-                            onDragCancel = { draggingWidgetId = null },
-                        ) { change, drag ->
-                            change.consume()
-                            val curIdx = draftWidgets.indexOfFirst { it.id == w.id }
-                            if (curIdx < 0) return@detectDragGestures
-                            val cur = draftWidgets[curIdx]
-                            draftWidgets[curIdx] = cur.withPosition(
-                                cur.posX(editorIsLandscape) + drag.x / wPx,
-                                cur.posY(editorIsLandscape) + drag.y / hPx,
-                                editorIsLandscape,
+                    .offset { IntOffset(layout.leftPx, layout.topPx) }
+                    .pointerInput(w.id) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            selectedWidgetId = w.id
+                            var totalMove = Offset.Zero
+                            var startedDrag = false
+                            val startIdx = draftWidgets.indexOfFirst { it.id == w.id }
+                            if (startIdx < 0) return@awaitEachGesture
+                            val startLayout = computeKeymapWidgetLayout(
+                                widget = draftWidgets[startIdx],
+                                keymapScale = curKeymapScale,
+                                isLandscape = curIsLandscape,
+                                containerWidthPx = curWPx,
+                                containerHeightPx = curHPx,
+                                density = density,
+                                safeLeftPx = curSafeLeft,
+                                safeTopPx = curSafeTop,
+                                safeRightPx = curSafeRight,
+                                safeBottomPx = curSafeBottom,
                             )
+                            var liveCx = startLayout.centerXPx
+                            var liveCy = startLayout.centerYPx
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pt = event.changes.firstOrNull { it.id == down.id }
+                                    if (pt == null || !pt.pressed) break
+                                    val delta = pt.positionChange()
+                                    totalMove += delta
+                                    if (!startedDrag && totalMove.getDistance() >= dragSlopPx) {
+                                        startedDrag = true
+                                        draggingWidgetId = w.id
+                                    }
+                                    if (startedDrag && delta != Offset.Zero) {
+                                        val curIdx = draftWidgets.indexOfFirst { it.id == w.id }
+                                        if (curIdx >= 0) {
+                                            val curW = draftWidgets[curIdx]
+                                            val curL = computeKeymapWidgetLayout(
+                                                widget = curW,
+                                                keymapScale = curKeymapScale,
+                                                isLandscape = curIsLandscape,
+                                                containerWidthPx = curWPx,
+                                                containerHeightPx = curHPx,
+                                                density = density,
+                                                safeLeftPx = curSafeLeft,
+                                                safeTopPx = curSafeTop,
+                                                safeRightPx = curSafeRight,
+                                                safeBottomPx = curSafeBottom,
+                                            )
+                                            val halfW = with(density) { curL.widthDp.dp.toPx() } * 0.5f
+                                            val halfH = with(density) { curL.heightDp.dp.toPx() } * 0.5f
+                                            val minCx = curSafeLeft + padPx + halfW
+                                            val maxCx = (curWPx - curSafeRight - padPx - halfW).coerceAtLeast(minCx)
+                                            val minCy = curSafeTop + padPx + halfH
+                                            val maxCy = (curHPx - curSafeBottom - padPx - halfH).coerceAtLeast(minCy)
+                                            liveCx = (liveCx + delta.x).coerceIn(minCx, maxCx)
+                                            liveCy = (liveCy + delta.y).coerceIn(minCy, maxCy)
+                                            draftWidgets[curIdx] = curW.withPosition(
+                                                liveCx / curWPx,
+                                                liveCy / curHPx,
+                                                curIsLandscape,
+                                            )
+                                        }
+                                    }
+                                    pt.consume()
+                                }
+                            } finally {
+                                if (draggingWidgetId == w.id) draggingWidgetId = null
+                            }
                         }
                     },
             ) {
                 Box {
-                    if (w.type == KeymapWidgetType.RADIAL_WHEEL) {
-                        RadialWheelGraphic(w.sectors, -1, w.sizeDp)
-                    } else {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color(0xCC242833),
-                            border = BorderStroke(if (isSelected) 2.2.dp else 1.4.dp, if (isSelected) Color.White else RemoteColors.PrimaryBlue),
-                            modifier = Modifier.size(sz),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(w.label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                    when (w.type) {
+                        KeymapWidgetType.RADIAL_WHEEL -> {
+                            RadialWheelGraphic(w.sectors, -1, layout.widthDp)
+                        }
+                        KeymapWidgetType.SCROLL_WHEEL -> {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xCC242833),
+                                border = BorderStroke(if (isSelected) 2.2.dp else 1.4.dp, if (isSelected) Color.White else RemoteColors.PrimaryBlue),
+                                modifier = Modifier.width(layout.widthDp.dp).height(layout.heightDp.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    Icon(Icons.Rounded.ArrowDropUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Text(w.label, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                                    Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xCC242833),
+                                border = BorderStroke(if (isSelected) 2.2.dp else 1.4.dp, if (isSelected) Color.White else RemoteColors.PrimaryBlue),
+                                modifier = Modifier.size(layout.widthDp.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(w.label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                                }
                             }
                         }
                     }
@@ -823,7 +1030,7 @@ fun KeymapEditorScreen(
                             modifier = Modifier.size(20.dp).align(Alignment.TopEnd),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Close, contentDescription = "删除", tint = Color.White, modifier = Modifier.size(13.dp))
+                                QlinkIconClose(tint = Color.White, size = 12.dp)
                             }
                         }
                     }
@@ -940,7 +1147,7 @@ fun KeymapEditorScreen(
                     ) {
                         Text(profileName, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.width(4.dp))
-                        Icon(Icons.Rounded.Edit, contentDescription = "重命名", tint = RemoteColors.TextSecondary, modifier = Modifier.size(14.dp))
+                        QlinkIconEdit(tint = RemoteColors.TextSecondary, size = 14.dp)
                     }
                     EditorTopChip("+ 单个按键") { subModal = EditorSubModal.ADD_SINGLE }
                     EditorTopChip("+ 组合键") { subModal = EditorSubModal.ADD_COMBO }
@@ -985,20 +1192,36 @@ fun KeymapEditorScreen(
                 )
             }
             EditorSubModal.ADD_SINGLE -> {
+                val stagger = (draftWidgets.size % 5) * 0.04f
                 KeyPickerSubModal(
                     isCombo = false,
                     onAddWidget = { w ->
-                        draftWidgets.add(w)
+                        draftWidgets.add(
+                            w.copy(
+                                xNorm = (w.xNorm + stagger).coerceIn(0.14f, 0.86f),
+                                yNorm = (w.yNorm + (stagger * 0.5f)).coerceIn(0.20f, 0.80f),
+                                portraitXNorm = ((w.portraitXNorm ?: w.xNorm) + stagger * 0.6f).coerceIn(0.16f, 0.84f),
+                                portraitYNorm = ((w.portraitYNorm ?: 0.64f) + stagger * 0.5f).coerceIn(0.26f, 0.82f),
+                            )
+                        )
                         subModal = EditorSubModal.NONE
                     },
                     onBack = { subModal = EditorSubModal.NONE },
                 )
             }
             EditorSubModal.ADD_COMBO -> {
+                val stagger = (draftWidgets.size % 5) * 0.04f
                 KeyPickerSubModal(
                     isCombo = true,
                     onAddWidget = { w ->
-                        draftWidgets.add(w)
+                        draftWidgets.add(
+                            w.copy(
+                                xNorm = (w.xNorm + stagger).coerceIn(0.14f, 0.86f),
+                                yNorm = (w.yNorm + (stagger * 0.5f)).coerceIn(0.20f, 0.80f),
+                                portraitXNorm = ((w.portraitXNorm ?: w.xNorm) + stagger * 0.6f).coerceIn(0.16f, 0.84f),
+                                portraitYNorm = ((w.portraitYNorm ?: 0.64f) + stagger * 0.5f).coerceIn(0.26f, 0.82f),
+                            )
+                        )
                         subModal = EditorSubModal.NONE
                     },
                     onBack = { subModal = EditorSubModal.NONE },
@@ -1183,6 +1406,8 @@ private fun KeyPickerSubModal(
                                                 yNorm = 0.5f,
                                                 sizeDp = 58f,
                                                 vks = comboPicked.map { it.second },
+                                                portraitXNorm = 0.5f,
+                                                portraitYNorm = 0.64f,
                                             )
                                         )
                                     }
@@ -1267,6 +1492,8 @@ private fun KeyPickerSubModal(
                                                     xNorm = 0.5f,
                                                     yNorm = 0.5f,
                                                     vks = listOf(vk),
+                                                    portraitXNorm = 0.5f,
+                                                    portraitYNorm = 0.64f,
                                                 )
                                             )
                                         }
@@ -1281,7 +1508,17 @@ private fun KeyPickerSubModal(
                                 Surface(
                                     onClick = {
                                         onAddWidget(
-                                            KeymapWidget("m_${btn}_${System.currentTimeMillis()}", KeymapWidgetType.MOUSE_BUTTON, lbl, 0.5f, 0.5f, 54f, mouseButton = btn)
+                                            KeymapWidget(
+                                                id = "m_${btn}_${System.currentTimeMillis()}",
+                                                type = KeymapWidgetType.MOUSE_BUTTON,
+                                                label = lbl,
+                                                xNorm = 0.5f,
+                                                yNorm = 0.5f,
+                                                sizeDp = 54f,
+                                                mouseButton = btn,
+                                                portraitXNorm = 0.5f,
+                                                portraitYNorm = 0.72f,
+                                            )
                                         )
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -1296,7 +1533,16 @@ private fun KeyPickerSubModal(
                             Surface(
                                 onClick = {
                                     onAddWidget(
-                                        KeymapWidget("scroll_${System.currentTimeMillis()}", KeymapWidgetType.SCROLL_WHEEL, "双向滚轮", 0.78f, 0.55f, 64f)
+                                        KeymapWidget(
+                                            id = "scroll_${System.currentTimeMillis()}",
+                                            type = KeymapWidgetType.SCROLL_WHEEL,
+                                            label = "双向滚轮",
+                                            xNorm = 0.78f,
+                                            yNorm = 0.55f,
+                                            sizeDp = 64f,
+                                            portraitXNorm = 0.84f,
+                                            portraitYNorm = 0.70f,
+                                        )
                                     )
                                 },
                                 shape = RoundedCornerShape(10.dp),
@@ -1329,6 +1575,8 @@ private fun KeyPickerSubModal(
                                             RadialSectorItem("撤回", listOf(0x11, 0x5A)),
                                             RadialSectorItem("粘贴", listOf(0x11, 0x56)),
                                         ),
+                                        portraitXNorm = 0.28f,
+                                        portraitYNorm = 0.62f,
                                     )
                                 )
                             }
@@ -1339,7 +1587,16 @@ private fun KeyPickerSubModal(
                                 icon = Icons.Rounded.Keyboard,
                             ) {
                                 onAddWidget(
-                                    KeymapWidget("kb_${System.currentTimeMillis()}", KeymapWidgetType.KEYBOARD_TRIGGER, "键盘", 0.85f, 0.35f, 54f)
+                                    KeymapWidget(
+                                        id = "kb_${System.currentTimeMillis()}",
+                                        type = KeymapWidgetType.KEYBOARD_TRIGGER,
+                                        label = "键盘",
+                                        xNorm = 0.85f,
+                                        yNorm = 0.35f,
+                                        sizeDp = 54f,
+                                        portraitXNorm = 0.82f,
+                                        portraitYNorm = 0.58f,
+                                    )
                                 )
                             }
                         }

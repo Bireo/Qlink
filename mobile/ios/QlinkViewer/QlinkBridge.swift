@@ -178,6 +178,40 @@ private final class MediaCallbackBox: @unchecked Sendable {
     }
 }
 
+private final class MicPcmChunker: @unchecked Sendable {
+    let chunkSamples: Int
+    private var pending: [Int16] = []
+
+    init(chunkFrames: Int = 960, channels: Int = 2) {
+        self.chunkSamples = chunkFrames * channels
+        self.pending.reserveCapacity(self.chunkSamples * 4)
+    }
+
+    func push(ptr: UnsafePointer<Int16>, sampleCount: Int, handle: OpaquePointer) {
+        guard sampleCount > 0 else { return }
+        if pending.isEmpty && sampleCount == chunkSamples {
+            qlink_client_send_mic_pcm(handle, ptr, chunkSamples)
+            return
+        }
+        pending.append(contentsOf: UnsafeBufferPointer(start: ptr, count: sampleCount))
+        var offset = 0
+        while pending.count - offset >= chunkSamples {
+            pending.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    qlink_client_send_mic_pcm(handle, base.advanced(by: offset), chunkSamples)
+                }
+            }
+            offset += chunkSamples
+        }
+        if offset > 0 {
+            pending.removeFirst(offset)
+        }
+        if pending.count > chunkSamples * 8 {
+            pending.removeFirst(pending.count - chunkSamples * 2)
+        }
+    }
+}
+
 /// Isolated high-frequency telemetry & file-transfer progress store so 500ms updates
 /// redraw only leaf HUD / drawer / progress views instead of the entire SwiftUI root tree.
 @MainActor
@@ -252,6 +286,7 @@ final class QlinkBridge: ObservableObject {
     }
     var onRemoteClipboard: ((String) -> Void)?
     var onGamepadRumble: ((_ slot: Int, _ largeMotor: Int, _ smallMotor: Int) -> Void)?
+    var onMicCaptureStateChanged: ((_ active: Bool, _ errorMessage: String?) -> Void)?
 
     func markFirstVideoFrame() {
         if !hasFirstVideoFrame {
@@ -731,16 +766,24 @@ final class QlinkBridge: ObservableObject {
         guard micCaptureEngine == nil else { return }
         #if os(iOS)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-            guard granted else { return }
             Task { @MainActor in
-                self?.startMicEngineInternal()
+                guard let self else { return }
+                guard granted else {
+                    self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
+                    return
+                }
+                self.startMicEngineInternal()
             }
         }
         #else
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-            guard granted else { return }
             Task { @MainActor in
-                self?.startMicEngineInternal()
+                guard let self else { return }
+                guard granted else {
+                    self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
+                    return
+                }
+                self.startMicEngineInternal()
             }
         }
         #endif
@@ -756,12 +799,46 @@ final class QlinkBridge: ObservableObject {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hwFormat = input.inputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 else { return }
+        guard hwFormat.sampleRate > 0 else {
+            onMicCaptureStateChanged?(false, "麦克风初始化失败")
+            return
+        }
         guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true),
-              let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else { return }
+              let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else {
+            onMicCaptureStateChanged?(false, "麦克风音频格式不支持")
+            return
+        }
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            guard let self else { return }
+        // Install audio tap via a nonisolated helper so Swift 6 never binds @MainActor isolation
+        // onto CoreAudio's real-time audio render callback thread.
+        let chunker = MicPcmChunker(chunkFrames: 960, channels: 2)
+        Self.installMicTap(
+            input: input,
+            hwFormat: hwFormat,
+            dstFormat: dstFormat,
+            converter: converter,
+            chunker: chunker,
+            mediaCallbacks: mediaCallbacks
+        )
+        do {
+            try engine.start()
+            micCaptureEngine = engine
+        } catch {
+            input.removeTap(onBus: 0)
+            audioEngine.restorePlaybackCategoryIfNeeded()
+            onMicCaptureStateChanged?(false, "麦克风启动失败")
+        }
+    }
+
+    nonisolated private static func installMicTap(
+        input: AVAudioInputNode,
+        hwFormat: AVAudioFormat,
+        dstFormat: AVAudioFormat,
+        converter: AVAudioConverter,
+        chunker: MicPcmChunker,
+        mediaCallbacks: MediaCallbackBox
+    ) {
+        input.installTap(onBus: 0, bufferSize: 960, format: hwFormat) { buffer, _ in
             let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (48_000.0 / hwFormat.sampleRate) + 32)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: max(960, outFrames)) else { return }
             var provided = false
@@ -776,15 +853,8 @@ final class QlinkBridge: ObservableObject {
                 return buffer
             }
             let frames = Int(outBuf.frameLength)
-            if frames > 0, let ptr = outBuf.int16ChannelData?[0], let h = self.mediaCallbacks.rawHandle {
-                qlink_client_send_mic_pcm(h, ptr, frames * 2)
-            }
-        }
-        do {
-            try engine.start()
-            micCaptureEngine = engine
-        } catch {
-            input.removeTap(onBus: 0)
+            guard frames > 0, let ptr = outBuf.int16ChannelData?[0], let h = mediaCallbacks.rawHandle else { return }
+            chunker.push(ptr: ptr, sampleCount: frames * 2, handle: h)
         }
     }
 

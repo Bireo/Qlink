@@ -993,22 +993,236 @@ fn validate_mac_spec(raw: &str) -> Result<String, String> {
     Ok(cleaned.to_string())
 }
 
+#[cfg(windows)]
+static PREVENT_SLEEP_TX: std::sync::OnceLock<std::sync::mpsc::Sender<bool>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn run_windows_prevent_sleep_loop(rx: std::sync::mpsc::Receiver<bool>) {
+    use std::ffi::c_void;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+    const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x0000_0001;
+    const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1;
+    const POWER_REQUEST_EXECUTION_REQUIRED: i32 = 3;
+    const INVALID_HANDLE: *mut c_void = (-1isize) as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    #[allow(dead_code)]
+    struct ReasonContextDetailed {
+        localized_reason_module: *mut c_void,
+        localized_reason_id: u32,
+        reason_string_count: u32,
+        reason_strings: *mut *mut u16,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    union ReasonContextUnion {
+        detailed: ReasonContextDetailed,
+        simple_reason_string: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ReasonContext {
+        version: u32,
+        flags: u32,
+        reason: ReasonContextUnion,
+    }
+
+    type PowerCreateRequestFn = unsafe extern "system" fn(*const ReasonContext) -> *mut c_void;
+    type PowerSetRequestFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+    type PowerClearRequestFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    // Dynamically load kernel32 PowerRequest APIs so power assertions persist across S3 and S0ix.
+    let (power_create, power_set, power_clear): (
+        Option<PowerCreateRequestFn>,
+        Option<PowerSetRequestFn>,
+        Option<PowerClearRequestFn>,
+    ) = unsafe {
+        let k32_name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(k32_name.as_ptr());
+        if hmod.is_null() {
+            (None, None, None)
+        } else {
+            let p_create = GetProcAddress(hmod, b"PowerCreateRequest\0".as_ptr());
+            let p_set = GetProcAddress(hmod, b"PowerSetRequest\0".as_ptr());
+            let p_clear = GetProcAddress(hmod, b"PowerClearRequest\0".as_ptr());
+            (
+                if p_create.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, PowerCreateRequestFn>(
+                        p_create,
+                    ))
+                },
+                if p_set.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, PowerSetRequestFn>(
+                        p_set,
+                    ))
+                },
+                if p_clear.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, PowerClearRequestFn>(
+                        p_clear,
+                    ))
+                },
+            )
+        }
+    };
+
+    let mut active = false;
+    let mut power_req: *mut c_void = std::ptr::null_mut();
+    let mut exec_req_set = false;
+    let mut reason_utf16: Vec<u16> = "Qlink remote host keep-awake\0".encode_utf16().collect();
+
+    let clear_power_req = |req: &mut *mut c_void, exec_set: &mut bool| {
+        if !req.is_null() && *req != INVALID_HANDLE {
+            unsafe {
+                if let Some(clear_fn) = power_clear {
+                    let _ = clear_fn(*req, POWER_REQUEST_SYSTEM_REQUIRED);
+                    if *exec_set {
+                        let _ = clear_fn(*req, POWER_REQUEST_EXECUTION_REQUIRED);
+                    }
+                }
+                let _ = CloseHandle(*req);
+            }
+        }
+        *req = std::ptr::null_mut();
+        *exec_set = false;
+    };
+
+    let apply_state = |enable: bool,
+                       active_flag: &mut bool,
+                       req: &mut *mut c_void,
+                       exec_set: &mut bool,
+                       reason_buf: &mut Vec<u16>| {
+        if enable {
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            }
+            if !*active_flag {
+                if let (Some(create_fn), Some(set_fn)) = (power_create, power_set) {
+                    let ctx = ReasonContext {
+                        version: POWER_REQUEST_CONTEXT_VERSION,
+                        flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                        reason: ReasonContextUnion {
+                            simple_reason_string: reason_buf.as_mut_ptr(),
+                        },
+                    };
+                    unsafe {
+                        let h = create_fn(&ctx);
+                        if !h.is_null() && h != INVALID_HANDLE {
+                            let _ = set_fn(h, POWER_REQUEST_SYSTEM_REQUIRED);
+                            *exec_set = set_fn(h, POWER_REQUEST_EXECUTION_REQUIRED) != 0;
+                            *req = h;
+                        }
+                    }
+                }
+            }
+            *active_flag = true;
+        } else {
+            if *active_flag || !req.is_null() {
+                clear_power_req(req, exec_set);
+                unsafe {
+                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            }
+            *active_flag = false;
+        }
+    };
+
+    loop {
+        let next_msg = if active {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(v) => Some(v),
+                Err(RecvTimeoutError::Timeout) => {
+                    unsafe {
+                        let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            }
+        } else {
+            rx.recv().ok()
+        };
+        match next_msg {
+            Some(enable) => apply_state(
+                enable,
+                &mut active,
+                &mut power_req,
+                &mut exec_req_set,
+                &mut reason_utf16,
+            ),
+            None => {
+                apply_state(
+                    false,
+                    &mut active,
+                    &mut power_req,
+                    &mut exec_req_set,
+                    &mut reason_utf16,
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn prevent_sleep_pref_path() -> PathBuf {
+    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
+        .map(|p| p.data_local_dir().join("prevent-sleep.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("qlink-prevent-sleep.json"))
+}
+
+fn load_prevent_sleep_pref() -> bool {
+    let path = prevent_sleep_pref_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<bool>(raw.trim()).ok())
+        .unwrap_or(true)
+}
+
+fn save_prevent_sleep_pref(enabled: bool) {
+    let path = prevent_sleep_pref_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, if enabled { "true" } else { "false" });
+}
+
 fn apply_windows_prevent_sleep(enabled: bool) {
     #[cfg(windows)]
     {
-        const ES_CONTINUOUS: u32 = 0x8000_0000;
-        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-        extern "system" {
-            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        if !enabled {
+            if let Some(tx) = PREVENT_SLEEP_TX.get() {
+                let _ = tx.send(false);
+            }
+            return;
         }
-        let flags = if enabled {
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-        } else {
-            ES_CONTINUOUS
-        };
-        unsafe {
-            let _ = SetThreadExecutionState(flags);
-        }
+        let tx = PREVENT_SLEEP_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let _ = std::thread::Builder::new()
+                .name("qlink-prevent-sleep".into())
+                .spawn(move || run_windows_prevent_sleep_loop(rx));
+            tx
+        });
+        let _ = tx.send(true);
     }
     #[cfg(not(windows))]
     {
@@ -1020,6 +1234,7 @@ fn apply_windows_prevent_sleep(enabled: bool) {
 fn set_prevent_sleep(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
     apply_windows_prevent_sleep(enabled);
     *lock_unpoisoned(&state.prevent_sleep) = enabled;
+    save_prevent_sleep_pref(enabled);
     Ok(enabled)
 }
 
@@ -1412,25 +1627,120 @@ fn toggle_window_visibility(app: AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_autostart_task_xml(exe_path: &std::path::Path) -> String {
+    let escaped_exe = escape_xml_text(&exe_path.to_string_lossy());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+            "  <Triggers>\r\n",
+            "    <LogonTrigger>\r\n",
+            "      <Enabled>true</Enabled>\r\n",
+            "    </LogonTrigger>\r\n",
+            "  </Triggers>\r\n",
+            "  <Principals>\r\n",
+            "    <Principal id=\"Author\">\r\n",
+            "      <LogonType>InteractiveToken</LogonType>\r\n",
+            "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+            "    </Principal>\r\n",
+            "  </Principals>\r\n",
+            "  <Settings>\r\n",
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+            "    <AllowHardTerminate>true</AllowHardTerminate>\r\n",
+            "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+            "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+            "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n",
+            "    <Enabled>true</Enabled>\r\n",
+            "    <Hidden>false</Hidden>\r\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+            "  </Settings>\r\n",
+            "  <Actions Context=\"Author\">\r\n",
+            "    <Exec>\r\n",
+            "      <Command>{}</Command>\r\n",
+            "      <Arguments>--autostart</Arguments>\r\n",
+            "    </Exec>\r\n",
+            "  </Actions>\r\n",
+            "</Task>\r\n"
+        ),
+        escaped_exe
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_schtasks_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_autostart_xml_disabled(xml: &str) -> bool {
+    xml.to_ascii_lowercase().contains("<enabled>false</enabled>")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn autostart_xml_needs_upgrade(xml: &str) -> bool {
+    xml.contains("DisallowStartIfOnBatteries>true")
+        || xml.contains("StopIfGoingOnBatteries>true")
+        || xml.contains("PT72H")
+        || !xml.contains("--autostart")
+}
+
 #[tauri::command]
 fn get_autostart() -> bool {
     #[cfg(windows)]
     {
         let mut task_cmd = Command::new("schtasks");
         task_cmd.creation_flags(CREATE_NO_WINDOW);
-        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME]);
-        if task_cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return true;
+        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"]);
+        if let Ok(out) = task_cmd.output() {
+            if out.status.success() {
+                let xml = decode_schtasks_output(&out.stdout);
+                return !is_autostart_xml_disabled(&xml);
+            }
         }
-        let mut cmd = Command::new("reg");
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            AUTOSTART_REG_VALUE,
-        ]);
-        return cmd.output().map(|o| o.status.success()).unwrap_or(false);
+        false
     }
     #[cfg(not(windows))]
     {
@@ -1456,43 +1766,39 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 
         if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
-            let tr = format!("\"{}\" --autostart", exe.to_string_lossy());
+            let xml = build_autostart_task_xml(&exe);
+            let xml_bytes = encode_utf16le_with_bom(&xml);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_xml = std::env::temp_dir().join(format!(
+                "qlink-autostart-{}-{}.xml",
+                std::process::id(),
+                stamp
+            ));
+            std::fs::write(&tmp_xml, &xml_bytes)
+                .map_err(|e| format!("写入开机启动任务配置失败: {e}"))?;
+
             let mut task_cmd = Command::new("schtasks");
             task_cmd.creation_flags(CREATE_NO_WINDOW);
-            task_cmd.args([
-                "/Create",
-                "/TN",
-                AUTOSTART_TASK_NAME,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-                "/TR",
-                &tr,
-            ]);
-            let task_out = task_cmd
-                .output()
-                .map_err(|e| format!("创建高权限开机启动任务失败: {e}"))?;
+            task_cmd
+                .arg("/Create")
+                .arg("/TN")
+                .arg(AUTOSTART_TASK_NAME)
+                .arg("/XML")
+                .arg(&tmp_xml)
+                .arg("/F");
+            let task_res = task_cmd.output();
+            let _ = std::fs::remove_file(&tmp_xml);
+
+            let task_out =
+                task_res.map_err(|e| format!("创建高权限开机启动任务失败: {e}"))?;
             if !task_out.status.success() {
-                // Fallback to HKCU\Run if schtasks is unavailable
-                let mut cmd = Command::new("reg");
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                cmd.args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    AUTOSTART_REG_VALUE,
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &tr,
-                    "/f",
-                ]);
-                let out = cmd.output().map_err(|e| format!("更新开机启动失败: {e}"))?;
-                if !out.status.success() {
-                    return Err("无法写入开机启动项".into());
-                }
+                return Err(format_command_failure(
+                    &task_out,
+                    "创建高权限开机启动任务失败（请以管理员权限运行后重试）",
+                ));
             }
         } else {
             let mut del_task = Command::new("schtasks");
@@ -1509,18 +1815,18 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// Automatically upgrades an existing legacy `QlinkAutoStart` task/Run entry (created without
-/// `--autostart`) so upgrading users also get silent background tray boot without toggling settings.
+/// Automatically upgrades an existing legacy `QlinkAutoStart` task/Run entry (missing `--autostart`,
+/// battery-restricted, or 72h-limited) in place to the standard Task Scheduler v1.2 XML definition.
 fn ensure_autostart_uses_silent_flag() {
     #[cfg(windows)]
     {
         let mut q = Command::new("schtasks");
         q.creation_flags(CREATE_NO_WINDOW);
-        q.args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/FO", "LIST", "/V"]);
+        q.args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"]);
         if let Ok(out) = q.output() {
             if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains("--autostart") {
+                let xml = decode_schtasks_output(&out.stdout);
+                if !is_autostart_xml_disabled(&xml) && autostart_xml_needs_upgrade(&xml) {
                     let _ = set_autostart(true);
                 }
                 return;
@@ -1536,10 +1842,7 @@ fn ensure_autostart_uses_silent_flag() {
         ]);
         if let Ok(out) = r.output() {
             if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.contains("--autostart") {
-                    let _ = set_autostart(true);
-                }
+                let _ = set_autostart(true);
             }
         }
     }
@@ -6342,6 +6645,7 @@ pub fn run() {
     let identity = DeviceIdentity::load_or_create(&identity_path)
         .unwrap_or_else(|_| DeviceIdentity::generate());
     let assist_code = load_or_create_assist_code();
+    let initial_prevent_sleep = load_prevent_sleep_pref();
     let state = AppState {
         identity,
         identity_path,
@@ -6355,7 +6659,7 @@ pub fn run() {
         incoming_sessions: Arc::new(Mutex::new(Vec::new())),
         hub_proc: Mutex::new(None),
         viewer_procs: Mutex::new(std::collections::HashMap::new()),
-        prevent_sleep: Mutex::new(false),
+        prevent_sleep: Mutex::new(initial_prevent_sleep),
         close_action: Mutex::new("minimize".to_string()),
         pending_update: Mutex::new(None),
         update_cancel: Arc::new(AtomicBool::new(false)),
@@ -6367,6 +6671,9 @@ pub fn run() {
         .setup(move |app| {
             reconcile_rollback_slot_on_startup();
             ensure_autostart_uses_silent_flag();
+            if initial_prevent_sleep {
+                apply_windows_prevent_sleep(true);
+            }
             if ENABLE_DEV_TELEMETRY {
                 let _ = qlink_media::diagnostics::dev_telemetry().configure_disk(
                     &dev_logs_dir(),
@@ -6407,11 +6714,16 @@ pub fn run() {
 
             // Native Rust Host Auto-Boot on Startup: bring `qlink-host-win.exe` online immediately
             // even during silent logon autostart without waiting for the hidden WebView2 React tree.
+            // Retries at 0/2/5/10s and then polls gently every 15s until Host is running or stopped.
             let autoboot_app = app.handle().clone();
             let _ = std::thread::Builder::new()
                 .name("qlink-native-host-autoboot".into())
                 .spawn(move || {
-                    for &delay_secs in &[0u64, 2, 5, 10] {
+                    const INITIAL_DELAYS: [u64; 4] = [0, 2, 5, 10];
+                    let mut attempt: usize = 0;
+                    loop {
+                        let delay_secs = INITIAL_DELAYS.get(attempt).copied().unwrap_or(15);
+                        attempt = attempt.saturating_add(1);
                         if delay_secs > 0 {
                             std::thread::sleep(Duration::from_secs(delay_secs));
                         }
@@ -6423,11 +6735,11 @@ pub fn run() {
                             return;
                         }
                         let Some(session) = load_auth_session() else {
-                            return;
+                            continue;
                         };
                         let cfg = load_host_autoboot_config();
                         if !cfg.allow_host {
-                            return;
+                            continue;
                         }
                         let _ = DeviceIdentity::load_or_create(&st.identity_path);
                         let fallback_code = lock_unpoisoned(&st.assist_code).clone();
@@ -6838,5 +7150,33 @@ mod red_team_tests {
         let a = normalize_host_opts(default_autoboot_host_opts("https://8.156.41.13", ""), "123456");
         let b = normalize_host_opts(default_autoboot_host_opts("https://8.156.41.13/", "123456"), "999999");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn autostart_task_xml_escapes_and_enforces_battery_timeout_and_args() {
+        let path = std::path::Path::new(r#"C:\Program Files\Qlink & Test <1>\'app'"\qlink.exe"#);
+        let xml = build_autostart_task_xml(path);
+        assert!(xml.contains("<Command>C:\\Program Files\\Qlink &amp; Test &lt;1&gt;\\&apos;app&apos;&quot;\\qlink.exe</Command>"));
+        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(!xml.contains("<Command>\""));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+
+        let utf16 = encode_utf16le_with_bom(&xml);
+        assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_schtasks_output(&utf16), xml);
+
+        assert!(!is_autostart_xml_disabled(&xml));
+        assert!(!autostart_xml_needs_upgrade(&xml));
+        assert!(autostart_xml_needs_upgrade("<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries> --autostart"));
+        assert!(autostart_xml_needs_upgrade("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries> --autostart"));
+        assert!(autostart_xml_needs_upgrade("<ExecutionTimeLimit>PT72H</ExecutionTimeLimit> --autostart"));
+        assert!(autostart_xml_needs_upgrade("<Command>C:\\Qlink\\qlink.exe</Command>"));
     }
 }

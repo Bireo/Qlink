@@ -847,9 +847,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                             let encoded = mic_adpcm.encode_packet(&frame);
-                            if mic_tx.try_send((seq, ts_48k, encoded)).is_err() {
-                                break;
-                            }
+                            let _ = mic_tx.try_send((seq, ts_48k, encoded));
                             seq = seq.wrapping_add(1);
                             ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
                         }
@@ -2963,7 +2961,7 @@ async fn main() -> Result<()> {
                             } else if role_changed {
                                 if live_view_only {
                                     w.unlock_mouse_if_locked();
-                                    w.show_nudge_pill("当前为仅观看模式（支持标注/只读下载/语音/弹窗）");
+                                    w.show_nudge_pill("当前为仅观看模式（支持标注/只读下载/弹窗）");
                                 } else {
                                     w.show_nudge_pill("已获得主控权");
                                 }

@@ -37,10 +37,16 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -55,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Qlink Remote Control Design System (Android)
@@ -364,6 +371,24 @@ fun AppleCupertinoSlider(
 }
 
 /**
+ * Tracks whether any local Compose text field (e.g. AppleTextField inside modals/drawers)
+ * currently holds input focus so external hardware keyboards are not hijacked by remote passthrough.
+ */
+internal object LocalTextInputFocusGuard {
+    private val focusedCount = AtomicInteger(0)
+
+    fun setFocused(wasFocused: Boolean, nowFocused: Boolean) {
+        if (!wasFocused && nowFocused) {
+            focusedCount.incrementAndGet()
+        } else if (wasFocused && !nowFocused) {
+            focusedCount.updateAndGet { prev -> if (prev > 0) prev - 1 else 0 }
+        }
+    }
+
+    fun isFocused(): Boolean = focusedCount.get() > 0
+}
+
+/**
  * Pure Apple iOS Rounded Input Field — replaces bulky Material3 OutlinedTextField on Android.
  */
 @Composable
@@ -381,6 +406,14 @@ fun AppleTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (focused) {
+                LocalTextInputFocusGuard.setFocused(wasFocused = true, nowFocused = false)
+                focused = false
+            }
+        }
+    }
     val bgColor = if (darkTheme) Color(0xFF232630) else Color(0xFFF2F4F8)
     val textColor = if (darkTheme) Color.White else Color(0xFF1D1D1F)
     val placeholderColor = if (darkTheme) Color(0x7AFFFFFF) else Color(0xFF8E8E93)
@@ -426,7 +459,11 @@ fun AppleTextField(
                 cursorBrush = SolidColor(Color(0xFF007AFF)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onFocusChanged { focused = it.isFocused },
+                    .onFocusChanged {
+                        val now = it.isFocused
+                        LocalTextInputFocusGuard.setFocused(wasFocused = focused, nowFocused = now)
+                        focused = now
+                    },
             )
         }
         if (trailingIcon != null) trailingIcon()
@@ -960,7 +997,9 @@ fun RemoteSliderCardRow(
 enum class MouseHighlightZone { LEFT, MIDDLE, RIGHT }
 
 /**
- * Sculpted mouse silhouette matching video's floating mouse buttons & keymap mouse icons.
+ * Precision-sculpted mouse silhouette for floating mouse buttons & keymap mouse icons.
+ * Uses dp.toPx() geometry, symmetric 0.72:1 capsule body with safe stroke inset, and
+ * clipPath-masked 44% upper-left / upper-right highlight quadrants.
  */
 @Composable
 fun SculptedMouseIcon(
@@ -969,64 +1008,134 @@ fun SculptedMouseIcon(
     sizeDp: Dp = 26.dp,
 ) {
     Canvas(modifier = modifier.size(sizeDp)) {
-        val w = size.width * 0.72f
-        val h = size.height
-        val x0 = (size.width - w) / 2f
-        val r = w * 0.48f
-        val bodyFill = Color(0xFFD6DCE5)
-        val blue = RemoteColors.PrimaryBlue
+        val outerStrokePx = (sizeDp * 0.062f).coerceAtLeast(1.3.dp).toPx()
+        val seamStrokePx = 1.2.dp.toPx()
+        val wheelRimPx = 0.85.dp.toPx()
+        val wheelGlowPx = 1.3.dp.toPx()
+        val safePad = outerStrokePx / 2f + 0.4.dp.toPx()
 
-        drawRoundRect(
-            color = bodyFill,
-            topLeft = Offset(x0, 0f),
-            size = Size(w, h),
-            cornerRadius = CornerRadius(r, r),
-        )
-        // Left / right top halves
-        val topH = h * 0.45f
-        if (zone == MouseHighlightZone.LEFT) {
-            drawRoundRect(
-                color = blue,
-                topLeft = Offset(x0, 0f),
-                size = Size(w / 2f - 1f, topH),
-                cornerRadius = CornerRadius(r * 0.8f, r * 0.8f),
-            )
-        } else if (zone == MouseHighlightZone.RIGHT) {
-            drawRoundRect(
-                color = blue,
-                topLeft = Offset(x0 + w / 2f + 1f, 0f),
-                size = Size(w / 2f - 1f, topH),
-                cornerRadius = CornerRadius(r * 0.8f, r * 0.8f),
+        val bodyH = (size.height - safePad * 2f).coerceAtLeast(1.dp.toPx())
+        val bodyW = (bodyH * 0.72f).coerceAtMost((size.width - safePad * 2f).coerceAtLeast(1.dp.toPx()))
+        val left = (size.width - bodyW) / 2f
+        val top = (size.height - bodyH) / 2f
+        val cornerR = bodyW * 0.48f
+        val centerX = left + bodyW / 2f
+        val waistY = top + bodyH * 0.44f
+
+        val bodyPath = Path().apply {
+            addRoundRect(
+                RoundRect(
+                    left = left,
+                    top = top,
+                    right = left + bodyW,
+                    bottom = top + bodyH,
+                    cornerRadius = CornerRadius(cornerR, cornerR),
+                )
             )
         }
-        // Horizontal & vertical seam lines
-        drawLine(
-            color = Color(0xFF1F2329),
-            start = Offset(x0, topH),
-            end = Offset(x0 + w, topH),
-            strokeWidth = 1.6f,
+
+        val bodyFill = Color(0xFFDCE2EC)
+        val seamColor = Color(0xFF1F2329)
+        val skyBlue = Color(0xFF38BDFF)
+        val primaryBlue = RemoteColors.PrimaryBlue
+        val activeBrush = Brush.verticalGradient(
+            colors = listOf(skyBlue, primaryBlue),
+            startY = top,
+            endY = waistY,
         )
-        drawLine(
-            color = Color(0xFF1F2329),
-            start = Offset(x0 + w / 2f, 0f),
-            end = Offset(x0 + w / 2f, topH),
-            strokeWidth = 1.6f,
-        )
-        // Scroll wheel
-        val ww = (w * 0.22f).coerceAtLeast(3.5f)
-        val wh = h * 0.22f
-        drawRoundRect(
-            color = if (zone == MouseHighlightZone.MIDDLE) blue else Color(0xFF2B2F36),
-            topLeft = Offset(x0 + (w - ww) / 2f, h * 0.14f),
-            size = Size(ww, wh),
-            cornerRadius = CornerRadius(ww / 2f, ww / 2f),
-        )
-        drawRoundRect(
+
+        // Base symmetric body fill
+        drawPath(path = bodyPath, color = bodyFill)
+
+        // Clip quadrant highlights and seam lines cleanly to the exact mouse silhouette
+        clipPath(bodyPath) {
+            val halfSeam = seamStrokePx / 2f
+            when (zone) {
+                MouseHighlightZone.LEFT -> {
+                    drawRect(
+                        brush = activeBrush,
+                        topLeft = Offset(left, top),
+                        size = Size((centerX - left - halfSeam).coerceAtLeast(0f), waistY - top),
+                    )
+                }
+                MouseHighlightZone.RIGHT -> {
+                    drawRect(
+                        brush = activeBrush,
+                        topLeft = Offset(centerX + halfSeam, top),
+                        size = Size((left + bodyW - (centerX + halfSeam)).coerceAtLeast(0f), waistY - top),
+                    )
+                }
+                MouseHighlightZone.MIDDLE -> Unit
+            }
+
+            // Centered upper vertical seam (1.2dp)
+            drawLine(
+                color = seamColor,
+                start = Offset(centerX, top),
+                end = Offset(centerX, waistY),
+                strokeWidth = seamStrokePx,
+            )
+            // Full-width horizontal waist divider at 44% height
+            drawLine(
+                color = seamColor,
+                start = Offset(left, waistY),
+                end = Offset(left + bodyW, waistY),
+                strokeWidth = seamStrokePx,
+            )
+        }
+
+        // Centered vertical capsule scroll wheel (0.20w x 0.23h)
+        val wheelW = bodyW * 0.20f
+        val wheelH = bodyH * 0.23f
+        val wheelX = centerX - wheelW / 2f
+        val wheelY = top + bodyH * 0.135f
+        val wheelCr = CornerRadius(wheelW / 2f, wheelW / 2f)
+
+        if (zone == MouseHighlightZone.MIDDLE) {
+            drawRoundRect(
+                color = primaryBlue.copy(alpha = 0.34f),
+                topLeft = Offset(wheelX - wheelGlowPx, wheelY - wheelGlowPx),
+                size = Size(wheelW + wheelGlowPx * 2f, wheelH + wheelGlowPx * 2f),
+                cornerRadius = CornerRadius((wheelW + wheelGlowPx * 2f) / 2f, (wheelW + wheelGlowPx * 2f) / 2f),
+            )
+            drawRoundRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(skyBlue, primaryBlue),
+                    startY = wheelY,
+                    endY = wheelY + wheelH,
+                ),
+                topLeft = Offset(wheelX, wheelY),
+                size = Size(wheelW, wheelH),
+                cornerRadius = wheelCr,
+            )
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.85f),
+                topLeft = Offset(wheelX, wheelY),
+                size = Size(wheelW, wheelH),
+                cornerRadius = wheelCr,
+                style = Stroke(width = wheelRimPx),
+            )
+        } else {
+            drawRoundRect(
+                color = Color(0xFF252A33),
+                topLeft = Offset(wheelX, wheelY),
+                size = Size(wheelW, wheelH),
+                cornerRadius = wheelCr,
+            )
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.62f),
+                topLeft = Offset(wheelX, wheelY),
+                size = Size(wheelW, wheelH),
+                cornerRadius = wheelCr,
+                style = Stroke(width = wheelRimPx),
+            )
+        }
+
+        // Crisp outer rim (never clipped at top/bottom thanks to safePad)
+        drawPath(
+            path = bodyPath,
             color = Color(0xFF1A1D22),
-            topLeft = Offset(x0, 0f),
-            size = Size(w, h),
-            cornerRadius = CornerRadius(r, r),
-            style = Stroke(width = 1.8f),
+            style = Stroke(width = outerStrokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
     }
 }

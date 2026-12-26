@@ -674,7 +674,7 @@ final class MacInputInjector {
 /// ScreenCaptureKit display & 48kHz stereo system-audio capture streamer for macOS Host.
 /// Supports dynamic `SCContentFilter` exclusion of `MacPrivacyCurtainWindow`, cursor visibility toggling,
 /// multi-display switching, and live capture resolution reconfiguration.
-final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
+final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let videoQueue = DispatchQueue(label: "io.qlink.macos.host.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "io.qlink.macos.host.audio", qos: .userInitiated)
     private var stream: SCStream?
@@ -718,9 +718,18 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private var lastFrameAt: CFAbsoluteTime = 0
     private var idleRefreshTimer: DispatchSourceTimer? = nil
     private var receivedScreenFrames: UInt64 = 0
+    private var isCaptureDesired: Bool = false
+    private var lastUseHevc: Bool = false
+    private var lastBitrateKbps: UInt32 = 12_000
+    private var lastPreferSoftware: Bool = false
+    private var lastCaptureAudio: Bool = true
+    private var lastAutoRestartAt: CFAbsoluteTime = 0
+    private var autoRestartCount: Int = 0
+    private var autoRestartTask: Task<Void, Never>? = nil
 
     var onCaptureDimensionsChanged: ((_ width: UInt32, _ height: UInt32, _ displayID: CGDirectDisplayID) -> Void)?
     var onStreamError: ((String) -> Void)?
+    var onStreamRecovered: (([MacDisplayDescriptor]) -> Void)?
     var onActiveCodecChanged: ((String) -> Void)? {
         get { encoder.onActiveCodecChanged }
         set { encoder.onActiveCodecChanged = newValue }
@@ -788,7 +797,12 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
 
     func configureEncoder(useHevc: Bool, bitrateKbps: UInt32, fps: UInt32, preferSoftware: Bool = false) {
         let clampedFps = max(15, min(144, fps))
-        targetFps = clampedFps
+        stateLock.lock()
+        _targetFps = clampedFps
+        lastUseHevc = useHevc
+        lastBitrateKbps = bitrateKbps
+        lastPreferSoftware = preferSoftware
+        stateLock.unlock()
         encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
     }
 
@@ -816,6 +830,13 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         excludedWindowIDs = ids
     }
 
+    func resetAutoRestartBudget() {
+        stateLock.lock()
+        autoRestartCount = 0
+        lastAutoRestartAt = 0
+        stateLock.unlock()
+    }
+
     func start(
         displayIndex: Int = 0,
         fps: UInt32 = 60,
@@ -827,11 +848,26 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         showsCursor: Bool = true,
         viewerMaxWidth: Int = 0,
         viewerMaxHeight: Int = 0,
-        scalePct: UInt32 = 100
+        scalePct: UInt32 = 100,
+        cancelRecovery: Bool = true
     ) async throws -> [MacDisplayDescriptor] {
-        await stop()
-        self.activeDisplayIndex = max(0, displayIndex)
+        if cancelRecovery {
+            stateLock.lock()
+            let prevTask = autoRestartTask
+            autoRestartTask = nil
+            stateLock.unlock()
+            prevTask?.cancel()
+        }
+        await stopActiveStreamOnly()
         let clampedFps = max(15, min(144, fps))
+        stateLock.lock()
+        isCaptureDesired = true
+        lastUseHevc = useHevc
+        lastBitrateKbps = bitrateKbps
+        lastPreferSoftware = preferSoftware
+        lastCaptureAudio = captureAudio
+        stateLock.unlock()
+        self.activeDisplayIndex = max(0, displayIndex)
         self.targetFps = clampedFps
         self.captureAudio = captureAudio
         self.showsCursor = showsCursor
@@ -1041,6 +1077,17 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     func stop() async {
+        stateLock.lock()
+        isCaptureDesired = false
+        autoRestartCount = 0
+        let pendingTask = autoRestartTask
+        autoRestartTask = nil
+        stateLock.unlock()
+        pendingTask?.cancel()
+        await stopActiveStreamOnly()
+    }
+
+    private func stopActiveStreamOnly() async {
         stopIdleKeepaliveTimer()
         videoQueue.sync {
             self.lastPixelBuffer = nil
@@ -1095,8 +1142,92 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        stateLock.lock()
+        let isCurrent = (self.stream === stream)
+        if isCurrent {
+            self.stream = nil
+        }
+        let shouldRecover = isCurrent && isCaptureDesired
+        stateLock.unlock()
+        guard isCurrent else { return }
+
+        stopIdleKeepaliveTimer()
         MacHostDiagLog.write("SCStream didStopWithError: \(error.localizedDescription)")
         onStreamError?(error.localizedDescription)
+        if shouldRecover {
+            scheduleAutoRestart(reason: error.localizedDescription)
+        }
+    }
+
+    private func scheduleAutoRestart(reason: String) {
+        stateLock.lock()
+        guard isCaptureDesired else {
+            stateLock.unlock()
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastAutoRestartAt > 30.0 {
+            autoRestartCount = 0
+        }
+        if autoRestartCount >= 5 {
+            stateLock.unlock()
+            MacHostDiagLog.write("SCStream auto-restart rate-limited (5/30s), waiting for wake or session event")
+            return
+        }
+        autoRestartCount += 1
+        let attempt = autoRestartCount
+        let delaySec = min(5.0, max(1.0, Double(attempt)))
+        lastAutoRestartAt = now
+        let prevTask = autoRestartTask
+        let task = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.stateLock.lock()
+            let stillDesired = self.isCaptureDesired
+            let alreadyRunning = (self.stream != nil)
+            let fps = self._targetFps
+            let bitrate = self.lastBitrateKbps
+            let useHevc = self.lastUseHevc
+            let preferSw = self.lastPreferSoftware
+            let audio = self.lastCaptureAudio
+            let cursor = self._showsCursor
+            let scale = self._scalePct
+            self.stateLock.unlock()
+            guard stillDesired && !alreadyRunning else { return }
+
+            let dispIdx = self.activeDisplayIndex
+            let excluded = self.excludedWindowIDs
+            let vMaxW = self.viewerMaxWidth
+            let vMaxH = self.viewerMaxHeight
+            MacHostDiagLog.write("SCStream auto-restart attempt #\(attempt) after \(String(format: "%.1f", delaySec))s (reason=\(reason))")
+            do {
+                let descs = try await self.start(
+                    displayIndex: dispIdx,
+                    fps: fps,
+                    bitrateKbps: bitrate,
+                    useHevc: useHevc,
+                    preferSoftware: preferSw,
+                    captureAudio: audio,
+                    excludedWindowIDs: excluded,
+                    showsCursor: cursor,
+                    viewerMaxWidth: vMaxW,
+                    viewerMaxHeight: vMaxH,
+                    scalePct: scale,
+                    cancelRecovery: false
+                )
+                MacHostDiagLog.write("SCStream auto-restart succeeded on attempt #\(attempt)")
+                self.onStreamRecovered?(descs)
+                self.requestKeyframe(retriggerIfPending: true)
+            } catch {
+                MacHostDiagLog.write("SCStream auto-restart attempt #\(attempt) failed: \(error.localizedDescription)")
+                if !Task.isCancelled {
+                    self.scheduleAutoRestart(reason: error.localizedDescription)
+                }
+            }
+        }
+        autoRestartTask = task
+        stateLock.unlock()
+        prevTask?.cancel()
     }
 
     private func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
@@ -1350,6 +1481,11 @@ final class MacHostManager: ObservableObject {
     private let frameCounterLock = NSLock()
     private var internalPushedFrames: UInt64 = 0
     private var lastPublishedFramesAt: CFAbsoluteTime = 0
+    nonisolated(unsafe) private var wakeObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var wakeRecoveryTask: Task<Void, Never>? = nil
+    private var lastHostingHubHttp: String? = nil
+    private var lastHostingDeviceName: String? = nil
+    private var lastHostStateCode: Int32 = QLINK_HOST_STATE_STOPPED
 
     private var effectiveUseHevc: Bool {
         !useSoftwareEncoder && !sessionCodecLockedToH264 && (useHevcEncoder || negotiatedUseHevc)
@@ -1384,6 +1520,7 @@ final class MacHostManager: ObservableObject {
         }
 
         wirePrivacyCurtainCallbacks()
+        installWorkspaceWakeObservers()
         applyPolicyFlags()
         refreshAssistCode()
         refreshPermissions()
@@ -1391,9 +1528,96 @@ final class MacHostManager: ObservableObject {
 
     deinit {
         clipboardTimer?.invalidate()
+        wakeRecoveryTask?.cancel()
+        for obs in wakeObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
         if let h = hostHandle {
             qlink_host_set_desktop_input_callback(h, nil, nil)
             qlink_host_destroy(h)
+        }
+    }
+
+    private func installWorkspaceWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let screensObs = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWorkspaceWake(systemWake: false, reason: "screensDidWake")
+            }
+        }
+        let sysObs = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWorkspaceWake(systemWake: true, reason: "didWake")
+            }
+        }
+        wakeObservers = [screensObs, sysObs]
+    }
+
+    private func handleWorkspaceWake(systemWake: Bool, reason: String) {
+        MacHostDiagLog.write("Workspace wake (\(reason)) isHosting=\(isHosting) activeSession=\(activeSessionId ?? "-")")
+        if preventSleepEnabled {
+            _ = sys.setPreventSleep(true)
+        }
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = Task { @MainActor [weak self] in
+            // Allow display server & Wi-Fi/NIC a short moment to settle after wake.
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            if self.activeSessionId != nil || self.activeViewerName != nil {
+                self.capturePipeline?.resetAutoRestartBudget()
+                self.startScreenCaptureIfNeeded()
+            }
+
+            guard self.isHosting, let hubHttp = self.lastHostingHubHttp else { return }
+            let needsSignalingProbe = systemWake
+                || self.lastHostStateCode == QLINK_HOST_STATE_ERROR
+                || self.lastHostStateCode == QLINK_HOST_STATE_STOPPED
+            guard needsSignalingProbe else { return }
+
+            let probeDelaysNs: [UInt64] = [0, 1_500_000_000, 3_000_000_000, 5_000_000_000]
+            var reachable = false
+            for delayNs in probeDelaysNs {
+                if delayNs > 0 {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                }
+                guard !Task.isCancelled, self.isHosting else { return }
+                if await self.probeHubReachability(hubHttp: hubHttp) {
+                    reachable = true
+                    break
+                }
+            }
+            guard !Task.isCancelled, self.isHosting else { return }
+            MacHostDiagLog.write("Wake network probe finished reachable=\(reachable) state=\(self.lastHostStateCode) activeSession=\(self.activeSessionId ?? "-")")
+            if reachable && self.activeSessionId == nil {
+                self.startHosting(hubHttp: hubHttp, deviceName: self.lastHostingDeviceName)
+            }
+        }
+    }
+
+    private func probeHubReachability(hubHttp: String) async -> Bool {
+        let base = hubHttp.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/api/health") else { return false }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 4.0
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse {
+                return (200..<500).contains(http.statusCode)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -1496,6 +1720,7 @@ final class MacHostManager: ObservableObject {
     }
 
     func setPreventSleep(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "qlink.mac.preventSleep")
         let ok = sys.setPreventSleep(enabled)
         preventSleepEnabled = sys.isPreventSleepEnabled()
         if !ok && enabled {
@@ -1588,6 +1813,8 @@ final class MacHostManager: ObservableObject {
 
     func startHosting(hubHttp: String, deviceName: String? = nil) {
         guard let h = hostHandle else { return }
+        lastHostingHubHttp = hubHttp
+        lastHostingDeviceName = deviceName
         refreshPermissions()
         applyPolicyFlags()
         lastError = nil
@@ -1743,6 +1970,7 @@ final class MacHostManager: ObservableObject {
     }
 
     private func onHostStateChanged(code: Int32, detail: String) {
+        lastHostStateCode = code
         switch code {
         case QLINK_HOST_STATE_STARTING:
             hostStateText = "连接信令中..."
@@ -1992,7 +2220,25 @@ final class MacHostManager: ObservableObject {
         }
         pipeline.onStreamError = { [weak self] errMsg in
             Task { @MainActor [weak self] in
-                self?.lastError = "屏幕捕获中断：\(errMsg)"
+                self?.lastError = "屏幕捕获中断（正在自动恢复）：\(errMsg)"
+            }
+        }
+        pipeline.onStreamRecovered = { [weak self] descs in
+            Task { @MainActor [weak self] in
+                guard let self, let rawHost = self.hostHandle else { return }
+                self.displays = descs
+                self.lastError = nil
+                if let jsonData = try? JSONEncoder().encode(descs),
+                   let jsonStr = String(data: jsonData, encoding: .utf8) {
+                    jsonStr.withCString { cJson in
+                        qlink_host_set_displays_json(
+                            rawHost,
+                            cJson,
+                            UInt32(min(self.activeDisplayIndex, max(0, descs.count - 1)))
+                        )
+                    }
+                }
+                self.capturePipeline?.requestKeyframe(retriggerIfPending: true)
             }
         }
         pipeline.onCaptureDimensionsChanged = { [weak self] w, hPx, dispId in

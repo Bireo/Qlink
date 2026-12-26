@@ -810,14 +810,16 @@ export default function App() {
       } catch (e: unknown) {
         if (!active) return;
         attempt += 1;
-        if (attempt <= 3) {
-          const delayMs = Math.min(12000, 3000 * attempt);
-          retryTimer = setTimeout(() => {
-            if (active) void tryStartHost();
-          }, delayMs);
-        } else {
-          showToast(e instanceof Error ? e.message : "启动被控服务失败");
+        if (attempt === 4) {
+          showToast(e instanceof Error ? e.message : "启动被控服务失败，将在后台继续重试");
         }
+        const delayMs =
+          attempt <= 3
+            ? Math.min(12000, 3000 * attempt)
+            : Math.min(60000, 15000 * (attempt - 3));
+        retryTimer = setTimeout(() => {
+          if (active) void tryStartHost();
+        }, delayMs);
       } finally {
         hostStartInFlightRef.current = false;
       }
@@ -839,6 +841,65 @@ export default function App() {
     pushNotice,
     showToast,
   ]);
+
+  const handleSendWol = useCallback(
+    async (target: AccountDevice) => {
+      const mac = (target.mac_address || "").trim();
+      if (!mac) {
+        showToast("该设备未绑定网卡 MAC 地址");
+        return;
+      }
+      const targetPrefix = target.hardware?.lan_ip?.split(".").slice(0, 3).join(".");
+      const candidates = devices.filter(
+        (d) =>
+          d.online &&
+          d.device_id !== target.device_id &&
+          d.device_id !== localInfo?.device_id
+      );
+      const relay =
+        candidates.find(
+          (d) =>
+            !isMobileOs(d.os_name) &&
+            Boolean(targetPrefix) &&
+            d.hardware?.lan_ip?.startsWith(`${targetPrefix}.`)
+        ) ||
+        candidates.find((d) => !isMobileOs(d.os_name)) ||
+        candidates[0];
+
+      if (relay) {
+        // Also send a best-effort local LAN broadcast in case target shares this subnet.
+        const localOk = native
+          .sendWol(mac)
+          .then(() => true)
+          .catch(() => false);
+        try {
+          await native.sendWol(
+            mac,
+            httpToWsUrl(prefsRef.current.hubHttp),
+            relay.device_id,
+            buildSafeProxyUrl(prefsRef.current.proxy)
+          );
+          showToast(`已通过「${relay.alias || relay.hostname}」中继发送远程开机 (WoL) 唤醒包`);
+          return;
+        } catch (err) {
+          if (await localOk) {
+            showToast("中继唤醒失败，已通过本机局域网发送唤醒包");
+          } else {
+            showToast(String(err));
+          }
+          return;
+        }
+      }
+
+      try {
+        await native.sendWol(mac);
+        showToast("已发送远程开机 (WoL) 唤醒包");
+      } catch (err) {
+        showToast(String(err));
+      }
+    },
+    [devices, localInfo?.device_id, showToast]
+  );
 
   // Auto-bind this PC profile/metadata with automatic backoff retry on boot-time network delay
   useEffect(() => {
@@ -2456,10 +2517,7 @@ export default function App() {
                                 className="enter-desktop-cta"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  void native
-                                    .sendWol(activeDevice.mac_address)
-                                    .then(() => showToast("已发送远程开机 (WoL) 唤醒包"))
-                                    .catch((err) => showToast(String(err)));
+                                  void handleSendWol(activeDevice);
                                 }}
                               >
                                 <Power size={14} /> 远程开机 (WoL)
@@ -3517,12 +3575,7 @@ export default function App() {
           }
           isSelf={activeDevice.device_id === localInfo?.device_id}
           onRemotePower={(action) => void handleRemotePower(activeDevice, action)}
-          onSendWol={() =>
-            void native
-              .sendWol(activeDevice.mac_address)
-              .then(() => showToast("已发送远程唤醒包"))
-              .catch((e) => showToast(String(e)))
-          }
+          onSendWol={() => void handleSendWol(activeDevice)}
           onOpenEdit={() => setEditDevice(activeDevice)}
         />
       )}

@@ -569,6 +569,18 @@ private struct IOSFloatingMouseOrbButton: View {
 
                         if store.canvasExtraTouchActive {
                             engageImmediateDown()
+                        } else if btn == 1 {
+                            // Left mouse orb: never hijack long-press into reposition mode;
+                            // holding >= 160ms engages persistent left-button down for reliable drag/select.
+                            repositionTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 160_000_000)
+                                guard !Task.isCancelled,
+                                      isTouching,
+                                      !repositionMode,
+                                      !buttonSentDown,
+                                      maxMovePt < 18.0 else { return }
+                                engageImmediateDown()
+                            }
                         } else {
                             repositionTask = Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 420_000_000)
@@ -598,6 +610,11 @@ private struct IOSFloatingMouseOrbButton: View {
                     } else if !buttonSentDown {
                         if store.canvasExtraTouchActive {
                             engageImmediateDown()
+                        } else if btn == 1 {
+                            if maxMovePt >= 18.0 {
+                                repositionTask?.cancel()
+                                repositionTask = nil
+                            }
                         } else if maxMovePt >= 14.0 {
                             repositionTask?.cancel()
                             repositionTask = nil

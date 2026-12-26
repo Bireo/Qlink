@@ -862,6 +862,8 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Keep Host alive across Windows 10/11 Modern Standby (S0ix) lock/screen-off & wake quickly on resume.
+    system_ops::spawn_host_power_keepalive();
     // Elevate Host process priority to ABOVE_NORMAL (beats normal 3D games & video players without
     // interfering with Windows `audiodg.exe` realtime Pro Audio scheduling).
     unsafe {
@@ -2914,7 +2916,10 @@ async fn serve_peer(
                             ctrl_seq = ctrl_seq.wrapping_add(1);
                             let _ = peer.send_control(msg).await;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Never stay stuck on a stale visible=false after broadcast lag.
+                            resend_cursor_flag.store(true, Ordering::Release);
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             cursor_rx_open = false;
                         }
@@ -3024,9 +3029,9 @@ async fn serve_peer(
                                 },
                             );
                         }
-                        if v2 && h.supports_hw_cursor_passthrough {
-                            resend_cursor_flag.store(true, Ordering::Release);
-                        }
+                        // Always emit initial CursorShape on Hello so Windows, macOS, iOS & Android
+                        // receive the active pointer state immediately after connect/reconnect.
+                        resend_cursor_flag.store(true, Ordering::Release);
                         let req_role = qlink_proto::control::SessionRole::try_from(h.requested_role)
                             .unwrap_or(qlink_proto::control::SessionRole::Unspecified);
                         if let Some(role_upd) = session_hub::HostSessionHub::global()
@@ -3270,16 +3275,27 @@ async fn serve_peer(
                                     )
                             }
                             None => {
-                                // Unspecified only permits quality/bitrate viewer hints when CAP_VIEW is held;
-                                // all unmapped action IDs are default-denied.
+                                // Unspecified permits quality/bitrate viewer hints (CAP_VIEW) and
+                                // remote Ctrl+Alt+Del ("sys:cad", strictly gated by CAP_CTRL_ALT_DEL);
+                                // all other unmapped action IDs remain default-denied.
+                                let trimmed = cmd.arg.trim();
                                 cmd.action == HostActionKind::Unspecified as i32
-                                    && (cmd.arg.starts_with("quality:")
-                                        || cmd.arg.trim().parse::<u32>().is_ok())
-                                    && session_perms.check_cap(
-                                        qlink_proto::capability::CAP_VIEW,
-                                        None,
-                                        "quality_command_view_denied",
-                                    )
+                                    && if trimmed.eq_ignore_ascii_case("sys:cad") {
+                                        session_perms.is_controller()
+                                            && session_perms.check_cap(
+                                                qlink_proto::capability::CAP_CTRL_ALT_DEL,
+                                                None,
+                                                "ctrl_alt_del_capability_denied",
+                                            )
+                                    } else {
+                                        (cmd.arg.starts_with("quality:")
+                                            || trimmed.parse::<u32>().is_ok())
+                                            && session_perms.check_cap(
+                                                qlink_proto::capability::CAP_VIEW,
+                                                None,
+                                                "quality_command_view_denied",
+                                            )
+                                    }
                             }
                         };
                         if !cap_ok {
@@ -3875,11 +3891,13 @@ async fn serve_peer(
                                     continue;
                                 }
                                 let flag = unlock_in_progress.clone();
+                                let unlock_status_tx = host_status_msg_tx.clone();
                                 tokio::task::spawn_blocking(move || {
                                     let res = system_ops::unlock_workstation_session(pwd);
                                     flag.store(false, Ordering::Release);
                                     if let Err(e) = res {
                                         tracing::warn!(error = %e, "UnlockSession failed");
+                                        let _ = unlock_status_tx.send(format!("unlock_failed:{e}"));
                                     } else {
                                         tracing::info!("UnlockSession keystroke sequence completed");
                                     }
@@ -5218,6 +5236,12 @@ async fn serve_peer(
         .is_empty()
     {
         producer_ctrl.super_res_target.store(0, Ordering::Release);
+        producer_ctrl
+            .peer_hw_cursor_passthrough
+            .store(false, Ordering::Release);
+        producer_ctrl
+            .show_native_cursor
+            .store(true, Ordering::Release);
         let _ = tokio::task::spawn_blocking(|| {
             // Strict safety order: restore Solo physical displays & unplug auto-destroy virtual
             // displays BEFORE restoring any modified physical display resolutions.
@@ -8003,8 +8027,11 @@ fn run_win_capture_encode_loop(
         let capture_started = Instant::now();
 
         let draw_cursor = show_native_cursor.load(Ordering::Relaxed);
-        // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread)
-        let cursor_changed = cursor_overlay.poll_with_fallback(draw_cursor);
+        let hw_wanted = peer_hw_cursor_passthrough.load(Ordering::Acquire);
+        // Cursor polling & R7 hardware cursor passthrough gate (runs on Capture thread).
+        // Keep headless/VDD fallback enabled for HW-cursor controllers too so virtual displays
+        // never emit visible=false before a genuine OS cursor appears.
+        let cursor_changed = cursor_overlay.poll_with_fallback(draw_cursor || hw_wanted);
         if resend_cursor_flag.swap(false, Ordering::AcqRel) {
             cursor_overlay.force_resend_shape();
         }
@@ -8016,12 +8043,13 @@ fn run_win_capture_encode_loop(
         // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
         // capturer omits the cursor from the captured desktop frame (DXGI or WGC with
         // SetIsCursorCaptureEnabled(false)), and current cursor is <=64x64 eligible.
-        // Must NOT be gated by `draw_cursor`, because Controller sets `show_native_cursor = false`!
-        let hw_cursor_omit = peer_hw_cursor_passthrough.load(Ordering::Acquire)
-            && capturer.supports_cursor_omission()
-            && cursor_overlay.cursor_eligible_for_hw_passthrough();
+        // If current cursor exceeds 64x64 (ineligible for HW sprite), temporarily bake into VRAM
+        // so neither end drops the pointer.
+        let hw_eligible = cursor_overlay.cursor_eligible_for_hw_passthrough();
+        let hw_cursor_omit = hw_wanted && capturer.supports_cursor_omission() && hw_eligible;
         hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);
-        let bake_cursor = draw_cursor && !hw_cursor_omit;
+        let oversize_fallback_bake = hw_wanted && !hw_eligible;
+        let bake_cursor = (draw_cursor || oversize_fallback_bake) && !hw_cursor_omit;
         let extra_flags = if hw_cursor_omit {
             qlink_proto::media::FLAG_CURSOR_OMITTED
         } else {

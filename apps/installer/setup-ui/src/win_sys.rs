@@ -923,21 +923,106 @@ pub fn remove_shortcuts() {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_autostart_task_xml(exe_path: &Path) -> String {
+    let escaped_exe = escape_xml_text(&exe_path.to_string_lossy());
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+            "  <Triggers>\r\n",
+            "    <LogonTrigger>\r\n",
+            "      <Enabled>true</Enabled>\r\n",
+            "    </LogonTrigger>\r\n",
+            "  </Triggers>\r\n",
+            "  <Principals>\r\n",
+            "    <Principal id=\"Author\">\r\n",
+            "      <LogonType>InteractiveToken</LogonType>\r\n",
+            "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+            "    </Principal>\r\n",
+            "  </Principals>\r\n",
+            "  <Settings>\r\n",
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+            "    <AllowHardTerminate>true</AllowHardTerminate>\r\n",
+            "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+            "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+            "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n",
+            "    <Enabled>true</Enabled>\r\n",
+            "    <Hidden>false</Hidden>\r\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+            "  </Settings>\r\n",
+            "  <Actions Context=\"Author\">\r\n",
+            "    <Exec>\r\n",
+            "      <Command>{}</Command>\r\n",
+            "      <Arguments>--autostart</Arguments>\r\n",
+            "    </Exec>\r\n",
+            "  </Actions>\r\n",
+            "</Task>\r\n"
+        ),
+        escaped_exe
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_schtasks_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn has_existing_autostart() -> bool {
     #[cfg(windows)]
     {
         let mut task_cmd = Command::new("schtasks");
         task_cmd.creation_flags(CREATE_NO_WINDOW);
-        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME]);
-        if task_cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            return true;
+        task_cmd.args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"]);
+        if let Ok(out) = task_cmd.output() {
+            if out.status.success() {
+                let xml = decode_schtasks_output(&out.stdout);
+                return !xml.to_ascii_lowercase().contains("<enabled>false</enabled>");
+            }
         }
-        reg_read_string(
-            HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            AUTOSTART_REG_NAME,
-        )
-        .is_some()
+        false
     }
     #[cfg(not(windows))]
     {
@@ -970,42 +1055,29 @@ pub fn set_autostart_registry(exe_path: &Path, enabled: bool) {
             }
         }
         if enabled {
-            let tr = format!("\"{}\" --autostart", exe_path.display());
-            let mut task_cmd = Command::new("schtasks");
-            task_cmd.creation_flags(CREATE_NO_WINDOW);
-            task_cmd.args([
-                "/Create",
-                "/TN",
-                AUTOSTART_TASK_NAME,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-                "/TR",
-                &tr,
-            ]);
-            let ok = task_cmd.output().map(|o| o.status.success()).unwrap_or(false);
-            if !ok {
-                unsafe {
-                    let sub = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-                    let mut hkey: isize = 0;
-                    let st = RegCreateKeyExW(
-                        HKEY_CURRENT_USER,
-                        sub.as_ptr(),
-                        0,
-                        std::ptr::null(),
-                        0,
-                        KEY_WRITE,
-                        std::ptr::null(),
-                        &mut hkey,
-                        std::ptr::null_mut(),
-                    );
-                    if st == 0 && hkey != 0 {
-                        reg_set_string(hkey, AUTOSTART_REG_NAME, &tr);
-                        RegCloseKey(hkey);
-                    }
-                }
+            let xml = build_autostart_task_xml(exe_path);
+            let xml_bytes = encode_utf16le_with_bom(&xml);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_xml = std::env::temp_dir().join(format!(
+                "qlink-setup-autostart-{}-{}.xml",
+                std::process::id(),
+                stamp
+            ));
+            if fs::write(&tmp_xml, &xml_bytes).is_ok() {
+                let mut task_cmd = Command::new("schtasks");
+                task_cmd.creation_flags(CREATE_NO_WINDOW);
+                task_cmd
+                    .arg("/Create")
+                    .arg("/TN")
+                    .arg(AUTOSTART_TASK_NAME)
+                    .arg("/XML")
+                    .arg(&tmp_xml)
+                    .arg("/F");
+                let _ = task_cmd.output();
+                let _ = fs::remove_file(&tmp_xml);
             }
         } else {
             let mut del_task = Command::new("schtasks");
@@ -1146,5 +1218,26 @@ pub fn remove_user_data_dirs() {
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let _ = fs::remove_dir_all(PathBuf::from(local).join("io.qlink.desktop"));
+    }
+}
+
+#[cfg(test)]
+mod autostart_xml_tests {
+    use super::*;
+
+    #[test]
+    fn installer_autostart_xml_escapes_and_sets_safe_task_settings() {
+        let xml = build_autostart_task_xml(Path::new(r#"C:\Program Files\Qlink & Co <v2>\qlink.exe"#));
+        assert!(xml.contains("<Command>C:\\Program Files\\Qlink &amp; Co &lt;v2&gt;\\qlink.exe</Command>"));
+        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        let utf16 = encode_utf16le_with_bom(&xml);
+        assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_schtasks_output(&utf16), xml);
     }
 }
