@@ -803,7 +803,7 @@ mod platform {
             };
             if rq.is_null() {
                 let err = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
-                eprintln!("[diag] rio_create_request_queue failed: {err}");
+                tracing::warn!(error = %err, "rio_create_request_queue failed; falling back to standard UDP");
                 unsafe {
                     (fns.rio_close_completion_queue)(cq);
                     (fns.rio_deregister_buffer)(addr_buf_id);

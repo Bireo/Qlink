@@ -3078,7 +3078,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.2.5";
+pub const LATEST_CLIENT_VERSION: &str = "2.2.6";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
 const GITHUB_ICON_URL: &str =
@@ -3157,7 +3157,7 @@ fn build_effective_update_manifest(_origin: &str) -> serde_json::Value {
     }
     serde_json::json!({
         "version": LATEST_CLIENT_VERSION,
-        "notes": "更新源全面迁移至 GitHub Releases，优化跨端连接速度与操控体验。",
+        "notes": "- 全面优化远控延迟、高帧率流畅度与弱网抗丢包表现\n- 修复虚拟鼠标偶发消失、锁屏断连与系统语音输入中断问题\n- 升级触控拖拽框选、双端设备左滑删除及麦克风通话体验\n- 重绘安卓全套图标并优化按键映射、悬浮球与工具栏交互",
         "mandatory": false,
         "windows": {
             "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
@@ -3441,7 +3441,7 @@ fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("2026-12-17T12:00:00Z")
+        .unwrap_or("2026-12-26T12:00:00Z")
         .to_string();
     let source_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
     let icon_url = GITHUB_ICON_URL.to_string();

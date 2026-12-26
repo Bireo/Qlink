@@ -17,11 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.2.5</string>
+	<string>2.2.6</string>
 	<key>CFBundleVersion</key>
-	<string>22503</string>
+	<string>22600</string>
 	<key>QlinkFullVersion</key>
-	<string>2.2.5</string>
+	<string>2.2.6</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>altstore</string>

@@ -25,10 +25,10 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.2.5"
-  RELEASE_FILE_TAG: "2.2.5"
-  DEV_RELEASE_VER: "2.2.5"
-  DEV_FILE_TAG: "2.2.5-dev"
+  RELEASE_VER: "2.2.6"
+  RELEASE_FILE_TAG: "2.2.6"
+  DEV_RELEASE_VER: "2.2.6"
+  DEV_FILE_TAG: "2.2.6-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -362,7 +362,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - name: Install musl-tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-      - name: Build Static Linux x86_64 qlink-hub v2.0.0
+      - name: Build Static Linux x86_64 qlink-hub (${{ env.RELEASE_VER }})
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |

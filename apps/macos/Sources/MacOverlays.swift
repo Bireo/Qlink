@@ -14,7 +14,7 @@ struct MacLaunchSplashView: View {
     @State private var glowOpacity: Double = 0.45
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.5"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.6"
     }
 
     var body: some View {
