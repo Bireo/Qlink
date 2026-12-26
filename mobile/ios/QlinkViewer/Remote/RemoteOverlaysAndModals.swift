@@ -99,19 +99,22 @@ struct IOSRemoteNetworkHudView: View {
                         return "\(Int(t.fps)) fps"
                     }
                 }()
-                var lines = [
-                    store.formattedDuration(t.connectedSecs),
-                    t.routeName,
-                    fpsLine,
-                    kbpsStr,
-                    "\(Int(t.rttMs)) ms",
-                    "\(Int(t.frameDelayMs)) ms frm.",
-                    String(format: "%.1f%% loss", t.lossPct),
-                    resText,
-                ]
-                if t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05 {
-                    lines.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
-                }
+                let lines: [String] = {
+                    var arr = [
+                        store.formattedDuration(t.connectedSecs),
+                        t.routeName,
+                        fpsLine,
+                        kbpsStr,
+                        "\(Int(t.rttMs)) ms",
+                        "\(Int(t.frameDelayMs)) ms frm.",
+                        String(format: "%.1f%% loss", t.lossPct),
+                        resText,
+                    ]
+                    if t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05 {
+                        arr.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
+                    }
+                    return arr
+                }()
                 VStack(alignment: .leading, spacing: 1.5) {
                     if relayWarn {
                         HStack(spacing: 4) {
