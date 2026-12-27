@@ -72,6 +72,14 @@ unsafe impl Sync for QlinkCallbacks {}
 
 enum OutboundCmd {
     Input(InputEvent),
+    MouseButtonAt {
+        x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
+    },
+    WheelFast(i16, i16),
+    TouchFast(Vec<qlink_proto::media::TouchContact>),
     HostCommand(qlink_proto::control::HostCommand),
     QualityIntent(qlink_proto::control::QualityIntent),
     CodecFallback(qlink_proto::control::CodecFallback),
@@ -827,7 +835,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     &task_cb,
                     QLINK_STATE_CONNECTING,
                     "",
-                    &format!("网络波动，自动重连 ({reconnect_attempts}/2)..."),
+                    &format!("网络波动，自动重连 ({reconnect_attempts}/5)..."),
                 );
             }
 
@@ -848,7 +856,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                         &stage_cb_live,
                         QLINK_STATE_CONNECTING,
                         "",
-                        &format!("重连({stage_attempt}/2) · {stage}"),
+                        &format!("重连({stage_attempt}/5) · {stage}"),
                     );
                 }
             });
@@ -871,11 +879,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut session = match session {
                 Ok(s) => s,
                 Err(e) => {
-                    if reconnect_attempts > 0 && reconnect_attempts < 2
+                    // Exponential backoff across up to 5 attempts so Android/iOS Wi-Fi<->5G
+                    // interface transitions have time to acquire IP/DNS without burning retries in 0.5s!
+                    const BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
+                    if reconnect_attempts > 0
+                        && reconnect_attempts < 5
                         && !user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                     {
+                        let idx = (reconnect_attempts as usize).saturating_sub(1).min(BACKOFF_MS.len() - 1);
                         reconnect_attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tokio::time::sleep(Duration::from_millis(BACKOFF_MS[idx])).await;
                         continue;
                     }
                     emit_state(&task_cb, QLINK_STATE_ERROR, "", &e.to_string());
@@ -993,9 +1006,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.2.8-macos".into()
+                                "2.2.9-macos".into()
                             } else {
-                                "2.2.8-mobile".into()
+                                "2.2.9-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -1096,6 +1109,66 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     if tx_session.send_input(ev).await.is_err() {
                                         break;
                                     }
+                                }
+                                Some(OutboundCmd::MouseButtonAt { x, y, button, pressed }) => {
+                                    // Atomic click-at-position: bypasses `MotionCoalescer` overwrite
+                                    // race so drag-start `LEFTDOWN` ALWAYS lands at the exact touch anchor!
+                                    let cx = x.clamp(0.0, 1.0);
+                                    let cy = y.clamp(0.0, 1.0);
+                                    let seq = tx_session.next_mouse_seq();
+                                    pending_tail = None;
+                                    last_reliable_mouse = Instant::now();
+                                    if tx_session
+                                        .send_input(InputEvent {
+                                            event: Some(InputKind::MouseAbs(MouseMoveAbs {
+                                                x: cx,
+                                                y: cy,
+                                                seq,
+                                            })),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    if tx_session
+                                        .send_input(InputEvent {
+                                            event: Some(InputKind::MouseButton(MouseButton {
+                                                button,
+                                                pressed,
+                                                input_seq: 0,
+                                            })),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Some(OutboundCmd::WheelFast(dx, dy)) => {
+                                    // Flush latest cursor position fast (non-blocking) before 0-RTT wheel!
+                                    let _ = flush_pending_mouse(
+                                        &tx_session,
+                                        &tx_motion,
+                                        false,
+                                        &tx_fast_mouse_ok,
+                                        &mut pending_tail,
+                                        &mut last_reliable_mouse,
+                                    )
+                                    .await;
+                                    if tx_session.send_wheel_fast(dx, dy).is_err() {
+                                        let _ = tx_session
+                                            .send_input(InputEvent {
+                                                event: Some(InputKind::MouseWheel(MouseWheel {
+                                                    dx: i32::from(dx),
+                                                    dy: i32::from(dy),
+                                                })),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Some(OutboundCmd::TouchFast(contacts)) => {
+                                    let _ = tx_session.send_touch_fast(contacts);
                                 }
                                 Some(OutboundCmd::HostCommand(hc)) => {
                                     let trimmed = hc.arg.trim();
@@ -1230,6 +1303,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut audio_drain_tick = tokio::time::interval(Duration::from_millis(10));
             audio_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let connected_at = Instant::now();
+            let mut first_frame_at: Option<Instant> = None;
             let mut last_stats = Instant::now();
             let mut last_frame_at: Option<Instant> = None;
             let mut last_stall_idr_at = Instant::now() - Duration::from_secs(5);
@@ -1400,6 +1474,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 .store(frame.frame_id, std::sync::atomic::Ordering::Release);
                             frames += 1;
                             let now_f = Instant::now();
+                            if first_frame_at.is_none() {
+                                first_frame_at = Some(now_f);
+                            }
                             if let Some(prev_f) = last_frame_at {
                                 let gap_ms = now_f.saturating_duration_since(prev_f).as_secs_f32() * 1000.0;
                                 if gap_ms > max_frame_gap_ms {
@@ -1613,7 +1690,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "present_p50_ms": lat.present_p50_ms,
                                 "present_p99_ms": lat.present_p99_ms,
                                 "bytes_rx_total": total_rx_bytes,
-                                "connected_secs": connected_at.elapsed().as_secs(),
+                                "connected_secs": first_frame_at.map_or(0, |t| t.elapsed().as_secs()),
                                 "route_code": route_code(live_route),
                                 "route": session.current_route_label(),
                                 "path_epoch": session.path_epoch(),
@@ -1722,7 +1799,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 break;
             }
             reconnect_attempts += 1;
-            let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
+            const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
+            let wait_ms = DISCONNECT_BACKOFF_MS
+                [(reconnect_attempts as usize).saturating_sub(1).min(DISCONNECT_BACKOFF_MS.len() - 1)];
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
 
@@ -1793,9 +1872,109 @@ pub unsafe extern "C" fn qlink_client_send_mouse_button(
     );
 }
 
+/// Atomically moves the remote cursor to `(x, y)` and sends `MouseButton(button, pressed)` in strict
+/// causal order without `MotionCoalescer` overwrite races (eliminates 8pt/8dp drag-start anchor drift).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mouse_button_at(
+    client: *mut QlinkClient,
+    x: f32,
+    y: f32,
+    button: u32,
+    pressed: bool,
+) {
+    if client.is_null() || !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::MouseButtonAt {
+            x,
+            y,
+            button,
+            pressed,
+        },
+    );
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_send_mouse_wheel(client: *mut QlinkClient, dx: i32, dy: i32) {
-    push_input(client, InputKind::MouseWheel(MouseWheel { dx, dy }));
+    if client.is_null() || (dx == 0 && dy == 0) {
+        return;
+    }
+    let client = &*client;
+    let cdx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    let cdy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    try_send_cmd(client, OutboundCmd::WheelFast(cdx, cdy));
+}
+
+/// Sends a 0-RTT native multi-touch frame (`0x2A`) with up to 5 simultaneous touch contacts.
+/// `phases`: 1=Down, 2=Move, 3=Up, 4=Cancel.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_touch_frame(
+    client: *mut QlinkClient,
+    count: usize,
+    pointer_ids: *const u32,
+    phases: *const u8,
+    xs: *const f32,
+    ys: *const f32,
+) {
+    if client.is_null()
+        || count == 0
+        || pointer_ids.is_null()
+        || phases.is_null()
+        || xs.is_null()
+        || ys.is_null()
+    {
+        return;
+    }
+    let n = count.min(qlink_proto::media::MAX_FAST_TOUCH_CONTACTS);
+    let ids = std::slice::from_raw_parts(pointer_ids, n);
+    let phs = std::slice::from_raw_parts(phases, n);
+    let x_arr = std::slice::from_raw_parts(xs, n);
+    let y_arr = std::slice::from_raw_parts(ys, n);
+    let mut contacts = Vec::with_capacity(n);
+    for i in 0..n {
+        let Some(phase) = qlink_proto::media::TouchContactPhase::from_u8(phs[i]) else {
+            continue;
+        };
+        if !x_arr[i].is_finite() || !y_arr[i].is_finite() {
+            continue;
+        }
+        contacts.push(qlink_proto::media::TouchContact {
+            pointer_id: ids[i],
+            phase,
+            x: x_arr[i].clamp(0.0, 1.0),
+            y: y_arr[i].clamp(0.0, 1.0),
+        });
+    }
+    if contacts.is_empty() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(client, OutboundCmd::TouchFast(contacts));
+}
+
+/// Suspends or resumes remote host video streaming while the mobile app is backgrounded
+/// (reduces background data burn from ~79 MB/min to <50 KB/min while preserving session keepalive).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_video_paused(client: *mut QlinkClient, paused: bool) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    try_send_cmd(
+        client,
+        OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+            action: qlink_proto::control::HostActionKind::Unspecified as i32,
+            enabled: !paused,
+            arg: if paused {
+                "video:pause".to_string()
+            } else {
+                "video:resume".to_string()
+            },
+        }),
+    );
 }
 
 #[no_mangle]

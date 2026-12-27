@@ -6,10 +6,85 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+
+private val RAW_IP_PORT_REGEX = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b""")
+
+fun sanitizeNetworkErrorMessage(err: Throwable?, fallback: String = "网络连接不稳定，正在重试..."): String {
+    if (err == null) return fallback
+    val root = err.cause ?: err
+    if (err is HubHttpException) {
+        val msg = err.message?.trim().orEmpty()
+        if (msg.isNotEmpty() && !looksLikeRawNetworkException(msg)) {
+            return msg
+        }
+        return if (err.statusCode in 500..599) "服务器暂时不可用，请稍后重试" else fallback
+    }
+    if (err is SocketTimeoutException || root is SocketTimeoutException) {
+        return "连接超时，请检查网络或稍后重试"
+    }
+    if (err is UnknownHostException || root is UnknownHostException ||
+        err is ConnectException || root is ConnectException
+    ) {
+        return "无法连接服务器，请检查当前网络"
+    }
+    if (err is SSLException || root is SSLException) {
+        return "网络连接不稳定，正在重试..."
+    }
+    val raw = err.message?.trim().orEmpty()
+    if (raw.isEmpty()) return fallback
+    if (looksLikeRawNetworkException(raw)) {
+        val low = raw.lowercase()
+        return when {
+            low.contains("timed out") || low.contains("timeout") || low.contains("etimedout") ->
+                "连接超时，请检查网络或稍后重试"
+            low.contains("failed to connect") ||
+                low.contains("unable to resolve") ||
+                low.contains("unknownhost") ||
+                low.contains("connection refused") ||
+                low.contains("econnrefused") ||
+                low.contains("network is unreachable") ||
+                low.contains("enetunreach") ||
+                low.contains("no route to host") ->
+                "无法连接服务器，请检查当前网络"
+            else -> "网络连接不稳定，正在重试..."
+        }
+    }
+    return raw
+}
+
+private fun looksLikeRawNetworkException(msg: String): Boolean {
+    if (RAW_IP_PORT_REGEX.containsMatchIn(msg)) return true
+    val low = msg.lowercase()
+    return low.contains("failed to connect") ||
+        low.contains("connection refused") ||
+        low.contains("connection reset") ||
+        low.contains("software caused connection abort") ||
+        low.contains("network is unreachable") ||
+        low.contains("no route to host") ||
+        low.contains("unable to resolve host") ||
+        low.contains("broken pipe") ||
+        low.contains("unexpected end of stream") ||
+        low.contains("timed out") ||
+        low.contains("econnrefused") ||
+        low.contains("econnreset") ||
+        low.contains("enetunreach") ||
+        low.contains("etimedout") ||
+        low.contains("java.net.") ||
+        low.contains("javax.net.") ||
+        low.contains("socketexception") ||
+        low.contains("sslexception") ||
+        low.contains("sslhandshake") ||
+        low.contains("eofexception") ||
+        low.contains("certpath") ||
+        low.contains("trust anchor") ||
+        low.contains("cleartext")
+}
 
 data class InstalledDesktopApp(
     val name: String,
@@ -248,7 +323,7 @@ object HubAccountClient {
                     runCatching { Thread.sleep(400) }
                     continue
                 }
-                lastError = RuntimeException(e.message ?: "网络请求失败")
+                lastError = RuntimeException(sanitizeNetworkErrorMessage(e, "网络请求失败"))
                 break
             } finally {
                 runCatching { conn.disconnect() }

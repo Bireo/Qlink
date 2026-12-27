@@ -294,8 +294,8 @@ mod win_ccd {
         DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
         DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
-        QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
-        SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+        SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     };
     use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
 
@@ -559,7 +559,10 @@ mod win_ccd {
                             SetDisplayConfig(
                                 Some(&restore_paths),
                                 None,
-                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                                SDC_APPLY
+                                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                                    | SDC_SAVE_TO_DATABASE
+                                    | SDC_ALLOW_CHANGES,
                             )
                         };
                         if rc == 0 {

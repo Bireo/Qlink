@@ -1025,7 +1025,9 @@ impl FecDecoder {
         }
         // Flush parity-recovered frames whose missing data shards still never arrived after the
         // reorder verification window -> these are genuine confirmed packet drops!
-        let verify_win = Duration::from_millis((self.rtt_ms * 0.5).clamp(18.0, 60.0) as u64);
+        // Keep floor at 45ms so normal 802.11 A-MPDU / 5G HARQ reordering is never misclassified
+        // as confirmed transport loss on 7-10ms Wi-Fi LANs.
+        let verify_win = Duration::from_millis((self.rtt_ms * 1.2).clamp(45.0, 90.0) as u64);
         let ready_verify: Vec<u32> = self
             .verify_missing
             .iter()
@@ -3285,7 +3287,11 @@ mod tests {
         }
         let done2 = dec.push_datagram(shards2[k].clone(), t0 + Duration::from_millis(51));
         assert_eq!(done2.completed.len(), 1);
-        let exp2 = dec.expire(t0 + Duration::from_millis(90));
+        // Before 45ms Wi-Fi reorder floor, still not prematurely counted as loss
+        let exp2_early = dec.expire(t0 + Duration::from_millis(80));
+        assert_eq!(exp2_early.confirmed_lost_shards, 0, "must wait >=45ms Wi-Fi reorder window");
+        // After 45ms verify window, genuinely lost shard MUST be confirmed
+        let exp2 = dec.expire(t0 + Duration::from_millis(105));
         assert_eq!(exp2.confirmed_lost_shards, 1, "genuinely lost shard must be confirmed after verify window");
     }
 

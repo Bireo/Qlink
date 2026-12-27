@@ -87,6 +87,8 @@ class H264SurfaceDecoder(
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
     private var hasOutputFormatAspect: Boolean = false
+    @Volatile
+    private var pendingCodecReset: Boolean = false
 
     private val queueLock = Object()
     private val codecFlushLock = Object()
@@ -138,6 +140,7 @@ class H264SurfaceDecoder(
             configuredWidth = width.coerceAtLeast(320)
             configuredHeight = height.coerceAtLeast(240)
             hasOutputFormatAspect = false
+            pendingCodecReset = false
             lastIdrReqMs = 0L
             lastPtsUs = 0L
             pendingQueue.clear()
@@ -406,15 +409,24 @@ class H264SurfaceDecoder(
                 }
             }
 
+            if (pendingCodecReset) {
+                pendingCodecReset = false
+                teardownCodec()
+            }
             val item: QueuedFrame? = synchronized(queueLock) {
-                if (running.get() && pendingQueue.isEmpty()) {
+                if (running.get() && pendingQueue.isEmpty() && !pendingCodecReset) {
                     try {
                         queueLock.wait(25)
                     } catch (_: InterruptedException) {
                         return
                     }
                 }
-                if (!running.get()) null else pendingQueue.pollFirst()
+                if (pendingCodecReset || !running.get()) null else pendingQueue.pollFirst()
+            }
+            if (pendingCodecReset) {
+                pendingCodecReset = false
+                teardownCodec()
+                continue
             }
             if (item == null) continue
             processFrame(item)
@@ -892,9 +904,11 @@ class H264SurfaceDecoder(
 
     /**
      * Resets first-frame & keyframe gates when a new/reconnected session reuses the same live TextureView.
+     * Clears cached parameter sets and tears down the active MediaCodec so it cleanly re-initializes
+     * on the first IDR with fresh SPS/PPS/VPS after a 5G handover or resolution change.
      */
     fun resetForNewSession() {
-        val activeMc = synchronized(queueLock) {
+        val shouldTeardownInline = synchronized(queueLock) {
             pendingQueue.clear()
             waitingKeyframe = true
             notifiedFirstFrame = false
@@ -906,12 +920,17 @@ class H264SurfaceDecoder(
             receivedAnyFrame = false
             hasOutputFormatAspect = false
             lastIdrReqMs = 0L
-            codec
+            cachedVps = null
+            cachedSps = null
+            cachedPps = null
+            configuredHevcSps = null
+            pendingCodecReset = true
+            queueLock.notifyAll()
+            !running.get() || workerThread?.isAlive != true
         }
-        if (activeMc != null) {
-            synchronized(codecFlushLock) {
-                runCatching { activeMc.flush() }
-            }
+        if (shouldTeardownInline) {
+            pendingCodecReset = false
+            teardownCodec()
         }
         triggerIdrThrottled(force = true)
     }

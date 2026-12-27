@@ -331,7 +331,7 @@ fun TriModalKeyboardPanel(
         // live local composing preview chip, and explicit "唤起输入法 / 快捷键 / 电脑键盘 / 收起" bar.
         val isLand = controller.isLandscape
         val kbCtrl = LocalSoftwareKeyboardController.current
-        val pillH = 30.dp
+        val pillH = if (isLand) 26.dp else 30.dp
 
         fun showSystemIme() {
             onInteraction()
@@ -348,16 +348,17 @@ fun TriModalKeyboardPanel(
             modifier = modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(horizontal = if (isLand) 10.dp else 6.dp, vertical = 4.dp),
+                .padding(horizontal = if (isLand) 8.dp else 6.dp, vertical = if (isLand) 2.dp else 4.dp),
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isLand) 0.dp else 4.dp),
         ) {
-            // Fixed-slot preview container so AndroidView's tree position NEVER shifts when composing starts/stops
+            // Fixed-slot preview container so AndroidView's tree position NEVER shifts when composing starts/stops;
+            // in landscape, collapse completely when empty to maximize visible remote desktop height!
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                if (composingPreview.isNotEmpty()) {
+                if (composingPreview.isNotEmpty() && !isLand) {
                     Surface(
                         color = Color(0xEC161B26),
                         shape = RoundedCornerShape(10.dp),
@@ -421,7 +422,7 @@ fun TriModalKeyboardPanel(
                     },
                     onRelease = { sentinelRef = null },
                     // Valid non-zero frame so OEM Android IMEs & Voice Dictation never reject focus
-                    modifier = Modifier.size(48.dp, 32.dp),
+                    modifier = Modifier.size(48.dp, if (isLand) 24.dp else 30.dp),
                 )
                 Surface(
                     color = RemoteColors.DrawerBg.copy(alpha = 0.90f),
@@ -432,10 +433,21 @@ fun TriModalKeyboardPanel(
                     Row(
                         modifier = Modifier
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                            .padding(horizontal = if (isLand) 5.dp else 6.dp, vertical = if (isLand) 2.dp else 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        if (isLand && composingPreview.isNotEmpty()) {
+                            Text(
+                                text = composingPreview,
+                                color = RemoteColors.PrimaryBlue,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 120.dp).padding(horizontal = 4.dp),
+                            )
+                        }
                         Surface(
                             onClick = { showSystemIme() },
                             shape = CircleShape,

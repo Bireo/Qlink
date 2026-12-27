@@ -105,12 +105,18 @@ impl ReplayWindow {
     }
 }
 
+/// Strict 1 Mbps (125 KiB/s) wire bandwidth cap for `0x06` BGP Assist side-channel.
+const ASSIST_MAX_BYTES_PER_SEC: f64 = 125_000.0;
+const ASSIST_BUCKET_BURST_BYTES: f64 = 32_768.0;
+
 struct GuardState {
     min_rtt_ms: f32,
     bad_streak: u32,
     clean_streak: u32,
     force_until: Option<Instant>,
     peer_requested_until: Option<Instant>,
+    budget_tokens: f64,
+    budget_last_refill: Instant,
 }
 
 /// Shared, cheaply cloneable E2EE BGP Assist channel attached to a live `ViewerSession` or `HostPeer`.
@@ -173,6 +179,8 @@ impl BgpAssistChannel {
                 clean_streak: 0,
                 force_until: None,
                 peer_requested_until: None,
+                budget_tokens: ASSIST_BUCKET_BURST_BYTES,
+                budget_last_refill: Instant::now(),
             })),
         }
     }
@@ -354,6 +362,22 @@ impl BgpAssistChannel {
         let Some(sealed) = self.seal(kind, plaintext) else {
             return false;
         };
+        // Enforce strict 1 Mbps (125 KiB/s) token-bucket cap on assist media/datagram traffic
+        // (tiny control hints & IDR signals are always allowed).
+        if kind != ASSIST_TYPE_STATE_HINT && kind != ASSIST_TYPE_IDR {
+            let cost = sealed.len() as f64;
+            if let Ok(mut g) = self.guard.lock() {
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(g.budget_last_refill).as_secs_f64();
+                g.budget_last_refill = now;
+                g.budget_tokens = (g.budget_tokens + dt * ASSIST_MAX_BYTES_PER_SEC)
+                    .min(ASSIST_BUCKET_BURST_BYTES);
+                if g.budget_tokens < cost {
+                    return false;
+                }
+                g.budget_tokens -= cost;
+            }
+        }
         self.mux.try_send_assist_datagram(&sealed)
     }
 
@@ -520,5 +544,37 @@ mod tests {
         ch.set_user_opt_in(false);
         assert!(!ch.is_user_opted_in());
         assert!(!ch.is_active());
+    }
+
+    #[tokio::test]
+    async fn bgp_assist_enforces_1mbps_token_bucket_cap() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = sink.local_addr().unwrap();
+        let (_ms, mux, _ch) = bind_mux_socket(0).unwrap();
+        let relay = qlink_net::mux::RelayRoute {
+            server_addr: relay_addr,
+            session_token: [0xAB; 16],
+            virtual_peer: qlink_net::mux::RELAY_VIRTUAL_PEER_V4,
+        };
+        mux.set_relay_route(Some(relay.clone()));
+        mux.set_logical_peer_alias(
+            relay_addr,
+            qlink_net::mux::PhysicalTarget::Direct(relay_addr),
+            Some(relay),
+        );
+        let ch = BgpAssistChannel::from_master_key([0x55u8; 32], true, mux.clone(), false, true);
+        let _ = mux.send_raw_on_relay_socket(&[0u8], relay_addr).await;
+        // Bursting 64 x 1000B (~64 KiB) instantaneously must be throttled by the <=1 Mbps bucket!
+        let payload = vec![0x42u8; 1000];
+        let mut sent = 0usize;
+        for _ in 0..64 {
+            if ch.send_frame(ASSIST_TYPE_DATAGRAM, &payload) {
+                sent += 1;
+            }
+        }
+        assert!(
+            sent > 0 && sent <= 34,
+            "1 Mbps / 32 KiB burst bucket must throttle instant burst, got {sent} packets"
+        );
     }
 }

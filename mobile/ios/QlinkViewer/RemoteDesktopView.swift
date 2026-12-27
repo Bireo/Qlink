@@ -1139,7 +1139,14 @@ struct RemoteDesktopView: View {
             remoteStore.isLandscape = false
             QlinkOrientationManager.setLandscape(false)
         }
-        withAnimation(.easeOut(duration: 0.15)) {
+        let hadVideoFrame = bridge.isConnected && bridge.hasFirstVideoFrame
+        if hadVideoFrame {
+            withAnimation(.easeOut(duration: 0.15)) {
+                activeTargetId = nil
+            }
+        } else {
+            // Exiting while still on the black connecting overlay: dismiss immediately without opacity
+            // cross-fade so "同步桌面画面..." never ghosts over the Home screen!
             activeTargetId = nil
         }
         // Phase 2: Disconnect network & flush display layer right after the 150ms dissolve completes
@@ -4834,7 +4841,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.8")"
+                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.9")"
                     ) { activeSubPage = .about }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -5611,6 +5618,32 @@ private struct IOSProfileTab: View {
                     case .gestures:
                         subPageCard {
                             VStack(alignment: .leading, spacing: 11) {
+                                Text("屏幕触控模式（手机直触）")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(qBrandBlue)
+                                row("单指轻点", "定点左键单击")
+                                Divider()
+                                row("单指滑动", "惯性滚动页面（放大后平移视野）")
+                                Divider()
+                                row("双击按住拖拽", "左键拖拽窗口或框选文字")
+                                Divider()
+                                row("单指长按", "光环进度触发右键菜单")
+                                Divider()
+                                row("双指轻点", "切换精准微调光标 / 返回直触")
+                                Divider()
+                                row("双指捏合 / 滑动", "画面缩放 / 放大后双指滚动页面")
+                                Divider()
+                                row("三指轻点", "快捷展开或收起键盘")
+                                Divider()
+                                row("平板触控模式", "原生多点触控直通 Windows（最高 5 指）")
+                            }
+                        }
+
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 11) {
+                                Text("鼠标指针模式（触控板）")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(qBrandBlue)
                                 row("单指移动 / 轻点", "移动指针 / 左键单击")
                                 Divider()
                                 row("双击按住拖拽", "左键拖拽或框选")

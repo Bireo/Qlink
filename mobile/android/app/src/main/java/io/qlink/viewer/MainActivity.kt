@@ -975,20 +975,55 @@ private fun QlinkAndroidRoot(
         return ok
     }
 
-    // Track real 5G/cellular transport state and forward network changes to native QUIC engine
+    // Track real 5G/cellular transport state and forward network changes to native QUIC engine.
+    // Handles onLost + waits/debounces until NET_CAPABILITY_VALIDATED before triggering reconnect.
     DisposableEffect(activity, nativeClient) {
         nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
         val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         var registered = false
         var initialized = false
+        var pendingNetworkChange = false
+        var notifyJob: kotlinx.coroutines.Job? = null
+        var fallbackJob: kotlinx.coroutines.Job? = null
+
+        fun scheduleNotify(delayMs: Long = 280L) {
+            notifyJob?.cancel()
+            fallbackJob?.cancel()
+            pendingNetworkChange = false
+            notifyJob = scope.launch {
+                delay(delayMs)
+                nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
+                nativeClient.notifyNetworkChanged()
+            }
+        }
+
+        fun scheduleFallbackIfUnvalidated() {
+            fallbackJob?.cancel()
+            fallbackJob = scope.launch {
+                delay(1_500L)
+                if (pendingNetworkChange) {
+                    val activeNet = cm?.activeNetwork
+                    val caps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        scheduleNotify(100L)
+                    }
+                }
+            }
+        }
+
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val isCell = runCatching {
-                    cm?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-                }.getOrDefault(isCellularNetworkActive(activity))
+                val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
+                val isCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    ?: isCellularNetworkActive(activity)
                 nativeClient.setCellularNetwork(isCell)
                 if (initialized) {
-                    nativeClient.notifyNetworkChanged()
+                    if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) {
+                        scheduleNotify(260L)
+                    } else {
+                        pendingNetworkChange = true
+                        scheduleFallbackIfUnvalidated()
+                    }
                 }
                 initialized = true
             }
@@ -996,10 +1031,26 @@ private fun QlinkAndroidRoot(
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val isCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
                 nativeClient.setCellularNetwork(isCell)
+                if (initialized && pendingNetworkChange &&
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                ) {
+                    scheduleNotify(220L)
+                }
             }
 
             override fun onLost(network: Network) {
                 nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
+                if (!initialized) return
+                val activeNet = runCatching { cm?.activeNetwork }.getOrNull()
+                val activeCaps = activeNet?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
+                if (activeNet != null && activeNet != network &&
+                    activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                ) {
+                    scheduleNotify(320L)
+                } else {
+                    pendingNetworkChange = true
+                    scheduleFallbackIfUnvalidated()
+                }
             }
         }
         if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1009,23 +1060,41 @@ private fun QlinkAndroidRoot(
             }.getOrDefault(false)
         }
         onDispose {
+            notifyJob?.cancel()
+            fallbackJob?.cancel()
             if (registered) runCatching { cm?.unregisterNetworkCallback(cb) }
         }
     }
 
-    // Lifecycle-aware 25s mobile device presence heartbeat (online while STARTED, offline on ON_STOP)
+    // Lifecycle-aware 25s mobile device presence heartbeat + remote video background pause/resume
     var isAppStarted by remember {
         mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
     val curAuthToken by rememberUpdatedState(authToken)
     val curHubHttp by rememberUpdatedState(hubHttp)
     val curLocalDeviceId by rememberUpdatedState(localDeviceId)
-    DisposableEffect(activity) {
+    val curActiveRemoteTargetId by rememberUpdatedState(activeRemoteTargetId)
+    val curIsConnectedForLifecycle by rememberUpdatedState(isConnected)
+    DisposableEffect(activity, nativeClient) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> isAppStarted = true
+                Lifecycle.Event.ON_START -> {
+                    isAppStarted = true
+                    if (curActiveRemoteTargetId != null) {
+                        nativeClient.setVideoPaused(false)
+                        if (curIsConnectedForLifecycle) {
+                            nativeClient.requestIdr()
+                        }
+                    }
+                }
                 Lifecycle.Event.ON_STOP -> {
                     isAppStarted = false
+                    val inAndroidPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                        activity.isInPictureInPictureMode
+                    val mainPip = (activity as? MainActivity)?.isInPipModeState == true
+                    if (curActiveRemoteTargetId != null && !inAndroidPip && !mainPip && !activity.isChangingConfigurations) {
+                        nativeClient.setVideoPaused(true)
+                    }
                     MobileFileAgent.stop()
                     val tok = curAuthToken
                     val hub = curHubHttp
@@ -1070,7 +1139,9 @@ private fun QlinkAndroidRoot(
                 }
             }.onFailure { err ->
                 hasLoadedOnce = true
-                if (!silent && activeRemoteTargetId == null) showToast(err.message ?: "刷新设备失败")
+                if (!silent && activeRemoteTargetId == null) {
+                    showToast(sanitizeNetworkErrorMessage(err, "刷新设备失败"))
+                }
             }
             refreshing = false
         }
@@ -1179,7 +1250,7 @@ private fun QlinkAndroidRoot(
                 }
             }.onFailure { err ->
                 if (manual) {
-                    showToast(err.message ?: "检查更新失败，请稍后重试")
+                    showToast(sanitizeNetworkErrorMessage(err, "检查更新失败，请稍后重试"))
                 }
             }
             checkingUpdate = false
@@ -1225,7 +1296,7 @@ private fun QlinkAndroidRoot(
                     showToast(res.message.ifBlank { "已提醒正在控制此设备的「${dev.controllerLabel}」" })
                 }
             }.onFailure { err ->
-                showToast(err.message ?: "提醒发送失败")
+                showToast(sanitizeNetworkErrorMessage(err, "提醒发送失败"))
             }
             delay(3200)
             if (nudgingDeviceId == dev.deviceId) nudgingDeviceId = null
@@ -1346,7 +1417,7 @@ private fun QlinkAndroidRoot(
                 showToast("已从账号中移除设备")
                 refreshDevices(silent = true)
             }.onFailure {
-                showToast("移除失败：${it.message ?: "请稍后重试"}")
+                showToast("移除失败：${sanitizeNetworkErrorMessage(it, "请稍后重试")}")
             }
         }
     }
@@ -1369,7 +1440,7 @@ private fun QlinkAndroidRoot(
             }
             sendWolMagicPacket(macBytes)
                 .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
-                .onFailure { err -> showToast("WoL 发送失败：${err.message ?: "请检查局域网连接"}") }
+                .onFailure { err -> showToast("WoL 发送失败：${sanitizeNetworkErrorMessage(err, "请检查局域网连接")}") }
         }
     }
 
@@ -1568,11 +1639,11 @@ private fun QlinkAndroidRoot(
                                 )
                                 sessionStatus = "同步桌面画面..."
                                 val decNow = surfaceDecoderRef.get()
-                                // Sync early first-frame render or cleanly reset stalled pre-connected decoder state
-                                // even when pre-connected frames arrived (receivedAnyFrame == true) before surface/first frame.
+                                // Sync early first-frame render; only reset decoder if no frames have arrived yet
+                                // for this session (never discard a fresh IDR that already started decoding!).
                                 if (decNow != null && decNow.hasRenderedFirstFrame()) {
                                     hasFirstVideoFrame = true
-                                } else if (decNow != null && !hasFirstVideoFrame) {
+                                } else if (decNow != null && !hasFirstVideoFrame && !decNow.hasReceivedFrames()) {
                                     decNow.resetForNewSession()
                                 }
                                 nativeClient.requestIdr()
@@ -1627,9 +1698,11 @@ private fun QlinkAndroidRoot(
                                 }
                             }
                             QlinkNative.STATE_CONNECTING -> {
-                                // Flip isConnected=false on automatic reconnect so LaunchedEffect(isConnected)
-                                // re-pushes user's UHD/Original quality & FPS preset once reconnected!
+                                // Flip isConnected=false & clear stale video frame on automatic reconnect so
+                                // user never sees a frozen 0fps frame and quality preset re-pushes on reconnect.
                                 isConnected = false
+                                hasFirstVideoFrame = false
+                                surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = localizeDetail(detail)
                             }
                             else -> {
@@ -1941,7 +2014,7 @@ private fun QlinkAndroidRoot(
                                             delay(1200)
                                             refreshDevices(silent = false)
                                         }
-                                        .onFailure { err -> showToast(err.message ?: "授权失败") }
+                                        .onFailure { err -> showToast(sanitizeNetworkErrorMessage(err, "授权失败")) }
                                 }
                             },
                             onCancel = {
@@ -1980,7 +2053,7 @@ private fun QlinkAndroidRoot(
                                     }.onSuccess {
                                         showToast(if (!dev.isFavorite) "已收藏" else "已取消收藏")
                                         refreshDevices(silent = true)
-                                    }.onFailure { showToast(it.message ?: "操作失败") }
+                                    }.onFailure { showToast(sanitizeNetworkErrorMessage(it, "操作失败")) }
                                 }
                             },
                             onRename = { newAlias ->
@@ -1990,7 +2063,7 @@ private fun QlinkAndroidRoot(
                                     }.onSuccess {
                                         showToast("备注已更新")
                                         refreshDevices(silent = true)
-                                    }.onFailure { showToast(it.message ?: "更新失败") }
+                                    }.onFailure { showToast(sanitizeNetworkErrorMessage(it, "更新失败")) }
                                 }
                             },
                             onRemove = { removeDevice(dev, clearSelected = true) },
@@ -2109,7 +2182,7 @@ private fun QlinkAndroidRoot(
                                                     delay(2500)
                                                     refreshDevices(silent = true)
                                                 }.onFailure { err ->
-                                                    showToast(err.message ?: "${verb}指令发送失败")
+                                                    showToast(sanitizeNetworkErrorMessage(err, "${verb}指令发送失败"))
                                                 }
                                             }
                                         }
@@ -2154,7 +2227,7 @@ private fun QlinkAndroidRoot(
                                         scope.launch {
                                             sendWolMagicPacket(macBytes)
                                                 .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
-                                                .onFailure { err -> showToast("WoL 发送失败：${err.message ?: "请检查局域网连接"}") }
+                                                .onFailure { err -> showToast("WoL 发送失败：${sanitizeNetworkErrorMessage(err, "请检查局域网连接")}") }
                                         }
                                     }
                                 ) { Text("保存并唤醒", color = BrandBlue, fontWeight = FontWeight.SemiBold) }
@@ -5161,7 +5234,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.8" }
+        }.getOrNull().orEmpty().ifBlank { "2.2.9" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),
@@ -6322,19 +6395,21 @@ private fun ProfileTab(
                                     modifier = Modifier.padding(18.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    InfoKvRow("单指滑动", "移动光标")
+                                    InfoKvRow("屏幕触控 · 单指轻点", "点击落点（左键）")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("单指轻点", "鼠标左键")
+                                    InfoKvRow("屏幕触控 · 单指滑动", "未放大时页面滚动 / 放大后平移视野")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双击按住滑动", "左键拖拽 / 框选")
+                                    InfoKvRow("屏幕触控 · 单指长按", "出现进度光环后触发右键")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双指轻点", "鼠标右键")
+                                    InfoKvRow("屏幕触控 · 双击按住拖动", "左键拖拽 / 框选文本")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("三指轻点", "鼠标中键")
+                                    InfoKvRow("屏幕触控 · 双指轻点", "呼出/收起精准虚拟箭头")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("双指滑动 / 捏合", "页面滚动与画面缩放")
+                                    InfoKvRow("屏幕触控 · 双指捏合 / 滑动", "缩放画面 / 放大后双指滚动页面")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("长按静止悬浮键", "拖动调整按键位置")
+                                    InfoKvRow("平板触控模式", "原生多点触屏直传 Windows 触控")
+                                    HorizontalDivider(color = DividerGray)
+                                    InfoKvRow("鼠标指针模式", "单指移光标 · 轻点左键 · 双指轻点右键 · 三指中键")
                                 }
                             }
                         }

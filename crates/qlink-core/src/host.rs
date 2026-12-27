@@ -122,6 +122,7 @@ pub struct HostPeer {
     fast_mouse_rx: watch::Receiver<Option<(u32, f32, f32)>>,
     fast_input_tx: mpsc::Sender<InputEvent>,
     fast_input_rx: mpsc::Receiver<InputEvent>,
+    fast_touch_rx: mpsc::Receiver<qlink_proto::media::FastTouchDatagram>,
     discrete_seq: Arc<Mutex<DiscreteInputSequencer>>,
     audio_stream_tx: Arc<Mutex<Option<mpsc::Sender<bytes::Bytes>>>>,
     governor: Arc<Mutex<Governor>>,
@@ -830,6 +831,14 @@ impl HostPeer {
     pub fn take_fast_input_rx(&mut self) -> mpsc::Receiver<InputEvent> {
         let (_tx, dummy) = mpsc::channel(1);
         std::mem::replace(&mut self.fast_input_rx, dummy)
+    }
+
+    /// Takes ownership of the 0-RTT native multi-touch datagram receiver (`0x2A`, `FastTouchDatagram`).
+    pub fn take_fast_touch_rx(
+        &mut self,
+    ) -> mpsc::Receiver<qlink_proto::media::FastTouchDatagram> {
+        let (_tx, dummy) = mpsc::channel(1);
+        std::mem::replace(&mut self.fast_touch_rx, dummy)
     }
 
     /// Node B3：接管 `0x24` LTR 参考帧失效事件通道（供 Host `video_tx_task` 消费）。
@@ -1918,13 +1927,13 @@ async fn accept_peer_session(
                     .as_ref()
                     .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16);
             let effective_grace = if has_assist_udp_bootstrap {
-                // 0-3.6s pure 0-byte direct race first so Trickle STUN + IPv6 + reverse PONG converge
-                // cleanly before escalating to tiny control-only Punch-Assist Bootstrap (<128 KiB, 0 video).
-                p2p_grace.min(Duration::from_millis(3600))
+                // 0-1.1s pure 0-byte direct race first so LAN/IPv6/Cone P2P converge with 0 bytes
+                // on Hub, then escalate swiftly to <40 KiB control-only Punch-Assist Bootstrap!
+                p2p_grace.min(Duration::from_millis(1100))
             } else if !host_allow_pure_relay && !req.force_relay {
                 p2p_grace.max(Duration::from_millis(6500))
             } else if req.relay_assist && !req.force_relay {
-                p2p_grace.max(Duration::from_millis(4500))
+                p2p_grace.max(Duration::from_millis(1200))
             } else {
                 p2p_grace
             };
@@ -2200,6 +2209,8 @@ async fn accept_peer_session(
     let (mic_tx, mic_rx) = mpsc::channel::<crate::viewer::AudioDatagram>(64);
     let (fast_mouse_tx, fast_mouse_rx) = watch::channel::<Option<(u32, f32, f32)>>(None);
     let (fast_input_tx, fast_input_rx) = mpsc::channel::<InputEvent>(1024);
+    let (fast_touch_tx, fast_touch_rx) =
+        mpsc::channel::<qlink_proto::media::FastTouchDatagram>(256);
     let discrete_seq = Arc::new(Mutex::new(DiscreteInputSequencer::default()));
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
@@ -2319,8 +2330,15 @@ async fn accept_peer_session(
         } else {
             1260usize
         };
-        // Raise target_mtu ceiling immediately; `send_video_frame` always clamps to live `quic_cap`!
-        max_shard_payload.store(route_payload_cap, AtomicOrdering::Relaxed);
+        // CRITICAL 5G/464XLAT MTU BLACKHOLE GUARD:
+        // On non-LAN WAN/5G P2P, ALWAYS start at conservative `SAFE_FALLBACK_SHARD_PAYLOAD` (1140B,
+        // fitting inside 1280B 464XLAT/GTP-U cellular MTU) and only raise after DF-PMTU succeeds!
+        let init_payload = if is_lan_probe && !won.hotspot_link {
+            route_payload_cap
+        } else {
+            qlink_media::fec::SAFE_FALLBACK_SHARD_PAYLOAD
+        };
+        max_shard_payload.store(init_payload, AtomicOrdering::Relaxed);
         let mtu_slot = max_shard_payload.clone();
         let peer_ip_port = actual_remote;
         tokio::spawn(async move {
@@ -2386,6 +2404,7 @@ async fn accept_peer_session(
     let last_mouse_seq = Arc::new(AtomicU32::new(0));
     let last_rel_seq = Arc::new(AtomicU32::new(0));
     let last_wheel_seq = Arc::new(AtomicU32::new(0));
+    let last_touch_seq = Arc::new(AtomicU32::new(0));
     let last_ltr_dedup: Arc<Mutex<Option<(u32, Instant)>>> = Arc::new(Mutex::new(None));
     let (ltr_invalidate_tx, ltr_invalidate_rx) = mpsc::unbounded_channel::<u32>();
     let supports_sliding_rlnc = Arc::new(AtomicBool::new(false));
@@ -2405,6 +2424,8 @@ async fn accept_peer_session(
             let a_mouse_seq = last_mouse_seq.clone();
             let a_rel_seq = last_rel_seq.clone();
             let a_wheel_seq = last_wheel_seq.clone();
+            let a_touch_seq = last_touch_seq.clone();
+            let a_touch_tx = fast_touch_tx.clone();
             Some(
                 tokio::spawn(async move {
                     let accept_newer = |atom: &AtomicU32, seq: u32| -> bool {
@@ -2514,7 +2535,7 @@ async fn accept_peer_session(
                                     }
                                     continue;
                                 }
-                                if let Some(disc) = FastDiscreteInputDatagram::decode(dgram) {
+                                if let Some(disc) = FastDiscreteInputDatagram::decode(dgram.clone()) {
                                     if a_input_tx.capacity() >= 65 {
                                         let ready = {
                                             let mut guard = a_discrete_seq
@@ -2525,6 +2546,12 @@ async fn accept_peer_session(
                                         for ev in ready {
                                             let _ = a_input_tx.send(ev).await;
                                         }
+                                    }
+                                    continue;
+                                }
+                                if let Some(touch) = qlink_proto::media::FastTouchDatagram::decode(dgram) {
+                                    if accept_newer(&a_touch_seq, touch.seq) {
+                                        let _ = a_touch_tx.try_send(touch);
                                     }
                                 }
                             }
@@ -2546,6 +2573,8 @@ async fn accept_peer_session(
     let dg_mouse_seq = last_mouse_seq.clone();
     let dg_rel_seq = last_rel_seq.clone();
     let dg_wheel_seq = last_wheel_seq.clone();
+    let dg_touch_seq = last_touch_seq.clone();
+    let dg_touch_tx = fast_touch_tx.clone();
     let dg_ltr_tx = ltr_invalidate_tx.clone();
     let dg_ltr_dedup = last_ltr_dedup.clone();
     let dg_idr = idr_requested.clone();
@@ -2656,6 +2685,15 @@ async fn accept_peer_session(
                     for ev in ready {
                         let _ = dg_input_tx.send(ev).await;
                     }
+                }
+                continue;
+            }
+            if let Some(touch) = qlink_proto::media::FastTouchDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
+                if accept_newer(&dg_touch_seq, touch.seq) {
+                    let _ = dg_touch_tx.try_send(touch);
                 }
                 continue;
             }
@@ -3187,6 +3225,7 @@ async fn accept_peer_session(
         fast_mouse_rx,
         fast_input_tx,
         fast_input_rx,
+        fast_touch_rx,
         discrete_seq,
         audio_stream_tx: Arc::new(Mutex::new(None)),
         governor,
@@ -3400,6 +3439,8 @@ async fn accept_direct_lan_connection(
     let (mic_tx, mic_rx) = mpsc::channel::<crate::viewer::AudioDatagram>(64);
     let (fast_mouse_tx, fast_mouse_rx) = watch::channel::<Option<(u32, f32, f32)>>(None);
     let (fast_input_tx, fast_input_rx) = mpsc::channel::<InputEvent>(1024);
+    let (fast_touch_tx, fast_touch_rx) =
+        mpsc::channel::<qlink_proto::media::FastTouchDatagram>(256);
     let discrete_seq = Arc::new(Mutex::new(DiscreteInputSequencer::default()));
     let idr_requested = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
@@ -3433,10 +3474,12 @@ async fn accept_direct_lan_connection(
     let dg_pacer = pacer.clone();
     let dg_cap_mask = capability_mask.clone();
     let dg_idr = idr_requested.clone();
+    let dg_touch_tx = fast_touch_tx.clone();
     tokio::spawn(async move {
         let mut last_mouse_seq: Option<u32> = None;
         let mut last_rel_seq: Option<u32> = None;
         let mut last_wheel_seq: Option<u32> = None;
+        let mut last_touch_seq: Option<u32> = None;
         while let Ok(dgram) = dg_conn.read_datagram().await {
             let live_caps = dg_cap_mask.load(AtomicOrdering::Acquire);
             if let Some(nack) = NackShardsDatagram::decode(dgram.clone()) {
@@ -3518,6 +3561,19 @@ async fn accept_direct_lan_connection(
                     for ev in ready {
                         let _ = dg_input_tx.send(ev).await;
                     }
+                }
+                continue;
+            }
+            if let Some(touch) = qlink_proto::media::FastTouchDatagram::decode(dgram.clone()) {
+                if !qlink_proto::capability::caps_allow(live_caps, qlink_proto::capability::CAP_CONTROL) {
+                    continue;
+                }
+                let newer = last_touch_seq.map_or(true, |prev| {
+                    touch.seq != prev && touch.seq.wrapping_sub(prev) < 0x8000_0000
+                });
+                if newer {
+                    last_touch_seq = Some(touch.seq);
+                    let _ = dg_touch_tx.try_send(touch);
                 }
                 continue;
             }
@@ -3615,6 +3671,7 @@ async fn accept_direct_lan_connection(
         fast_mouse_rx,
         fast_input_tx,
         fast_input_rx,
+        fast_touch_rx,
         discrete_seq,
         audio_stream_tx: Arc::new(Mutex::new(None)),
         governor: Arc::new(Mutex::new(governor)),

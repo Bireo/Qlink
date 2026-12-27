@@ -9,6 +9,8 @@ import UIKit
 @MainActor
 func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool, String?) -> Void) {
     let context = LAContext()
+    context.interactionNotAllowed = false
+    context.localizedFallbackTitle = "使用设备密码"
     var authError: NSError?
     if !context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
         if let err = authError, err.domain == LAError.errorDomain, err.code == LAError.passcodeNotSet.rawValue {
@@ -18,14 +20,18 @@ func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool, St
         completion(false, authError?.localizedDescription ?? "身份验证不可用")
         return
     }
-    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
-        let isNoPasscode = (error as? LAError)?.code == .passcodeNotSet
-        let errMessage = error?.localizedDescription
-        Task { @MainActor in
-            if success || isNoPasscode {
-                completion(true, nil)
-            } else {
-                completion(false, errMessage)
+    // Defer one runloop turn on MainActor so any active window rotation or sheet transition settles
+    // before UIKit presents the system Face ID / Passcode dialog.
+    DispatchQueue.main.async {
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
+            let isNoPasscode = (error as? LAError)?.code == .passcodeNotSet
+            let errMessage = error?.localizedDescription
+            Task { @MainActor in
+                if success || isNoPasscode {
+                    completion(true, nil)
+                } else {
+                    completion(false, errMessage)
+                }
             }
         }
     }
@@ -393,7 +399,7 @@ final class RemoteSessionStore: ObservableObject {
         restoreHostSoundOnExit = defaults.object(forKey: "qlink.sec.restoremute") as? Bool ?? true
         privacyMode = IOSPrivacyMode(rawValue: UInt32(defaults.integer(forKey: "qlink.sec.privacy"))) ?? .off
         privacyWallpaper = IOSPrivacyWallpaper(rawValue: defaults.string(forKey: "qlink.sec.privacy.wp") ?? "tech_grid") ?? .techGrid
-        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
+        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? false
 
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         autoHideToolbar = IOSAutoHideToolbarMode(rawValue: defaults.object(forKey: "qlink.toolbar.autohide") as? Int ?? 1) ?? .fullscreen
@@ -436,7 +442,7 @@ final class RemoteSessionStore: ObservableObject {
         customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
         let savedScale = defaults.integer(forKey: "qlink.screen.scale")
         selectedScalePct = savedScale > 0 ? savedScale : 100
-        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? true
+        clipboardSyncEnabled = defaults.object(forKey: "qlink.sec.clip") as? Bool ?? false
         showDesktopNetworkHud = defaults.object(forKey: "qlink.hud.show") as? Bool ?? true
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
         let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
@@ -498,6 +504,17 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     var formattedEstimatedUsage: String {
+        formattedEstimatedUsage(liveKbps: 0)
+    }
+
+    func formattedEstimatedUsage(liveKbps: Float) -> String {
+        if !customBitrateMode && qualityPreset.isAuto {
+            if liveKbps >= 200 {
+                let liveMb = max(1, Int((Double(liveKbps) * 60.0) / 8000.0))
+                return "动态智能调节（当前约 \(liveMb) MB/分钟）"
+            }
+            return "动态智能调节（按网络与画面实时自适应）"
+        }
         let mbPerMin = Double(estimatedMbPerMin)
         let mbPerHour = mbPerMin * 60.0
         let hourText = mbPerHour >= 1024.0
@@ -750,9 +767,44 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func handleHostStatusMessage(_ msg: String, bridge: QlinkBridge) {
+        if msg.hasPrefix("unlock_failed:") {
+            let detail = String(msg.dropFirst("unlock_failed:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED") {
+                showTransientToast(
+                    "自动解锁失败：被控端需开启「系统服务权限 (QlinkHostService)」才能操作 Windows 锁屏界面，请重新安装或开启服务模式",
+                    duration: 5.5
+                )
+            } else if detail.isEmpty {
+                showTransientToast("自动解锁失败，请检查被控端锁屏密码或服务权限", duration: 4.0)
+            } else {
+                showTransientToast("自动解锁失败：\(detail)", duration: 4.5)
+            }
+            return
+        }
         if msg.hasPrefix("sr_progress:") {
-            guard superResPendingAction != nil else { return }
             let body = String(msg.dropFirst("sr_progress:".count))
+            if body.hasPrefix("ready") {
+                let pending = superResPendingAction
+                let hadPending = pending != nil || superResLoadingLabel != nil
+                superResTimeoutTask?.cancel()
+                superResTimeoutTask = nil
+                superResPendingAction = nil
+                superResLoadingLabel = nil
+                pushQuality(to: bridge)
+                if hadPending {
+                    if body.localizedCaseInsensitiveContains("4k") || pending == "4k" {
+                        showTransientToast("已开启 4K 超分")
+                    } else if body.localizedCaseInsensitiveContains("2k") || pending == "2k" {
+                        showTransientToast("已开启 2K 超分")
+                    } else if body.localizedCaseInsensitiveContains("off") || pending == "off" {
+                        showTransientToast("已还原原生分辨率")
+                    } else {
+                        showTransientToast("已开启超分画面")
+                    }
+                }
+                return
+            }
+            guard superResPendingAction != nil else { return }
             if body.hasPrefix("creating") {
                 superResLoadingLabel = "正在启动虚拟超级屏..."
             } else if body.hasPrefix("switching") {
@@ -879,9 +931,10 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
-    func showTransientToast(_ msg: String) {
+    func showTransientToast(_ msg: String, duration: TimeInterval = 2.0) {
         inlineToast = msg
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        let effectiveDuration = msg.count >= 26 ? max(duration, 4.5) : duration
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDuration) { [weak self] in
             if self?.inlineToast == msg {
                 self?.inlineToast = nil
             }

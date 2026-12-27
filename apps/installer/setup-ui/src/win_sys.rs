@@ -815,9 +815,98 @@ pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
     }
 }
 
+pub const HOST_SERVICE_NAME: &str = "QlinkHostService";
+
+fn resolve_host_bin_in_dir(install_dir: &Path) -> Option<PathBuf> {
+    let bin_sub = install_dir.join("bin").join("qlink-host-win.exe");
+    if bin_sub.exists() {
+        return Some(bin_sub);
+    }
+    let flat = install_dir.join("qlink-host-win.exe");
+    if flat.exists() {
+        return Some(flat);
+    }
+    None
+}
+
+pub fn stop_host_service() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("sc");
+        cmd.args(["stop", HOST_SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(st) = cmd.status() {
+            if st.success() {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+    }
+}
+
+/// Best-effort install & start `QlinkHostService` (`LOCAL SYSTEM`) for Winlogon lock-screen
+/// capture/input/auto-unlock. Skips silently when not elevated so portable/non-admin installs
+/// succeed cleanly.
+pub fn install_host_service(install_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if !is_process_elevated() {
+            return false;
+        }
+        let Some(host_bin) = resolve_host_bin_in_dir(install_dir) else {
+            return false;
+        };
+        let mut cmd = Command::new(&host_bin);
+        cmd.arg("--install-service")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+        false
+    }
+}
+
+/// Best-effort stop & remove `QlinkHostService` during uninstall.
+pub fn uninstall_host_service(install_dir: Option<&Path>) {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = install_dir {
+            if let Some(host_bin) = resolve_host_bin_in_dir(dir) {
+                let mut cmd = Command::new(&host_bin);
+                cmd.arg("--uninstall-service")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = cmd.status();
+            }
+        }
+        stop_host_service();
+        let mut del = Command::new("sc");
+        del.args(["delete", HOST_SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = del.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+    }
+}
+
 pub fn stop_qlink_processes() {
     #[cfg(windows)]
     {
+        stop_host_service();
         for image in [
             "Qlink.exe",
             "qlink-desktop.exe",
@@ -1239,5 +1328,28 @@ mod autostart_xml_tests {
         let utf16 = encode_utf16le_with_bom(&xml);
         assert_eq!(&utf16[..2], &[0xFF, 0xFE]);
         assert_eq!(decode_schtasks_output(&utf16), xml);
+    }
+
+    #[test]
+    fn resolve_host_bin_prefers_bin_subdir_and_falls_back_to_flat() {
+        let base = std::env::temp_dir().join(format!(
+            "qlink-setup-host-bin-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        assert!(resolve_host_bin_in_dir(&base).is_none());
+
+        let flat = base.join("qlink-host-win.exe");
+        fs::write(&flat, b"").unwrap();
+        assert_eq!(resolve_host_bin_in_dir(&base).as_deref(), Some(flat.as_path()));
+
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let nested = bin_dir.join("qlink-host-win.exe");
+        fs::write(&nested, b"").unwrap();
+        assert_eq!(resolve_host_bin_in_dir(&base).as_deref(), Some(nested.as_path()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

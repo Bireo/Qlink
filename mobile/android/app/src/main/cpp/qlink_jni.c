@@ -268,8 +268,32 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMouseRel(JNIEn
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMouseButton(JNIEnv *e, jobject t, jlong h, jint b, jboolean p) {
     (void)e; (void)t; if (h) qlink_client_send_mouse_button((QlinkClient *)(uintptr_t)h, (uint32_t)b, p == JNI_TRUE);
 }
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMouseButtonAt(JNIEnv *e, jobject t, jlong h, jfloat x, jfloat y, jint b, jboolean p) {
+    (void)e; (void)t; if (h) qlink_client_send_mouse_button_at((QlinkClient *)(uintptr_t)h, x, y, (uint32_t)b, p == JNI_TRUE);
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMouseWheel(JNIEnv *e, jobject t, jlong h, jint dx, jint dy) {
     (void)e; (void)t; if (h) qlink_client_send_mouse_wheel((QlinkClient *)(uintptr_t)h, dx, dy);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendTouchFrame(
+    JNIEnv *env, jobject t, jlong h, jintArray idsArr, jbyteArray phasesArr, jfloatArray xsArr, jfloatArray ysArr
+) {
+    (void)t;
+    if (!h || !idsArr || !phasesArr || !xsArr || !ysArr) return;
+    jsize n = (*env)->GetArrayLength(env, idsArr);
+    if (n <= 0) return;
+    if (n > 5) n = 5;
+    if ((*env)->GetArrayLength(env, phasesArr) < n || (*env)->GetArrayLength(env, xsArr) < n || (*env)->GetArrayLength(env, ysArr) < n) return;
+    jint idsBuf[5]; jbyte phBuf[5]; jfloat xsBuf[5]; jfloat ysBuf[5];
+    uint32_t uIds[5]; uint8_t uPh[5];
+    (*env)->GetIntArrayRegion(env, idsArr, 0, n, idsBuf);
+    (*env)->GetByteArrayRegion(env, phasesArr, 0, n, phBuf);
+    (*env)->GetFloatArrayRegion(env, xsArr, 0, n, xsBuf);
+    (*env)->GetFloatArrayRegion(env, ysArr, 0, n, ysBuf);
+    for (jsize i = 0; i < n; i++) { uIds[i] = (uint32_t)idsBuf[i]; uPh[i] = (uint8_t)phBuf[i]; }
+    qlink_client_send_touch_frame((QlinkClient *)(uintptr_t)h, (size_t)n, uIds, uPh, xsBuf, ysBuf);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetVideoPaused(JNIEnv *e, jobject t, jlong h, jboolean paused) {
+    (void)e; (void)t; if (h) qlink_client_set_video_paused((QlinkClient *)(uintptr_t)h, paused == JNI_TRUE);
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendKey(JNIEnv *e, jobject t, jlong h, jint vk, jint sc, jboolean p) {
     (void)e; (void)t; if (h) qlink_client_send_key((QlinkClient *)(uintptr_t)h, (uint32_t)vk, (uint32_t)sc, p == JNI_TRUE);

@@ -12,8 +12,8 @@ android {
         applicationId = "io.qlink.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22800
-        versionName = "2.2.8"
+        versionCode = 22900
+        versionName = "2.2.9"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -64,8 +64,8 @@ android {
         create("dev") {
             dimension = "channel"
             applicationIdSuffix = ".dev"
-            versionCode = 22800
-            versionName = "2.2.8"
+            versionCode = 22900
+            versionName = "2.2.9"
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "Qlink Dev")
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")

@@ -89,9 +89,42 @@ pub fn compute_bpp(bitrate_kbps: u32, width: u32, height: u32, fps: u32) -> f32 
     ((bitrate_kbps as f64) * 1000.0 / denom) as f32
 }
 
-/// Aligns dimensions to multiples of 16 (fallback even for very small sizes) required by HW encoders.
+/// Snaps near-16:9 scaled targets to standard hardware-friendly resolutions (`1080p`, `900p`, `720p`)
+/// so Auto downscaling never produces non-standard `1920x1072` or `2240x1264` frames.
+#[inline]
+fn snap_standard_16_9(w: u32, h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    // Check if source ceiling is ~16:9 (within 2%)
+    let aspect = (max_w as f64) / (max_h.max(1) as f64);
+    if (aspect - (16.0 / 9.0)).abs() > 0.04 {
+        return None;
+    }
+    const LADDER: [(u32, u32); 5] = [
+        (3840, 2160),
+        (2560, 1440),
+        (1920, 1080),
+        (1600, 900),
+        (1280, 720),
+    ];
+    let mut best: Option<(u32, u32)> = None;
+    let mut best_diff = u32::MAX;
+    for &(sw, sh) in &LADDER {
+        if sw <= max_w && sh <= max_h {
+            let diff = sw.abs_diff(w) + sh.abs_diff(h);
+            if diff < best_diff {
+                best_diff = diff;
+                best = Some((sw, sh));
+            }
+        }
+    }
+    best
+}
+
+/// Aligns dimensions to multiples of 16 (or standard 16:9 targets like 1920x1080 / 1600x900) required by HW encoders.
 #[inline]
 pub fn align16_bounded(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if let Some((sw, sh)) = snap_standard_16_9(w, h, max_w, max_h) {
+        return (sw, sh);
+    }
     let aw = ((w / 16) * 16).clamp(320, max_w.max(320)) & !1;
     let ah = ((h / 16) * 16).clamp(240, max_h.max(240)) & !1;
     (aw, ah)
@@ -199,20 +232,20 @@ impl OperatingPointSelector {
     pub fn qp_bounds_for(codec: VideoCodec, bitrate_kbps: u32, _intent: QualityIntentMode) -> (u32, u32) {
         let _is_hevc_or_av1 = matches!(codec, VideoCodec::H265 | VideoCodec::Av1);
         // Balanced QP ladder: strictly decreasing `minQP` preserves crisp detail across tiers,
-        // while keeping `maxQP` in [30, 34] so NVENC VBR/CBR NEVER overrides `maxBitRate`/VBV
-        // and overshoots 14M -> 28M or bloats 40M/60M into 250 KiB single-frame Wi-Fi stalls!
+        // while keeping `maxQP` in [38, 46] so NVENC `enableMaxQP` NEVER overrides `maxBitRate`/VBV
+        // and overshoots 14M -> 21.7-35.1M on high-motion 1440P/4K scenes!
         if bitrate_kbps >= 50_000 {
-            (1, 30)
+            (2, 38)
         } else if bitrate_kbps >= 34_000 {
-            (2, 31)
+            (4, 40)
         } else if bitrate_kbps >= 20_000 {
-            (3, 32)
+            (6, 42)
         } else if bitrate_kbps >= 11_000 {
-            (4, 33)
+            (8, 44)
         } else if bitrate_kbps >= 5_000 {
-            (10, 34)
+            (12, 46)
         } else {
-            (12, 34)
+            (14, 46)
         }
     }
 
@@ -272,7 +305,8 @@ impl OperatingPointSelector {
         let (bpp_low, bpp_high) = Self::bpp_bounds(codec, intent, content);
         let (mut min_qp, max_qp) = Self::qp_bounds(codec, bitrate_kbps, intent);
         if content == ContentClass::Static {
-            min_qp = min_qp.min(8);
+            // Keep static keepalive frames lightweight (prevents QP 1-4 burning 11-15.6 Mbps on idle desktop/lockscreen)
+            min_qp = min_qp.max(16);
         }
 
         // Allow 4K displays (base_w >= 3200) or severe weak cellular (< 2.5 Mbps) to reach 50%
@@ -404,7 +438,7 @@ mod tests {
             VideoCodec::H264, QualityIntentMode::Auto, ContentClass::OfficeText, false, t0,
         );
         assert!(op.width >= 1280 && op.height >= 720, "must keep >=720p readability floor, got {}x{}", op.width, op.height);
-        assert!(op.max_qp <= 34, "max_qp must stay <= 34 to keep text sharp, got {}", op.max_qp);
+        assert!(op.max_qp <= 46, "max_qp must stay <= 46, got {}", op.max_qp);
     }
 
     #[test]
@@ -440,11 +474,11 @@ mod tests {
         let (q_orig, max_orig) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 40_000, QualityIntentMode::Auto);
         let (q_4k, max_4k) = OperatingPointSelector::qp_bounds_for(VideoCodec::H265, 60_000, QualityIntentMode::Auto);
         assert!(q_smooth > q_hd && q_hd > q_uhd && q_uhd > q_orig && q_orig > q_4k);
-        // Guard against aggressive low maxQP (10-18) overriding NVENC maxBitRate/VBV on high motion!
+        // Guard against low maxQP (10-33) overriding NVENC maxBitRate/VBV on high motion!
         for max_q in [max_smooth, max_hd, max_uhd, max_orig, max_4k] {
             assert!(
-                (30..=34).contains(&max_q),
-                "max_qp must stay in [30, 34] to prevent NVENC bitrate overshoot while keeping text crisp, got {max_q}"
+                (38..=46).contains(&max_q),
+                "max_qp must stay in [38, 46] so NVENC VBV enforces bitrate cap cleanly, got {max_q}"
             );
         }
         // Legacy intent modes normalize cleanly to Auto with zero hidden FPS/QP clamps.

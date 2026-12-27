@@ -128,7 +128,7 @@ final class MacAppUpdater: ObservableObject {
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "2.2.8"
+            .nilIfEmpty ?? "2.2.9"
     }
 
     func checkOnStartupIfNeeded(account: MacAccountStore) {

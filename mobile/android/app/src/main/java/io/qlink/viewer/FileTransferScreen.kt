@@ -699,6 +699,9 @@ fun AndroidFileTransferScreen(
         }
     }
 
+    val navBarBottomPad = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val listBottomPad = if (onClose == null) 124.dp + navBarBottomPad else 16.dp
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1141,13 +1144,16 @@ fun AndroidFileTransferScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    IconButton(
-                        onClick = {
-                            val parent = curDir.parentFile
-                            if (canGoUp && parent != null) openLocalDir(parent)
-                        },
-                        enabled = canGoUp,
-                        modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF)),
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1A007AFF))
+                            .clickable(enabled = canGoUp) {
+                                val parent = curDir.parentFile
+                                if (canGoUp && parent != null) openLocalDir(parent)
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             Icons.AutoMirrored.Rounded.ArrowBack,
@@ -1200,7 +1206,7 @@ fun AndroidFileTransferScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = if (onClose == null) 96.dp else 16.dp),
+                            contentPadding = PaddingValues(bottom = listBottomPad),
                         ) {
                             items(localDirEntries, key = { it.absolutePath }) { f ->
                                 Row(
@@ -1333,7 +1339,7 @@ fun AndroidFileTransferScreen(
                     Surface(shape = RoundedCornerShape(18.dp), color = Color.White, modifier = Modifier.fillMaxWidth()) {
                         LazyColumn(
                             modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(bottom = if (onClose == null) 96.dp else 16.dp),
+                            contentPadding = PaddingValues(bottom = listBottomPad),
                         ) {
                             items(localFiles, key = { it.key }) { item ->
                                 val dismissState = rememberSwipeToDismissBoxState(
@@ -1687,13 +1693,16 @@ fun AndroidFileTransferScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(
-                        onClick = {
-                            searchQuery = ""
-                            navigateUp()
-                        },
-                        enabled = canNavigateUpRemote,
-                        modifier = Modifier.size(28.dp).clip(CircleShape).background(Color(0x1A007AFF))
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1A007AFF))
+                            .clickable(enabled = canNavigateUpRemote) {
+                                searchQuery = ""
+                                navigateUp()
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             Icons.AutoMirrored.Rounded.ArrowBack,

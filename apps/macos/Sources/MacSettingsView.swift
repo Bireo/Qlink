@@ -42,7 +42,7 @@ struct MacSettingsView: View {
     @State private var relayPolicyBusy: Bool = false
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.8"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.9"
     }
 
     var body: some View {

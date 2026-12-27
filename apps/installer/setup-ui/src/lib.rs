@@ -527,6 +527,8 @@ fn start_install(
             } else if win_sys::has_existing_autostart() {
                 win_sys::set_autostart_registry(&main_exe, true);
             }
+            // Best-effort install & start LOCAL SYSTEM QlinkHostService when elevated (no-op for non-admin/portable)
+            let _ = win_sys::install_host_service(&target_dir);
 
             let est_kb = ((meta.app_uncompressed_bytes / 1024).max(2048)) as u32;
             win_sys::write_uninstall_registry(
@@ -658,6 +660,7 @@ fn start_uninstall(
             None,
             false,
         );
+        win_sys::uninstall_host_service(Some(&target_dir));
         win_sys::stop_qlink_processes();
         std::thread::sleep(std::time::Duration::from_millis(320));
 

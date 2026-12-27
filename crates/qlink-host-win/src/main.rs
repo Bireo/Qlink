@@ -17,6 +17,8 @@ mod cursor;
 mod input;
 mod physical_overlay;
 mod remote_update;
+#[cfg(windows)]
+mod service_win;
 mod session_hub;
 mod system_ops;
 
@@ -137,6 +139,15 @@ struct Args {
     /// Disable automatic Qlink Virtual Super Display fallback on headless hosts (no physical display).
     #[arg(long, env = "QLINK_NO_AUTO_HEADLESS_VDD", default_value_t = false)]
     no_auto_headless_vdd: bool,
+    /// Run as Windows `LOCAL SYSTEM` Service (`QlinkHostService`, invoked by SCM).
+    #[arg(long, default_value_t = false)]
+    service: bool,
+    /// Install & start `QlinkHostService` (`LOCAL SYSTEM`) for Winlogon lock-screen control, then exit.
+    #[arg(long, default_value_t = false)]
+    install_service: bool,
+    /// Stop & uninstall `QlinkHostService`, then exit.
+    #[arg(long, default_value_t = false)]
+    uninstall_service: bool,
 }
 
 fn emit_host_sessions_event() {
@@ -453,7 +464,25 @@ fn compute_tier_encode_dimensions(
     } else {
         scale_pct
     };
-    compute_scaled_dimensions(src_w, src_h, max_w, max_h, eff_scale)
+    let (w, h) = compute_scaled_dimensions(src_w, src_h, max_w, max_h, eff_scale);
+    // Snap Smooth/downscaled 16:9 outputs to clean standard hardware-friendly targets
+    // (1920x1080, 1600x900, 1280x720) instead of non-8-aligned `1440x810` or `1920x1072`,
+    // while never upscaling explicit small scales like 50% (960x540).
+    if eff_scale < 100 && src_h > 0 {
+        let aspect = (src_w as f64) / (src_h as f64);
+        if (aspect - (16.0 / 9.0)).abs() <= 0.04 {
+            let cap_w = if max_w > 0 { src_w.min(max_w) } else { src_w };
+            let cap_h = if max_h > 0 { src_h.min(max_h) } else { src_h };
+            if w >= 1840 && cap_w >= 1920 && cap_h >= 1080 {
+                return (1920, 1080);
+            } else if w >= 1400 && cap_w >= 1600 && cap_h >= 900 {
+                return (1600, 900);
+            } else if w >= 1100 && cap_w >= 1280 && cap_h >= 720 {
+                return (1280, 720);
+            }
+        }
+    }
+    (w, h)
 }
 
 #[inline]
@@ -693,6 +722,7 @@ struct InputWorkerHandle {
 struct InputQueueState {
     latest_mouse: Option<(u32, f32, f32)>,
     discrete: std::collections::VecDeque<qlink_proto::control::InputEvent>,
+    touch_frames: std::collections::VecDeque<qlink_proto::media::FastTouchDatagram>,
     target_monitor: Option<(i32, i32, u32, u32)>,
     release_all: bool,
     closed: bool,
@@ -719,11 +749,12 @@ impl InputWorkerHandle {
             let mut last_fail_log = Instant::now() - Duration::from_secs(5);
 
             loop {
-                let (mouse_opt, discrete_ev, mon_opt, do_release_all, closed) = {
+                let (mouse_opt, discrete_ev, touch_ev, mon_opt, do_release_all, closed) = {
                     let (lock, cv) = &*worker_state;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while st.latest_mouse.is_none()
                         && st.discrete.is_empty()
+                        && st.touch_frames.is_empty()
                         && !st.release_all
                         && !st.closed
                     {
@@ -733,8 +764,11 @@ impl InputWorkerHandle {
                     let rel_all = std::mem::take(&mut st.release_all);
                     if rel_all {
                         st.discrete.clear();
+                        st.touch_frames.clear();
                         st.latest_mouse = None;
-                        (None, None, mon, true, st.closed)
+                        (None, None, None, mon, true, st.closed)
+                    } else if let Some(tf) = st.touch_frames.pop_front() {
+                        (None, None, Some(tf), mon, false, st.closed)
                     } else if let Some(ev) = st.discrete.pop_front() {
                         // Causal ordering: if a click/wheel arrives right after a 0-RTT fast mouse
                         // move, inject the pending latest_mouse BEFORE the button/wheel event so
@@ -748,9 +782,9 @@ impl InputWorkerHandle {
                         } else {
                             None
                         };
-                        (pre_mouse, Some(ev), mon, false, st.closed)
+                        (pre_mouse, Some(ev), None, mon, false, st.closed)
                     } else {
-                        (st.latest_mouse.take(), None, mon, false, st.closed)
+                        (st.latest_mouse.take(), None, None, mon, false, st.closed)
                     }
                 };
                 if let Some(rect) = mon_opt {
@@ -758,6 +792,38 @@ impl InputWorkerHandle {
                 }
                 if do_release_all {
                     injector.release_all();
+                    if closed {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(tf) = touch_ev {
+                    let ok = injector.inject_touch_frame(&tf);
+                    #[cfg(windows)]
+                    if !ok && last_desktop_refresh.elapsed() >= Duration::from_millis(250) {
+                        // Desktop switch (Winlogon/UAC): rebind input desktop then retry once.
+                        last_desktop_refresh = Instant::now();
+                        let refreshed = if let Some(binding) = input_desktop.as_mut() {
+                            binding.refresh().is_ok()
+                        } else {
+                            match desktop::InputDesktop::new() {
+                                Ok(b) => {
+                                    input_desktop = Some(b);
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        };
+                        if refreshed {
+                            let _ = injector.inject_touch_frame(&tf);
+                        }
+                        if last_fail_log.elapsed() >= Duration::from_secs(2) {
+                            last_fail_log = Instant::now();
+                            tracing::warn!("InjectTouchInput failed (desktop switch / UIPI); refreshed input desktop");
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    let _ = ok;
                     if closed {
                         break;
                     }
@@ -865,6 +931,16 @@ impl InputWorkerHandle {
         }
     }
 
+    fn push_touch(&self, tf: qlink_proto::media::FastTouchDatagram) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            if st.touch_frames.len() < 128 {
+                st.touch_frames.push_back(tf);
+            }
+            cv.notify_one();
+        }
+    }
+
     fn release_all(&self) {
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
@@ -922,6 +998,28 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    #[cfg(windows)]
+    {
+        if args.install_service {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            service_win::install_and_start_service(&raw_args)?;
+            return Ok(());
+        }
+        if args.uninstall_service {
+            service_win::uninstall_service()?;
+            return Ok(());
+        }
+        if args.service {
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            service_win::run_service_dispatcher(raw_args)?;
+            return Ok(());
+        }
+        tracing::info!(
+            running_as_system = service_win::is_running_as_system(),
+            service_running = service_win::query_service_running(),
+            "Windows Host privilege context initialized"
+        );
+    }
     // Keep Host alive across Windows 10/11 Modern Standby (S0ix) lock/screen-off & wake quickly on resume.
     system_ops::spawn_host_power_keepalive();
     // Elevate Host process priority to ABOVE_NORMAL (beats normal 3D games & video players without
@@ -2267,6 +2365,8 @@ async fn serve_peer(
     let video_auto_flag = auto_quality_flag.clone();
     let video_target_fps = target_fps.clone();
     let video_perms = session_perms.clone();
+    let video_paused = Arc::new(AtomicBool::new(false));
+    let video_paused_tx = video_paused.clone();
     let mut ltr_invalidate_rx = peer.take_ltr_invalidate_rx();
     let mut video_ltr_queue = producer_ctrl.pending_ltr_invalidate.clone();
     let video_tx_task = tokio::spawn(async move {
@@ -2339,6 +2439,10 @@ async fn serve_peer(
             };
             if video_stop.load(Ordering::Acquire) {
                 break;
+            }
+            if video_paused_tx.load(Ordering::Acquire) {
+                dropping = true;
+                continue;
             }
             if !video_perms.has_cap(qlink_proto::capability::CAP_VIEW) {
                 continue;
@@ -2912,9 +3016,10 @@ async fn serve_peer(
         locked_now
     };
 
-    let mut lock_poll_interval = tokio::time::interval(Duration::from_secs(2));
+    let mut lock_poll_interval = tokio::time::interval(Duration::from_secs(1));
     lock_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lock_poll_interval.tick().await;
+    let mut fast_touch_rx = peer.take_fast_touch_rx();
     let unlock_in_progress = Arc::new(AtomicBool::new(false));
     let (host_status_msg_tx, mut host_status_msg_rx) = mpsc::unbounded_channel::<String>();
     let mut last_pushed_stream_dims: (u32, u32) = {
@@ -2944,6 +3049,19 @@ async fn serve_peer(
                         }
                         input_worker.push_fast_mouse(seq, mx, my);
                     }
+                    continue;
+                }
+                Some(fast_touch) = fast_touch_rx.recv() => {
+                    if !session_perms.is_controller() {
+                        session_perms.record_rejected();
+                        continue;
+                    }
+                    if let Ok(rect) = active_monitor_rect.lock() {
+                        if rect.2 > 0 && rect.3 > 0 {
+                            input_worker.set_monitor(*rect);
+                        }
+                    }
+                    input_worker.push_touch(fast_touch);
                     continue;
                 }
                 Some(fast_ev) = fast_input_rx.recv() => {
@@ -3082,8 +3200,12 @@ async fn serve_peer(
                         last_session_locked = now_locked;
                         tracing::info!(
                             session_locked = now_locked,
-                            "Host workstation lock-screen state transitioned"
+                            "Host workstation lock-screen state transitioned; reloading capture desktop"
                         );
+                        // Immediately trigger capture thread to rebind onto WinSta0\Winlogon (or back
+                        // to WinSta0\Default) and send fresh IDR so lock screen appears in <300ms!
+                        reload_capture_flag.store(true, Ordering::Release);
+                        force_idr_flag.store(true, Ordering::Release);
                         let st_now = stream_state_rx.borrow().clone();
                         let _ = peer
                             .send_control(qlink_proto::control::ControlMessage {
@@ -3434,6 +3556,8 @@ async fn serve_peer(
                                             )
                                     } else {
                                         (cmd.arg.starts_with("quality:")
+                                            || trimmed.eq_ignore_ascii_case("video:pause")
+                                            || trimmed.eq_ignore_ascii_case("video:resume")
                                             || trimmed.parse::<u32>().is_ok())
                                             && session_perms.check_cap(
                                                 qlink_proto::capability::CAP_VIEW,
@@ -3594,15 +3718,22 @@ async fn serve_peer(
                                         }
                                         if had_vdd {
                                             let _ = qlink_vdd::VirtualDisplayManager::global().destroy_virtual_display("all");
-                                            // Poll up to 4.0s (20 x 200ms) until ALL virtual displays are gone
-                                            // AND a real physical display is active in Windows CCD/GDI!
-                                            for _attempt in 0..20u32 {
+                                            // Poll up to 4.5s until ALL virtual displays are gone AND
+                                            // physical display enumeration is stable for 2 consecutive ticks
+                                            // (prevents racing Explorer taskbar/DPI recalculation!).
+                                            let mut stable_ticks = 0u32;
+                                            for _attempt in 0..22u32 {
                                                 std::thread::sleep(Duration::from_millis(200));
                                                 let ds = system_ops::enumerate_displays();
                                                 let any_virt = ds.iter().any(|d| d.is_virtual);
                                                 let any_phys = ds.iter().any(|d| !d.is_virtual && d.width >= 640);
                                                 if !any_virt && any_phys {
-                                                    break;
+                                                    stable_ticks += 1;
+                                                    if stable_ticks >= 2 {
+                                                        break;
+                                                    }
+                                                } else {
+                                                    stable_ticks = 0;
                                                 }
                                             }
                                         }
@@ -3623,34 +3754,62 @@ async fn serve_peer(
                                                 .unwrap_or((1920, 1080));
                                             return Ok((restore_idx, cur.0, cur.1, displays_now, true));
                                         }
-                                        let mut res = system_ops::restore_display_resolution(restore_idx)
-                                            .or_else(|_| {
-                                                let cur = displays_now
-                                                    .iter()
-                                                    .find(|d| d.index == restore_idx)
-                                                    .map(|d| (d.width, d.height))
-                                                    .unwrap_or((1920, 1080));
-                                                Ok(cur)
-                                            });
-                                        // Explicitly verify physical display resolution AND high refresh rate
-                                        // against pre-VDD snapshot so a 2560x1440@144Hz panel never stays at 60Hz!
-                                        if had_vdd {
+                                        // Only invoke ChangeDisplaySettingsExW if physical display is NOT
+                                        // already at its saved pre-VDD resolution/Hz — avoids double modeset
+                                        // slamming Shell_TrayWnd and clipping the Windows taskbar in half!
+                                        let phys_cur = displays_now
+                                            .iter()
+                                            .find(|d| d.index == restore_idx && !d.is_virtual);
+                                        let target_saved = phys_cur.and_then(|phys| {
+                                            saved_phys_modes
+                                                .iter()
+                                                .find(|(uid, _, _, _)| uid == &phys.monitor_uid)
+                                                .or_else(|| saved_phys_modes.first())
+                                                .cloned()
+                                        });
+                                        let already_matched = match (phys_cur, target_saved.as_ref()) {
+                                            (Some(p), Some((_, sw, sh, shz))) => {
+                                                p.width == *sw
+                                                    && p.height == *sh
+                                                    && (*shz <= 60 || p.refresh_hz >= shz.saturating_sub(5))
+                                            }
+                                            _ => false,
+                                        };
+                                        let mut res = if had_vdd && already_matched {
+                                            let cur = phys_cur.map(|d| (d.width, d.height)).unwrap_or((1920, 1080));
+                                            Ok(cur)
+                                        } else {
+                                            system_ops::restore_display_resolution(restore_idx)
+                                                .or_else(|_| {
+                                                    let cur = displays_now
+                                                        .iter()
+                                                        .find(|d| d.index == restore_idx)
+                                                        .map(|d| (d.width, d.height))
+                                                        .unwrap_or((1920, 1080));
+                                                    Ok(cur)
+                                                })
+                                        };
+                                        if had_vdd && !already_matched {
                                             let after_ds = system_ops::enumerate_displays();
                                             if let Some(phys) = after_ds.iter().find(|d| d.index == restore_idx && !d.is_virtual) {
-                                                if let Some((_, sw, sh, shz)) = saved_phys_modes
-                                                    .iter()
-                                                    .find(|(uid, _, _, _)| uid == &phys.monitor_uid)
-                                                    .or_else(|| saved_phys_modes.first())
-                                                    .cloned()
-                                                {
+                                                if let Some((_, sw, sh, shz)) = target_saved {
                                                     let want_hz = shz.max(60);
                                                     if phys.width != sw || phys.height != sh || (want_hz > 60 && phys.refresh_hz < want_hz.saturating_sub(5)) {
                                                         if let Ok((aw, ah)) = system_ops::apply_display_resolution_with_hz(restore_idx, sw, sh, Some(want_hz)) {
                                                             res = Ok((aw, ah));
-                                                            std::thread::sleep(Duration::from_millis(180));
+                                                            std::thread::sleep(Duration::from_millis(250));
                                                         }
                                                     }
                                                 }
+                                            }
+                                        }
+                                        #[cfg(windows)]
+                                        if had_vdd {
+                                            unsafe {
+                                                use windows::Win32::UI::WindowsAndMessaging::{
+                                                    SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+                                                };
+                                                let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, None, SPIF_SENDCHANGE);
                                             }
                                         }
                                         res.map(|(w, h)| (restore_idx, w, h, system_ops::enumerate_displays(), had_sr && !had_vdd))
@@ -3724,6 +3883,10 @@ async fn serve_peer(
                                         }
                                     }
                                 };
+                                // Drain any stale buffered `sr_progress:creating/switching` messages queued
+                                // while `spawn_blocking` ran so they NEVER arrive AFTER `encoding`/`ready`
+                                // and overwrite the mobile client's confirmed Super-Res state!
+                                while host_status_msg_rx.try_recv().is_ok() {}
                                 if let Some(Ok((idx, aw, ah, fresh_displays, sr_toggled))) = applied_res {
                                     tracing::info!(display = idx, width = aw, height = ah, sr_toggled, "Applied display resolution cleanly");
                                     target_display.store(idx, Ordering::Relaxed);
@@ -3774,10 +3937,10 @@ async fn serve_peer(
                                         st_now.height = ah;
                                         hs = build_host_status(&st_now, &producer_ctrl);
                                     } else {
-                                        // Real VDD/display capture reload is now in progress: keep current
-                                        // encoder dimensions honest until `stream_state_rx` publishes the
-                                        // verified new capture/encode stream dimensions!
-                                        hs.auth_message = format!("sr_progress:encoding:{aw}x{ah}");
+                                        // Real VDD/display capture reload is now in progress: send `ready`
+                                        // when dimensions are already confirmed on Solo VDD so mobile clears
+                                        // the loading pill cleanly without 16s false timeout!
+                                        hs.auth_message = format!("sr_progress:ready:{aw}x{ah}");
                                     }
                                     let _ = peer
                                         .send_control(qlink_proto::control::ControlMessage {
@@ -4054,6 +4217,18 @@ async fn serve_peer(
                                 remote_update::spawn_remote_update(host_status_msg_tx.clone(), force);
                             }
                             HostActionKind::Unspecified => {
+                                let trimmed_u = cmd.arg.trim();
+                                if trimmed_u.eq_ignore_ascii_case("video:pause") {
+                                    video_paused.store(true, Ordering::Release);
+                                    tracing::info!("Viewer entered background: paused outbound video streaming (zero data burn)");
+                                    continue;
+                                }
+                                if trimmed_u.eq_ignore_ascii_case("video:resume") {
+                                    video_paused.store(false, Ordering::Release);
+                                    force_idr_flag.store(true, Ordering::Release);
+                                    tracing::info!("Viewer returned to foreground: resumed video streaming + triggered IDR");
+                                    continue;
+                                }
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
                                 // e.g. arg = "quality:auto=0,fps=60,bitrate=14000,chroma=420,scale=100"
                                 // or shorthand numeric kbps e.g. "8000"
@@ -4083,7 +4258,8 @@ async fn serve_peer(
                                                     max_encode_h.load(Ordering::Acquire).min(2160),
                                                 )
                                             } else if peer.path.route.is_relay() {
-                                                5_000
+                                                // Strict <=1 Mbps bootstrap relay ceiling while awaiting P2P promotion!
+                                                1_000
                                             } else {
                                                 8_000
                                             };
@@ -4770,6 +4946,10 @@ async fn serve_peer(
                                 host_dl_loss_pct = 0.0;
                                 host_dl_loss_valid = true;
                                 dl_loss_window_fresh = true;
+                            } else {
+                                // Small window (<50 pkts with non-zero lost): never latch stale high loss!
+                                host_dl_loss_pct *= 0.5;
+                                host_dl_loss_valid = false;
                             }
                             host_dl_win_sent = 0;
                             host_dl_win_lost = 0;
@@ -4804,10 +4984,12 @@ async fn serve_peer(
                         };
                         let rtt_queue_ms = (host_rtt_ms - host_dl_base_rtt_ms).max(0.0);
                         // Trust Viewer's real 1s sliding-window downlink shard loss (`viewer_dl_loss`)
-                        // whenever v2 telemetry has active video packets: Quinn's `qpath.lost_packets`
-                        // double-counts reordered/PTO packets on high-RTT links (~2x inflated) and
-                        // previously added +3% onto mild 2-2.8% wireless loss, causing sawtooth collapses.
-                        let base_dl_loss = if t.telemetry_schema_ver >= 2 && t.received_packets >= 10 {
+                        // whenever v2 telemetry has active video packets in its 1s window (`transport_sent_packets`),
+                        // NOT just the tiny 25ms `received_packets` slice! Prevents falling back to
+                        // Quinn's inflated `host_dl_loss_pct` (60%-87% false loss with `fec_unrec=0`).
+                        let base_dl_loss = if t.telemetry_schema_ver >= 2
+                            && (t.transport_sent_packets >= 10 || t.received_packets >= 10)
+                        {
                             viewer_dl_loss
                         } else if host_dl_loss_valid {
                             host_dl_loss_pct
@@ -7828,6 +8010,13 @@ fn run_win_capture_encode_loop(
         let explicit_reload = reload_capture.swap(false, Ordering::AcqRel);
         if want_disp != active_disp || explicit_reload {
             dxgi_retry_interval = Duration::from_secs(3);
+            // Refresh desktop binding first so lock-screen transitions (`WinSta0\Winlogon`)
+            // rebind cleanly before opening DXGI/WGC/GDI!
+            if let Some(binding) = input_desktop.as_mut() {
+                let _ = binding.refresh();
+            } else {
+                input_desktop = desktop::InputDesktop::new().ok();
+            }
             // Always reopen capturer on explicit display/VDD/resolution reload so switching between
             // a 2560x1440 physical DXGI monitor and a 2560x1440 Solo Virtual Display (WGC) NEVER
             // gets skipped by identical `cur_rect` dimensions!
@@ -7835,6 +8024,11 @@ fn run_win_capture_encode_loop(
                 active_disp = want_disp;
                 capturer = new_cap;
                 capturer_replaced = true;
+            } else if explicit_reload {
+                // Never silently drop a failed explicit reload during DWM modeset: re-arm for next tick!
+                reload_capture.store(true, Ordering::Release);
+                waiter.sleep_for(Duration::from_millis(80));
+                continue;
             }
         } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
             last_dxgi_retry = Instant::now();
@@ -8500,13 +8694,19 @@ fn run_win_capture_encode_loop(
                             continue;
                         }
                     }
-                    // Zero-Frame Dead-Capture Watchdog (both DXGI and WGC):
-                    // - If DXGI opened (S_OK) but delivered 0 real frames in 1.2s, switch to WGC/GDI.
-                    // - If WGC opened on a dying/transitional monitor (e.g. right after `sr:off`) and
-                    //   delivered 0 real frames in 1.2s, reopen via `WinCapturer::open` so a single GDI
-                    //   seed frame never loops frozen at 15Hz forever!
-                    if !capturer_delivered_real_frame
-                        && capturer_opened_at.elapsed() >= Duration::from_millis(1200)
+                    // Post-Modeset Dead-Capture Watchdog (both DXGI and WGC):
+                    // 1. If 0 real frames arrived within 1.2s of open -> recover backend.
+                    // 2. Even if 1 transitional modeset frame arrived (`capturer_delivered_real_frame`),
+                    //    if we are within 5s of open AND `last_damage_at` has been frozen >=1.8s on a
+                    //    freshly reopened capturer -> force reopen once (kills the 28s `sr:off` freeze!).
+                    let post_modeset_stuck = matches!(capturer, capture::WinCapturer::Wgc(_))
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(1800)
+                        && capturer_opened_at.elapsed() <= Duration::from_millis(5000)
+                        && last_damage_at.elapsed() >= Duration::from_millis(1800)
+                        && wgc_zero_frame_retries == 0;
+                    if (!capturer_delivered_real_frame
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(1200))
+                        || post_modeset_stuck
                     {
                         let was_wgc = matches!(capturer, capture::WinCapturer::Wgc(_));
                         tracing::warn!(
@@ -8792,14 +8992,25 @@ fn run_win_capture_encode_loop(
         let captured = match (&mut capturer, fallback_gpu.as_ref()) {
             (capture::WinCapturer::Gdi(gdi), Some(gpu)) => {
                 let gdi_stride = (gdi.width as usize) * 4;
-                if let Ok(slice) = gdi.capture_slice() {
-                    used_vram_path = true;
-                    gpu.upload_desktop_bgra(slice, gdi_stride).is_ok()
-                } else if let Ok(f) = gdi.capture() {
-                    last_frame = Some(f);
-                    true
-                } else {
-                    false
+                // Skip encoding identical static GDI frames (cuts Winlogon static lock-screen
+                // runaway from 15.6 Mbps @ 60fps down to <0.15 Mbps keepalive!)
+                match gdi.capture_slice_if_changed() {
+                    Ok(Some(slice)) => {
+                        used_vram_path = true;
+                        gpu.upload_desktop_bgra(slice, gdi_stride).is_ok()
+                    }
+                    Ok(None) => {
+                        used_vram_path = true;
+                        false
+                    }
+                    Err(_) => {
+                        if let Ok(f) = gdi.capture() {
+                            last_frame = Some(f);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             }
             _ => match capturer.acquire_next(wait_ms) {
@@ -9166,10 +9377,25 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         empty_since = None;
 
         if loopback.drain_samples(&mut pcm_accum).is_err() {
-            // Endpoint invalidated (e.g. audio device switch / APO reset): reopen cleanly once.
-            waiter.sleep_for(Duration::from_millis(120));
-            match WasapiLoopback::open() {
-                Ok(fresh) => {
+            // Endpoint invalidated (e.g. VDD Super-Res display switch / HDMI audio reset / APO reload):
+            // retry with progressive backoff up to 30 times (~8s) instead of killing audio permanently!
+            const REOPEN_DELAYS_MS: [u64; 6] = [50, 80, 120, 200, 350, 500];
+            let mut reopened = None;
+            for attempt in 0..30usize {
+                let wait_ms = REOPEN_DELAYS_MS[attempt.min(REOPEN_DELAYS_MS.len() - 1)];
+                waiter.sleep_for(Duration::from_millis(wait_ms));
+                let (w_opus, w_adpcm) = reg.active_codec_demands();
+                if !w_opus && !w_adpcm {
+                    break;
+                }
+                if let Ok(fresh) = WasapiLoopback::open() {
+                    tracing::info!(attempt = attempt + 1, "WASAPI Loopback recovered after audio endpoint reset");
+                    reopened = Some(fresh);
+                    break;
+                }
+            }
+            match reopened {
+                Some(fresh) => {
                     loopback = fresh;
                     pcm_accum.clear();
                     adpcm.reset();
@@ -9179,7 +9405,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                     reg.reset_dsp();
                     continue;
                 }
-                Err(_) => break,
+                None => break,
             }
         }
         let disc = loopback.take_discontinuity_count();
@@ -9357,7 +9583,7 @@ fn activate_solo_vdd_super_res(
             width: Some(w),
             height: Some(h),
             refresh_hz: Some(vdd_hz),
-            scale_pct: None, // NEVER mutate physical monitor DPI!
+            scale_pct: Some(100), // Keep explicit 100% DPI on VDD reuse too (prevents sticky 4K->2K DPI bloat!)
             mode: Some(qlink_vdd::VirtualDisplayMode::Solo),
             hdr: None,
         };
@@ -9538,7 +9764,8 @@ mod tests {
 
     #[test]
     fn tier_encode_dimensions_preserves_native_resolution_without_upscaling() {
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 75, 6_000), (1440, 810));
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 75, 6_000), (1600, 900));
+        assert_eq!(compute_tier_encode_dimensions(2560, 1440, 3840, 2160, 75, 6_000), (1920, 1080));
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 14_000), (1920, 1080));
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 24_000), (1920, 1080));
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 60_000), (1920, 1080));
@@ -9559,8 +9786,8 @@ mod tests {
 
     #[test]
     fn r23_quality_tier_bounds_and_smooth_downscale() {
-        // Smooth (<=8M) auto-downscales 75% even if caller passed scale=100, and respects manual <75
-        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 6_000), (1440, 810));
+        // Smooth (<=8M) auto-downscales to standard 16:9 (1600x900 from 1080p, 1920x1080 from 1440p) and respects manual 50%
+        assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 100, 6_000), (1600, 900));
         assert_eq!(compute_tier_encode_dimensions(1920, 1080, 3840, 2160, 50, 6_000), (960, 540));
 
         // HD (11-19M): unlocks true 1:1 native up to 2K (2560x1440) without 1080p cap

@@ -51,7 +51,9 @@ pub const PMTU_KIND_ACK: u8 = 0x02;
 pub const PMTU_ACK_LEN: usize = 12; // [0x04 | 0x02 | 8B nonce | u16 BE recv_len]
 pub const RELAY_HEADER_LEN: usize = 1 + 16;
 const STACK_RELAY_BUF_LEN: usize = 1536;
-const MAX_QLINK_GSO_SEGMENTS: usize = 16;
+/// Cap UDP GSO batches to 4 segments (~5 KB) so Wi-Fi/5G APs and Windows dual-stack NICs
+/// never drop 16-packet (~21 KB) microbursts or silently blackhole under WSAEMSGSIZE/WSAENOBUFS.
+const MAX_QLINK_GSO_SEGMENTS: usize = 4;
 pub const RELAY_RX_NONE: u8 = 0;
 pub const RELAY_RX_UDP: u8 = 1;
 pub const RELAY_RX_WS: u8 = 2;
@@ -553,6 +555,21 @@ impl MuxHandle {
         self.direct_confirmed.store(false, Ordering::Release);
         *self.direct_slot.write().unwrap() = None;
         let _ = self.socket_swap_tx.try_send(());
+    }
+
+    /// Rebinds a fresh OS dual-stack UDP socket onto the newly active OS network interface
+    /// during Wi-Fi <-> 5G handovers (critical on iOS/Android where the old BSD socket remains
+    /// pinned to the torn-down interface and silently fails with `ENETUNREACH`).
+    pub fn rebind_sockets_for_handover(&self) -> io::Result<SocketAddr> {
+        let new_sock = Arc::new(bind_aux_udp_socket()?);
+        let new_addr = new_sock.local_addr()?;
+        let sock_ref = socket2::SockRef::from(&*new_sock);
+        set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
+        self.direct_confirmed.store(false, Ordering::Release);
+        *self.direct_slot.write().unwrap() = None;
+        *self.relay_slot.write().unwrap() = SocketSlot::new(new_sock, new_addr);
+        let _ = self.socket_swap_tx.try_send(());
+        Ok(new_addr)
     }
 
     pub fn set_relay_route(&self, route: Option<RelayRoute>) {
@@ -1524,18 +1541,18 @@ fn is_gso_unsupported_error(err: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        // WSAEINVAL (10022), WSAENOPROTOOPT (10042), WSAEOPNOTSUPP (10045)
-        return matches!(err.raw_os_error(), Some(10022 | 10042 | 10045));
+        // WSAEINVAL (10022), WSAEMSGSIZE (10040), WSAENOPROTOOPT (10042), WSAEOPNOTSUPP (10045)
+        return matches!(err.raw_os_error(), Some(10022 | 10040 | 10042 | 10045));
     }
     #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
     {
-        // EINVAL (22), EIO (5), EOPNOTSUPP (95)
-        return matches!(err.raw_os_error(), Some(22 | 5 | 95));
+        // EINVAL (22), EIO (5), EMSGSIZE (90), EOPNOTSUPP (95)
+        return matches!(err.raw_os_error(), Some(22 | 5 | 90 | 95));
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        // EINVAL (22), EIO (5), EOPNOTSUPP (45 on Darwin/BSD)
-        return matches!(err.raw_os_error(), Some(22 | 5 | 45));
+        // EINVAL (22), EIO (5), EMSGSIZE (40), EOPNOTSUPP (45 on Darwin/BSD)
+        return matches!(err.raw_os_error(), Some(22 | 5 | 40 | 45));
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1592,12 +1609,15 @@ impl MuxUdpSocket {
                             );
                         }
                         Err(e) => {
+                            // Never silently swallow a failed GSO batch (e.g. WSAENOBUFS 10055):
+                            // fall through to single-segment sends so Quinn doesn't count all
+                            // segments as sent while 0 actually left the NIC!
                             tracing::debug!(
                                 error = %e,
                                 %dst,
-                                "Absorbing transient GSO UDP send error"
+                                seg_size,
+                                "Transient GSO UDP send error; falling back to single-segment sends"
                             );
-                            return Ok(());
                         }
                     }
                 }

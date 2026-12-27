@@ -272,6 +272,9 @@ final class QlinkBridge: ObservableObject {
     private var handle: OpaquePointer?
     private nonisolated let mediaCallbacks = MediaCallbackBox()
     private var lastTelemetryExAt: Date = .distantPast
+    private(set) var lastTelemetryAt: Date = .distantPast
+    var lastPresentedFrameAt: Date? { videoController.lastRenderedFrameAt }
+    var presentedFps: Float { videoController.presentedFps }
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "io.qlink.ios.netmon", qos: .utility)
@@ -405,7 +408,9 @@ final class QlinkBridge: ObservableObject {
 
         switch kind {
         case "telemetry_ex":
-            lastTelemetryExAt = Date()
+            let now = Date()
+            lastTelemetryExAt = now
+            lastTelemetryAt = now
             var t = telemetry
             if let v = obj["rtt_ms"] as? NSNumber { t.rttMs = v.floatValue }
             if let v = obj["frame_delay_ms"] as? NSNumber { t.frameDelayMs = v.floatValue }
@@ -710,6 +715,7 @@ final class QlinkBridge: ObservableObject {
                 default: r = "纯中转 (Relay)"
                 }
                 Task { @MainActor in
+                    bridge.lastTelemetryAt = Date()
                     // Coalesce into a single struct assignment (and yield to telemetry_ex when fresh)
                     // so SwiftUI never re-renders 6x per 500ms tick!
                     guard Date().timeIntervalSince(bridge.lastTelemetryExAt) > 1.2 else { return }
@@ -874,7 +880,31 @@ final class QlinkBridge: ObservableObject {
     func sendMouseAbs(x: Float, y: Float) { if let h = handle { qlink_client_send_mouse_abs(h, x, y) } }
     func sendMouseRel(dx: Int32, dy: Int32) { if let h = handle { qlink_client_send_mouse_rel(h, dx, dy) } }
     func sendMouseButton(_ btn: UInt32, pressed: Bool) { if let h = handle { qlink_client_send_mouse_button(h, btn, pressed) } }
+    func sendMouseButtonAt(x: Float, y: Float, button: UInt32, pressed: Bool) {
+        if let h = handle { qlink_client_send_mouse_button_at(h, x, y, button, pressed) }
+    }
     func sendMouseWheel(dx: Int32, dy: Int32) { if let h = handle { qlink_client_send_mouse_wheel(h, dx, dy) } }
+    func sendTouchFrame(pointerIds: [UInt32], phases: [UInt8], xs: [Float], ys: [Float]) {
+        guard let h = handle else { return }
+        let count = min(5, min(pointerIds.count, min(phases.count, min(xs.count, ys.count))))
+        guard count > 0 else { return }
+        pointerIds.withUnsafeBufferPointer { idsBuf in
+            phases.withUnsafeBufferPointer { phasesBuf in
+                xs.withUnsafeBufferPointer { xsBuf in
+                    ys.withUnsafeBufferPointer { ysBuf in
+                        guard let idsPtr = idsBuf.baseAddress,
+                              let phasesPtr = phasesBuf.baseAddress,
+                              let xsPtr = xsBuf.baseAddress,
+                              let ysPtr = ysBuf.baseAddress else { return }
+                        qlink_client_send_touch_frame(h, count, idsPtr, phasesPtr, xsPtr, ysPtr)
+                    }
+                }
+            }
+        }
+    }
+    func setVideoPaused(_ paused: Bool) {
+        if let h = handle { qlink_client_set_video_paused(h, paused) }
+    }
     func sendKey(vk: UInt32, scan: UInt32 = 0, pressed: Bool) {
         if let h = handle { qlink_client_send_key(h, vk, scan, pressed) }
     }

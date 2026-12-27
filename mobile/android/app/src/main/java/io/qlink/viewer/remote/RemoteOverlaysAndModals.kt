@@ -1,7 +1,11 @@
 package io.qlink.viewer.remote
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.provider.OpenableColumns
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -430,6 +434,18 @@ fun RemoteNetworkHudOverlay(
     val t = controller.telemetry
     val relayWarn = t.isRelayOnly
     var compact by remember { mutableStateOf(false) }
+    var stallCheckTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500L)
+            stallCheckTick++
+        }
+    }
+    val videoStalled = remember(t.fps, controller.lastVideoFrameAtMs, stallCheckTick) {
+        val lastMs = controller.lastVideoFrameAtMs
+        t.fps < 0.5f && (lastMs == 0L || (System.currentTimeMillis() - lastMs) > 2_000L)
+    }
+    val rttCompact = if (videoStalled || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()}ms"
 
     Surface(
         onClick = { compact = !compact },
@@ -456,6 +472,7 @@ fun RemoteNetworkHudOverlay(
                         .background(
                             when {
                                 relayWarn -> Color(0xFFFF453A)
+                                videoStalled -> RemoteColors.WarningOrange
                                 t.rttMs < 60f -> RemoteColors.OnlineGreen
                                 else -> RemoteColors.WarningOrange
                             }
@@ -467,13 +484,21 @@ fun RemoteNetworkHudOverlay(
                         color = Color(0xFFFFD60A),
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
                 Text(
-                    text = "${t.rttMs.toInt()}ms · ${t.fps.toInt()}fps",
-                    color = if (relayWarn) Color(0xFFFFE68C) else Color(0xEEFFFFFF),
+                    text = if (videoStalled) "恢复中 · $rttCompact" else "$rttCompact · ${t.fps.toInt()}fps",
+                    color = when {
+                        relayWarn -> Color(0xFFFFE68C)
+                        videoStalled -> RemoteColors.WarningOrange
+                        else -> Color(0xEEFFFFFF)
+                    },
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         } else {
@@ -481,9 +506,9 @@ fun RemoteNetworkHudOverlay(
             val lines = listOf(
                 controller.formattedDuration,
                 t.routeName,
-                "${t.fps.toInt()} fps",
+                if (videoStalled) "恢复中" else "${t.fps.toInt()} fps",
                 bwText,
-                "${t.rttMs.toInt()} ms",
+                if (videoStalled || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()} ms",
                 "${t.frameDelayMs.toInt()} ms frm.",
                 String.format("%.1f%% loss", t.lossPct),
                 t.resolutionLabel,
@@ -2100,8 +2125,23 @@ fun RemoteTerminalModal(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val view = LocalView.current
     var cmdInput by remember { mutableStateOf("") }
     val scroll = rememberScrollState()
+
+    // Ensure status bar clock/Wi-Fi/5G icons are crisp white over dark #0D1117 terminal canvas
+    DisposableEffect(view) {
+        val window = generateSequence(view.context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+            ?.window
+        val insetsCtrl = window?.let { WindowCompat.getInsetsController(it, view) }
+        val prevLight = insetsCtrl?.isAppearanceLightStatusBars ?: true
+        insetsCtrl?.isAppearanceLightStatusBars = false
+        onDispose {
+            insetsCtrl?.isAppearanceLightStatusBars = prevLight
+        }
+    }
 
     var connectNonce by remember { mutableStateOf(0) }
     BackHandler {

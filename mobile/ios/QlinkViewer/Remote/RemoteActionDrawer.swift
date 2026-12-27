@@ -236,16 +236,25 @@ struct IOSRemoteActionDrawerHost: View {
         .ignoresSafeArea(.keyboard)
     }
 
+    private static func bottomSafeScrollPadding() -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let win = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        let inset = win?.safeAreaInsets.bottom ?? 0
+        return inset + 24
+    }
+
     // MARK: - Main Top-Level Console
     private var mainPage: some View {
-        ScrollView(showsIndicators: false) {
+        let isLanDirect = telemetryStore.telemetry.routeName.contains("局域网")
+            || telemetryStore.telemetry.routeName.uppercased().contains("LAN")
+        return ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 11) {
                 // Top Traffic & Security Warning
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         HStack(spacing: 6) {
-                            Circle().fill(RemotePalette.textSecondary).frame(width: 6, height: 6)
-                            Text("本次连接已使用数据流量")
+                            Circle().fill(isLanDirect ? RemotePalette.onlineGreen : RemotePalette.textSecondary).frame(width: 6, height: 6)
+                            Text(isLanDirect ? "本次局域网已传输" : "本次连接已使用数据流量")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(RemotePalette.textSecondary)
                         }
@@ -321,6 +330,16 @@ struct IOSRemoteActionDrawerHost: View {
                         }
                     }
                     .padding(.horizontal, 2)
+                    .padding(.trailing, 18)
+                }
+                .overlay(alignment: .trailing) {
+                    LinearGradient(
+                        colors: [.clear, RemotePalette.drawerBg.opacity(0.92)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 22)
+                    .allowsHitTesting(false)
                 }
 
                 // Req 14 & Item 2: Removed redundant "操作" header; expand smoothly on interaction
@@ -428,7 +447,7 @@ struct IOSRemoteActionDrawerHost: View {
                         } else {
                             RemoteSwitchRowView(
                                 title: "平板触控模式",
-                                subtitle: "按下即左键拖拽，适合触屏操作",
+                                subtitle: "原生多点触控直通 Windows（最高 5 指）",
                                 isOn: $store.tabletTouchMode
                             ) { _ in store.persist() }
                             RemoteRowDividerView()
@@ -473,6 +492,7 @@ struct IOSRemoteActionDrawerHost: View {
                 }
             }
             .padding(10)
+            .padding(.bottom, Self.bottomSafeScrollPadding())
         }
     }
 
@@ -626,11 +646,16 @@ struct IOSRemoteActionDrawerHost: View {
         let selectedFpsIdx = fpsList.firstIndex(of: store.targetFps)
             ?? fpsList.lastIndex(where: { $0 <= store.targetFps })
             ?? 0
+        let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
+        let hostRefreshHz = Int(curDisp?.refresh_hz ?? 0)
+        let hasFpsAboveHostRefresh = hostRefreshHz > 0 && fpsList.contains(where: { $0 > hostRefreshHz })
+        let isLanDirect = telemetryStore.telemetry.routeName.contains("局域网")
+            || telemetryStore.telemetry.routeName.uppercased().contains("LAN")
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "画质", onBack: pop)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first {
+                    if let curDisp {
                         let hzLabel = curDisp.refresh_hz > 0 ? "\(String(curDisp.refresh_hz))Hz" : "60Hz"
                         let liveW = telemetryStore.telemetry.activeWidth >= 320 ? telemetryStore.telemetry.activeWidth : curDisp.width
                         let liveH = telemetryStore.telemetry.activeHeight >= 240 ? telemetryStore.telemetry.activeHeight : curDisp.height
@@ -646,9 +671,23 @@ struct IOSRemoteActionDrawerHost: View {
                         .padding(.horizontal, 4)
                     }
 
-                    RemoteSectionHeader(title: "帧率与画面")
+                    HStack(spacing: 6) {
+                        RemoteSectionHeader(title: "帧率与画面")
+                        if hasFpsAboveHostRefresh {
+                            Spacer()
+                            Text("当前屏上限 \(hostRefreshHz)Hz")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(RemotePalette.warningOrange.opacity(0.9))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(RemotePalette.warningOrange.opacity(0.14), in: Capsule())
+                        }
+                    }
                     RemoteSegmentedBarView(
-                        options: fpsList.enumerated().map { .init($0.offset, "\($0.element)帧") },
+                        options: fpsList.enumerated().map { idx, fps in
+                            let exceedsHost = hostRefreshHz > 0 && fps > hostRefreshHz
+                            return .init(idx, "\(fps)帧", nil, dimmed: exceedsHost)
+                        },
                         selectedIndex: selectedFpsIdx
                     ) { idx in
                         let chosenFps = fpsList[idx]
@@ -697,9 +736,13 @@ struct IOSRemoteActionDrawerHost: View {
                     .padding(6)
                     .remoteCard()
 
-                    Text("使用流量时，预估消耗：\(store.formattedEstimatedUsage)")
+                    Text(
+                        isLanDirect
+                            ? "局域网直连（不消耗蜂窝流量） · \(store.formattedEstimatedUsage(liveKbps: telemetryStore.telemetry.kbps))"
+                            : "使用流量时，预估消耗：\(store.formattedEstimatedUsage(liveKbps: telemetryStore.telemetry.kbps))"
+                    )
                         .font(.system(size: 12))
-                        .foregroundStyle(RemotePalette.textSecondary)
+                        .foregroundStyle(isLanDirect ? RemotePalette.textMuted : RemotePalette.textSecondary)
                         .padding(.leading, 4)
 
                     HStack(spacing: 6) {
@@ -803,6 +846,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1228,7 +1272,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "同步剪贴板",
                             icon: "doc.on.clipboard",
-                            subtitle: "开启后与电脑双向同步文本",
+                            subtitle: "默认关闭避免系统弹窗；电脑→手机始终可用，需粘贴到电脑请用键盘粘贴按钮",
                             linkTitle: "去设置",
                             onLinkTap: {
                                 if let u = URL(string: UIApplication.openSettingsURLString) {

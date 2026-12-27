@@ -16,159 +16,204 @@ struct IOSRemoteNetworkHudView: View {
     }
 
     var body: some View {
-        let t = telemetryStore.telemetry
-        let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
-        let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
-        let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
-        let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
-        let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
-        let relayWarn = t.isRelayOnly
-        let hwMaxFps = max(60, min(144, Int(UIScreen.main.maximumFramesPerSecond)))
-        let expectedMaxFps = min(max(30, store.targetFps), hwMaxFps)
-        let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(expectedMaxFps))
-        // Suppress steady-FPS badge during 2.5s FPS/Super-Res transition window and never falsely
-        // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
-        let inFpsTransition = store.superResPendingAction != nil
-            || Date().timeIntervalSince(store.lastFpsSwitchAt) < 2.5
-        let isStalledRecovering = bridge.hasFirstVideoFrame
-            && t.fps < 1.0
-            && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0 || Date().timeIntervalSince(bridge.lastVideoFrameAt) >= 1.5)
-        let steadyFpsActive = !inFpsTransition
-            && !isStalledRecovering
-            && t.fps >= 1.0
-            && t.activeFps >= 15
-            && Int(t.activeFps) + 2 < expectedMaxFps
-        let isStaticIdle = !isStalledRecovering && t.fps > 0.5 && t.fps < 15.0 && t.kbps < 650.0 && t.lossPct < 1.5 && targetFpsVal >= 30
-        let isPad = QlinkOrientationManager.isPad
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let now = context.date
+            let t = telemetryStore.telemetry
+            let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
+            let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
+            let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
+            let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
+            let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
+            let relayWarn = t.isRelayOnly
+            let hwMaxFps = max(60, min(144, Int(UIScreen.main.maximumFramesPerSecond)))
+            let expectedMaxFps = min(max(30, store.targetFps), hwMaxFps)
+            let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(expectedMaxFps))
+            // Suppress steady-FPS badge during 2.5s FPS/Super-Res transition window and never falsely
+            // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
+            let inFpsTransition = store.superResPendingAction != nil
+                || now.timeIntervalSince(store.lastFpsSwitchAt) < 2.5
+            let lastFrameAt = bridge.lastPresentedFrameAt ?? bridge.lastVideoFrameAt
+            let frameAge = now.timeIntervalSince(lastFrameAt)
+            let telemetryAge = now.timeIntervalSince(bridge.lastTelemetryAt)
+            let isDeadSocket = bridge.hasFirstVideoFrame && telemetryAge >= 2.5
+            let isCleanStatic = !isDeadSocket
+                && t.fps >= 0.5
+                && t.fps < 15.0
+                && t.kbps < 650.0
+                && t.lossPct < 1.5
+                && targetFpsVal >= 30
+                && frameAge < 3.5
+            let isStalledRecovering = bridge.hasFirstVideoFrame
+                && (isDeadSocket
+                    || (frameAge >= 1.5 && !isCleanStatic)
+                    || (t.fps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
+            let steadyFpsActive = !inFpsTransition
+                && !isStalledRecovering
+                && t.fps >= 1.0
+                && t.activeFps >= 15
+                && Int(t.activeFps) + 2 < expectedMaxFps
+            let isStaticIdle = !isStalledRecovering && isCleanStatic
+            let isPad = QlinkOrientationManager.isPad
 
-        Button {
-            withAnimation(.easeOut(duration: 0.16)) { compact.toggle() }
-        } label: {
-            if compact {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(relayWarn ? RemotePalette.dangerRed : (t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange))
-                        .frame(width: 6, height: 6)
-                    if relayWarn {
-                        Text("纯中转")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
-                            .allowsHitTesting(false)
-                    }
-                    if store.precisionPointerMode {
-                        Text("指针")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
-                            .allowsHitTesting(false)
-                    }
-                    if steadyFpsActive {
-                        Text("稳帧\(t.activeFps)")
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
-                            .allowsHitTesting(false)
-                    }
-                    Text(isStalledRecovering
-                        ? "\(Int(t.rttMs))ms · 恢复中"
-                        : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps"))
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(relayWarn ? Color(red: 1.0, green: 0.90, blue: 0.55) : Color.white.opacity(0.9))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.86) : Color.black.opacity(0.68), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.clear, lineWidth: 1.0)
-                )
-            } else {
-                let kbpsStr = t.kbps >= 1000
-                    ? String(format: "%.1f Mbps", t.kbps / 1000.0)
-                    : String(format: "%.1f Kbps", t.kbps)
-                let fpsLine: String = {
-                    if isStalledRecovering {
-                        return "\(Int(t.fps)) fps (恢复中)"
-                    } else if steadyFpsActive {
-                        return "\(Int(t.fps)) fps (稳帧\(t.activeFps))"
-                    } else if isStaticIdle {
-                        return "\(Int(t.fps)) fps (静止·\(String(targetFpsVal)))"
-                    } else {
-                        return "\(Int(t.fps)) fps"
-                    }
-                }()
-                let lines: [String] = {
-                    var arr = [
-                        store.formattedDuration(t.connectedSecs),
-                        t.routeName,
-                        fpsLine,
-                        kbpsStr,
-                        "\(Int(t.rttMs)) ms",
-                        "\(Int(t.frameDelayMs)) ms frm.",
-                        String(format: "%.1f%% loss", t.lossPct),
-                        resText,
-                    ]
-                    if t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05 {
-                        arr.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
-                    }
-                    return arr
-                }()
-                VStack(alignment: .leading, spacing: 1.5) {
-                    if relayWarn {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(RemotePalette.dangerRed)
-                                .frame(width: 5.5, height: 5.5)
-                            Text("纯服务器中转")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) { compact.toggle() }
+            } label: {
+                if compact {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(
+                                relayWarn
+                                    ? RemotePalette.dangerRed
+                                    : (isStalledRecovering
+                                        ? RemotePalette.warningOrange
+                                        : (t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange))
+                            )
+                            .frame(width: 6, height: 6)
+                        if relayWarn {
+                            Text("纯中转")
+                                .font(.system(size: 9.5, weight: .bold))
                                 .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                                .allowsHitTesting(false)
                         }
-                        .padding(.bottom, 1)
-                        .allowsHitTesting(false)
+                        if store.precisionPointerMode {
+                            Text("指针")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                        if steadyFpsActive {
+                            Text("稳帧\(t.activeFps)")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Color(red: 0.62, green: 0.90, blue: 0.72))
+                                .allowsHitTesting(false)
+                        }
+                        Text(isStalledRecovering
+                            ? "-- ms · 恢复中"
+                            : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps"))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                relayWarn
+                                    ? Color(red: 1.0, green: 0.90, blue: 0.55)
+                                    : (isStalledRecovering ? RemotePalette.warningOrange : Color.white.opacity(0.9))
+                            )
                     }
-                    if store.precisionPointerMode {
-                        Text("指针")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.86) : Color.black.opacity(0.68), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                relayWarn
+                                    ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85)
+                                    : (isStalledRecovering ? RemotePalette.warningOrange.opacity(0.55) : Color.white.opacity(0.14)),
+                                lineWidth: relayWarn ? 1.0 : 0.5
+                            )
+                    )
+                } else {
+                    let kbpsStr = isStalledRecovering
+                        ? "-- Kbps"
+                        : (t.kbps >= 1000
+                            ? String(format: "%.1f Mbps", t.kbps / 1000.0)
+                            : String(format: "%.1f Kbps", t.kbps))
+                    let fpsLine: String = {
+                        if isStalledRecovering {
+                            return "0 fps (恢复中)"
+                        } else if steadyFpsActive {
+                            return "\(Int(t.fps)) fps (稳帧\(t.activeFps))"
+                        } else if isStaticIdle {
+                            return "\(Int(t.fps)) fps (静止·\(String(targetFpsVal)))"
+                        } else {
+                            return "\(Int(t.fps)) fps"
+                        }
+                    }()
+                    let lines: [String] = {
+                        var arr = [
+                            store.formattedDuration(t.connectedSecs),
+                            t.routeName,
+                            fpsLine,
+                            kbpsStr,
+                            isStalledRecovering ? "-- ms" : "\(Int(t.rttMs)) ms",
+                            isStalledRecovering ? "-- ms frm." : "\(Int(t.frameDelayMs)) ms frm.",
+                            isStalledRecovering ? "-- loss" : String(format: "%.1f%% loss", t.lossPct),
+                            resText,
+                        ]
+                        if !isStalledRecovering && (t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05) {
+                            arr.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
+                        }
+                        return arr
+                    }()
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        if relayWarn {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(RemotePalette.dangerRed)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text("纯服务器中转")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                            }
                             .padding(.bottom, 1)
                             .allowsHitTesting(false)
+                        } else if isStalledRecovering {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(RemotePalette.warningOrange)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text("恢复中")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(RemotePalette.warningOrange)
+                            }
+                            .padding(.bottom, 1)
+                            .allowsHitTesting(false)
+                        }
+                        if store.precisionPointerMode {
+                            Text("指针")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.45, green: 0.78, blue: 1.0))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
+                                .padding(.bottom, 1)
+                                .allowsHitTesting(false)
+                        }
+                        // Stable positional identity (`id: \.offset`) prevents SwiftUI from running
+                        // insert/remove slide animations on text changes during external `withAnimation` calls!
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .foregroundStyle(Color.white.opacity(0.86))
+                        }
                     }
-                    // Stable positional identity (`id: \.offset`) prevents SwiftUI from running
-                    // insert/remove slide animations on text changes during external `withAnimation` calls!
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .foregroundStyle(Color.white.opacity(0.82))
-                    }
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(.horizontal, isPad ? 10 : 7.5)
+                    .padding(.vertical, isPad ? 7 : 5.5)
+                    .background(
+                        relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.84) : Color.black.opacity(isPad ? 0.62 : 0.68),
+                        in: RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
+                            .strokeBorder(
+                                relayWarn
+                                    ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85)
+                                    : (isStalledRecovering ? RemotePalette.warningOrange.opacity(0.55) : Color.white.opacity(0.14)),
+                                lineWidth: relayWarn ? 1.0 : 0.5
+                            )
+                    )
                 }
-                .fixedSize(horizontal: true, vertical: true)
-                .padding(.horizontal, isPad ? 10 : 7)
-                .padding(.vertical, isPad ? 7 : 5)
-                .background(
-                    relayWarn ? Color(red: 0.24, green: 0.11, blue: 0.04).opacity(0.84) : Color.black.opacity(isPad ? 0.56 : 0.46),
-                    in: RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: isPad ? 11 : 7, style: .continuous)
-                        .strokeBorder(
-                            relayWarn ? Color(red: 1.0, green: 0.72, blue: 0.0).opacity(0.85) : Color.white.opacity(isPad ? 0.14 : 0.0),
-                            lineWidth: relayWarn ? 1.0 : 0.6
-                        )
-                )
             }
-        }
-        .buttonStyle(.plain)
-        // Isolate telemetry HUD from external drawer `withAnimation` transactions (e.g. tapping
-        // FPS segmented bar) so the top-left HUD NEVER jitters, shifts, or bounces!
-        .transaction { tx in
-            tx.animation = nil
+            .buttonStyle(.plain)
+            // Isolate telemetry HUD from external drawer `withAnimation` transactions (e.g. tapping
+            // FPS segmented bar) so the top-left HUD NEVER jitters, shifts, or bounces!
+            .transaction { tx in
+                tx.animation = nil
+            }
         }
     }
 }
@@ -939,13 +984,13 @@ struct IOSOnboardingGuideOverlay: View {
 
             if step == 0 {
                 VStack(spacing: 18) {
-                    Text("鼠标模式手势操作").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+                    Text("双模手势操作指南").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                     HStack(spacing: 22) {
-                        gestureBadge("hand.draw", "单指移动/轻点左键")
-                        gestureBadge("hand.tap", "双指轻点右键")
-                        gestureBadge("arrow.up.and.down", "双指滚轮/双击拖拽")
+                        gestureBadge("hand.point.up.left", "直触滑动滚轮")
+                        gestureBadge("hand.tap", "长按/双指右键")
+                        gestureBadge("arrow.up.and.down", "双击拖拽/双指缩放")
                     }
-                    Text("长按悬浮鼠标按键可自由拖动位置，搭配画布手指可即时框选")
+                    Text("屏幕触控：轻点左键 · 滑动滚轮 · 长按右键 · 双指轻点切换精准光标 · 三指开关键盘\n鼠标指针：单指控光标 · 双指轻点右键 · 长按悬浮鼠标按键可拖移")
                         .font(.system(size: 11.5))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .multilineTextAlignment(.center)

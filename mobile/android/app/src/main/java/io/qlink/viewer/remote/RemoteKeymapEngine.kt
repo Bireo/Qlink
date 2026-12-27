@@ -116,6 +116,7 @@ internal fun computeKeymapWidgetLayout(
     safeTopPx: Float,
     safeRightPx: Float,
     safeBottomPx: Float,
+    avoidTopLeftHud: Boolean = false,
 ): KeymapWidgetLayout {
     val scaledSize = (widget.sizeDp * keymapScale).coerceIn(32f, 220f)
     val widthDp = if (widget.type == KeymapWidgetType.SCROLL_WHEEL) {
@@ -136,7 +137,14 @@ internal fun computeKeymapWidgetLayout(
     val minCy = safeTopPx + padPx + heightPx * 0.5f
     val maxCy = (containerHeightPx - safeBottomPx - padPx - heightPx * 0.5f).coerceAtLeast(minCy)
     val cx = (widget.posX(isLandscape) * containerWidthPx).coerceIn(minCx, maxCx)
-    val cy = (widget.posY(isLandscape) * containerHeightPx).coerceIn(minCy, maxCy)
+    var cy = (widget.posY(isLandscape) * containerHeightPx).coerceIn(minCy, maxCy)
+    if (avoidTopLeftHud) {
+        val hudRightPx = safeLeftPx + with(density) { 116.dp.toPx() }
+        val hudBottomPx = safeTopPx + with(density) { 132.dp.toPx() }
+        if ((cx - widthPx * 0.5f) < hudRightPx && (cy - heightPx * 0.5f) < hudBottomPx) {
+            cy = maxOf(cy, hudBottomPx + padPx + heightPx * 0.5f).coerceIn(minCy, maxCy)
+        }
+    }
     return KeymapWidgetLayout(
         widthDp = widthDp,
         heightDp = heightDp,
@@ -478,6 +486,11 @@ fun KeymapRuntimeOverlay(
 
         if (!keysHidden) {
             profile.widgets.forEach { w ->
+                if (!controller.showMouseButtons &&
+                    (w.type == KeymapWidgetType.MOUSE_BUTTON || w.type == KeymapWidgetType.SCROLL_WHEEL)
+                ) {
+                    return@forEach
+                }
                 val layout = computeKeymapWidgetLayout(
                     widget = w,
                     keymapScale = controller.keymapScale,
@@ -489,6 +502,7 @@ fun KeymapRuntimeOverlay(
                     safeTopPx = safeTopPx,
                     safeRightPx = safeRightPx,
                     safeBottomPx = safeBottomPx,
+                    avoidTopLeftHud = controller.showDesktopNetworkHud,
                 )
                 Box(
                     modifier = Modifier
@@ -1136,23 +1150,31 @@ fun KeymapEditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xE614161C))
-                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
-                        modifier = Modifier.clickable { renameDialog = true }.padding(horizontal = 6.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(profileName, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.width(4.dp))
-                        QlinkIconEdit(tint = RemoteColors.TextSecondary, size = 14.dp)
+                        Row(
+                            modifier = Modifier.clickable { renameDialog = true }.padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(profileName, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Spacer(Modifier.width(4.dp))
+                            QlinkIconEdit(tint = RemoteColors.TextSecondary, size = 14.dp)
+                        }
+                        EditorTopChip("+ 单个按键") { subModal = EditorSubModal.ADD_SINGLE }
+                        EditorTopChip("+ 组合键") { subModal = EditorSubModal.ADD_COMBO }
+                        EditorTopChip("3D视角控制", highlighted = draftCam.enabled) { subModal = EditorSubModal.CAMERA_3D }
+                        EditorTopChip("清空") { draftWidgets.clear() }
                     }
-                    EditorTopChip("+ 单个按键") { subModal = EditorSubModal.ADD_SINGLE }
-                    EditorTopChip("+ 组合键") { subModal = EditorSubModal.ADD_COMBO }
-                    EditorTopChip("3D视角控制", highlighted = draftCam.enabled) { subModal = EditorSubModal.CAMERA_3D }
-                    EditorTopChip("清空") { draftWidgets.clear() }
+                    // Pin Cancel & Save on trailing right edge so Save is NEVER clipped off portrait screens
                     EditorTopChip("取消") { onDismiss() }
                     Surface(
                         onClick = {
@@ -1164,7 +1186,15 @@ fun KeymapEditorScreen(
                         shape = RoundedCornerShape(8.dp),
                         color = RemoteColors.PrimaryBlue,
                     ) {
-                        Text("保存", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                        Text(
+                            text = "保存",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
                     }
                 }
             }

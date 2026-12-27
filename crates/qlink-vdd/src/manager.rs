@@ -277,7 +277,7 @@ impl VirtualDisplayManager {
             self.wait_for_new_monitor_uid(&before_uids, slot.slot_id)
         };
 
-        if req.scale_pct != 100 && !monitor_uid.is_empty() {
+        if req.scale_pct >= 100 && !monitor_uid.is_empty() {
             if let Err(e) = set_monitor_dpi_scale(&monitor_uid, req.scale_pct) {
                 tracing::debug!(error = %e, uid = %monitor_uid, "Optional virtual monitor DPI scale skipped");
             }
@@ -414,8 +414,10 @@ impl VirtualDisplayManager {
             if let Err(e) = self.ccd_guard.restore_physical_displays() {
                 tracing::warn!(error = %e, "restore_physical_displays encountered warning before unplug");
             }
+            // Wait 400ms (was 150ms) so DWM & Explorer finish restoring primary monitor geometry/DPI
+            // before PnP unplug, preventing half-clipped Windows taskbar (`Shell_TrayWnd`)!
             #[cfg(windows)]
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(400));
         }
 
         let removed_count = to_remove.len();
@@ -426,6 +428,18 @@ impl VirtualDisplayManager {
                 for d in &to_remove {
                     let _ = b.remove_monitor(d.slot_id);
                 }
+            }
+        }
+        #[cfg(windows)]
+        if should_restore_physical {
+            std::thread::sleep(Duration::from_millis(200));
+            // Force Windows Explorer (`Shell_TrayWnd`) to recalculate primary work area & taskbar height
+            // immediately on the first `原生` restore instead of requiring a second toggle!
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+                };
+                let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, None, SPIF_SENDCHANGE);
             }
         }
 

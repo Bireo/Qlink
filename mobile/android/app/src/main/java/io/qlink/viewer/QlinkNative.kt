@@ -199,7 +199,12 @@ class QlinkNative(identityPath: String?) {
     fun sendMouseAbs(x: Float, y: Float) { if (isReady()) nativeSendMouseAbs(handle, x, y) }
     fun sendMouseRel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseRel(handle, dx, dy) }
     fun sendMouseButton(button: Int, pressed: Boolean) { if (isReady()) nativeSendMouseButton(handle, button, pressed) }
+    fun sendMouseButtonAt(x: Float, y: Float, button: Int, pressed: Boolean) { if (isReady()) nativeSendMouseButtonAt(handle, x, y, button, pressed) }
     fun sendMouseWheel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseWheel(handle, dx, dy) }
+    fun sendTouchFrame(ids: IntArray, phases: ByteArray, xs: FloatArray, ys: FloatArray) {
+        if (isReady() && ids.isNotEmpty()) nativeSendTouchFrame(handle, ids, phases, xs, ys)
+    }
+    fun setVideoPaused(paused: Boolean) { if (isReady()) nativeSetVideoPaused(handle, paused) }
     fun sendKey(vk: Int, scan: Int, pressed: Boolean) { if (isReady()) nativeSendKey(handle, vk, scan, pressed) }
     fun sendText(text: String) { if (isReady()) nativeSendText(handle, text) }
     fun sendGamepad(
@@ -389,7 +394,10 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendMouseAbs(handle: Long, x: Float, y: Float)
     private external fun nativeSendMouseRel(handle: Long, dx: Int, dy: Int)
     private external fun nativeSendMouseButton(handle: Long, button: Int, pressed: Boolean)
+    private external fun nativeSendMouseButtonAt(handle: Long, x: Float, y: Float, button: Int, pressed: Boolean)
     private external fun nativeSendMouseWheel(handle: Long, dx: Int, dy: Int)
+    private external fun nativeSendTouchFrame(handle: Long, ids: IntArray, phases: ByteArray, xs: FloatArray, ys: FloatArray)
+    private external fun nativeSetVideoPaused(handle: Long, paused: Boolean)
     private external fun nativeSendKey(handle: Long, vk: Int, scan: Int, pressed: Boolean)
     private external fun nativeSendText(handle: Long, text: String)
     private external fun nativeSendGamepad(handle: Long, slot: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int)

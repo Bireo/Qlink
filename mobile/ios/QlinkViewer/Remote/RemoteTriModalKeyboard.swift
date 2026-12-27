@@ -233,19 +233,69 @@ struct IOSTriModalKeyboardPanel: View {
         }
     }
 
+    private func commitPastedText(_ raw: String) {
+        guard ensureControllable() else { return }
+        let normalized = IOSClipboardHistoryStore.normalize(raw)
+        guard !normalized.isEmpty else {
+            store.triggerHapticClick()
+            bridge.sendMultiChord([0x11, 0x56])
+            return
+        }
+        store.clipboardHistory.record(normalized)
+        guard store.clipboardHistory.canCommitPaste(normalized) else { return }
+        store.triggerHapticClick()
+        bridge.sendClipboard(normalized)
+        bridge.sendText(normalized)
+        store.showTransientToast("已粘贴到电脑")
+    }
+
     private func pasteClipboardOnce() {
         guard ensureControllable() else { return }
         if let clip = UIPasteboard.general.string, !clip.isEmpty {
-            let normalized = IOSClipboardHistoryStore.normalize(clip)
-            guard !normalized.isEmpty else { return }
-            store.clipboardHistory.record(normalized)
-            guard store.clipboardHistory.canCommitPaste(normalized) else { return }
-            store.triggerHapticClick()
-            bridge.sendText(normalized)
-            store.showTransientToast("已粘贴剪贴板")
+            commitPastedText(clip)
         } else {
             store.triggerHapticClick()
             bridge.sendMultiChord([0x11, 0x56])
+        }
+    }
+
+    @ViewBuilder
+    private func nativePasteControlView(iconOnly: Bool, height: CGFloat) -> some View {
+        if #available(iOS 16.0, *) {
+            IOSNativePasteControlRepresentable(
+                iconOnly: iconOnly,
+                bgColor: UIColor(white: 1.0, alpha: iconOnly ? 0.12 : 0.16),
+                fgColor: .white,
+                onPasteText: { text in
+                    commitPastedText(text)
+                },
+                onEmptyPaste: {
+                    guard ensureControllable() else { return }
+                    store.triggerHapticClick()
+                    bridge.sendMultiChord([0x11, 0x56])
+                }
+            )
+            .frame(width: iconOnly ? height : 66, height: height)
+        } else {
+            Button {
+                pasteClipboardOnce()
+            } label: {
+                if iconOnly {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: height, height: height)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                } else {
+                    Text("粘贴")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: height)
+                        .background(RemotePalette.cardSurfaceAlt, in: Capsule())
+                }
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -331,24 +381,24 @@ struct IOSTriModalKeyboardPanel: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                Image(systemName: "doc.on.clipboard")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(showClipboardHistory ? RemotePalette.primaryBlue : .white)
-                                    .frame(width: pillH, height: pillH)
-                                    .background(
-                                        showClipboardHistory ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
-                                        in: Circle()
-                                    )
-                                    .contentShape(Circle())
-                                    .onTapGesture {
-                                        pasteClipboardOnce()
+                                nativePasteControlView(iconOnly: true, height: pillH)
+
+                                Button {
+                                    store.triggerHapticClick()
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                        showClipboardHistory.toggle()
                                     }
-                                    .onLongPressGesture(minimumDuration: 0.35) {
-                                        store.triggerHapticClick()
-                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                            showClipboardHistory.toggle()
-                                        }
-                                    }
+                                } label: {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(showClipboardHistory ? RemotePalette.primaryBlue : .white.opacity(0.88))
+                                        .frame(width: pillH, height: pillH)
+                                        .background(
+                                            showClipboardHistory ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
+                                            in: Circle()
+                                        )
+                                }
+                                .buttonStyle(.plain)
 
                                 Button {
                                     tapKey(0x1B)
@@ -537,26 +587,26 @@ struct IOSTriModalKeyboardPanel: View {
                                 .buttonStyle(.plain)
                             }
 
-                            Text("粘贴")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .frame(height: 24)
-                                .background(
-                                    showClipboardHistory ? RemotePalette.primaryBlue : RemotePalette.cardSurfaceAlt,
-                                    in: Capsule()
-                                )
-                                .contentShape(Capsule())
-                                .onTapGesture {
-                                    pasteClipboardOnce()
+                            nativePasteControlView(iconOnly: false, height: 24)
+                                .padding(.trailing, 4)
+
+                            Button {
+                                store.triggerHapticClick()
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    showClipboardHistory.toggle()
                                 }
-                                .onLongPressGesture(minimumDuration: 0.35) {
-                                    store.triggerHapticClick()
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                        showClipboardHistory.toggle()
-                                    }
-                                }
-                                .padding(.trailing, 6)
+                            } label: {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(showClipboardHistory ? .white : Color.white.opacity(0.85))
+                                    .frame(width: 24, height: 24)
+                                    .background(
+                                        showClipboardHistory ? RemotePalette.primaryBlue : RemotePalette.cardSurfaceAlt,
+                                        in: Circle()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 6)
 
                             Button {
                                 showClipboardHistory = false
@@ -1551,5 +1601,77 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 scheduleIdleCompaction(tv)
             }
         }
+    }
+}
+
+@available(iOS 16.0, *)
+private final class QlinkPasteControlContainerView: UIView {
+    var onPasteText: ((String) -> Void)?
+    var onEmptyPaste: (() -> Void)?
+    private let pasteControl: UIPasteControl
+
+    init(iconOnly: Bool, bgColor: UIColor, fgColor: UIColor) {
+        let cfg = UIPasteControl.Configuration()
+        cfg.displayMode = iconOnly ? .iconOnly : .iconAndLabel
+        cfg.cornerStyle = .capsule
+        cfg.baseBackgroundColor = bgColor
+        cfg.baseForegroundColor = fgColor
+        self.pasteControl = UIPasteControl(configuration: cfg)
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
+        pasteControl.target = self
+        pasteControl.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pasteControl)
+        NSLayoutConstraint.activate([
+            pasteControl.leadingAnchor.constraint(equalTo: leadingAnchor),
+            pasteControl.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pasteControl.topAnchor.constraint(equalTo: topAnchor),
+            pasteControl.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+        itemProviders.contains { $0.canLoadObject(ofClass: NSString.self) }
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+            DispatchQueue.main.async { [weak self] in self?.onEmptyPaste?() }
+            return
+        }
+        _ = provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
+            let text = (object as? String) ?? ""
+            DispatchQueue.main.async {
+                if !text.isEmpty {
+                    self?.onPasteText?(text)
+                } else {
+                    self?.onEmptyPaste?()
+                }
+            }
+        }
+    }
+}
+
+@available(iOS 16.0, *)
+private struct IOSNativePasteControlRepresentable: UIViewRepresentable {
+    let iconOnly: Bool
+    let bgColor: UIColor
+    let fgColor: UIColor
+    let onPasteText: (String) -> Void
+    let onEmptyPaste: () -> Void
+
+    func makeUIView(context: Context) -> QlinkPasteControlContainerView {
+        let v = QlinkPasteControlContainerView(iconOnly: iconOnly, bgColor: bgColor, fgColor: fgColor)
+        v.onPasteText = onPasteText
+        v.onEmptyPaste = onEmptyPaste
+        return v
+    }
+
+    func updateUIView(_ uiView: QlinkPasteControlContainerView, context: Context) {
+        uiView.onPasteText = onPasteText
+        uiView.onEmptyPaste = onEmptyPaste
     }
 }

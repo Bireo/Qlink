@@ -147,6 +147,7 @@ pub struct ViewerSession {
     input_seq: AtomicU32,
     rel_seq: AtomicU32,
     wheel_seq: AtomicU32,
+    touch_seq: AtomicU32,
     /// Last causal click-preceding `MouseAbs` `(ts, x, y)` so `0x27` `MouseButton` datagrams
     /// carry their exact coordinate atomically instead of racing ahead of Bi-Stream 2.
     pending_click_pos: Mutex<Option<(Instant, f32, f32)>>,
@@ -348,6 +349,13 @@ impl ViewerSession {
                             || msg.contains("直连建立失败")
                             || low.contains("timed out")
                             || low.contains("timeout")
+                            || low.contains("unreachable")
+                            || low.contains("no route")
+                            || low.contains("dns")
+                            || low.contains("failed to lookup")
+                            || low.contains("connection refused")
+                            || low.contains("reset by peer")
+                            || low.contains("network is down")
                             || msg.contains("信令连接已断开")
                             || msg.contains("信令连接已关闭")
                             || msg.contains("QUIC endpoint closed")
@@ -789,18 +797,18 @@ impl ViewerSession {
             }
         } else if !opts.force_relay && has_full_udp_relay && (no_v6_sym || on_hotspot) {
             // Silent fast connect warm-start on hard NAT / 4G-5G CGNAT: instant <320ms warm-start
-            // via Aliyun 3479/UDP, then background PunchSync + Birthday hot-promotes to Direct P2P
-            // within 1.0-2.5s and exits Aliyun completely (0 bytes unless user enabled BGP Assist!).
+            // via Aliyun 3479/UDP (strictly <=1 Mbps bootstrap), then background PunchSync + Birthday
+            // hot-promotes to Direct P2P within 1.0-2.5s and exits Aliyun completely!
             opts.p2p_grace.min(Duration::from_millis(320))
-        } else if persistent_bgp_assist && !opts.force_relay && has_full_udp_relay {
-            // Easy NAT with user assist toggle: give direct LAN/IPv6/Cone P2P a brisk 1.2s window
-            opts.p2p_grace.min(Duration::from_millis(1200))
+        } else if !opts.force_relay && has_full_udp_relay {
+            // Happy Eyeballs 850ms 0-byte Direct/LAN/Cone head-start before falling back to <=1 Mbps
+            // bootstrap relay so LAN/Cone uses 0 bytes on Aliyun while symmetric NAT connects in ~1.8s!
+            opts.p2p_grace.min(Duration::from_millis(850))
         } else if has_assist_udp_bootstrap {
             // Pure relay is OFF, but minimal-traffic Punch-Assist Bootstrap is available:
-            // try 0-byte direct P2P first for 3.4s (allowing slow Trickle STUN + IPv6 + reverse PONG),
-            // then escalate into a <128 KiB control-only coordinated Birthday punch that disconnects
-            // from Hub the instant P2P converges!
-            opts.p2p_grace.min(Duration::from_millis(3400))
+            // try 0-byte direct P2P first for 900ms (LAN/IPv6/Cone win with 0 bytes on Hub),
+            // then escalate swiftly into <40 KiB control-only coordinated Birthday punch!
+            opts.p2p_grace.min(Duration::from_millis(900))
         } else if !effective_allow_pure_relay && !opts.force_relay {
             // Pure relay is OFF with no UDP bootstrap grant: give full-speed QAD + 0ms prediction
             // + 60ms Birthday-Attack generous headroom (6.5s) to converge cleanly on 5G/CGNAT.
@@ -918,9 +926,9 @@ impl ViewerSession {
                 || mux_handle.has_ws_relay()
                 || signal_ws_backup.is_some());
         let first_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
-            // Fast 3.2s direct handshake timeout: if Windows Firewall or asymmetric NAT drops QUIC
-            // after probe PONG, try alternate direct paths then hot-fallback to Relay!
-            Duration::from_millis(3200)
+            // Fast 2.0s direct handshake timeout: if firewall or asymmetric NAT drops QUIC
+            // after probe PONG, try 1 alternate direct path then hot-fallback to Relay!
+            Duration::from_millis(2000)
         } else if masque_active_now && masque_has_fallback {
             // Fast 2.5s MASQUE inner QUIC handshake timeout so 0x03 UDP / WS fallback engages cleanly!
             Duration::from_millis(2500)
@@ -982,7 +990,7 @@ impl ViewerSession {
                     .collect();
                 alt_direct.sort_by_key(|a| a.is_ipv6() == won.peer_addr.is_ipv6());
                 let mut rescued_conn = None;
-                for alt in alt_direct.into_iter().take(2) {
+                for alt in alt_direct.into_iter().take(1) {
                     tracing::info!(
                         failed_peer = %won.peer_addr,
                         alt_peer = %alt,
@@ -994,7 +1002,7 @@ impl ViewerSession {
                         endpoint.connect_with(client_cfg.clone(), alt_target, "qlink.local")
                     {
                         if let Ok(Ok(c)) =
-                            tokio::time::timeout(Duration::from_millis(1400), connecting).await
+                            tokio::time::timeout(Duration::from_millis(900), connecting).await
                         {
                             won.peer_addr = alt;
                             won.route = match alt {
@@ -2534,7 +2542,13 @@ impl ViewerSession {
                             // drops into 13-23% synthetic N/30 transport loss during low-FPS stalls!).
                             let total_frames_1s = sum_frames.saturating_add(sum_net_drop);
                             let total_dl_shards_1s = sum_rx_shards.saturating_add(sum_lost_shards);
-                            let transport_loss_percent = if total_dl_shards_1s >= 10 {
+                            // Require >= 40 shards/s before reporting shard-ratio loss so static
+                            // desktop keepalives (10-15 shards/s) never amplify 1-2 reordered
+                            // shards into fake 8%-18.2% loss spikes!
+                            let transport_loss_percent = if total_dl_shards_1s >= 40 {
+                                ((sum_lost_shards as f32 / total_dl_shards_1s as f32) * 100.0)
+                                    .clamp(0.0, 100.0)
+                            } else if sum_net_drop > 0 && total_dl_shards_1s >= 10 {
                                 ((sum_lost_shards as f32 / total_dl_shards_1s as f32) * 100.0)
                                     .clamp(0.0, 100.0)
                             } else {
@@ -2555,7 +2569,9 @@ impl ViewerSession {
                             } else {
                                 ((u64::from(sum_frames) * 1000) / u64::from(sum_ms.max(1))) as u32
                             };
-                            let total_dl_shards = rx_pkts.saturating_add(est_lost_shards);
+                            // Report 1s sliding-window total downlink shards in `transport_sent_packets`
+                            // so Host v2 telemetry never falls back to Quinn loss during 25ms slices!
+                            let total_dl_shards = total_dl_shards_1s;
                             if let Ok(mut nm) = dg_net_metrics.lock() {
                                 *nm = ViewerNetMetrics {
                                     transport_loss_percent,
@@ -3164,17 +3180,25 @@ impl ViewerSession {
                                 tracing::info!(
                                     seq = ev.seq,
                                     ?ev.source,
-                                    "Viewer netmon: network interface changed; activating proactive Aliyun bridge & refreshing candidates"
+                                    "Viewer netmon: network interface changed; rebinding UDP socket & arming 1.2s handover watchdog"
                                 );
                                 qlink_net::netcheck::invalidate_netcheck_cache();
                                 clear_peer_birthday_cooldown(&dn_target_id);
+                                // Actively rebind a fresh UDP socket onto the newly active OS network
+                                // interface (fixes iOS 16s silent hang on dead BSD socket after Wi-Fi<->5G!)
+                                match dn_mux.rebind_sockets_for_handover() {
+                                    Ok(new_local) => {
+                                        tracing::info!(%new_local, "Viewer netmon: rebound fresh UDP socket for interface handover");
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Viewer netmon: failed to rebind UDP socket on handover");
+                                    }
+                                }
                                 let _ = dn_mux.enable_tun_bypass();
                                 if let Some(ref assist) = dn_assist {
                                     assist.force_activate_for(Duration::from_secs(5));
                                 }
                                 // P4: Proactive 4G/5G <-> Wi-Fi make-before-break bridge!
-                                // Immediately re-register on the new uplink and bridge via Aliyun 3479/UDP
-                                // so video/audio keep flowing in <200ms instead of stalling 1.4-3.0s!
                                 if let Some(alias) = dn_mux.alias_snapshot() {
                                     if let Some(relay) = alias.armed_relay {
                                         for _ in 0..2 {
@@ -3218,7 +3242,6 @@ impl ViewerSession {
                                         )),
                                     })
                                     .await;
-                                // Immediately trigger PunchSync so Host punches our new uplink and heals Direct P2P!
                                 let _ = dn_ctrl_tx
                                     .send(ControlMessage {
                                         seq: 0,
@@ -3233,8 +3256,6 @@ impl ViewerSession {
                                         })),
                                     })
                                     .await;
-                                // Immediately request a fresh IDR after Wi-Fi <-> 4G/5G interface switch
-                                // so video resumes cleanly without waiting for a manual quality toggle.
                                 let _ = dn_ctrl_tx
                                     .send(ControlMessage {
                                         seq: 0,
@@ -3244,6 +3265,21 @@ impl ViewerSession {
                                         })),
                                     })
                                     .await;
+                                // Fast 1.2s handover liveness watchdog: if 0 QUIC packets arrive on
+                                // the rebound socket within 1200ms, close the dead QUIC immediately!
+                                let wd_conn = dn_conn.clone();
+                                let before_rx = wd_conn.stats().udp_rx.datagrams;
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    if wd_conn.close_reason().is_none()
+                                        && wd_conn.stats().udp_rx.datagrams == before_rx
+                                    {
+                                        tracing::warn!(
+                                            "Viewer netmon: 0 QUIC packets received 1.2s after interface switch; closing stale QUIC for instant reconnect"
+                                        );
+                                        wd_conn.close(2u32.into(), b"network handover fast reconnect");
+                                    }
+                                });
                             }
                         }
                     }
@@ -3288,6 +3324,7 @@ impl ViewerSession {
             input_seq: AtomicU32::new(1),
             rel_seq: AtomicU32::new(1),
             wheel_seq: AtomicU32::new(1),
+            touch_seq: AtomicU32::new(1),
             pending_click_pos: Mutex::new(None),
         })
     }
@@ -3692,6 +3729,7 @@ impl ViewerSession {
             input_seq: AtomicU32::new(1),
             rel_seq: AtomicU32::new(1),
             wheel_seq: AtomicU32::new(1),
+            touch_seq: AtomicU32::new(1),
             pending_click_pos: Mutex::new(None),
         })
     }
@@ -3750,6 +3788,20 @@ impl ViewerSession {
     pub fn send_wheel_fast(&self, dx: i16, dy: i16) -> Result<()> {
         let seq = Self::next_nonzero(&self.wheel_seq);
         let pkt = FastWheelDatagram { seq, dx, dy }.encode();
+        if let Some(ref assist) = self.bgp_assist {
+            assist.mirror_datagram_if_active(&pkt);
+        }
+        self.conn.send_datagram(pkt)?;
+        Ok(())
+    }
+
+    /// Sends a 0-RTT native multi-touch frame datagram (`0x2A`, up to 5 contacts) for Windows `InjectTouchInput`.
+    pub fn send_touch_fast(&self, contacts: Vec<qlink_proto::media::TouchContact>) -> Result<()> {
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        let seq = Self::next_nonzero(&self.touch_seq);
+        let pkt = qlink_proto::media::FastTouchDatagram { seq, contacts }.encode();
         if let Some(ref assist) = self.bgp_assist {
             assist.mirror_datagram_if_active(&pkt);
         }

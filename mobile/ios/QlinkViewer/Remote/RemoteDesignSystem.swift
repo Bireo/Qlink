@@ -146,6 +146,8 @@ struct RemoteNavRowView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .layoutPriority(1)
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -217,10 +219,12 @@ struct RemoteSegmentedBarView: View {
         let id: Int
         let title: String
         let subtitle: String?
-        init(_ id: Int, _ title: String, _ subtitle: String? = nil) {
+        let dimmed: Bool
+        init(_ id: Int, _ title: String, _ subtitle: String? = nil, dimmed: Bool = false) {
             self.id = id
             self.title = title
             self.subtitle = subtitle
+            self.dimmed = dimmed
         }
     }
 
@@ -245,13 +249,21 @@ struct RemoteSegmentedBarView: View {
                     VStack(spacing: 1) {
                         Text(opt.title)
                             .font(.system(size: 12, weight: isSel ? .semibold : .medium))
-                            .foregroundStyle(isSel ? .white : Color.white.opacity(0.78))
+                            .foregroundStyle(
+                                opt.dimmed
+                                    ? Color.white.opacity(isSel ? 0.62 : 0.36)
+                                    : (isSel ? .white : Color.white.opacity(0.78))
+                            )
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                         if let sub = opt.subtitle {
                             Text(sub)
                                 .font(.system(size: 9))
-                                .foregroundStyle(isSel ? Color.white.opacity(0.88) : RemotePalette.textMuted)
+                                .foregroundStyle(
+                                    opt.dimmed
+                                        ? Color.white.opacity(0.42)
+                                        : (isSel ? Color.white.opacity(0.88) : RemotePalette.textMuted)
+                                )
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                         }
@@ -260,7 +272,7 @@ struct RemoteSegmentedBarView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
                         RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .fill(isSel ? RemotePalette.primaryBlue : Color.clear)
+                            .fill(isSel ? (opt.dimmed ? RemotePalette.primaryBlue.opacity(0.45) : RemotePalette.primaryBlue) : Color.clear)
                     )
                     .contentShape(Rectangle())
                 }

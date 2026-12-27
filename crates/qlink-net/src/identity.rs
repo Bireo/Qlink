@@ -94,8 +94,8 @@ pub fn ack_frequency_params(profile: AckPathProfile) -> AckFrequencyParams {
         },
         AckPathProfile::HalfDuplexWirelessOrCellular => AckFrequencyParams {
             ack_eliciting_threshold: 7,
-            max_ack_delay: std::time::Duration::from_millis(4),
-            reordering_threshold: 3,
+            max_ack_delay: std::time::Duration::from_millis(6),
+            reordering_threshold: 4,
         },
     }
 }
@@ -345,9 +345,10 @@ impl DeviceIdentity {
 
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
         let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-        // Enable controlled one-shot DPLPMTUD (upper bound 1452; binary search settles <=1352 on
-        // cellular IPv6 NlMtu=1400 without dropping handshakes, while unlocking >1300B shards on LAN).
-        let mtu_upper = if initial_mtu > 1200 { initial_mtu } else { 1452 };
+        // Enable controlled one-shot DPLPMTUD: when `initial_mtu == 1200` (default server config
+        // accepting both LAN and 5G/464XLAT clients), cap upper bound to 1352 so DF=1 probes
+        // never blackhole on cellular IPv6 NlMtu=1400 / 464XLAT tunnels!
+        let mtu_upper = if initial_mtu > 1200 { initial_mtu } else { 1352 };
         let init_rtt_ms = if initial_mtu > 1200 { 5 } else { 35 };
         let init_win = if initial_mtu > 1200 {
             768 * 1024
@@ -686,7 +687,7 @@ pub fn low_latency_transport_with_profile_and_bridge(
         mtu_cfg
             .upper_bound(upper)
             .interval(std::time::Duration::from_secs(600))
-            .black_hole_cooldown(std::time::Duration::from_secs(60));
+            .black_hole_cooldown(std::time::Duration::from_secs(10));
         transport.mtu_discovery_config(Some(mtu_cfg));
     } else {
         transport.mtu_discovery_config(None);
@@ -1237,12 +1238,12 @@ mod tests {
 
         let wireless = ack_frequency_params(AckPathProfile::HalfDuplexWirelessOrCellular);
         assert!((6..=8).contains(&wireless.ack_eliciting_threshold));
-        assert_eq!(wireless.max_ack_delay, std::time::Duration::from_millis(4));
-        assert_eq!(wireless.reordering_threshold, 3);
+        assert_eq!(wireless.max_ack_delay, std::time::Duration::from_millis(6));
+        assert_eq!(wireless.reordering_threshold, 4);
         let wireless_cfg = build_ack_frequency_config(AckPathProfile::HalfDuplexWirelessOrCellular);
         let wireless_dbg = format!("{wireless_cfg:?}");
         assert!(
-            wireless_dbg.contains("7") && wireless_dbg.contains("4ms"),
+            wireless_dbg.contains("7") && wireless_dbg.contains("6ms"),
             "unexpected wireless debug: {wireless_dbg}"
         );
 

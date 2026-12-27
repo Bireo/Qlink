@@ -502,22 +502,24 @@ fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32
     let vbv_buf = if tight_vbv {
         (per_frame_bits.saturating_mul(5) / 4).clamp(180_000, 1_200_000)
     } else {
-        (per_frame_bits.saturating_mul(4)).clamp(450_000, 4_000_000)
+        (per_frame_bits.saturating_mul(4)).clamp(450_000, 2_200_000)
     };
     (avg_bps, max_bps, vbv_buf)
 }
 
 fn initial_nvenc_qp_bounds(bitrate_kbps: u32) -> (u32, u32) {
+    // Keep minQP low for crisp desktop text when spare bitrate exists, and maxQP in [38, 46]
+    // so NVENC `enableMaxQP` NEVER overrides `maxBitRate`/VBV on high-motion 1440P scenes.
     if bitrate_kbps >= 50_000 {
-        (1, 30)
+        (1, 38)
     } else if bitrate_kbps >= 34_000 {
-        (2, 31)
+        (2, 40)
     } else if bitrate_kbps >= 20_000 {
-        (3, 32)
+        (3, 42)
     } else if bitrate_kbps >= 11_000 {
-        (4, 33)
+        (4, 44)
     } else {
-        (10, 34)
+        (10, 46)
     }
 }
 
@@ -4426,5 +4428,20 @@ mod tests {
                 next[0].data.len()
             );
         }
+    }
+
+    #[test]
+    fn nvenc_initial_qp_bounds_never_override_max_bitrate() {
+        for br in [6_000u32, 14_000, 24_000, 40_000, 60_000] {
+            let (min_q, max_q) = initial_nvenc_qp_bounds(br);
+            assert!(min_q < max_q);
+            assert!(
+                (38..=46).contains(&max_q),
+                "maxQP for {br}kbps must be in 38..=46 so NVENC VBV enforces bitrate cap, got {max_q}"
+            );
+        }
+        let (_avg, max_bps, vbv_lan) = compute_nvenc_rc_params(14_000, 60, false);
+        assert!(max_bps <= 16_600_000, "14M max_bps must stay <= 16.6 Mbps, got {max_bps}");
+        assert!(vbv_lan <= 2_200_000, "LAN VBV must stay <= 2.2 Mbit, got {vbv_lan}");
     }
 }

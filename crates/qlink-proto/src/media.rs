@@ -30,6 +30,8 @@ pub const MEDIA_INPUT_DISCRETE: u8 = 0x27;
 pub const MEDIA_AUDIO_OPUS_FEC: u8 = 0x28;
 /// 0-RTT N+1 XOR-parity FEC datagram covering 2 consecutive `MEDIA_AUDIO_ADPCM` packets (984B < 1157B MTU).
 pub const MEDIA_AUDIO_ADPCM_FEC: u8 = 0x29;
+/// Viewer -> Host 0-RTT native multi-touch frame datagram (up to 5 contacts, `InjectTouchInput`).
+pub const MEDIA_INPUT_TOUCH: u8 = 0x2A;
 
 /// Flags for `VideoShardHeader` (`0x10` uses bits 0..1; `0x11` additionally uses bits 2..5).
 pub const FLAG_KEYFRAME: u8 = 0x01;
@@ -479,6 +481,97 @@ impl FastDiscreteInputDatagram {
             scan_code,
             pos,
         })
+    }
+}
+
+/// Compact 0-RTT multi-touch contact phase for `FastTouchDatagram` (`0x2A`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchContactPhase {
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TouchContactPhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Down),
+            2 => Some(Self::Move),
+            3 => Some(Self::Up),
+            4 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchContact {
+    pub pointer_id: u32,
+    pub phase: TouchContactPhase,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Variable-length 0-RTT native multi-touch frame datagram (`0x2A`, max 5 contacts = 71 bytes):
+/// `[0] kind (0x2A) | [1..5] seq (u32 BE) | [5] count (1..=5)`
+/// followed by `count` entries of `[pointer_id: u32 BE | phase: u8 | x: f32 BE | y: f32 BE]` (13B each).
+pub const MAX_FAST_TOUCH_CONTACTS: usize = 5;
+pub const FAST_TOUCH_CONTACT_LEN: usize = 13;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FastTouchDatagram {
+    pub seq: u32,
+    pub contacts: Vec<TouchContact>,
+}
+
+impl FastTouchDatagram {
+    pub fn encode(&self) -> Bytes {
+        let count = self.contacts.len().min(MAX_FAST_TOUCH_CONTACTS);
+        let mut buf = BytesMut::with_capacity(6 + count * FAST_TOUCH_CONTACT_LEN);
+        buf.put_u8(MEDIA_INPUT_TOUCH);
+        buf.put_u32(self.seq);
+        buf.put_u8(count as u8);
+        for c in self.contacts.iter().take(count) {
+            buf.put_u32(c.pointer_id);
+            buf.put_u8(c.phase as u8);
+            buf.put_f32(if c.x.is_finite() { c.x.clamp(0.0, 1.0) } else { 0.5 });
+            buf.put_f32(if c.y.is_finite() { c.y.clamp(0.0, 1.0) } else { 0.5 });
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Option<Self> {
+        if data.len() < 6 || data[0] != MEDIA_INPUT_TOUCH {
+            return None;
+        }
+        let _kind = data.get_u8();
+        let seq = data.get_u32();
+        let count = data.get_u8() as usize;
+        if count == 0 || count > MAX_FAST_TOUCH_CONTACTS {
+            return None;
+        }
+        if data.remaining() != count * FAST_TOUCH_CONTACT_LEN {
+            return None;
+        }
+        let mut contacts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pointer_id = data.get_u32();
+            let phase = TouchContactPhase::from_u8(data.get_u8())?;
+            let x = data.get_f32();
+            let y = data.get_f32();
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            contacts.push(TouchContact {
+                pointer_id,
+                phase,
+                x: x.clamp(0.0, 1.0),
+                y: y.clamp(0.0, 1.0),
+            });
+        }
+        Some(Self { seq, contacts })
     }
 }
 
@@ -1270,5 +1363,27 @@ mod tests {
         assert!(is_rlnc_disabled());
         std::env::set_var("QLINK_FEC_MODE", "rlnc");
         assert!(!is_rlnc_disabled());
+    }
+
+    #[test]
+    fn fast_touch_datagram_roundtrip_and_bounds() {
+        let dg = FastTouchDatagram {
+            seq: 42,
+            contacts: vec![
+                TouchContact { pointer_id: 1, phase: TouchContactPhase::Down, x: 0.25, y: 0.75 },
+                TouchContact { pointer_id: 2, phase: TouchContactPhase::Move, x: 0.80, y: 0.15 },
+                TouchContact { pointer_id: 3, phase: TouchContactPhase::Up, x: 1.5, y: -0.2 },
+            ],
+        };
+        let wire = dg.encode();
+        assert_eq!(wire[0], MEDIA_INPUT_TOUCH);
+        assert_eq!(wire.len(), 6 + 3 * FAST_TOUCH_CONTACT_LEN);
+        let dec = FastTouchDatagram::decode(wire).expect("valid touch datagram");
+        assert_eq!(dec.seq, 42);
+        assert_eq!(dec.contacts.len(), 3);
+        assert_eq!(dec.contacts[0].phase, TouchContactPhase::Down);
+        assert_eq!(dec.contacts[2].x, 1.0);
+        assert_eq!(dec.contacts[2].y, 0.0);
+        assert!(FastTouchDatagram::decode(Bytes::from_static(&[MEDIA_INPUT_TOUCH, 0, 0, 0, 1, 0])).is_none());
     }
 }

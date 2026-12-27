@@ -97,6 +97,7 @@ data class ExtendedTelemetry(
     val encoderName: String = "",
     val activeWidth: Int = 0,
     val activeHeight: Int = 0,
+    val activeFps: Int = 0,
     val resolutionLabel: String = "1080P",
     val networkTypeLabel: String = "Wi-Fi",
 )
@@ -266,9 +267,13 @@ class RemoteSessionController(
         get() {
             val mbPerMin = estimatedMbPerMin.toDouble()
             val mbPerHour = mbPerMin * 60.0
-            val minText = if (mbPerMin >= 1024.0) String.format("%.2f GB/分钟", mbPerMin / 1024.0) else String.format("%.0f MB/分钟", mbPerMin)
-            val hourText = if (mbPerHour >= 1024.0) String.format("%.2f GB/小时", mbPerHour / 1024.0) else String.format("%.0f MB/小时", mbPerHour)
-            return "$minText（约 $hourText）"
+            val minText = if (mbPerMin >= 1024.0) String.format("%.2f GB/分", mbPerMin / 1024.0) else String.format("%.0f MB/分", mbPerMin)
+            val hourText = if (mbPerHour >= 1024.0) String.format("%.2f GB/时", mbPerHour / 1024.0) else String.format("%.0f MB/时", mbPerHour)
+            return if (!customBitrateMode && qualityPreset.isAuto) {
+                "按网络动态调节（约 $minText · $hourText）"
+            } else {
+                "$minText（约 $hourText）"
+            }
         }
 
     val privacyAttentionNeeded: Boolean
@@ -595,14 +600,43 @@ class RemoteSessionController(
 
     fun handleHostStatusMessage(msg: String) {
         if (msg.startsWith("sr_progress:")) {
-            if (superResPendingAction == null) return
             val body = msg.removePrefix("sr_progress:")
+            if (body.startsWith("ready")) {
+                val pending = superResPendingAction
+                val hadPending = pending != null || superResLoadingLabel != null
+                val detail = body.removePrefix("ready").removePrefix(":").trim().lowercase()
+                superResPendingAction = null
+                superResLoadingLabel = null
+                pushQualityToHost()
+                if (!hadPending) return
+                inlineToast = when {
+                    pending == "off" || detail.contains("off") || detail.contains("native") ->
+                        "已还原原生分辨率"
+                    detail.contains("4k") || detail.contains("3840") || detail.contains("2160") || pending == "4k" ->
+                        "已开启 4K 超分"
+                    detail.contains("2k") || detail.contains("2560") || detail.contains("1440") || pending == "2k" ->
+                        "已开启 2K 超分"
+                    else -> "已开启 2K/4K 超分"
+                }
+                return
+            }
+            if (superResPendingAction == null) return
             superResLoadingLabel = when {
                 body.startsWith("creating") -> "正在启动虚拟超级屏..."
                 body.startsWith("switching") -> "正在切换超分分辨率..."
                 body.startsWith("restoring") -> "正在还原原生分辨率..."
                 body.startsWith("encoding") -> "正在同步高清画面..."
                 else -> superResLoadingLabel
+            }
+            return
+        }
+        if (msg.startsWith("unlock_failed:")) {
+            val reason = msg.removePrefix("unlock_failed:").trim()
+            inlineToast = when {
+                reason.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED", ignoreCase = true) ->
+                    "自动解锁失败：被控端需开启系统服务权限 (QlinkHostService) 才能操作 Windows 锁屏"
+                reason.isBlank() -> "自动解锁失败，请手动输入密码"
+                else -> "自动解锁失败：$reason"
             }
             return
         }
@@ -765,7 +799,16 @@ class RemoteSessionController(
             "telemetry_ex" -> {
                 val cur = telemetry
                 val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex }
-                val resLbl = activeDisp?.let { "${it.height}P" } ?: cur.resolutionLabel
+                val aw = obj.optInt("active_width", 0)
+                val ah = obj.optInt("active_height", 0)
+                val afps = obj.optInt("active_fps", 0)
+                val nextW = if (aw >= 320) aw else cur.activeWidth
+                val nextH = if (ah >= 240) ah else cur.activeHeight
+                val resLbl = when {
+                    ah >= 240 -> "${ah}P"
+                    activeDisp != null -> "${activeDisp.height}P"
+                    else -> cur.resolutionLabel
+                }
                 val isRelay = if (obj.has("is_relay_only")) {
                     obj.optBoolean("is_relay_only", false)
                 } else {
@@ -786,8 +829,14 @@ class RemoteSessionController(
                     clientIp = obj.optString("client_ip", cur.clientIp),
                     codecName = obj.optString("codec", cur.codecName),
                     captureMode = obj.optString("capture_mode", cur.captureMode),
+                    activeWidth = nextW,
+                    activeHeight = nextH,
+                    activeFps = if (afps > 0) afps else cur.activeFps,
                     resolutionLabel = resLbl,
                 )
+                if (superResPendingAction != null) {
+                    reconcileSuperResConfirmation()
+                }
             }
             "auth_challenge" -> {
                 authChallengeRequired = true

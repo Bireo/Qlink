@@ -1,5 +1,8 @@
 package io.qlink.viewer.remote
 
+import android.content.Context
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -25,6 +28,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
@@ -545,8 +549,13 @@ private fun MainDrawerPage(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(RemoteColors.TextSecondary))
-                    Text("本次连接已使用数据流量", color = RemoteColors.TextSecondary, fontSize = 11.5.sp)
+                    val isLan = controller.telemetry.routeName.contains("局域网")
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (isLan) RemoteColors.OnlineGreen else RemoteColors.TextSecondary))
+                    Text(
+                        text = if (isLan) "本次局域网已传输" else "本次连接已使用数据流量",
+                        color = RemoteColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                    )
                 }
                 Text(controller.formattedSessionDataMb, color = RemoteColors.TextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
             }
@@ -640,8 +649,11 @@ private fun MainDrawerPage(
                         controller.persist()
                     },
                 )
-                AnimatedVisibility(visible = controller.keymapEnabled) {
-                    Column {
+                AnimatedVisibility(
+                    visible = controller.keymapEnabled,
+                    modifier = Modifier.clipToBounds(),
+                ) {
+                    Column(modifier = Modifier.clipToBounds()) {
                         RemoteRowDivider()
                         RemoteNavRow(
                             title = "切换操控方案",
@@ -824,11 +836,12 @@ private fun MainDrawerPage(
                 } else {
                     DrawerSwitchRow(
                         title = "平板触控模式",
-                        subtitle = "支持多点触屏直控",
+                        subtitle = "原生多点触屏直传 Windows（关闭为手机直控：滑动滚屏、长按右键）",
                         iconContent = { tint -> QlinkIconTouchHand(tint = tint, size = 19.dp) },
                         checked = controller.tabletTouchMode,
                         onCheckedChange = {
                             controller.tabletTouchMode = it
+                            if (it) controller.precisionPointerMode = false
                             controller.persist()
                         },
                     )
@@ -969,7 +982,30 @@ private fun QualitySubPage(
     onToggleRelayReconnect: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
     val fpsOptions = listOf(30, 60, 90, 144)
+    val deviceMaxHz = remember(context) {
+        runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display
+            } else {
+                @Suppress("DEPRECATION")
+                (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                disp?.supportedModes?.maxOfOrNull { it.refreshRate }?.toInt() ?: 60
+            } else {
+                @Suppress("DEPRECATION")
+                disp?.refreshRate?.toInt() ?: 60
+            }
+        }.getOrDefault(60).coerceAtLeast(60)
+    }
+    val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex }
+        ?: controller.displays.firstOrNull()
+    val hostDisplayRefreshHz = activeDisp?.refreshHz?.takeIf { it > 0 } ?: 0
+    val effectiveMaxHz = if (hostDisplayRefreshHz > 0) minOf(deviceMaxHz, hostDisplayRefreshHz) else deviceMaxHz
+    val hasFpsCapHint = fpsOptions.any { it > effectiveMaxHz + 2 }
+
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("画质", onBack)
         Column(
@@ -978,13 +1014,29 @@ private fun QualitySubPage(
         ) {
             RemoteSectionTitle("帧率与画面")
             RemoteSegmentedBar(
-                options = fpsOptions.map { "${it}帧" to null },
+                options = fpsOptions.map { fps ->
+                    val sub = when {
+                        hostDisplayRefreshHz > 0 && fps > hostDisplayRefreshHz + 2 -> "主机${hostDisplayRefreshHz}Hz"
+                        fps > deviceMaxHz + 2 -> "本机${deviceMaxHz}Hz"
+                        else -> null
+                    }
+                    "${fps}帧" to sub
+                },
                 selectedIndex = fpsOptions.indexOf(controller.targetFps).coerceAtLeast(0),
                 onSelect = {
                     controller.targetFps = fpsOptions[it]
                     controller.pushQualityToHost()
                 },
+                height = if (hasFpsCapHint) 44.dp else 36.dp,
             )
+            if (hostDisplayRefreshHz > 0 && controller.targetFps > hostDisplayRefreshHz + 2) {
+                Text(
+                    text = "被控端当前显示器为 ${hostDisplayRefreshHz}Hz，实际帧率受主机刷新率上限约束",
+                    color = RemoteColors.TextSecondary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
 
             RemoteCardGroup(backgroundColor = RemoteColors.SegmentTrack) {
                 Column(modifier = Modifier.padding(4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1024,7 +1076,10 @@ private fun QualitySubPage(
             Text(
                 text = "预估流量：${controller.formattedEstimatedUsage}",
                 color = RemoteColors.TextSecondary,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
 

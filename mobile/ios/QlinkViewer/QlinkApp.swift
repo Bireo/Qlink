@@ -29,22 +29,27 @@ final class QlinkOrientationManager {
     }
 
     @MainActor
-    static func setLandscape(_ landscape: Bool) {
+    static func setLandscape(_ landscape: Bool, completion: ((Bool) -> Void)? = nil) {
         let target: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         // On iPad, always keep `.all` supported so physical rotation & Stage Manager never lock up,
         // while still honoring explicit rotation requests when supported by the scene.
         mask = isPad ? .all : target
         if #available(iOS 16.0, *) {
-            for scene in UIApplication.shared.connectedScenes {
-                guard let windowScene = scene as? UIWindowScene else { continue }
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            for windowScene in scenes {
+                windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                 let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
                 windowScene.requestGeometryUpdate(prefs) { _ in }
-                windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             }
         } else if !isPad {
             let val = landscape ? UIInterfaceOrientation.landscapeRight.rawValue : UIInterfaceOrientation.portrait.rawValue
             UIDevice.current.setValue(val, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
+        }
+        if let completion {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                completion(isCurrentWindowLandscape())
+            }
         }
     }
 

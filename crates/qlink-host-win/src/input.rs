@@ -1,7 +1,8 @@
 //! Windows Host Input Injection (`SendInput`) with anti-stuck key tracking.
 
 use qlink_proto::control::{InputEvent, InputKind};
-use std::collections::HashSet;
+use qlink_proto::media::{FastTouchDatagram, TouchContactPhase};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct WinInputInjector {
@@ -9,6 +10,10 @@ pub struct WinInputInjector {
     held_keys: HashSet<(u16, u16, bool)>,
     held_mouse_buttons: HashSet<u32>,
     target_monitor_rect: Option<(i32, i32, u32, u32)>,
+    /// Active native Windows touch contacts (`pointer_id -> (px, py)`) for `InjectTouchInput`.
+    active_touch_contacts: HashMap<u32, (i32, i32)>,
+    touch_injection_ready: bool,
+    touch_injection_tried: bool,
 }
 
 impl WinInputInjector {
@@ -35,12 +40,13 @@ impl WinInputInjector {
         }
     }
 
-    /// Releases every held key and mouse button when a Viewer disconnects or loses focus.
+    /// Releases every held key, mouse button, and native touch contact when a Viewer disconnects or loses focus.
     pub fn release_all(&mut self) {
         let keys: Vec<(u16, u16, bool)> = self.held_keys.drain().collect();
         let btns: Vec<u32> = self.held_mouse_buttons.drain().collect();
         #[cfg(windows)]
         {
+            self.cancel_all_touch_contacts();
             for (vk, scan, extended) in keys {
                 let _ = send_vk(vk, scan, extended, false);
             }
@@ -50,6 +56,203 @@ impl WinInputInjector {
         }
         #[cfg(not(windows))]
         let _ = (keys, btns);
+    }
+
+    /// Injects a 0-RTT native multi-touch frame (`0x2A`) via Win32 `InjectTouchInput`
+    /// (enabling smooth native UWP/Edge/Windows 11 touch scrolling, pinch-zoom inside apps,
+    /// touch selection handles, and real multi-touch in Tablet Mode!).
+    /// Automatically falls back to atomic mouse click/drag if `InjectTouchInput` is unavailable.
+    pub fn inject_touch_frame(&mut self, frame: &FastTouchDatagram) -> bool {
+        #[cfg(windows)]
+        {
+            self.inject_touch_frame_windows(frame)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = frame;
+            true
+        }
+    }
+
+    #[cfg(windows)]
+    fn ensure_touch_injection(&mut self) -> bool {
+        if self.touch_injection_tried {
+            return self.touch_injection_ready;
+        }
+        self.touch_injection_tried = true;
+        use windows::Win32::UI::Input::Pointer::{InitializeTouchInjection, TOUCH_FEEDBACK_INDIRECT};
+        let ok = unsafe { InitializeTouchInjection(10, TOUCH_FEEDBACK_INDIRECT).is_ok() };
+        self.touch_injection_ready = ok;
+        if !ok {
+            tracing::warn!("InitializeTouchInjection unavailable; native multi-touch will fall back to mouse emulation");
+        }
+        ok
+    }
+
+    #[cfg(windows)]
+    fn cancel_all_touch_contacts(&mut self) {
+        if self.active_touch_contacts.is_empty() || !self.touch_injection_ready {
+            self.active_touch_contacts.clear();
+            return;
+        }
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::Input::Pointer::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PT_TOUCH, TOUCH_MASK_CONTACTAREA,
+        };
+
+        let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(self.active_touch_contacts.len());
+        for (pid, (px, py)) in self.active_touch_contacts.drain() {
+            let mut info = POINTER_TOUCH_INFO::default();
+            info.pointerInfo.pointerType = PT_TOUCH;
+            info.pointerInfo.pointerId = pid;
+            info.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+            info.pointerInfo.ptPixelLocation = POINT { x: px, y: py };
+            info.touchMask = TOUCH_MASK_CONTACTAREA;
+            info.rcContact = RECT {
+                left: px - 2,
+                top: py - 2,
+                right: px + 2,
+                bottom: py + 2,
+            };
+            infos.push(info);
+        }
+        if !infos.is_empty() {
+            unsafe {
+                let _ = InjectTouchInput(&infos);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn inject_touch_frame_windows(&mut self, frame: &FastTouchDatagram) -> bool {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::Input::Pointer::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, PT_TOUCH, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_FLAG_NONE,
+            TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
+        };
+
+        if frame.contacts.is_empty() {
+            return true;
+        }
+        if !self.ensure_touch_injection() {
+            // Clean fallback for environments where InjectTouchInput is blocked
+            if let Some(first) = frame.contacts.first() {
+                let _ = send_mouse_abs_on_monitor(first.x, first.y, self.target_monitor_rect);
+                match first.phase {
+                    TouchContactPhase::Down => {
+                        self.held_mouse_buttons.insert(1);
+                        return send_mouse_button(1, true);
+                    }
+                    TouchContactPhase::Up | TouchContactPhase::Cancel => {
+                        self.held_mouse_buttons.remove(&1);
+                        return send_mouse_button(1, false);
+                    }
+                    TouchContactPhase::Move => return true,
+                }
+            }
+            return true;
+        }
+
+        let (vx, vy, vw, vh, mon) = unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let mon = self.target_monitor_rect.unwrap_or_else(|| {
+                let pw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+                let ph = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+                (0, 0, pw, ph)
+            });
+            (vx, vy, vw, vh, mon)
+        };
+
+        let mut seen_ids = HashSet::with_capacity(frame.contacts.len());
+        let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(frame.contacts.len() + self.active_touch_contacts.len());
+
+        for c in &frame.contacts {
+            seen_ids.insert(c.pointer_id);
+            let (px, py, _, _) = compute_virtual_desk_abs(c.x, c.y, mon, (vx, vy, vw, vh));
+            let already_active = self.active_touch_contacts.contains_key(&c.pointer_id);
+            let flags = match c.phase {
+                TouchContactPhase::Down => {
+                    self.active_touch_contacts.insert(c.pointer_id, (px, py));
+                    if already_active {
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    } else {
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    }
+                }
+                TouchContactPhase::Move => {
+                    self.active_touch_contacts.insert(c.pointer_id, (px, py));
+                    if already_active {
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    } else {
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    }
+                }
+                TouchContactPhase::Up => {
+                    self.active_touch_contacts.remove(&c.pointer_id);
+                    if !already_active {
+                        continue;
+                    }
+                    POINTER_FLAG_UP
+                }
+                TouchContactPhase::Cancel => {
+                    self.active_touch_contacts.remove(&c.pointer_id);
+                    if !already_active {
+                        continue;
+                    }
+                    POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+                }
+            };
+            let mut info = POINTER_TOUCH_INFO::default();
+            info.pointerInfo.pointerType = PT_TOUCH;
+            info.pointerInfo.pointerId = c.pointer_id;
+            info.pointerInfo.pointerFlags = flags;
+            info.pointerInfo.ptPixelLocation = POINT { x: px, y: py };
+            info.touchFlags = TOUCH_FLAG_NONE;
+            info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
+            info.pressure = 512;
+            info.rcContact = RECT {
+                left: px - 4,
+                top: py - 4,
+                right: px + 4,
+                bottom: py + 4,
+            };
+            infos.push(info);
+        }
+
+        // Windows requires EVERY currently active contact to be included in each `InjectTouchInput`
+        // call, otherwise Windows drops omitted contacts! Carry stationary active contacts as UPDATE.
+        for (&pid, &(px, py)) in &self.active_touch_contacts {
+            if seen_ids.contains(&pid) {
+                continue;
+            }
+            let mut info = POINTER_TOUCH_INFO::default();
+            info.pointerInfo.pointerType = PT_TOUCH;
+            info.pointerInfo.pointerId = pid;
+            info.pointerInfo.pointerFlags =
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            info.pointerInfo.ptPixelLocation = POINT { x: px, y: py };
+            info.touchFlags = TOUCH_FLAG_NONE;
+            info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
+            info.pressure = 512;
+            info.rcContact = RECT {
+                left: px - 4,
+                top: py - 4,
+                right: px + 4,
+                bottom: py + 4,
+            };
+            infos.push(info);
+        }
+
+        if infos.is_empty() {
+            return true;
+        }
+        unsafe { InjectTouchInput(&infos).is_ok() }
     }
 
     #[cfg(windows)]

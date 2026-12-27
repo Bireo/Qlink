@@ -135,7 +135,17 @@ int32_t qlink_client_connect_ex(
 void qlink_client_send_mouse_abs(QlinkClient *client, float x, float y);
 void qlink_client_send_mouse_rel(QlinkClient *client, int32_t dx, int32_t dy);
 void qlink_client_send_mouse_button(QlinkClient *client, uint32_t button, bool pressed);
+void qlink_client_send_mouse_button_at(QlinkClient *client, float x, float y, uint32_t button, bool pressed);
 void qlink_client_send_mouse_wheel(QlinkClient *client, int32_t dx, int32_t dy);
+void qlink_client_send_touch_frame(
+    QlinkClient *client,
+    size_t count,
+    const uint32_t *pointer_ids,
+    const uint8_t *phases,
+    const float *xs,
+    const float *ys
+);
+void qlink_client_set_video_paused(QlinkClient *client, bool paused);
 void qlink_client_send_key(QlinkClient *client, uint32_t vk_code, uint32_t scan_code, bool pressed);
 void qlink_client_send_text(QlinkClient *client, const char *utf8_text);
 void qlink_client_send_gamepad(

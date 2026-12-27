@@ -103,20 +103,22 @@ impl CaptureRateLimiter {
     }
 }
 
-/// Adaptive static desktop heartbeat interval (never drops into single-digit 4-5fps):
-/// - Recently active (< 5s since desktop damage): 20 fps (50ms) for crisp cursor/clock & instant UI feel.
-/// - Deep static (>= 5s) on LAN/Direct P2P: 15 fps (67ms, ~60-120 kbps skip-MB P-frames).
-/// - Deep static on Relay/Hotspot: 12 fps (83ms) to conserve metered bandwidth without single-digit HUD drops.
+/// Adaptive static desktop heartbeat interval (saves >95% mobile/LAN traffic on idle screens):
+/// - Just settled (< 1.5s since desktop damage): 15 fps (67ms) for crisp cursor/animation tail.
+/// - Quiet static (1.5s..4s): 4 fps (250ms) light keepalive.
+/// - Deep static (>= 4s): 2 fps (500ms) on LAN/P2P, 1 fps (1000ms) on Relay/Hotspot.
 pub fn static_keepalive_interval(
     since_last_damage: Duration,
     is_relay_or_hotspot: bool,
 ) -> Duration {
-    if since_last_damage < Duration::from_secs(5) {
-        Duration::from_millis(50)
-    } else if is_relay_or_hotspot {
-        Duration::from_millis(83)
-    } else {
+    if since_last_damage < Duration::from_millis(1500) {
         Duration::from_millis(67)
+    } else if since_last_damage < Duration::from_secs(4) {
+        Duration::from_millis(250)
+    } else if is_relay_or_hotspot {
+        Duration::from_millis(1000)
+    } else {
+        Duration::from_millis(500)
     }
 }
 

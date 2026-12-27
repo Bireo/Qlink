@@ -3,7 +3,7 @@ use qlink_net::nic::gather_physical_candidates;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -512,12 +512,78 @@ struct SystemProfile {
 static CACHED_PROFILE: std::sync::OnceLock<SystemProfile> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
+#[repr(C)]
+struct DevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_position_x: i32,
+    dm_position_y: i32,
+    dm_display_orientation: u32,
+    dm_display_fixed_output: u32,
+    dm_color: i16,
+    dm_duplex: i16,
+    dm_y_resolution: i16,
+    dm_tt_option: i16,
+    dm_collate: i16,
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_method: u32,
+    dm_icm_intent: u32,
+    dm_media_type: u32,
+    dm_dither_type: u32,
+    dm_reserved1: u32,
+    dm_reserved2: u32,
+    dm_panning_width: u32,
+    dm_panning_height: u32,
+}
+
+/// Live primary display resolution & refresh rate via Win32 `EnumDisplaySettingsW` (<0.1ms).
+/// Avoids WMI `Win32_VideoController.CurrentRefreshRate` which notoriously reports stale `60Hz`
+/// on 120Hz/144Hz/240Hz and hybrid-GPU laptops.
+#[cfg(windows)]
+fn query_live_primary_display_screen() -> Option<String> {
+    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplaySettingsW(
+            device_name: *const u16,
+            mode_num: u32,
+            dev_mode: *mut DevModeW,
+        ) -> i32;
+    }
+
+    let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+    dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+    let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    if ok != 0 && dm.dm_pels_width > 0 && dm.dm_pels_height > 0 {
+        if dm.dm_display_frequency > 1 {
+            return Some(format!(
+                "{} x {} @ {}Hz",
+                dm.dm_pels_width, dm.dm_pels_height, dm.dm_display_frequency
+            ));
+        }
+        return Some(format!("{} x {}", dm.dm_pels_width, dm.dm_pels_height));
+    }
+    None
+}
+
+#[cfg(windows)]
 fn collect_windows_profile() -> SystemProfile {
     let lan_ip = gather_physical_candidates(0)
         .into_iter()
         .find(|c| c.kind == 1)
         .map(|c| c.addr.split(':').next().unwrap_or(&c.addr).to_string())
         .unwrap_or_default();
+    let live_screen = query_live_primary_display_screen().unwrap_or_default();
 
     // Single fast hidden PowerShell call using built-in .NET/WMI/System.Drawing (zero extra deps!)
     let ps_script = r#"
@@ -535,8 +601,6 @@ $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $prod = if ([int]$cv.CurrentBuildNumber -ge 22000) { 'Windows 11' } else { 'Windows 10' }
 $dispVer = if ($cv.DisplayVersion) { $cv.DisplayVersion } else { $cv.ReleaseId }
 $osVer = "$prod $dispVer".Trim()
-$vc = Get-CimInstance Win32_VideoController | Where-Object { $_.CurrentHorizontalResolution -gt 0 } | Select-Object -First 1
-$screen = if ($vc) { "$($vc.CurrentHorizontalResolution) x $($vc.CurrentVerticalResolution) @ $($vc.CurrentRefreshRate)Hz" } else { '' }
 
 $wpB64 = ''
 $wpPath = (Get-ItemProperty 'HKCU:\Control Panel\Desktop').WallPaper
@@ -562,7 +626,7 @@ if ($wpPath -and (Test-Path $wpPath)) {
   $wpB64 = 'data:image/jpeg;base64,' + [Convert]::ToBase64String($ms.ToArray())
   $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $ms.Dispose()
 }
-@{ cpu = "$cpu"; gpu = "$gpu"; ram_gb = $ram; os_version = "$osVer"; screen = "$screen"; wallpaper_b64 = "$wpB64" } | ConvertTo-Json -Compress
+@{ cpu = "$cpu"; gpu = "$gpu"; ram_gb = $ram; os_version = "$osVer"; wallpaper_b64 = "$wpB64" } | ConvertTo-Json -Compress
 "#;
 
     let mut cmd = Command::new("powershell");
@@ -576,7 +640,7 @@ if ($wpPath -and (Test-Path $wpPath)) {
                     gpu: v["gpu"].as_str().unwrap_or("").to_string(),
                     ram_gb: v["ram_gb"].as_u64().unwrap_or(0) as u32,
                     os_version: v["os_version"].as_str().unwrap_or("Windows").to_string(),
-                    screen: v["screen"].as_str().unwrap_or("").to_string(),
+                    screen: live_screen,
                     lan_ip,
                     wallpaper_b64: v["wallpaper_b64"].as_str().unwrap_or("").to_string(),
                 };
@@ -588,7 +652,7 @@ if ($wpPath -and (Test-Path $wpPath)) {
         gpu: String::new(),
         ram_gb: 0,
         os_version: "Windows".into(),
-        screen: String::new(),
+        screen: live_screen,
         lan_ip,
         wallpaper_b64: String::new(),
     }
@@ -724,7 +788,11 @@ async fn get_system_profile() -> SystemProfile {
     #[cfg(windows)]
     {
         return tauri::async_runtime::spawn_blocking(|| {
-            CACHED_PROFILE.get_or_init(collect_windows_profile).clone()
+            let mut profile = CACHED_PROFILE.get_or_init(collect_windows_profile).clone();
+            if let Some(live_screen) = query_live_primary_display_screen() {
+                profile.screen = live_screen;
+            }
+            profile
         })
         .await
         .unwrap_or_else(|_| SystemProfile {
@@ -732,7 +800,7 @@ async fn get_system_profile() -> SystemProfile {
             gpu: String::new(),
             ram_gb: 0,
             os_version: "Windows".into(),
-            screen: String::new(),
+            screen: query_live_primary_display_screen().unwrap_or_default(),
             lan_ip: String::new(),
             wallpaper_b64: String::new(),
         });
@@ -768,7 +836,7 @@ fn get_local_device_info(state: State<'_, AppState>) -> LocalDeviceInfo {
         os_name: std::env::consts::OS.to_string(),
         lan_ips,
         identity_path: state.identity_path.to_string_lossy().into_owned(),
-        host_running: is_child_alive(&state.host_proc),
+        host_running: is_child_alive(&state.host_proc) || query_host_service_status().running,
         local_hub_running: is_child_alive(&state.hub_proc),
         assist_code: lock_unpoisoned(&state.assist_code).clone(),
         prevent_sleep: *lock_unpoisoned(&state.prevent_sleep),
@@ -2778,18 +2846,187 @@ fn stop_local_hub(state: State<'_, AppState>) {
     kill_child(&state.hub_proc);
 }
 
-fn spawn_host_child_supervised(
-    app: &AppHandle,
-    identity_path: &PathBuf,
+const HOST_SERVICE_NAME: &str = "QlinkHostService";
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct HostServiceStatus {
+    installed: bool,
+    running: bool,
+    state: String,
+    service_name: String,
+}
+
+fn parse_sc_query_output(success: bool, stdout: &str) -> HostServiceStatus {
+    if !success {
+        return HostServiceStatus {
+            installed: false,
+            running: false,
+            state: "NOT_INSTALLED".into(),
+            service_name: HOST_SERVICE_NAME.into(),
+        };
+    }
+    let upper = stdout.to_ascii_uppercase();
+    let state = if upper.contains("RUNNING") {
+        "RUNNING"
+    } else if upper.contains("START_PENDING") {
+        "START_PENDING"
+    } else if upper.contains("STOP_PENDING") {
+        "STOP_PENDING"
+    } else if upper.contains("STOPPED") {
+        "STOPPED"
+    } else if upper.contains("PAUSED") {
+        "PAUSED"
+    } else if upper.contains("PAUSE_PENDING") {
+        "PAUSE_PENDING"
+    } else if upper.contains("CONTINUE_PENDING") {
+        "CONTINUE_PENDING"
+    } else {
+        "UNKNOWN"
+    };
+    HostServiceStatus {
+        installed: true,
+        running: state == "RUNNING",
+        state: state.into(),
+        service_name: HOST_SERVICE_NAME.into(),
+    }
+}
+
+fn parse_sc_qc_bin_path(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_uppercase().starts_with("BINARY_PATH_NAME") {
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_host_service_status() -> HostServiceStatus {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("sc");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["query", HOST_SERVICE_NAME])
+            .stdin(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return parse_sc_query_output(out.status.success(), &stdout);
+        }
+    }
+    HostServiceStatus {
+        installed: false,
+        running: false,
+        state: "NOT_INSTALLED".into(),
+        service_name: HOST_SERVICE_NAME.into(),
+    }
+}
+
+fn split_cmd_line_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn host_service_bin_path_matches_args(bin_path: &str, desired_args: &[String]) -> bool {
+    let tokens = split_cmd_line_tokens(bin_path);
+    if tokens.len() < 2 {
+        return false;
+    }
+    let mut actual = &tokens[1..];
+    if actual.first().map(|s| s.as_str()) == Some("--service") {
+        actual = &actual[1..];
+    }
+    if actual.len() != desired_args.len() {
+        return false;
+    }
+    for i in 0..desired_args.len() {
+        let is_identity_val = i > 0 && desired_args[i - 1] == "--identity";
+        let eq = if is_identity_val {
+            actual[i].eq_ignore_ascii_case(&desired_args[i])
+        } else {
+            actual[i] == desired_args[i]
+        };
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn query_host_service_bin_path() -> Option<String> {
+    let mut cmd = Command::new("sc");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["qc", HOST_SERVICE_NAME])
+        .stdin(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_sc_qc_bin_path(&stdout)
+}
+
+#[cfg(not(windows))]
+fn query_host_service_bin_path() -> Option<String> {
+    None
+}
+
+fn stop_host_service_best_effort() {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("sc");
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .args(["stop", HOST_SERVICE_NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.status();
+        // Wait briefly for SCM to transition out of RUNNING/STOP_PENDING so restart/uninstall is clean.
+        for _ in 0..8 {
+            let st = query_host_service_status();
+            if !st.installed || st.state == "STOPPED" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn append_host_launch_args(
+    cmd: &mut Command,
+    identity_path: &Path,
     fallback_assist_code: &str,
-    host_proc: &Arc<Mutex<Option<Child>>>,
-    host_desired: &Arc<AtomicBool>,
-    host_gen: &Arc<AtomicU64>,
-    host_last_opts: &Arc<Mutex<Option<HostLaunchOptions>>>,
-    incoming_sessions: &Arc<Mutex<Vec<IncomingHostSession>>>,
     opts: &HostLaunchOptions,
-    my_gen: u64,
-    restart_attempt: u32,
+    include_env: bool,
 ) -> Result<(), String> {
     let ws_url = validate_ws_url(&opts.hub_ws_url)?;
     let assist_code = validate_optional_assist_code(&opts.assist_code)?;
@@ -2798,10 +3035,7 @@ fn spawn_host_child_supervised(
         Some(raw) if !raw.trim().is_empty() => Some(ensure_safe_user_folder(raw)?),
         _ => None,
     };
-    kill_child(host_proc);
 
-    let bin = resolve_companion_bin(app, "qlink-host-win")?;
-    let mut cmd = hidden_cmd(&bin);
     let host_fps_arg = if opts.fps == 0 || opts.fps >= 241 { 999 } else { opts.fps.clamp(5, 240) };
     cmd.arg("--hub-url")
         .arg(ws_url)
@@ -2865,16 +3099,168 @@ fn spawn_host_child_supervised(
     if opts.file_transfer == Some(false) {
         cmd.arg("--no-file-transfer");
     }
-    if let Some(dir_pb) = download_dir {
-        cmd.env("QLINK_DOWNLOAD_DIR", dir_pb);
+    if include_env {
+        if let Some(dir_pb) = download_dir {
+            cmd.env("QLINK_DOWNLOAD_DIR", dir_pb);
+        }
+        if let Some(proxy) = proxy_url {
+            cmd.env("QLINK_PROXY_URL", proxy);
+        }
+        if ENABLE_DEV_TELEMETRY {
+            cmd.env("QLINK_CHANNEL", CHANNEL_STR);
+            cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
+        }
     }
-    if let Some(proxy) = proxy_url {
-        cmd.env("QLINK_PROXY_URL", proxy);
+    Ok(())
+}
+
+fn install_host_service_with_opts(
+    app: &AppHandle,
+    identity_path: &Path,
+    fallback_assist_code: &str,
+    opts: Option<&HostLaunchOptions>,
+) -> Result<HostServiceStatus, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (app, identity_path, fallback_assist_code, opts);
+        return Err("当前系统不支持 Windows 服务管理".into());
     }
-    if ENABLE_DEV_TELEMETRY {
-        cmd.env("QLINK_CHANNEL", CHANNEL_STR);
-        cmd.env("QLINK_DEV_LOG_DIR", dev_logs_dir());
+    #[cfg(windows)]
+    {
+        let bin = resolve_companion_bin(app, "qlink-host-win")?;
+        if query_host_service_status().running {
+            stop_host_service_best_effort();
+        }
+        let mut cmd = Command::new(&bin);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .arg("--install-service");
+        if let Some(host_opts) = opts {
+            append_host_launch_args(&mut cmd, identity_path, fallback_assist_code, host_opts, false)?;
+        } else {
+            cmd.arg("--identity").arg(identity_path);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("安装 QlinkHostService 失败: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                "安装 QlinkHostService 失败，请确认已以管理员权限运行".into()
+            } else {
+                format!("安装 QlinkHostService 失败: {detail}")
+            });
+        }
+        Ok(query_host_service_status())
     }
+}
+
+#[tauri::command]
+fn get_host_service_status() -> HostServiceStatus {
+    query_host_service_status()
+}
+
+#[tauri::command]
+fn install_host_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    opts: Option<HostLaunchOptions>,
+) -> Result<HostServiceStatus, String> {
+    let fallback_code = lock_unpoisoned(&state.assist_code).clone();
+    let effective_opts = opts
+        .or_else(|| lock_unpoisoned(&state.host_last_opts).clone())
+        .or_else(|| load_host_autoboot_config().opts)
+        .or_else(|| {
+            load_auth_session().map(|s| default_autoboot_host_opts(&s.hub_http, &fallback_code))
+        })
+        .map(|o| normalize_host_opts(o, &fallback_code));
+
+    // Stop any user-session host before handing over hosting to LOCAL SYSTEM service.
+    kill_child(&state.host_proc);
+    install_host_service_with_opts(
+        &app,
+        &state.identity_path,
+        &fallback_code,
+        effective_opts.as_ref(),
+    )
+}
+
+#[tauri::command]
+fn uninstall_host_service(app: AppHandle) -> Result<HostServiceStatus, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        return Err("当前系统不支持 Windows 服务管理".into());
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(bin) = resolve_companion_bin(&app, "qlink-host-win") {
+            let mut cmd = hidden_cmd(&bin);
+            cmd.arg("--uninstall-service");
+            let _ = cmd.status();
+        }
+        if query_host_service_status().installed {
+            stop_host_service_best_effort();
+            let mut del = Command::new("sc");
+            del.creation_flags(CREATE_NO_WINDOW)
+                .args(["delete", HOST_SERVICE_NAME])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = del.status();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let st = query_host_service_status();
+        if st.installed {
+            return Err("卸载 QlinkHostService 失败，请确认已以管理员权限运行".into());
+        }
+        Ok(st)
+    }
+}
+
+fn spawn_host_child_supervised(
+    app: &AppHandle,
+    identity_path: &PathBuf,
+    fallback_assist_code: &str,
+    host_proc: &Arc<Mutex<Option<Child>>>,
+    host_desired: &Arc<AtomicBool>,
+    host_gen: &Arc<AtomicU64>,
+    host_last_opts: &Arc<Mutex<Option<HostLaunchOptions>>>,
+    incoming_sessions: &Arc<Mutex<Vec<IncomingHostSession>>>,
+    opts: &HostLaunchOptions,
+    my_gen: u64,
+    restart_attempt: u32,
+) -> Result<(), String> {
+    // Avoid spawning a duplicate user-session host when QlinkHostService (LOCAL SYSTEM) is already hosting.
+    if query_host_service_status().running {
+        let bin_path = query_host_service_bin_path().unwrap_or_default();
+        let desired_args = {
+            let mut probe_cmd = Command::new("qlink-host-win");
+            append_host_launch_args(&mut probe_cmd, identity_path, fallback_assist_code, opts, false)?;
+            probe_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        if host_service_bin_path_matches_args(&bin_path, &desired_args) {
+            kill_child(host_proc);
+            return Ok(());
+        }
+        // Service is running with bare or outdated args: reconfigure it to match current Desktop settings.
+        if let Ok(st) = install_host_service_with_opts(app, identity_path, fallback_assist_code, Some(opts)) {
+            if st.running {
+                kill_child(host_proc);
+                return Ok(());
+            }
+        }
+    }
+
+    let bin = resolve_companion_bin(app, "qlink-host-win")?;
+    let mut cmd = hidden_cmd(&bin);
+    append_host_launch_args(&mut cmd, identity_path, fallback_assist_code, opts, true)?;
+    kill_child(host_proc);
 
     cmd.arg("--ipc-stdin")
         .stdin(Stdio::piped())
@@ -3118,6 +3504,9 @@ fn stop_host_daemon(app: AppHandle, state: State<'_, AppState>) {
     let last_opts = lock_unpoisoned(&state.host_last_opts).clone();
     save_host_autoboot_config(false, last_opts);
     kill_child(&state.host_proc);
+    if query_host_service_status().running {
+        stop_host_service_best_effort();
+    }
     lock_unpoisoned(&state.incoming_sessions).clear();
     let _ = app.emit("host-incoming-sessions", Vec::<IncomingHostSession>::new());
 }
@@ -6844,6 +7233,9 @@ pub fn run() {
             stop_local_hub,
             start_host_daemon,
             stop_host_daemon,
+            get_host_service_status,
+            install_host_service,
+            uninstall_host_service,
             get_vdd_status,
             emergency_restore_vdd,
             set_local_short_id,
@@ -7178,5 +7570,46 @@ mod red_team_tests {
         assert!(autostart_xml_needs_upgrade("<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries> --autostart"));
         assert!(autostart_xml_needs_upgrade("<ExecutionTimeLimit>PT72H</ExecutionTimeLimit> --autostart"));
         assert!(autostart_xml_needs_upgrade("<Command>C:\\Qlink\\qlink.exe</Command>"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_devmodew_layout_and_live_screen_query() {
+        assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        if let Some(screen) = query_live_primary_display_screen() {
+            assert!(screen.contains(" x "), "unexpected screen format: {screen}");
+        }
+    }
+
+    #[test]
+    fn host_service_sc_query_and_qc_parsers() {
+        let en_running = "SERVICE_NAME: QlinkHostService\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n";
+        let st = parse_sc_query_output(true, en_running);
+        assert!(st.installed && st.running && st.state == "RUNNING");
+
+        let zh_running = "SERVICE_NAME: QlinkHostService\n        状态               : 4  RUNNING\n";
+        let st_zh = parse_sc_query_output(true, zh_running);
+        assert!(st_zh.installed && st_zh.running && st_zh.state == "RUNNING");
+
+        let stopped = "SERVICE_NAME: QlinkHostService\n        STATE              : 1  STOPPED\n";
+        let st_stop = parse_sc_query_output(true, stopped);
+        assert!(st_stop.installed && !st_stop.running && st_stop.state == "STOPPED");
+
+        let missing = parse_sc_query_output(false, "[SC] EnumQueryServicesStatus:OpenService FAILED 1060");
+        assert!(!missing.installed && !missing.running && missing.state == "NOT_INSTALLED");
+
+        let qc = "SERVICE_NAME: QlinkHostService\n        BINARY_PATH_NAME   : \"C:\\Program Files\\Qlink\\bin\\qlink-host-win.exe\" --service --hub-url wss://example.com/ws --identity C:\\id.json\n";
+        let bp = parse_sc_qc_bin_path(qc).expect("must parse BINARY_PATH_NAME");
+        assert!(bp.contains("--hub-url") && bp.contains("--identity"));
+        let desired = vec![
+            "--hub-url".to_string(),
+            "wss://example.com/ws".to_string(),
+            "--identity".to_string(),
+            "c:\\id.json".to_string(),
+        ];
+        assert!(host_service_bin_path_matches_args(&bp, &desired));
+        let mut changed = desired.clone();
+        changed.push("--privacy-screen".to_string());
+        assert!(!host_service_bin_path_matches_args(&bp, &changed));
     }
 }
