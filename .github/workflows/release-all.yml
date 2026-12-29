@@ -130,7 +130,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -148,7 +148,16 @@ jobs:
           swift --version
           xcodebuild -showsdks | grep iphoneos
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -e
+          if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip \
+            && unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen-dist \
+            && XCG_BIN="$(find /tmp/xcodegen-dist -type f -name xcodegen | head -n 1)" \
+            && [ -n "$XCG_BIN" ] && chmod +x "$XCG_BIN" && "$XCG_BIN" --version; then
+            echo "$(dirname "$XCG_BIN")" >> "$GITHUB_PATH"
+          else
+            brew install xcodegen
+          fi
       - name: Compile Rust Core & XCFramework for iOS (aarch64-apple-ios)
         run: |
           if [ "$QLINK_CHANNEL" = "dev" ]; then
