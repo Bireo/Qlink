@@ -4,6 +4,10 @@
 //   - QuickCapsule (Floating Ball compact quick-action capsule with permanent 面板 & 退出)
 //   - ContextMenu (Right-click quick mode & alignment switcher)
 
+pub(super) fn quick_capsule_item_disabled(item: ToolbarItemId, vdd_status: &str) -> bool {
+    matches!(item, ToolbarItemId::VddExtend | ToolbarItemId::VddSolo) && !is_vdd_available(vdd_status)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_active_popup(
     factory: &ID2D1Factory,
@@ -198,19 +202,26 @@ unsafe fn paint_active_popup(
                 let ty = y + r_i as f32 * (tile_h + tile_gap);
                 let trc = d2d_rect(tx, ty, tx + tile_w, ty + tile_h);
                 let (id, ic, active, _) = direct_item_meta(item, ui, is_fs, annotate_on, mouse_locked_now, vsync_on, scale_fill_now, pinned_now);
-                let hov = hovered_now == id;
+                let vdd_disabled = quick_capsule_item_disabled(item, &ui.vdd_status);
+                let active = !vdd_disabled && active;
+                let hov = !vdd_disabled && hovered_now == id;
                 if active {
                     fill_rrect(rt, brush, trc, 10.0 * s, rgba(10, 132, 255, if hov { 0.34 } else { 0.22 } * pop_a));
                     stroke_rrect(rt, brush, trc, 10.0 * s, rgba(10, 132, 255, 0.65 * pop_a), 0.95 * s);
                 } else {
-                    draw_glass_card(rt, brush, trc, 10.0 * s, pop_a, hov, s);
+                    draw_glass_card(rt, brush, trc, 10.0 * s, if vdd_disabled { pop_a * 0.42 } else { pop_a }, hov, s);
                 }
-                if let Some((pid, el)) = pending_shimmer {
-                    if pid == id { draw_action_shimmer(rt, brush, trc, 10.0 * s, el, pop_a); }
+                if !vdd_disabled {
+                    if let Some((pid, el)) = pending_shimmer {
+                        if pid == id { draw_action_shimmer(rt, brush, trc, 10.0 * s, el, pop_a); }
+                    }
                 }
-                draw_vector_icon(factory, rt, brush, st_ref, ic, (trc.left + trc.right) * 0.5, trc.top + 17.0 * s, 14.0 * s, if active { rgba(100, 182, 255, pop_a) } else { txt_pri });
-                draw_text(rt, brush, &fonts.tile, item.short_label(), d2d_rect(trc.left + 2.0 * s, trc.top + 29.0 * s, trc.right - 2.0 * s, trc.bottom - 2.0 * s), if active { rgba(124, 196, 255, pop_a) } else { txt_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                if is_open_logical { ov.hit_boxes.push(HitBox { rect: trc, id }); }
+                let dim_txt = rgba(156, 165, 182, 0.55 * pop_a);
+                let icon_col = if vdd_disabled { dim_txt } else if active { rgba(100, 182, 255, pop_a) } else { txt_pri };
+                let label_col = if vdd_disabled { dim_txt } else if active { rgba(124, 196, 255, pop_a) } else { txt_pri };
+                draw_vector_icon(factory, rt, brush, st_ref, ic, (trc.left + trc.right) * 0.5, trc.top + 17.0 * s, 14.0 * s, icon_col);
+                draw_text(rt, brush, &fonts.tile, item.short_label(), d2d_rect(trc.left + 2.0 * s, trc.top + 29.0 * s, trc.right - 2.0 * s, trc.bottom - 2.0 * s), label_col, DWRITE_TEXT_ALIGNMENT_CENTER);
+                if is_open_logical && !vdd_disabled { ov.hit_boxes.push(HitBox { rect: trc, id }); }
             }
             y = rc.bottom - pad - foot_h;
 

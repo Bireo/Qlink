@@ -6065,9 +6065,11 @@ mod win_impl {
                                 if dy.abs() > 6.0 || (x - ov.drag_press_pt.0).abs() > 6.0 {
                                     ov.drag_moved = true;
                                 }
-                                ov.scroll_y = (ov.scroll_press_y - dy).clamp(0.0, ov.max_scroll);
+                                if ov.drag_moved {
+                                    ov.scroll_y = (ov.scroll_press_y - dy).clamp(0.0, ov.max_scroll);
+                                    need_repaint = true;
+                                }
                                 handled_by_ui = true;
-                                need_repaint = true;
                             }
                             DragKind::None => {
                                 let hit = hit_test_ui(&ov, x, y);
@@ -7039,6 +7041,22 @@ mod tests {
         assert!(!is_vdd_available("not_installed"));
         assert!(!is_vdd_available("unavailable"));
         assert!(!is_vdd_available("error"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quick_capsule_disables_vdd_items_when_driver_unavailable() {
+        use crate::ui_config::ToolbarItemId;
+        for item in [ToolbarItemId::VddExtend, ToolbarItemId::VddSolo] {
+            assert!(!win_impl::quick_capsule_item_disabled(item, "ready"));
+            assert!(!win_impl::quick_capsule_item_disabled(item, "active"));
+            assert!(win_impl::quick_capsule_item_disabled(item, ""));
+            assert!(win_impl::quick_capsule_item_disabled(item, "not_installed"));
+            assert!(win_impl::quick_capsule_item_disabled(item, "unavailable"));
+            assert!(win_impl::quick_capsule_item_disabled(item, "error"));
+        }
+        assert!(!win_impl::quick_capsule_item_disabled(ToolbarItemId::Fullscreen, "not_installed"));
+        assert!(!win_impl::quick_capsule_item_disabled(ToolbarItemId::Fullscreen, ""));
     }
 
     #[cfg(windows)]

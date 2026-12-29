@@ -3369,9 +3369,11 @@ private fun RemoteVideoTouchStage(
                                     RemoteHaptics.click(context, controller.keyClickHaptic)
                                     controller.inlineToast = "精准光标 · 长按拖动 · 双指轻点收起"
                                 } else {
+                                    controller.mouseButtonsEditMode = false
                                     RemoteHaptics.tick(context, controller.keyClickHaptic)
                                     controller.inlineToast = "已收起精准虚拟箭头"
                                 }
+                                controller.persist()
                             } else {
                                 // Mouse Pointer mode 2-finger tap -> Atomic Right Click
                                 val cx = liveCursorX

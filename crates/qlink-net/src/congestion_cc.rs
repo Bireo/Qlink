@@ -50,6 +50,17 @@ pub fn is_bulk_ledbat_disabled() -> bool {
     parse_env_bool("QLINK_DISABLE_BULK_LEDBAT")
 }
 
+/// Returns `true` only when `QLINK_ADAPTIVE_CWND` explicitly disables the BDP-proportional WAN floor.
+#[inline]
+fn is_adaptive_cwnd_disabled() -> bool {
+    let Some(raw) = std::env::var_os("QLINK_ADAPTIVE_CWND") else {
+        return false;
+    };
+    let v = raw.to_string_lossy();
+    let t = v.trim();
+    t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off")
+}
+
 /// Lock-free atomic coordination bridge between application-layer `NetSqc`/`MicroPacer`
 /// and QUIC-layer `MediaFriendlyCc` / `LedbatPlusPlus`.
 ///
@@ -226,6 +237,7 @@ impl ControllerFactory for MediaFriendlyCcConfig {
 #[derive(Clone)]
 pub struct MediaFriendlyCc {
     adaptive_floor: bool,
+    adaptive_floor_exp_opt_in: bool,
     config: Arc<MediaFriendlyCcConfig>,
     current_mtu: u64,
     cwnd: u64,
@@ -245,7 +257,9 @@ impl MediaFriendlyCc {
         let min_cwnd = (16 * mtu).max(192 * 1024);
         let init_cwnd = config.initial_window.max(min_cwnd).min(MAX_MEDIA_CWND_BYTES);
         Self {
-            adaptive_floor: std::env::var("QLINK_ADAPTIVE_CWND").is_ok_and(|v| v == "1"),
+            adaptive_floor: !is_adaptive_cwnd_disabled(),
+            adaptive_floor_exp_opt_in: std::env::var_os("QLINK_ADAPTIVE_CWND")
+                .is_some_and(|v| v.to_string_lossy().trim() == "1"),
             config,
             current_mtu: mtu,
             cwnd: init_cwnd,
@@ -267,12 +281,14 @@ impl MediaFriendlyCc {
                 .config
                 .bridge
                 .as_ref()
-                .is_some_and(|b| (1..=12_000_000).contains(&b.target_pacing_bps()))
+                .is_some_and(|b| (1..=16_000_000).contains(&b.target_pacing_bps()))
         {
-            // Keep at least two 60 Hz frame budgets and 32 MTUs during recovery.
+            // BDP-proportional WAN floor (~50ms pacing BDP, min 16 MTUs) prevents a hardcoded
+            // 192 KiB floor from creating +125ms permanent standing queues on 8-10 Mbps 5G links,
+            // while keeping the 192 KiB IDR floor strictly intact on LAN (<15ms RTT).
             let bps = self.config.bridge.as_ref().unwrap().target_pacing_bps();
-            let adaptive = (32 * self.current_mtu).max(bps / 240).min(192 * 1024);
-            if adaptive != default_floor {
+            let adaptive = (16 * self.current_mtu).max(bps / 160).min(192 * 1024);
+            if adaptive != default_floor && self.adaptive_floor_exp_opt_in {
                 qlink_proto::exp_flags::record_exp_flag_trigger(
                     qlink_proto::exp_flags::ExpFlag::AdaptiveCwnd,
                 );
@@ -1015,5 +1031,55 @@ mod tests {
         } else {
             assert_eq!(delta, 0, "QLINK_ADAPTIVE_CWND=0 probe must not trigger");
         }
+    }
+
+    #[test]
+    fn adaptive_cwnd_defaults_on_for_wan_and_preserves_192kib_on_lan() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean_cc = SingleLoopCcGuard::set(None);
+        let _unset = AdaptiveCwndGuard::set(None);
+
+        let t0 = Instant::now();
+        // Default WAN 5G (9.4 Mbps, 40ms RTT): BDP-proportional floor stays well below 192 KiB
+        let wan_bridge = Arc::new(MediaCcBridge::new());
+        wan_bridge.set_target_bitrate_kbps(9_400);
+        let mut wan_cc = MediaFriendlyCc::new(
+            Arc::new(MediaFriendlyCcConfig {
+                initial_window: 512 * 1024,
+                bridge: Some(wan_bridge),
+            }),
+            1200,
+        );
+        wan_cc.on_sent(t0, 1200, 1);
+        wan_cc.on_end_acks(t0 + Duration::from_millis(40), 0, false, Some(1));
+        assert!(
+            wan_cc.window() < 100 * 1024,
+            "default WAN 9.4 Mbps cwnd must use BDP floor (<100 KiB), got {}",
+            wan_cc.window()
+        );
+
+        // Default LAN (9.4 Mbps, 5ms RTT < 15ms): strictly preserves 192 KiB IDR floor
+        let lan_bridge = Arc::new(MediaCcBridge::new());
+        lan_bridge.set_target_bitrate_kbps(9_400);
+        let mut lan_cc = MediaFriendlyCc::new(
+            Arc::new(MediaFriendlyCcConfig {
+                initial_window: 512 * 1024,
+                bridge: Some(lan_bridge),
+            }),
+            1200,
+        );
+        lan_cc.on_sent(t0, 1200, 1);
+        lan_cc.on_end_acks(t0 + Duration::from_millis(5), 0, false, Some(1));
+        assert!(
+            lan_cc.window() >= 192 * 1024,
+            "LAN (<15ms RTT) must preserve 192 KiB IDR floor, got {}",
+            lan_cc.window()
+        );
+
+        // Explicit opt-out via "off" restores 192 KiB floor on WAN
+        let _off = AdaptiveCwndGuard::set(Some("off"));
+        let (win_off, delta_off) = exercise_adaptive_cwnd_workload();
+        assert_eq!(delta_off, 0);
+        assert!(win_off >= 192 * 1024, "QLINK_ADAPTIVE_CWND=off must restore 192 KiB floor");
     }
 }

@@ -6261,10 +6261,50 @@ async fn serve_peer(
                         // 8fps/138ms and Manual learns a soft wireless ceiling instead of stalling!
                         let mut sqc_applied_backoff = false;
                         if let Some(dec) = sqc_dec {
+                            let is_probe_rtt_phase = matches!(
+                                dec.reason,
+                                "sqc_probe_rtt_drain"
+                                    | "sqc_probe_rtt_observe"
+                                    | "sqc_probe_rtt_queue_cleared"
+                                    | "sqc_probe_rtt_restored"
+                            );
                             let fec_collapse_softcap = !is_auto_q
                                 && !live_route.is_lan()
                                 && (fec_unrec_1s >= 2 || combined_queue_ms >= 50.0);
-                            if !qlink_media::sqc::is_single_loop_cc_disabled()
+                            if !qlink_media::sqc::is_single_loop_cc_disabled() && is_probe_rtt_phase {
+                                let probe_floor = if matches!(
+                                    dec.reason,
+                                    "sqc_probe_rtt_drain" | "sqc_probe_rtt_observe"
+                                ) {
+                                    1_450
+                                } else if is_auto_q {
+                                    qlink_media::governor::auto_readability_floor_for(
+                                        live_route.is_lan(),
+                                        !live_route.is_relay(),
+                                    )
+                                } else {
+                                    manual_tier_floor_kbps(
+                                        br_cap,
+                                        live_route.is_lan(),
+                                        live_route.is_relay(),
+                                        false,
+                                    )
+                                };
+                                let next_br =
+                                    dec.video_bitrate_kbps.clamp(probe_floor, br_cap.max(probe_floor));
+                                if next_br != cur_br {
+                                    target_bitrate.store(next_br, Ordering::Relaxed);
+                                    video_sender_ctrl.set_rate_hints(next_br, cur_fps);
+                                }
+                                if dec.reason == "sqc_probe_rtt_queue_cleared" {
+                                    peer.on_manual_hold(next_br);
+                                    if !is_auto_q {
+                                        manual_congestion_ceil = Some((next_br, now_telem));
+                                        last_manual_ramp = now_telem;
+                                    }
+                                }
+                                sqc_applied_backoff = true;
+                            } else if !qlink_media::sqc::is_single_loop_cc_disabled()
                                 && (dec.reason == "sqc_gradient_asymmetric_backoff"
                                     || fec_collapse_softcap)
                             {

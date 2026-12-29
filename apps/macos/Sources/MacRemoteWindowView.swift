@@ -319,7 +319,7 @@ struct MacRemoteWindowView: View {
                             session.toggleControlHub(tab: .network)
                         }
                         .padding(.leading, hudLeadingInset)
-                        .padding(.top, hudTopInset)
+                        .padding(.top, hudTopInset(for: viewportSize))
                         Spacer()
                     }
                     Spacer()
@@ -476,8 +476,12 @@ struct MacRemoteWindowView: View {
         (session.uiConfig.mode != .topBar && session.uiConfig.sideEdge == .left) ? 62 : 14
     }
 
-    private var hudTopInset: CGFloat {
-        if session.uiConfig.mode == .topBar && session.uiConfig.topbarAlign == .left && session.uiConfig.pinned {
+    private func hudTopInset(for viewportSize: CGSize) -> CGFloat {
+        let topBarVisible = session.uiConfig.pinned || session.activePopup != .none
+        if session.uiConfig.mode == .topBar
+            && topBarVisible
+            && (session.uiConfig.topbarAlign == .left
+                || (session.uiConfig.topbarAlign == .center && viewportSize.width < 1500)) {
             return 56
         }
         return 12

@@ -181,17 +181,25 @@ pub struct DelayGradientEstimate {
     pub filtered_queue_delay_ms: f32,
 }
 
+const BASE_DELAY_BUCKETS: usize = 10;
+
 /// Packet-level one-way delay gradient & asymmetric trend filter (GCC/SCReAM style).
 ///
 /// Cancels arbitrary cross-machine monotonic clock offsets via `u16` wrap-safe anchor differences,
-/// tracks queuing build-up rapidly (`alpha_up = 0.35`) while decaying gently (`alpha_down = 0.12`)
-/// to resist wireless micro-jitter, and supports explicit `reset()` on path transitions.
+/// tracks minimum base delay in a time-based 10-second bucketed window (SCReAM RFC 8298 / Copa)
+/// so high packet rates never drift out standing bufferbloat queues, tracks queuing build-up
+/// rapidly (`alpha_up = 0.35`) while decaying gently (`alpha_down = 0.12`) to resist wireless
+/// micro-jitter, and supports explicit `reset()` on path transitions.
 #[derive(Clone, Debug, Default)]
 pub struct DelayGradientEstimator {
     anchor_recv_low: Option<u16>,
     anchor_send_low: Option<u16>,
     base_rel_offset_ms: f64,
     has_base: bool,
+    bucket_mins: [f64; BASE_DELAY_BUCKETS],
+    bucket_valid: [bool; BASE_DELAY_BUCKETS],
+    bucket_idx: usize,
+    bucket_start: Option<std::time::Instant>,
     filtered_queue_delay_ms: f64,
     gradient_ms_per_s: f64,
     last_group_at: Option<std::time::Instant>,
@@ -205,10 +213,56 @@ impl DelayGradientEstimator {
         self.anchor_send_low = None;
         self.base_rel_offset_ms = 0.0;
         self.has_base = false;
+        self.bucket_mins = [0.0; BASE_DELAY_BUCKETS];
+        self.bucket_valid = [false; BASE_DELAY_BUCKETS];
+        self.bucket_idx = 0;
+        self.bucket_start = None;
         self.filtered_queue_delay_ms = 0.0;
         self.gradient_ms_per_s = 0.0;
         self.last_group_at = None;
         self.last_group_filtered_ms = 0.0;
+    }
+
+    fn advance_buckets(&mut self, now: std::time::Instant) {
+        let Some(start) = self.bucket_start else {
+            self.bucket_start = Some(now);
+            self.bucket_idx = 0;
+            self.bucket_valid = [false; BASE_DELAY_BUCKETS];
+            return;
+        };
+        let elapsed_secs = now.saturating_duration_since(start).as_secs();
+        if elapsed_secs == 0 {
+            return;
+        }
+        if elapsed_secs >= BASE_DELAY_BUCKETS as u64 {
+            self.bucket_valid = [false; BASE_DELAY_BUCKETS];
+            self.bucket_idx = 0;
+            self.bucket_start = Some(now);
+        } else {
+            for _ in 0..elapsed_secs {
+                self.bucket_idx = (self.bucket_idx + 1) % BASE_DELAY_BUCKETS;
+                self.bucket_valid[self.bucket_idx] = false;
+            }
+            self.bucket_start = Some(start + std::time::Duration::from_secs(elapsed_secs));
+        }
+    }
+
+    fn record_bucket_offset(&mut self, rel_offset: f64) {
+        let idx = self.bucket_idx;
+        if !self.bucket_valid[idx] || rel_offset < self.bucket_mins[idx] {
+            self.bucket_mins[idx] = rel_offset;
+            self.bucket_valid[idx] = true;
+        }
+        let mut min_val = f64::INFINITY;
+        for i in 0..BASE_DELAY_BUCKETS {
+            if self.bucket_valid[i] && self.bucket_mins[i] < min_val {
+                min_val = self.bucket_mins[i];
+            }
+        }
+        if min_val.is_finite() {
+            self.base_rel_offset_ms = min_val;
+            self.has_base = true;
+        }
     }
 
     /// Observes an incoming media packet `(send_ts_ms_low, recv_mono_ms_low)` and updates the
@@ -224,6 +278,11 @@ impl DelayGradientEstimator {
             _ => {
                 self.anchor_recv_low = Some(recv_mono_ms_low);
                 self.anchor_send_low = Some(send_ts_ms_low);
+                self.bucket_mins = [0.0; BASE_DELAY_BUCKETS];
+                self.bucket_valid = [false; BASE_DELAY_BUCKETS];
+                self.bucket_idx = 0;
+                self.bucket_start = Some(now);
+                self.bucket_valid[0] = true;
                 self.base_rel_offset_ms = 0.0;
                 self.has_base = true;
                 self.last_group_at = Some(now);
@@ -234,27 +293,37 @@ impl DelayGradientEstimator {
 
         let d_recv = SkewSafeTransitFilter::diff_u16(recv_mono_ms_low, a_recv);
         let d_send = SkewSafeTransitFilter::diff_u16(send_ts_ms_low, a_send);
-        // Re-anchor cleanly before i16 wrap (> 20s) while preserving current filtered state.
+        self.advance_buckets(now);
+
+        // Re-anchor cleanly before i16 wrap (> 20s) while shifting historical bucket mins so
+        // standing queue visibility and historical min-delay spread remain continuous across wrap.
         if d_recv.abs() > 20_000 || d_send.abs() > 20_000 {
             let cur_q = self.filtered_queue_delay_ms;
+            let rel_offset_shift = f64::from(d_recv - d_send);
+            let mut any_valid = false;
+            for i in 0..BASE_DELAY_BUCKETS {
+                if self.bucket_valid[i] {
+                    self.bucket_mins[i] -= rel_offset_shift;
+                    any_valid = true;
+                }
+            }
             self.anchor_recv_low = Some(recv_mono_ms_low);
             self.anchor_send_low = Some(send_ts_ms_low);
-            self.base_rel_offset_ms = -cur_q;
-            self.has_base = true;
+            if any_valid {
+                self.record_bucket_offset(0.0);
+            } else {
+                self.bucket_mins[self.bucket_idx] = -cur_q;
+                self.bucket_valid[self.bucket_idx] = true;
+                self.base_rel_offset_ms = -cur_q;
+                self.has_base = true;
+            }
             self.last_group_at = Some(now);
             self.last_group_filtered_ms = cur_q;
             return self.snapshot();
         }
 
         let rel_offset = f64::from(d_recv - d_send);
-        if !self.has_base || rel_offset < self.base_rel_offset_ms {
-            self.base_rel_offset_ms = rel_offset;
-            self.has_base = true;
-        } else {
-            // Very slow upward drift (+0.002 * queue_delay) avoids permanent route-drift lock-in.
-            let q_cur = (rel_offset - self.base_rel_offset_ms).max(0.0);
-            self.base_rel_offset_ms += 0.002 * q_cur;
-        }
+        self.record_bucket_offset(rel_offset);
 
         let raw_q = (rel_offset - self.base_rel_offset_ms).clamp(0.0, 1000.0);
         // Asymmetric EWMA: rise fast on queue growth (0.35), decay conservatively (0.12).
@@ -528,6 +597,33 @@ mod tests {
         let after = est.snapshot();
         assert_eq!(after.filtered_queue_delay_ms, 0.0);
         assert_eq!(after.gradient_ms_per_s, 0.0);
+    }
+
+    #[test]
+    fn delay_gradient_retains_standing_queue_under_high_pps() {
+        let mut est = DelayGradientEstimator::default();
+        let t0 = std::time::Instant::now();
+        let offset: u16 = 30_000;
+        // Establish clean baseline over initial 50ms
+        for i in 0u64..10 {
+            let ms = i * 5;
+            let s = offset.wrapping_add(ms as u16);
+            let r = (ms as u16).wrapping_add(2);
+            est.observe_packet(s, r, t0 + std::time::Duration::from_millis(ms));
+        }
+        // Feed 3,000 packets over 3 seconds (1,000 pps, ~9.4 Mbps) with a +100ms standing queue.
+        // Time-based 10s rolling minimum must NOT erase the standing queue under high pps.
+        let mut last = DelayGradientEstimate::default();
+        for i in 0u64..3_000 {
+            let ms = 50 + i;
+            let s = offset.wrapping_add(ms as u16);
+            let r = (ms as u16).wrapping_add(2 + 100);
+            last = est.observe_packet(s, r, t0 + std::time::Duration::from_millis(ms));
+        }
+        assert!(
+            last.filtered_queue_delay_ms >= 80.0,
+            "10s bucketed base delay must retain +100ms standing queue at 1000 pps, got {last:?}"
+        );
     }
 
     #[test]

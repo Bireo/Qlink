@@ -211,7 +211,7 @@ struct MacRemoteNetHudOverlay: View {
         let net = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(8.6) : t.netFecP50Ms
         let sub = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.4) : t.decP50Ms
         let pres = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.8) : t.presentP50Ms
-        return String(format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms", cap, enc, net, sub, pres)
+        return String(format: "c%.1f·e%.1f·n%.1f·s%.1f·p%.1f ms", cap, enc, net, sub, pres)
     }
 
     private var effectiveKbps: Float {
@@ -255,7 +255,7 @@ struct MacRemoteNetHudOverlay: View {
                         .fill(dotColor)
                         .frame(width: 6.8, height: 6.8)
 
-                    Text("\(routeTag) · RTT \(Int(effectiveRtt.rounded()))ms · 延迟 \(String(format: "%.1f", effectiveFrameDelayMs))ms · \(Int(effectiveFps.rounded()))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
+                    Text("\(routeTag) · \(Int(effectiveRtt.rounded()))ms · 帧\(String(format: "%.1f", effectiveFrameDelayMs))ms · \(Int(effectiveFps.rounded()))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
                         .lineLimit(1)
@@ -340,6 +340,7 @@ struct MacFloatingControlBar: View {
             }
         }
         .frame(width: containerSize.width, height: containerSize.height)
+        .coordinateSpace(name: "macFloatingBarStage")
         .environment(\.colorScheme, .dark)
         .onAppear {
             scheduleBallIdleTuck()
@@ -363,7 +364,7 @@ struct MacFloatingControlBar: View {
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
                     .frame(width: 78, height: 6)
                     .padding(.top, 4)
-                    .position(x: topBarCenterX(estimatedWidth: 78), y: 10)
+                    .contentShape(Rectangle())
                     .onHover { hovering in
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                             isHoveringRevealPill = hovering
@@ -372,6 +373,7 @@ struct MacFloatingControlBar: View {
                     .onTapGesture {
                         isHoveringBar = true
                     }
+                    .position(x: topBarCenterX(estimatedWidth: 78), y: 10)
             }
 
             HStack(spacing: 4) {
@@ -653,13 +655,14 @@ struct MacFloatingControlBar: View {
                     .fill(isHoveringRevealPill ? Color(hex: 0x0A84FF).opacity(0.92) : Color(red: 0.12, green: 0.14, blue: 0.20).opacity(0.82))
                     .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
                     .frame(width: 6, height: 68)
-                    .position(x: isLeft ? 6 : containerSize.width - 6, y: centerY)
+                    .contentShape(Rectangle())
                     .onHover { hovering in
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                             isHoveringRevealPill = hovering
                         }
                     }
                     .onTapGesture { isHoveringBar = true }
+                    .position(x: isLeft ? 6 : containerSize.width - 6, y: centerY)
             }
 
             VStack(spacing: 4) {
@@ -789,7 +792,6 @@ struct MacFloatingControlBar: View {
             }
             .buttonStyle(.plain)
             .opacity(tucked ? 0.62 : 1.0)
-            .position(x: cx, y: cy)
             .contextMenu { layoutContextMenuItems }
             .onHover { hovering in
                 withAnimation(.easeInOut(duration: 0.18)) {
@@ -801,7 +803,7 @@ struct MacFloatingControlBar: View {
                 scheduleBallIdleTuck()
             }
             .gesture(
-                DragGesture()
+                DragGesture(coordinateSpace: .named("macFloatingBarStage"))
                     .onChanged { val in
                         if !isDragging {
                             isDragging = true
@@ -821,6 +823,7 @@ struct MacFloatingControlBar: View {
                         scheduleBallIdleTuck()
                     }
             )
+            .position(x: cx, y: cy)
             .animation(.spring(response: 0.28, dampingFraction: 0.86), value: tucked)
         }
     }
@@ -1289,13 +1292,13 @@ struct MacSessionInfoModal: View {
                         infoRow("端到端帧延迟", String(format: "%.1f ms (RTT %.1f ms)", t.displayFrameDelayMs, t.rttMs))
                         if t.segmentedSumMs > 0.1 {
                             infoRow(
-                                "分项耗时 (p50)",
+                                "分项 (采/编/网/提/显)",
                                 String(
-                                    format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms",
+                                    format: "%.1f+%.1f+%.1f+%.1f+%.1f ms",
                                     t.capP50Ms, t.encP50Ms, t.netFecP50Ms, t.decP50Ms, t.presentP50Ms
                                 )
                             )
-                            Text("注：sub 为解码提交耗时（非 GPU 解码完成耗时）")
+                            Text("注：提 (sub) 为解码提交耗时（非 GPU 解码完成耗时）")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .trailing)

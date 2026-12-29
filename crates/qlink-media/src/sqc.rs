@@ -66,6 +66,14 @@ pub struct SqcDecision {
     pub reason: &'static str,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProbeRttState {
+    started_at: Instant,
+    pre_probe_budget_kbps: u32,
+    pre_probe_rtt_ms: f64,
+    probe_min_rtt_ms: f64,
+}
+
 /// Sole authoritative owner of network bitrate budget + FEC overhead allocation (`NetSQC`).
 pub struct NetSqc {
     route: SqcRouteKind,
@@ -73,6 +81,13 @@ pub struct NetSqc {
     total_budget_kbps: u32,
     fec_ratio: f32,
     baseline_rtt_ms: f64,
+    rtt_win_min_ms: f64,
+    rtt_win_start: Option<Instant>,
+    last_baseline_drop_at: Option<Instant>,
+    baseline_at_last_drop_ms: f64,
+    first_sample_at: Option<Instant>,
+    probe_rtt: Option<ProbeRttState>,
+    last_probe_ended_at: Option<Instant>,
     lan_loss_streak: u32,
     lan_rtt_streak: u32,
     wan_jitter_streak: u32,
@@ -93,6 +108,13 @@ impl NetSqc {
             total_budget_kbps: initial_kbps.max(1_000),
             fec_ratio: if route == SqcRouteKind::LanDirect { 0.0 } else { 0.08 },
             baseline_rtt_ms: 0.0,
+            rtt_win_min_ms: f64::INFINITY,
+            rtt_win_start: None,
+            last_baseline_drop_at: None,
+            baseline_at_last_drop_ms: 0.0,
+            first_sample_at: None,
+            probe_rtt: None,
+            last_probe_ended_at: None,
             lan_loss_streak: 0,
             lan_rtt_streak: 0,
             wan_jitter_streak: 0,
@@ -121,12 +143,217 @@ impl NetSqc {
         self.wan_jitter_streak = 0;
         self.clean_windows = 0;
         self.baseline_rtt_ms = 0.0;
+        self.rtt_win_min_ms = f64::INFINITY;
+        self.rtt_win_start = None;
+        self.last_baseline_drop_at = None;
+        self.baseline_at_last_drop_ms = 0.0;
+        self.first_sample_at = None;
+        self.probe_rtt = None;
+        self.last_probe_ended_at = None;
         self.last_backoff_at = None;
         self.last_ramp_at = None;
         self.clean_since = None;
         self.last_gradient_backoff_at = None;
         self.last_gradient_ramp_at = None;
         self.delivery_rate_ema_kbps = 0.0;
+    }
+
+    /// Time-based 10-second windowed minimum RTT baseline (BBR/Copa style):
+    /// lowers promptly when RTT drops, and only raises to the 10-second window minimum once
+    /// a full 10s window elapses so 40Hz samples never absorb standing cellular bufferbloat.
+    fn update_baseline_rtt(&mut self, rtt_ms: f64, now: Instant) {
+        if self.first_sample_at.is_none() {
+            self.first_sample_at = Some(now);
+        }
+        if !(rtt_ms > 0.0 && rtt_ms.is_finite()) {
+            return;
+        }
+        if self.baseline_rtt_ms <= 0.0 {
+            self.baseline_rtt_ms = rtt_ms;
+            self.baseline_at_last_drop_ms = rtt_ms;
+            self.rtt_win_min_ms = rtt_ms;
+            self.rtt_win_start = Some(now);
+            self.last_baseline_drop_at = Some(now);
+            return;
+        }
+        if rtt_ms < self.baseline_rtt_ms {
+            self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + rtt_ms * 0.2;
+            if self.baseline_at_last_drop_ms - self.baseline_rtt_ms >= 5.0 {
+                self.last_baseline_drop_at = Some(now);
+                self.baseline_at_last_drop_ms = self.baseline_rtt_ms;
+            }
+        }
+        match self.rtt_win_start {
+            None => {
+                self.rtt_win_start = Some(now);
+                self.rtt_win_min_ms = rtt_ms;
+            }
+            Some(win_start) => {
+                self.rtt_win_min_ms = self.rtt_win_min_ms.min(rtt_ms);
+                if now.saturating_duration_since(win_start) >= Duration::from_secs(10) {
+                    let win_min = self.rtt_win_min_ms.min(600.0);
+                    if win_min > self.baseline_rtt_ms {
+                        self.baseline_rtt_ms = win_min;
+                        self.baseline_at_last_drop_ms = win_min;
+                    }
+                    self.rtt_win_start = Some(now);
+                    self.rtt_win_min_ms = rtt_ms;
+                }
+            }
+        }
+    }
+
+    /// Periodic BBR/Copa-style `ProbeRTT` standing-queue drain on non-LAN links.
+    /// Temporarily paces at 60% for 250ms and 85% for 250ms to distinguish standing cellular
+    /// bufferbloat (RTT drops >= 20ms -> snap baseline & settle at 82%) from true physical
+    /// propagation delay (RTT flat -> restore 100% budget immediately).
+    #[allow(clippy::too_many_arguments)]
+    fn step_probe_rtt(
+        &mut self,
+        rtt_ms: f64,
+        transport_loss_pct: f32,
+        fec_unrec_frames: u32,
+        local_drop_frames: u32,
+        q_est: f64,
+        ceiling: u32,
+        now: Instant,
+    ) -> Option<SqcDecision> {
+        if self.route == SqcRouteKind::LanDirect {
+            self.probe_rtt = None;
+            return None;
+        }
+
+        if let Some(mut state) = self.probe_rtt {
+            if transport_loss_pct >= 5.0 || fec_unrec_frames >= 3 || local_drop_frames > 0 {
+                self.probe_rtt = None;
+                self.last_probe_ended_at = Some(now);
+                return None;
+            }
+            if rtt_ms > 0.0 && rtt_ms.is_finite() {
+                state.probe_min_rtt_ms = state.probe_min_rtt_ms.min(rtt_ms);
+            }
+            let elapsed = now.saturating_duration_since(state.started_at);
+            if elapsed < Duration::from_millis(250) {
+                self.probe_rtt = Some(state);
+                let drained = ((state.pre_probe_budget_kbps as f32) * 0.60)
+                    .round()
+                    .clamp(1_450.0, ceiling as f32) as u32;
+                return Some(SqcDecision {
+                    total_budget_kbps: drained,
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(drained, self.fec_ratio),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "sqc_probe_rtt_drain",
+                });
+            }
+            if elapsed < Duration::from_millis(500) {
+                self.probe_rtt = Some(state);
+                let observe = ((state.pre_probe_budget_kbps as f32) * 0.85)
+                    .round()
+                    .clamp(1_450.0, ceiling as f32) as u32;
+                return Some(SqcDecision {
+                    total_budget_kbps: observe,
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(observe, self.fec_ratio),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "sqc_probe_rtt_observe",
+                });
+            }
+
+            // Probe complete (>= 500ms)
+            self.probe_rtt = None;
+            self.last_probe_ended_at = Some(now);
+            if state.probe_min_rtt_ms + 20.0 <= state.pre_probe_rtt_ms {
+                let prev = self.total_budget_kbps;
+                self.baseline_rtt_ms = state.probe_min_rtt_ms;
+                self.baseline_at_last_drop_ms = state.probe_min_rtt_ms;
+                self.rtt_win_min_ms = state.probe_min_rtt_ms;
+                self.rtt_win_start = Some(now);
+                self.last_baseline_drop_at = Some(now);
+                self.total_budget_kbps = ((state.pre_probe_budget_kbps as f32) * 0.82)
+                    .round()
+                    .clamp(1_450.0, ceiling as f32) as u32;
+                self.clean_windows = 0;
+                self.clean_since = None;
+                emit_decision_trace(
+                    ControllerSource::Governor,
+                    DecisionParam::BitrateKbps,
+                    f64::from(prev),
+                    f64::from(self.total_budget_kbps),
+                    "sqc_probe_rtt_queue_cleared",
+                    DecisionContext {
+                        rtt_ms: state.probe_min_rtt_ms,
+                        loss_percent: transport_loss_pct,
+                        ..Default::default()
+                    },
+                );
+                return Some(SqcDecision {
+                    total_budget_kbps: self.total_budget_kbps,
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(
+                        self.total_budget_kbps,
+                        self.fec_ratio,
+                    ),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "sqc_probe_rtt_queue_cleared",
+                });
+            } else {
+                self.total_budget_kbps = state.pre_probe_budget_kbps.min(ceiling);
+                return Some(SqcDecision {
+                    total_budget_kbps: self.total_budget_kbps,
+                    video_bitrate_kbps: Self::video_bitrate_for_budget(
+                        self.total_budget_kbps,
+                        self.fec_ratio,
+                    ),
+                    fec_ratio: self.fec_ratio,
+                    step_down_operating_point: false,
+                    reason: "sqc_probe_rtt_restored",
+                });
+            }
+        }
+
+        // Trigger conditions for starting a new ProbeRTT cycle (skip during acute >=100ms bloat burst)
+        let probe_cooled = self
+            .last_probe_ended_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+        let baseline_stale = self
+            .last_baseline_drop_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+        let initial_check_due = self.last_probe_ended_at.is_none()
+            && self
+                .first_sample_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4));
+
+        if rtt_ms >= 90.0
+            && rtt_ms.is_finite()
+            && q_est < 100.0
+            && transport_loss_pct < 3.0
+            && fec_unrec_frames == 0
+            && local_drop_frames == 0
+            && self.total_budget_kbps > 2_500
+            && probe_cooled
+            && (baseline_stale || initial_check_due)
+        {
+            let pre_budget = self.total_budget_kbps.min(ceiling);
+            self.probe_rtt = Some(ProbeRttState {
+                started_at: now,
+                pre_probe_budget_kbps: pre_budget,
+                pre_probe_rtt_ms: rtt_ms,
+                probe_min_rtt_ms: rtt_ms,
+            });
+            let drained = ((pre_budget as f32) * 0.60)
+                .round()
+                .clamp(1_450.0, ceiling as f32) as u32;
+            return Some(SqcDecision {
+                total_budget_kbps: drained,
+                video_bitrate_kbps: Self::video_bitrate_for_budget(drained, self.fec_ratio),
+                fec_ratio: self.fec_ratio,
+                step_down_operating_point: false,
+                reason: "sqc_probe_rtt_drain",
+            });
+        }
+
+        None
     }
 
     /// Feeds measured Receiver delivery throughput (`rx_bytes_delta / dt`, in kbps) into an EWMA
@@ -218,23 +445,17 @@ impl NetSqc {
     /// operating-point decision.
     pub fn on_telemetry(&mut self, s: TelemetrySampleV2, now: Instant) -> SqcDecision {
         let ceiling = s.bitrate_ceiling_kbps.max(1_000);
-        if s.rtt_ms > 0.0 && s.rtt_ms.is_finite() {
-            if self.baseline_rtt_ms <= 0.0 {
-                self.baseline_rtt_ms = s.rtt_ms;
-            } else if s.rtt_ms < self.baseline_rtt_ms {
-                self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + s.rtt_ms * 0.2;
-            } else if s.rtt_ms < self.baseline_rtt_ms * 1.5 && self.baseline_rtt_ms < 600.0 {
-                // Track true physical baseline RTT up to 600ms (overseas/proxy/satellite) while
-                // never allowing multi-second bufferbloat spikes to poison `baseline_rtt_ms`!
-                self.baseline_rtt_ms = (self.baseline_rtt_ms * 0.995 + s.rtt_ms * 0.005).min(600.0);
-            }
-        }
+        self.update_baseline_rtt(s.rtt_ms, now);
         let rtt_delta = (s.rtt_ms - self.baseline_rtt_ms).max(0.0);
 
         // 1. Local Viewer decode/render bottleneck isolation:
         //    `local_drop_frames > 0` while transport loss is clean (< 0.5%) -> step down
         //    operating point (resolution/FPS) ONLY; NEVER inflate FEC or halve network bitrate!
         if s.local_drop_frames > 0 && s.transport_loss_pct < 0.5 && s.fec_unrec_frames == 0 {
+            if self.probe_rtt.is_some() {
+                self.probe_rtt = None;
+                self.last_probe_ended_at = Some(now);
+            }
             return SqcDecision {
                 total_budget_kbps: self.total_budget_kbps.min(ceiling),
                 video_bitrate_kbps: Self::video_bitrate_for_budget(
@@ -245,6 +466,18 @@ impl NetSqc {
                 step_down_operating_point: true,
                 reason: "local_decode_bottleneck_step_down",
             };
+        }
+
+        if let Some(dec) = self.step_probe_rtt(
+            s.rtt_ms,
+            s.transport_loss_pct,
+            s.fec_unrec_frames,
+            s.local_drop_frames,
+            0.0,
+            ceiling,
+            now,
+        ) {
+            return dec;
         }
 
         // 2. Single-frame deadzone: tiny isolated hiccup causes ZERO backoff!
@@ -491,18 +724,14 @@ impl NetSqc {
         }
 
         let ceiling = s.bitrate_ceiling_kbps.max(1_000);
-        if s.rtt_ms > 0.0 && s.rtt_ms.is_finite() {
-            if self.baseline_rtt_ms <= 0.0 {
-                self.baseline_rtt_ms = s.rtt_ms;
-            } else if s.rtt_ms < self.baseline_rtt_ms {
-                self.baseline_rtt_ms = self.baseline_rtt_ms * 0.8 + s.rtt_ms * 0.2;
-            } else if s.rtt_ms < self.baseline_rtt_ms * 1.5 && self.baseline_rtt_ms < 600.0 {
-                self.baseline_rtt_ms = (self.baseline_rtt_ms * 0.995 + s.rtt_ms * 0.005).min(600.0);
-            }
-        }
+        self.update_baseline_rtt(s.rtt_ms, now);
 
         // Preserve 3-domain local decode bottleneck isolation.
         if s.local_drop_frames > 0 && s.transport_loss_pct < 0.5 && s.fec_unrec_frames == 0 {
+            if self.probe_rtt.is_some() {
+                self.probe_rtt = None;
+                self.last_probe_ended_at = Some(now);
+            }
             let capped = self.total_budget_kbps.min(ceiling);
             return SqcDecision {
                 total_budget_kbps: capped,
@@ -526,6 +755,17 @@ impl NetSqc {
         } else {
             0.0
         };
+        if let Some(dec) = self.step_probe_rtt(
+            s.rtt_ms,
+            s.transport_loss_pct,
+            s.fec_unrec_frames,
+            s.local_drop_frames,
+            q_est,
+            ceiling,
+            now,
+        ) {
+            return dec;
+        }
         let severe_loss = s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4;
         let queue_over = q_est > q_th;
         let gradient_rising = s.gradient_ms_per_s > g_th && q_est > 0.4 * q_th;
@@ -1202,5 +1442,172 @@ mod tests {
             "congested queue (95ms) must still cap FEC at <=0.16, got {}",
             d_cong.fec_ratio
         );
+    }
+
+    #[test]
+    fn probe_rtt_drains_5g_standing_queue_and_lowers_baseline() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+
+        // Simulate 5G DirectP2p locked in a 220ms standing bufferbloat queue with 0% loss
+        for step in 0..40u64 {
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 0.0,
+                    queue_delay_ms: 0.0,
+                    rtt_ms: 220.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 9_400,
+                    bitrate_ceiling_kbps: 10_000,
+                },
+                t0 + Duration::from_millis(step * 100),
+            );
+            assert_ne!(d.reason, "sqc_probe_rtt_drain");
+        }
+
+        // At t = 4.0s, initial standing-queue ProbeRTT triggers Drain (60%)
+        let drain_start = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 0.0,
+                rtt_ms: 220.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 9_400,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0 + Duration::from_millis(4_000),
+        );
+        assert_eq!(drain_start.reason, "sqc_probe_rtt_drain");
+        assert_eq!(drain_start.total_budget_kbps, 6_000);
+
+        // During Drain & Observe, RTT drops to true physical 55ms
+        let drain_mid = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: -20.0,
+                queue_delay_ms: 0.0,
+                rtt_ms: 120.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 6_000,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0 + Duration::from_millis(4_150),
+        );
+        assert_eq!(drain_mid.reason, "sqc_probe_rtt_drain");
+
+        let observe = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: -10.0,
+                queue_delay_ms: 0.0,
+                rtt_ms: 55.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 7_500,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0 + Duration::from_millis(4_300),
+        );
+        assert_eq!(observe.reason, "sqc_probe_rtt_observe");
+        assert_eq!(observe.total_budget_kbps, 8_500);
+
+        // At t = 4.5s, ProbeRTT completes: confirms standing bloat, snaps baseline, lowers budget
+        let done = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 0.0,
+                rtt_ms: 55.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 8_000,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0 + Duration::from_millis(4_500),
+        );
+        assert_eq!(done.reason, "sqc_probe_rtt_queue_cleared");
+        assert!(
+            sqc.baseline_rtt_ms <= 60.0,
+            "baseline_rtt_ms must snap to drained physical floor <= 60ms, got {}",
+            sqc.baseline_rtt_ms
+        );
+        assert!(
+            done.total_budget_kbps < 9_000,
+            "standing-queue confirmation must settle budget below bloat rate (<9000), got {}",
+            done.total_budget_kbps
+        );
+    }
+
+    #[test]
+    fn probe_rtt_preserves_overseas_true_propagation_rtt() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+
+        // True overseas 180ms physical RTT: stays 180ms even during drain
+        for step in 0..=45u64 {
+            let ms = step * 100;
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 0.0,
+                    queue_delay_ms: 0.0,
+                    rtt_ms: 180.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 9_500,
+                    bitrate_ceiling_kbps: 10_000,
+                },
+                t0 + Duration::from_millis(ms),
+            );
+            if ms == 4_000 {
+                assert_eq!(d.reason, "sqc_probe_rtt_drain");
+            } else if ms == 4_300 {
+                assert_eq!(d.reason, "sqc_probe_rtt_observe");
+            } else if ms == 4_500 {
+                assert_eq!(d.reason, "sqc_probe_rtt_restored");
+                assert_eq!(
+                    d.total_budget_kbps, 10_000,
+                    "overseas physical propagation RTT must restore 100% budget"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_rtt_never_triggers_on_lan() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::LanDirect, 20_000, TuningProfile::default());
+
+        for step in 0..=60u64 {
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 0.0,
+                    queue_delay_ms: 0.0,
+                    rtt_ms: 120.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 18_000,
+                    bitrate_ceiling_kbps: 20_000,
+                },
+                t0 + Duration::from_millis(step * 250),
+            );
+            assert!(
+                !d.reason.starts_with("sqc_probe_rtt"),
+                "ProbeRTT must never trigger on LanDirect (step {step}: {})",
+                d.reason
+            );
+        }
     }
 }
