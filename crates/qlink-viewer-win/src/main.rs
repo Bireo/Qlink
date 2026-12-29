@@ -413,6 +413,125 @@ fn set_device_unlock_enabled(target_device_id: &str, enabled: bool) -> bool {
     }
 }
 
+fn parse_cli_quality_intent(raw: &str) -> Option<qlink_proto::control::QualityIntentMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "office_text" | "office-text" | "office" => {
+            Some(qlink_proto::control::QualityIntentMode::OfficeText)
+        }
+        "gaming" | "game" => Some(qlink_proto::control::QualityIntentMode::Gaming),
+        "power_save" | "power-save" | "powersave" => {
+            Some(qlink_proto::control::QualityIntentMode::PowerSave)
+        }
+        "auto" => Some(qlink_proto::control::QualityIntentMode::Auto),
+        _ => None,
+    }
+}
+
+fn build_viewer_quality_intent(
+    quality_idx: u8,
+    target_fps: u32,
+    init_bitrate: u32,
+    true_color_444: bool,
+    scale_pct: u32,
+    cli_intent: Option<qlink_proto::control::QualityIntentMode>,
+) -> qlink_proto::control::QualityIntent {
+    let (is_auto, br) = match quality_idx {
+        1 => (false, 6_000),
+        2 => (false, 14_000),
+        3 => (false, 24_000),
+        4 => (false, 40_000),
+        5 => (false, 60_000),
+        _ => (true, init_bitrate),
+    };
+    let sc = scale_pct.clamp(50, 100);
+    let mode = cli_intent.unwrap_or(qlink_proto::control::QualityIntentMode::Auto);
+    qlink_proto::control::QualityIntent {
+        mode: mode as i32,
+        manual_bitrate_kbps: if is_auto { 0 } else { br },
+        max_fps: target_fps,
+        manual_scale_pct: sc,
+        allow_444: true_color_444,
+    }
+}
+
+/// Resolves HUD end-to-end frame latency (ms) consistently with segmented pipeline telemetry.
+/// Uses `snap.total_p50_ms` when available (>0.5ms), otherwise the exact sum of the 5 segments
+/// (`cap + enc + net_fec + dec + present`), falling back to `fallback_ms` only before samples arrive.
+fn resolve_hud_frame_delay_ms(
+    snap: &qlink_media::telemetry::LatencySnapshot,
+    fallback_ms: f64,
+) -> f64 {
+    if snap.total_p50_ms > 0.5 {
+        return f64::from(snap.total_p50_ms);
+    }
+    let seg_sum = f64::from(
+        snap.cap_p50_ms
+            + snap.enc_p50_ms
+            + snap.net_fec_p50_ms
+            + snap.dec_p50_ms
+            + snap.present_p50_ms,
+    );
+    if seg_sum > 0.5 {
+        seg_sum
+    } else {
+        fallback_ms
+    }
+}
+
+/// Resolves HUD FPS from true DXGI-confirmed `displayed` presents when >0, falling back cleanly
+/// to `submitted`, then `decoded` / window decoded FPS (or `rx_fps` in headless mode).
+fn resolve_hud_fps(
+    headless: bool,
+    rx_fps: f64,
+    decoded_window_fps: f64,
+    rates: qlink_media::telemetry::FrameRates,
+) -> f64 {
+    if headless {
+        return rx_fps;
+    }
+    if rates.displayed > 0 {
+        f64::from(rates.displayed)
+    } else if rates.submitted > 0 {
+        f64::from(rates.submitted)
+    } else if rates.decoded > 0 {
+        f64::from(rates.decoded)
+    } else {
+        decoded_window_fps
+    }
+}
+
+/// Builds the bidirectional `HostCommand` control message instructing Host to enable or disable
+/// downstream `0x06` BGP Assist mirroring (`"assist:on"` / `"assist:off"`).
+fn build_relay_assist_host_command(enabled: bool) -> qlink_proto::control::HostCommand {
+    qlink_proto::control::HostCommand {
+        action: qlink_proto::control::HostActionKind::Unspecified as i32,
+        enabled,
+        arg: if enabled { "assist:on" } else { "assist:off" }.to_string(),
+    }
+}
+
+/// Computes the effective relay-assist toggle state shown in Viewer UI, staying synced when
+/// launched with `--force-relay`.
+fn effective_relay_assist_ui(cli_force_relay_active: bool, relay_assist_session: bool) -> bool {
+    cli_force_relay_active || relay_assist_session
+}
+
+/// Applies a user `ToggleRelayAssist` click to `(cli_force_relay_active, relay_assist_session)`.
+/// Returns `true` when a reconnect is required (exiting `--force-relay` back to direct-first).
+fn apply_toggle_relay_assist(
+    cli_force_relay_active: &mut bool,
+    relay_assist_session: &mut bool,
+) -> bool {
+    if *cli_force_relay_active {
+        *cli_force_relay_active = false;
+        *relay_assist_session = false;
+        true
+    } else {
+        *relay_assist_session = !*relay_assist_session;
+        false
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     enable_dpi_and_timer_precision();
@@ -667,12 +786,7 @@ async fn main() -> Result<()> {
                 5u8
             }
         });
-    let cli_intent_mode = match args.quality_intent.trim().to_ascii_lowercase().as_str() {
-        "office_text" => Some(qlink_proto::control::QualityIntentMode::OfficeText),
-        "gaming" => Some(qlink_proto::control::QualityIntentMode::Gaming),
-        "power_save" => Some(qlink_proto::control::QualityIntentMode::PowerSave),
-        _ => None,
-    };
+    let cli_intent_mode = parse_cli_quality_intent(&args.quality_intent);
     let mut target_fps_sel = init_fps;
     #[cfg(windows)]
     if target_fps_sel > 60 {
@@ -775,6 +889,8 @@ async fn main() -> Result<()> {
         let mic_flag = local_mic_enabled.clone();
         let vo_flag = view_only_flag.clone();
         let dsp_for_mic = audio_dsp;
+        #[cfg(windows)]
+        let gui_for_mic = gui.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
@@ -788,11 +904,14 @@ async fn main() -> Result<()> {
                 let frame_samples = AUDIO_FRAME_SAMPLES * 2;
                 let mut seq = 1u32;
                 let mut ts_48k = 0u32;
+                let mut last_mic_settings_open: Option<Instant> = None;
+                let mut reopen_retries_left: u8 = 0;
                 loop {
                     if !mic_flag.load(std::sync::atomic::Ordering::Relaxed)
                         || vo_flag.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         cap = None;
+                        reopen_retries_left = 0;
                         pcm_buf.clear();
                         mic_adpcm.reset();
                         if let Some(ref d) = dsp_for_mic {
@@ -803,54 +922,134 @@ async fn main() -> Result<()> {
                     }
                     if cap.is_none() {
                         match WasapiMicCapture::open() {
-                            Ok(c) => cap = Some(c),
+                            Ok(c) => {
+                                cap = Some(c);
+                                reopen_retries_left = 0;
+                            }
                             Err(e) => {
-                                tracing::warn!(error = %e, "Local microphone unavailable (WASAPI)");
+                                let err_text = format!("{e:#}");
+                                let is_denied = err_text.contains("0x80070005")
+                                    || err_text.contains("80070005")
+                                    || err_text.to_ascii_lowercase().contains("access is denied")
+                                    || err_text.contains("拒绝访问");
+                                if !is_denied && reopen_retries_left > 0 {
+                                    reopen_retries_left -= 1;
+                                    tracing::warn!(
+                                        error = %err_text,
+                                        retries_left = reopen_retries_left,
+                                        "WASAPI microphone auto-reopen failed transiently; retrying"
+                                    );
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                                tracing::warn!(error = %err_text, is_denied, "Local microphone unavailable (WASAPI)");
                                 mic_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                                if let Some(ref g) = gui_for_mic {
+                                    g.set_mic_active(false);
+                                    if is_denied {
+                                        g.show_nudge_pill(
+                                            "麦克风权限被系统阻止，正在打开 Windows 隐私设置（请允许桌面应用访问麦克风）".to_string(),
+                                        );
+                                        if last_mic_settings_open
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                        {
+                                            last_mic_settings_open = Some(Instant::now());
+                                            let _ = std::thread::Builder::new()
+                                                .name("mic-privacy-settings".into())
+                                                .spawn(|| {
+                                                    use windows::core::w;
+                                                    use windows::Win32::System::Com::{
+                                                        CoInitializeEx, CoUninitialize,
+                                                        COINIT_APARTMENTTHREADED,
+                                                    };
+                                                    use windows::Win32::UI::Shell::ShellExecuteW;
+                                                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                                                    unsafe {
+                                                        let hr = CoInitializeEx(
+                                                            None,
+                                                            COINIT_APARTMENTTHREADED,
+                                                        );
+                                                        let _ = ShellExecuteW(
+                                                            None,
+                                                            w!("open"),
+                                                            w!("ms-settings:privacy-microphone"),
+                                                            None,
+                                                            None,
+                                                            SW_SHOWNORMAL,
+                                                        );
+                                                        if hr.is_ok() {
+                                                            CoUninitialize();
+                                                        }
+                                                    }
+                                                });
+                                        }
+                                    } else {
+                                        g.show_nudge_pill("未检测到可用麦克风设备，无法开启语音".to_string());
+                                    }
+                                }
                                 std::thread::sleep(Duration::from_millis(200));
                                 continue;
                             }
                         }
                     }
+                    let mut mic_invalidated = false;
                     if let Some(ref c) = cap {
-                        let _ = c.drain_samples(&mut pcm_buf);
-                        while pcm_buf.len() >= frame_samples {
-                            let mut frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
-                            if let Some(ref d) = dsp_for_mic {
-                                // 10ms (480-sample mono) PBFDAF AEC3 via Wait-Free SPSC fixed-frame ring (0 heap alloc).
-                                let chunk_pairs = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
-                                let mut clean_stereo = Vec::with_capacity(frame.len());
-                                let mut failed = false;
-                                for slice in frame.chunks_exact(chunk_pairs * 2) {
-                                    let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
-                                    for (i, lr) in slice.chunks_exact(2).enumerate() {
-                                        mono_frame.samples[i] =
-                                            ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
-                                    }
-                                    mono_frame.len = chunk_pairs as u16;
-                                    if d.try_submit_mic_frame(mono_frame) {
-                                        if let Some(out_frame) =
-                                            d.recv_clean_frame_timeout(Duration::from_millis(8))
-                                        {
-                                            for &s in out_frame.as_slice() {
-                                                clean_stereo.push(s);
-                                                clean_stereo.push(s);
-                                            }
-                                            continue;
+                        if let Err(e) = c.drain_samples(&mut pcm_buf) {
+                            tracing::warn!(
+                                error = %format!("{e:#}"),
+                                "WASAPI microphone capture invalidated/failed; dropping device and scheduling auto-reopen"
+                            );
+                            mic_invalidated = true;
+                        } else {
+                            while pcm_buf.len() >= frame_samples {
+                                let mut frame: Vec<i16> = pcm_buf.drain(..frame_samples).collect();
+                                if let Some(ref d) = dsp_for_mic {
+                                    // 10ms (480-sample mono) PBFDAF AEC3 via Wait-Free SPSC fixed-frame ring (0 heap alloc).
+                                    let chunk_pairs = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
+                                    let mut clean_stereo = Vec::with_capacity(frame.len());
+                                    let mut failed = false;
+                                    for slice in frame.chunks_exact(chunk_pairs * 2) {
+                                        let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
+                                        for (i, lr) in slice.chunks_exact(2).enumerate() {
+                                            mono_frame.samples[i] =
+                                                ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
                                         }
+                                        mono_frame.len = chunk_pairs as u16;
+                                        if d.try_submit_mic_frame(mono_frame) {
+                                            if let Some(out_frame) =
+                                                d.recv_clean_frame_timeout(Duration::from_millis(8))
+                                            {
+                                                for &s in out_frame.as_slice() {
+                                                    clean_stereo.push(s);
+                                                    clean_stereo.push(s);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        failed = true;
+                                        break;
                                     }
-                                    failed = true;
-                                    break;
+                                    if !failed && clean_stereo.len() == frame.len() {
+                                        frame = clean_stereo;
+                                    }
                                 }
-                                if !failed && clean_stereo.len() == frame.len() {
-                                    frame = clean_stereo;
-                                }
+                                let encoded = mic_adpcm.encode_packet(&frame);
+                                let _ = mic_tx.try_send((seq, ts_48k, encoded));
+                                seq = seq.wrapping_add(1);
+                                ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
                             }
-                            let encoded = mic_adpcm.encode_packet(&frame);
-                            let _ = mic_tx.try_send((seq, ts_48k, encoded));
-                            seq = seq.wrapping_add(1);
-                            ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
                         }
+                    }
+                    if mic_invalidated {
+                        cap = None;
+                        pcm_buf.clear();
+                        mic_adpcm.reset();
+                        if let Some(ref d) = dsp_for_mic {
+                            d.reset();
+                        }
+                        reopen_retries_left = 4;
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -1320,7 +1519,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-            client_version: "2.2.9".into(),
+            client_version: "2.3.0".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,
@@ -1778,10 +1977,12 @@ async fn main() -> Result<()> {
                    enc_hw: bool| {
         #[cfg(windows)]
         if let Some(ref w) = gui_opt {
-            let snap = session_latency
+            let (snap, rates) = session_latency
                 .lock()
-                .map(|lt| lt.snapshot())
+                .map(|lt| (lt.snapshot(), lt.frame_rates()))
                 .unwrap_or_default();
+            let resolved_frame_delay = resolve_hud_frame_delay_ms(&snap, frame_delay_ms);
+            let resolved_fps = resolve_hud_fps(args.headless, fps, fps, rates);
             w.update_ui_state(window::ViewerUiState {
                 view_only,
                 muted,
@@ -1801,10 +2002,10 @@ async fn main() -> Result<()> {
                 relay_assist,
                 is_relay_only: session.current_route_live().is_relay(),
                 route_label: session.current_route_label(),
-                fps,
+                fps: resolved_fps,
                 mbps,
                 rtt_ms,
-                frame_delay_ms,
+                frame_delay_ms: resolved_frame_delay,
                 loss_pct,
                 res_w: res.0,
                 res_h: res.1,
@@ -1845,28 +2046,15 @@ async fn main() -> Result<()> {
         scale_pct: u32,
         cli_intent: Option<qlink_proto::control::QualityIntentMode>,
     ) {
-        let (auto_i, br) = match quality_idx {
-            1 => (0, 6_000),
-            2 => (0, 14_000),
-            3 => (0, 24_000),
-            4 => (0, 40_000),
-            5 => (0, 60_000),
-            _ => (1, init_bitrate),
-        };
-        let sc = scale_pct.clamp(50, 100);
-        // Scene Intent removed: always send normalized `Auto` carrying bitrate/FPS/scale/chroma.
-        let _ = cli_intent;
-        let _ = sess
-            .send_control(ControlPayload::QualityIntent(
-                qlink_proto::control::QualityIntent {
-                    mode: qlink_proto::control::QualityIntentMode::Auto as i32,
-                    manual_bitrate_kbps: if auto_i == 1 { 0 } else { br },
-                    max_fps: target_fps,
-                    manual_scale_pct: sc,
-                    allow_444: true_color_444,
-                },
-            ))
-            .await;
+        let intent = build_viewer_quality_intent(
+            quality_idx,
+            target_fps,
+            init_bitrate,
+            true_color_444,
+            scale_pct,
+            cli_intent,
+        );
+        let _ = sess.send_control(ControlPayload::QualityIntent(intent)).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1883,6 +2071,7 @@ async fn main() -> Result<()> {
         privacy_wallpaper: &str,
         host_muted: bool,
         lock_on_exit: bool,
+        relay_assist: bool,
     ) {
         let _ = sess
             .send_control(ControlPayload::HostCommand(qlink_proto::control::HostCommand {
@@ -1917,6 +2106,11 @@ async fn main() -> Result<()> {
                     enabled: true,
                     arg: String::new(),
                 }))
+                .await;
+        }
+        if relay_assist {
+            let _ = sess
+                .send_control(ControlPayload::HostCommand(build_relay_assist_host_command(true)))
                 .await;
         }
     }
@@ -2191,7 +2385,7 @@ async fn main() -> Result<()> {
         target_fps_sel,
         true_color_444,
         scale_pct_sel,
-        relay_assist_session,
+        effective_relay_assist_ui(cli_force_relay_active, relay_assist_session),
         last_fps,
         last_mbps,
         session.conn.rtt().as_secs_f64() * 1000.0,
@@ -2280,7 +2474,7 @@ async fn main() -> Result<()> {
                     target_fps_sel,
                     true_color_444,
                     scale_pct_sel,
-                    relay_assist_session,
+                    effective_relay_assist_ui(cli_force_relay_active, relay_assist_session),
                     last_fps,
                     last_mbps,
                     last_rtt,
@@ -2617,22 +2811,67 @@ async fn main() -> Result<()> {
                         .await;
                     }
                     ViewerShortcutAction::ToggleRelayAssist => {
-                        cli_force_relay_active = false;
-                        relay_assist_session = !relay_assist_session;
-                        switch_relay_requested = true;
+                        if apply_toggle_relay_assist(
+                            &mut cli_force_relay_active,
+                            &mut relay_assist_session,
+                        ) {
+                            switch_relay_requested = true;
+                            push_ui(
+                                &gui,
+                                live_view_only,
+                                local_audio_muted.load(std::sync::atomic::Ordering::Relaxed),
+                                host_muted_active,
+                                lock_on_disconnect,
+                                local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                                clipboard_enabled,
+                                host_privacy_active,
+                                &host_privacy_wallpaper,
+                                show_net_hud,
+                                host_display_count,
+                                host_active_display,
+                                quality_idx,
+                                target_fps_sel,
+                                true_color_444,
+                                scale_pct_sel,
+                                effective_relay_assist_ui(
+                                    cli_force_relay_active,
+                                    relay_assist_session,
+                                ),
+                                last_fps,
+                                last_mbps,
+                                last_rtt,
+                                last_frame_delay,
+                                last_loss_pct,
+                                current_res,
+                                fec_frames,
+                                total_bytes_rx,
+                                &host_encoder_name,
+                                host_encoder_hw,
+                            );
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.clear_frame_for_reconnect("正在切换回常规直连模式...");
+                            }
+                            break;
+                        }
+                        session.set_bgp_assist_opt_in(relay_assist_session);
+                        let _ = session
+                            .send_control(ControlPayload::HostCommand(
+                                build_relay_assist_host_command(relay_assist_session),
+                            ))
+                            .await;
+                        tracing::info!(
+                            relay_assist = relay_assist_session,
+                            "Hot-toggled BGP relay assist opt-in (viewer + host) without disconnect"
+                        );
                         #[cfg(windows)]
                         if let Some(ref w) = gui {
-                            w.clear_frame_for_reconnect(if relay_assist_session {
-                                if args.disallow_pure_relay {
-                                    "正在启用 P2P 辅助打洞优化..."
-                                } else {
-                                    "正在启用中转辅助 P2P 加速连接..."
-                                }
+                            w.show_nudge_pill(if relay_assist_session {
+                                "已开启中转辅助优化"
                             } else {
-                                "正在切换回常规直连模式..."
+                                "已关闭中转辅助优化"
                             });
                         }
-                        break;
                     }
                     ViewerShortcutAction::SetScale100
                     | ViewerShortcutAction::SetScale85
@@ -2893,7 +3132,7 @@ async fn main() -> Result<()> {
                     target_fps_sel,
                     true_color_444,
                     scale_pct_sel,
-                    relay_assist_session,
+                    effective_relay_assist_ui(cli_force_relay_active, relay_assist_session),
                     last_fps,
                     last_mbps,
                     last_rtt,
@@ -2993,7 +3232,7 @@ async fn main() -> Result<()> {
                             target_fps_sel,
                             true_color_444,
                             scale_pct_sel,
-                            relay_assist_session,
+                            effective_relay_assist_ui(cli_force_relay_active, relay_assist_session),
                             last_fps,
                             last_mbps,
                             last_rtt,
@@ -3099,6 +3338,23 @@ async fn main() -> Result<()> {
                             if let Some(ref w) = gui {
                                 w.show_nudge_pill(err_reason.trim().to_string());
                             }
+                        } else if let Some(err_reason) = st.auth_message.strip_prefix("unlock_failed:") {
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                let detail = err_reason.trim();
+                                let msg = if detail.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED") {
+                                    "自动解锁失败：被控端需开启「系统服务 (QlinkHostService)」权限才能在锁屏界面输入密码，请在被控端设置中一键开启".to_string()
+                                } else if detail.contains("UNLOCK_STILL_LOCKED") {
+                                    "自动解锁失败：已投递解锁凭据但电脑仍处于锁屏，请检查密码/PIN 是否正确或当前输入框焦点".to_string()
+                                } else if detail.contains("empty unlock credential") {
+                                    "自动解锁失败：尚未为该设备设置解锁密码".to_string()
+                                } else if detail.contains("not locked") {
+                                    "远程电脑当前未锁屏，无需自动解锁".to_string()
+                                } else {
+                                    format!("自动解锁失败：{detail}")
+                                };
+                                w.show_nudge_pill(msg);
+                            }
                         }
                         if !startup_prefs_sent {
                             startup_prefs_sent = true;
@@ -3115,6 +3371,7 @@ async fn main() -> Result<()> {
                                 &host_privacy_wallpaper,
                                 host_muted_active,
                                 lock_on_disconnect,
+                                relay_assist_session,
                             )
                             .await;
                         }
@@ -3282,9 +3539,14 @@ async fn main() -> Result<()> {
                     if session_started.elapsed() >= Duration::from_secs(15) {
                         reconnect_attempts = 0;
                     }
+                    let (lat_snap, lat_rates) = session_latency
+                        .lock()
+                        .map(|lt| (lt.snapshot(), lt.frame_rates()))
+                        .unwrap_or_default();
                     let decoded_in_window = decoded_frames_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
-                    let display_frames = if args.headless { frames } else { decoded_in_window };
-                    let fps = display_frames as f64 / secs;
+                    let rx_fps = frames as f64 / secs;
+                    let decoded_window_fps = decoded_in_window as f64 / secs;
+                    let fps = resolve_hud_fps(args.headless, rx_fps, decoded_window_fps, lat_rates);
                     let mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
                     mouse_pace_us.store(
@@ -3292,13 +3554,12 @@ async fn main() -> Result<()> {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let dec_ms = dec_ms_tenths.load(std::sync::atomic::Ordering::Relaxed) as f64 / 10.0;
-                    let frame_delay = (rtt * 0.5) + dec_ms;
+                    let frame_delay = resolve_hud_frame_delay_ms(&lat_snap, (rtt * 0.5) + dec_ms);
                     // v2.0 unified HUD loss metric: true window-delta transport packet loss (matching Mobile/UU),
                     // strictly isolated from local frame drops!
                     let nm = session.net_metrics();
                     let loss_pct = f64::from(nm.transport_loss_percent);
                     let qpath = session.conn.stats().path;
-                    let rx_fps = frames as f64 / secs;
                     // 0-FPS Stall Auto-Recovery Watchdog for PC Viewer (network switch / lost IDR)
                     if frames == 0
                         && session_started.elapsed() >= Duration::from_millis(2000)
@@ -3318,7 +3579,11 @@ async fn main() -> Result<()> {
                         "rtt_ms": rtt,
                         "dec_ms": dec_ms,
                         "frame_delay_ms": frame_delay,
+                        "total_p50_ms": lat_snap.total_p50_ms,
                         "fps": fps,
+                        "displayed_fps": lat_rates.displayed,
+                        "submitted_fps": lat_rates.submitted,
+                        "decoded_fps": lat_rates.decoded,
                         "rx_fps": rx_fps,
                         "mbps": mbps,
                         "transport_loss_pct": loss_pct,
@@ -3405,7 +3670,7 @@ async fn main() -> Result<()> {
                         target_fps_sel,
                         true_color_444,
                         scale_pct_sel,
-                        relay_assist_session,
+                        effective_relay_assist_ui(cli_force_relay_active, relay_assist_session),
                         fps,
                         mbps,
                         rtt,
@@ -3750,4 +4015,155 @@ async fn run_interactive_remote_shell(session: &ViewerSession, session_id: &str)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qlink_media::telemetry::{FrameRates, LatencySnapshot};
+    use qlink_proto::control::QualityIntentMode;
+
+    #[test]
+    fn cli_quality_intent_parses_and_wires_into_payload() {
+        assert_eq!(
+            parse_cli_quality_intent("office_text"),
+            Some(QualityIntentMode::OfficeText)
+        );
+        assert_eq!(
+            parse_cli_quality_intent("  GAMING "),
+            Some(QualityIntentMode::Gaming)
+        );
+        assert_eq!(
+            parse_cli_quality_intent("power_save"),
+            Some(QualityIntentMode::PowerSave)
+        );
+        assert_eq!(
+            parse_cli_quality_intent("auto"),
+            Some(QualityIntentMode::Auto)
+        );
+        assert_eq!(parse_cli_quality_intent("unknown"), None);
+
+        let office_auto =
+            build_viewer_quality_intent(0, 60, 20_000, true, 100, Some(QualityIntentMode::OfficeText));
+        assert_eq!(office_auto.mode, QualityIntentMode::OfficeText as i32);
+        assert_eq!(office_auto.manual_bitrate_kbps, 0);
+        assert_eq!(office_auto.max_fps, 60);
+        assert_eq!(office_auto.manual_scale_pct, 100);
+        assert!(office_auto.allow_444);
+
+        let gaming_manual =
+            build_viewer_quality_intent(4, 144, 20_000, false, 30, Some(QualityIntentMode::Gaming));
+        assert_eq!(gaming_manual.mode, QualityIntentMode::Gaming as i32);
+        assert_eq!(gaming_manual.manual_bitrate_kbps, 40_000);
+        assert_eq!(gaming_manual.max_fps, 144);
+        assert_eq!(gaming_manual.manual_scale_pct, 50);
+        assert!(!gaming_manual.allow_444);
+
+        let default_mode = build_viewer_quality_intent(2, 90, 20_000, false, 85, None);
+        assert_eq!(default_mode.mode, QualityIntentMode::Auto as i32);
+        assert_eq!(default_mode.manual_bitrate_kbps, 14_000);
+        assert_eq!(default_mode.manual_scale_pct, 85);
+    }
+
+    #[test]
+    fn hud_frame_delay_prefers_total_p50_then_segmented_sum_then_fallback() {
+        let with_total = LatencySnapshot {
+            cap_p50_ms: 2.0,
+            enc_p50_ms: 3.0,
+            net_fec_p50_ms: 4.0,
+            dec_p50_ms: 1.5,
+            present_p50_ms: 1.0,
+            total_p50_ms: 12.25,
+            ..Default::default()
+        };
+        assert!((resolve_hud_frame_delay_ms(&with_total, 99.0) - 12.25).abs() < 1e-4);
+
+        let segments_only = LatencySnapshot {
+            cap_p50_ms: 2.0,
+            enc_p50_ms: 3.0,
+            net_fec_p50_ms: 4.0,
+            dec_p50_ms: 1.5,
+            present_p50_ms: 1.0,
+            total_p50_ms: 0.0,
+            ..Default::default()
+        };
+        assert!((resolve_hud_frame_delay_ms(&segments_only, 99.0) - 11.5).abs() < 1e-4);
+
+        let empty = LatencySnapshot::default();
+        assert!((resolve_hud_frame_delay_ms(&empty, 7.5) - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hud_fps_prefers_dxgi_displayed_then_submitted_then_decoded() {
+        let displayed = FrameRates {
+            decoded: 62,
+            submitted: 61,
+            displayed: 59,
+            merged: 0,
+            decode_p95_ms: 1.2,
+        };
+        assert_eq!(resolve_hud_fps(false, 63.0, 62.0, displayed), 59.0);
+        assert_eq!(resolve_hud_fps(true, 63.0, 62.0, displayed), 63.0);
+
+        let submitted_only = FrameRates {
+            decoded: 62,
+            submitted: 58,
+            displayed: 0,
+            ..Default::default()
+        };
+        assert_eq!(resolve_hud_fps(false, 63.0, 62.0, submitted_only), 58.0);
+
+        let decoded_only = FrameRates {
+            decoded: 55,
+            submitted: 0,
+            displayed: 0,
+            ..Default::default()
+        };
+        assert_eq!(resolve_hud_fps(false, 63.0, 55.0, decoded_only), 55.0);
+
+        assert_eq!(
+            resolve_hud_fps(false, 63.0, 48.5, FrameRates::default()),
+            48.5
+        );
+    }
+
+    #[test]
+    fn toggle_relay_assist_host_command_and_force_relay_transitions() {
+        let on_cmd = build_relay_assist_host_command(true);
+        assert_eq!(
+            on_cmd.action,
+            qlink_proto::control::HostActionKind::Unspecified as i32
+        );
+        assert!(on_cmd.enabled);
+        assert_eq!(on_cmd.arg, "assist:on");
+
+        let off_cmd = build_relay_assist_host_command(false);
+        assert_eq!(
+            off_cmd.action,
+            qlink_proto::control::HostActionKind::Unspecified as i32
+        );
+        assert!(!off_cmd.enabled);
+        assert_eq!(off_cmd.arg, "assist:off");
+
+        // When launched with `--force-relay`, UI must reflect active relay assist (`true`),
+        // and clicking ToggleRelayAssist turns off both flags and requests reconnect to direct-first.
+        let mut cli_force_relay = true;
+        let mut relay_assist = false;
+        assert!(effective_relay_assist_ui(cli_force_relay, relay_assist));
+        assert!(apply_toggle_relay_assist(&mut cli_force_relay, &mut relay_assist));
+        assert!(!cli_force_relay);
+        assert!(!relay_assist);
+        assert!(!effective_relay_assist_ui(cli_force_relay, relay_assist));
+
+        // Subsequent toggles hot-toggle `relay_assist` in place without reconnecting.
+        assert!(!apply_toggle_relay_assist(&mut cli_force_relay, &mut relay_assist));
+        assert!(!cli_force_relay);
+        assert!(relay_assist);
+        assert!(effective_relay_assist_ui(cli_force_relay, relay_assist));
+
+        assert!(!apply_toggle_relay_assist(&mut cli_force_relay, &mut relay_assist));
+        assert!(!cli_force_relay);
+        assert!(!relay_assist);
+        assert!(!effective_relay_assist_ui(cli_force_relay, relay_assist));
+    }
 }

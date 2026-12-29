@@ -9,13 +9,14 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 import Metal
-import ScreenCaptureKit
 import Security
 import ServiceManagement
 
 enum MacPrivacyPane: String, CaseIterable, Identifiable {
     case screenCapture = "Privacy_ScreenCapture"
     case accessibility = "Privacy_Accessibility"
+    case inputMonitoring = "Privacy_ListenEvent"
+    case localNetwork = "Privacy_LocalNetwork"
     case microphone = "Privacy_Microphone"
     case automation = "Privacy_Automation"
     case filesAndFolders = "Privacy_FilesAndFolders"
@@ -161,16 +162,23 @@ final class MacSystemServices {
         CGPreflightScreenCaptureAccess()
     }
 
+    /// Silent check only: never calls `SCShareableContent.excludingDesktopWindows(...)` here,
+    /// as macOS 15+ Sequoia treats ScreenCaptureKit enumeration as an active capture prompt.
     func probeScreenRecordingLive() async -> Bool {
-        if CGPreflightScreenCaptureAccess() {
-            return true
+        CGPreflightScreenCaptureAccess()
+    }
+
+    func isInputMonitoringGranted() -> Bool {
+        CGPreflightListenEventAccess()
+    }
+
+    @discardableResult
+    func requestInputMonitoringPermission(openSettings: Bool = true) -> Bool {
+        let granted = CGRequestListenEventAccess()
+        if openSettings {
+            openSystemPrivacyPane(.inputMonitoring)
         }
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            return !content.displays.isEmpty
-        } catch {
-            return false
-        }
+        return granted
     }
 
     func automationStatusForSystemEvents() -> MacAutomationStatus {
@@ -349,6 +357,8 @@ final class MacSystemServices {
         }
     }
 
+    /// Passive metadata check only: never enumerates Desktop/Documents/Downloads via
+    /// `contentsOfDirectory`, which triggers 3 separate macOS TCC folder prompts on launch.
     func probeFileAccessStatus(rootPath: String? = nil) -> MacFileAccessReport {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
@@ -356,27 +366,9 @@ final class MacSystemServices {
         let rootReadable = fm.isReadableFile(atPath: targetRoot)
         let rootWritable = fm.isWritableFile(atPath: targetRoot)
 
-        let protectedDirs: [(label: String, path: String)] = [
-            ("桌面", (home as NSString).appendingPathComponent("Desktop")),
-            ("文稿", (home as NSString).appendingPathComponent("Documents")),
-            ("下载", (home as NSString).appendingPathComponent("Downloads")),
-        ]
-        var restricted: [String] = []
-        for (label, path) in protectedDirs {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
-            do {
-                _ = try fm.contentsOfDirectory(atPath: path)
-            } catch {
-                restricted.append(label)
-            }
-        }
-
         let warning: String?
         if !rootReadable {
             warning = "当前无法读取文件传输根目录（\(targetRoot)），请在「系统设置 → 隐私与安全性 → 文件与文件夹」授权访问。"
-        } else if !restricted.isEmpty {
-            warning = "系统尚未授权访问「\(restricted.joined(separator: "、"))」目录，远控浏览这些目录时可能提示权限不足，请在「隐私与安全性 → 文件与文件夹」开启权限。"
         } else if !rootWritable {
             warning = "当前文件传输根目录（\(targetRoot)）为只读，远控上传文件将无法写入。"
         } else {
@@ -387,9 +379,57 @@ final class MacSystemServices {
             rootPath: targetRoot,
             rootReadable: rootReadable,
             rootWritable: rootWritable,
-            restrictedFolders: restricted,
+            restrictedFolders: [],
             warningMessage: warning
         )
+    }
+
+    /// Detects POSIX EPERM/EACCES, Cocoa read/write permission-denied errors, or Rust FFI EPERM/EACCES strings.
+    static func isFilePermissionDeniedError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EPERM) || nsErr.code == Int(EACCES)) {
+            return true
+        }
+        if nsErr.domain == NSCocoaErrorDomain && (nsErr.code == NSFileReadNoPermissionError || nsErr.code == NSFileWriteNoPermissionError) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError,
+           isFilePermissionDeniedError(underlying) {
+            return true
+        }
+        let lower = nsErr.localizedDescription.lowercased()
+        return lower.contains("operation not permitted")
+            || lower.contains("permission denied")
+            || lower.contains("os error 1)")
+            || lower.contains("os error 13)")
+            || lower.contains("eperm")
+            || lower.contains("eacces")
+    }
+
+    /// Lazily builds a user-facing macOS Files & Folders TCC warning only when an actual
+    /// file-transfer or folder-access action encounters EPERM / EACCES.
+    static func filePermissionWarning(for error: Error, path: String) -> String? {
+        guard isFilePermissionDeniedError(error) else { return nil }
+        let label = friendlyFolderLabel(for: path)
+        return "系统拒绝访问「\(label)」（权限不足），请在「系统设置 → 隐私与安全性 → 文件与文件夹」中允许 Qlink 访问后重试。"
+    }
+
+    private static func friendlyFolderLabel(for path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let stdPath = (path as NSString).standardizingPath
+        let stdHome = (home as NSString).standardizingPath
+        let map: [(String, String)] = [
+            ((stdHome as NSString).appendingPathComponent("Desktop"), "桌面"),
+            ((stdHome as NSString).appendingPathComponent("Documents"), "文稿"),
+            ((stdHome as NSString).appendingPathComponent("Downloads"), "下载"),
+        ]
+        for (prefix, title) in map {
+            if stdPath == prefix || stdPath.hasPrefix(prefix + "/") {
+                return title
+            }
+        }
+        let base = (stdPath as NSString).lastPathComponent
+        return base.isEmpty ? stdPath : base
     }
 
     func openSystemPrivacyPane(_ pane: MacPrivacyPane) {
@@ -926,6 +966,28 @@ final class MacSystemServices {
 
     // MARK: - Keychain Remote Auto-Unlock Credentials (for Windows Hosts)
 
+    private static let autoUnlockPrefPrefix = "qlink.mac.autoUnlockEnabled."
+
+    /// Reads the per-device auto-unlock toggle from UserDefaults (only a boolean flag;
+    /// password always stays in macOS Keychain).
+    func isAutoUnlockEnabled(deviceId: String) -> Bool {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        return UserDefaults.standard.bool(forKey: Self.autoUnlockPrefPrefix + cleanId)
+    }
+
+    func setAutoUnlockEnabled(_ enabled: Bool, deviceId: String) {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.autoUnlockPrefPrefix + cleanId)
+    }
+
+    func clearAutoUnlockEnabled(deviceId: String) {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: Self.autoUnlockPrefPrefix + cleanId)
+    }
+
     @discardableResult
     func saveUnlockCredential(deviceId: String, username: String, password: String) -> Bool {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -939,13 +1001,13 @@ final class MacSystemServices {
             return false
         }
 
-        _ = deleteUnlockCredential(deviceId: cleanId)
+        _ = deleteUnlockCredential(deviceId: cleanId, clearPreference: false)
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.keychainService,
             kSecAttrAccount as String: cleanId,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecValueData as String: data,
         ]
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
@@ -978,13 +1040,29 @@ final class MacSystemServices {
     }
 
     func hasUnlockCredential(deviceId: String) -> Bool {
-        loadUnlockCredential(deviceId: deviceId) != nil
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+
+        // Query attributes only (omit kSecReturnData) so Ad-hoc builds never prompt Keychain
+        // access dialogs just to check credential presence.
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: cleanId,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
     }
 
     @discardableResult
-    func deleteUnlockCredential(deviceId: String) -> Bool {
+    func deleteUnlockCredential(deviceId: String, clearPreference: Bool = true) -> Bool {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return false }
+        if clearPreference {
+            clearAutoUnlockEnabled(deviceId: cleanId)
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.keychainService,

@@ -367,9 +367,49 @@ unsafe fn paint_active_popup(
 
             // Restrained zero-jump cross-fade (micro 2px vertical settle only — buttons stay dead-steady!)
             let body_a = pop_a * (0.55 + 0.45 * tab_fade_val);
-            y += (1.0 - tab_fade_val) * 2.5 * s;
+            let body_top = y;
+            let body_bottom = bottom_limit;
+            let body_view_h = (body_bottom - body_top).max(1.0);
+            let settle_dy = (1.0 - tab_fade_val) * 2.5 * s;
+            let uses_body_scroll = matches!(
+                tab,
+                HubTab::Quick | HubTab::Quality | HubTab::Screen | HubTab::Network
+            ) || (tab == HubTab::Security && !security_wp_open);
+            let body_vp = d2d_rect(in_l, body_top, in_r, body_bottom.max(body_top));
+            let body_sb_w = 5.0 * s;
+            let body_content_h = if uses_body_scroll {
+                control_hub_body_content_height(
+                    tab,
+                    ui.view_only,
+                    ui.host_session_locked,
+                    ui.auto_unlock_configured,
+                    cfg!(feature = "dev-telemetry"),
+                    s,
+                )
+            } else {
+                0.0
+            };
+            let body_max_scroll = if uses_body_scroll {
+                (body_content_h - body_view_h).max(0.0)
+            } else {
+                0.0
+            };
+            let body_has_sb = uses_body_scroll && body_max_scroll > 1.0;
+            let body_scroll_y = if body_has_sb {
+                next_scroll_vp = body_vp;
+                next_max_scroll = body_max_scroll;
+                cur_scroll_y.clamp(0.0, body_max_scroll)
+            } else {
+                0.0
+            };
+            if uses_body_scroll {
+                rt.PushAxisAlignedClip(&body_vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                y = body_top + settle_dy - body_scroll_y;
+            } else {
+                y = body_top + settle_dy;
+            }
             let bl = in_l;
-            let br = in_r;
+            let br = if body_has_sb { in_r - body_sb_w - 3.0 * s } else { in_r };
             let bw_in = br - bl;
             let c_hov = rgba(255, 255, 255, 0.105 * body_a);
             let t_pri = rgba(244, 247, 252, 0.96 * body_a);
@@ -378,8 +418,33 @@ unsafe fn paint_active_popup(
             let d_col = rgba(255, 255, 255, 0.075 * body_a);
             let row_h = 38.0 * s;
 
+            #[inline]
+            fn push_clipped_hit(
+                hit_boxes: &mut Vec<HitBox>,
+                is_open_logical: bool,
+                clip_top: f32,
+                clip_bottom: f32,
+                s: f32,
+                r: D2D_RECT_F,
+                id: UiHitId,
+            ) {
+                if !is_open_logical {
+                    return;
+                }
+                let ht = r.top.max(clip_top);
+                let hb = r.bottom.min(clip_bottom);
+                if hb > ht + 4.0 * s && r.right > r.left {
+                    hit_boxes.push(HitBox {
+                        rect: d2d_rect(r.left, ht, r.right, hb),
+                        id,
+                    });
+                }
+            }
+
             let mut push_hit = |r: D2D_RECT_F, id: UiHitId| {
-                if is_open_logical { ov.hit_boxes.push(HitBox { rect: r, id }); }
+                // Always intersect every Control Hub body hit rect with `[body_top, bottom_limit]`
+                // so invisible clipped controls can never receive clicks.
+                push_clipped_hit(&mut ov.hit_boxes, is_open_logical, body_top, bottom_limit, s, r, id);
             };
 
             match tab {
@@ -427,7 +492,7 @@ unsafe fn paint_active_popup(
                     y += tile_h + 12.0 * s;
 
                     // Quick 3-switch card (fills unified 508px frame cleanly & usefully!)
-                    if !ui.view_only && y + row_h * 3.0 <= bottom_limit {
+                    if !ui.view_only {
                         let q_switches = [
                             (UiHitId::ToggleClipboard, IconKind::Clipboard, "剪贴板同步", sw_clip),
                             (UiHitId::ToggleHostMute, IconKind::SpeakerOff, "被控静音", sw_host_mute),
@@ -450,7 +515,7 @@ unsafe fn paint_active_popup(
                         y += row_h * 3.0 + 12.0 * s;
                     }
 
-                    if !ui.view_only && y + 36.0 * s <= bottom_limit {
+                    if !ui.view_only {
                         draw_text(rt, brush, &fonts.section, "快捷指令", d2d_rect(bl + 2.0 * s, y, br, y + 14.0 * s), t_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                         y += 18.0 * s;
                         let quick_sys = [
@@ -471,7 +536,7 @@ unsafe fn paint_active_popup(
                         y += 44.0 * s;
                     }
 
-                    if y + 36.0 * s <= bottom_limit {
+                    {
                         let idr_rc = d2d_rect(bl, y, br, y + 36.0 * s);
                         draw_glass_card(rt, brush, idr_rc, 10.0 * s, body_a, hovered_now == UiHitId::RequestIdr, s);
                         if let Some((pid, el)) = pending_shimmer {
@@ -483,7 +548,7 @@ unsafe fn paint_active_popup(
                         y += 44.0 * s;
                     }
 
-                    if cfg!(feature = "dev-telemetry") && y + 36.0 * s <= bottom_limit {
+                    if cfg!(feature = "dev-telemetry") {
                         let at_rc = d2d_rect(bl, y, br, y + 36.0 * s);
                         let at_bg = if ui.autotest_running { rgba(220, 38, 38, if hovered_now == UiHitId::ToggleAutoTest { 0.52 } else { 0.34 } * body_a) } else { rgba(2, 132, 199, if hovered_now == UiHitId::ToggleAutoTest { 0.45 } else { 0.24 } * body_a) };
                         fill_rrect(rt, brush, at_rc, 10.0 * s, at_bg);
@@ -585,7 +650,7 @@ unsafe fn paint_active_popup(
                     push_hit(r2, UiHitId::ToggleRelayAssist);
                     y += row_h * 2.0 + 12.0 * s;
 
-                    if y + 36.0 * s <= bottom_limit {
+                    {
                         let idr_rc = d2d_rect(bl, y, br, y + 36.0 * s);
                         draw_glass_card(rt, brush, idr_rc, 10.0 * s, body_a, hovered_now == UiHitId::RequestIdr, s);
                         if let Some((pid, el)) = pending_shimmer {
@@ -650,38 +715,58 @@ unsafe fn paint_active_popup(
                     push_hit(next_rc, UiHitId::NextScreen);
                     y += 47.0 * s;
 
+                    let vdd_available = is_vdd_available(&ui.vdd_status);
                     let vdd_label = match ui.vdd_status.as_str() {
                         "active" if ui.vdd_solo_active => "虚拟屏 · 独占熄屏",
                         "active" => "虚拟屏 · 运行中",
                         "ready" => "虚拟屏 · 就绪",
+                        "error" => "虚拟屏 · 驱动异常",
                         _ => "虚拟屏 · 不可用",
                     };
                     draw_text(rt, brush, &fonts.section, vdd_label, d2d_rect(bl + 2.0 * s, y, br, y + 15.0 * s), t_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
                     y += 18.0 * s;
-                    if y + 35.0 * s <= bottom_limit {
+                    {
                         let vdd_ext_rc = d2d_rect(bl, y, bl + bw, y + 35.0 * s);
                         let vdd_solo_rc = d2d_rect(bl + bw + 8.0 * s, y, br, y + 35.0 * s);
-                        draw_glass_card(rt, brush, vdd_ext_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddCreateExtend, s);
-                        if ui.vdd_solo_active {
-                            draw_active_pill(vdd_solo_rc, 9.5 * s, body_a);
+                        if vdd_available {
+                            draw_glass_card(rt, brush, vdd_ext_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddCreateExtend, s);
+                            if ui.vdd_solo_active {
+                                draw_active_pill(vdd_solo_rc, 9.5 * s, body_a);
+                            } else {
+                                draw_glass_card(rt, brush, vdd_solo_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddCreateSolo, s);
+                            }
+                            if let Some((pid, el)) = pending_shimmer {
+                                if pid == UiHitId::VddCreateExtend { draw_action_shimmer(rt, brush, vdd_ext_rc, 9.5 * s, el, body_a); }
+                                if pid == UiHitId::VddCreateSolo { draw_action_shimmer(rt, brush, vdd_solo_rc, 9.5 * s, el, body_a); }
+                            }
+                            draw_text(rt, brush, &fonts.body, "+ 扩展虚屏", vdd_ext_rc, t_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            draw_text(rt, brush, if ui.vdd_solo_active { &fonts.body_bold } else { &fonts.body }, "独占熄屏", vdd_solo_rc, if ui.vdd_solo_active { rgba(255, 255, 255, body_a) } else { t_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            push_hit(vdd_ext_rc, UiHitId::VddCreateExtend);
+                            push_hit(vdd_solo_rc, UiHitId::VddCreateSolo);
                         } else {
-                            draw_glass_card(rt, brush, vdd_solo_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddCreateSolo, s);
+                            let dim_a = body_a * 0.42;
+                            let dim_txt = rgba(156, 165, 182, 0.55 * body_a);
+                            draw_glass_card(rt, brush, vdd_ext_rc, 9.5 * s, dim_a, false, s);
+                            draw_glass_card(rt, brush, vdd_solo_rc, 9.5 * s, dim_a, false, s);
+                            draw_text(rt, brush, &fonts.body, "+ 扩展虚屏", vdd_ext_rc, dim_txt, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            draw_text(rt, brush, &fonts.body, "独占熄屏", vdd_solo_rc, dim_txt, DWRITE_TEXT_ALIGNMENT_CENTER);
                         }
-                        if let Some((pid, el)) = pending_shimmer {
-                            if pid == UiHitId::VddCreateExtend { draw_action_shimmer(rt, brush, vdd_ext_rc, 9.5 * s, el, body_a); }
-                            if pid == UiHitId::VddCreateSolo { draw_action_shimmer(rt, brush, vdd_solo_rc, 9.5 * s, el, body_a); }
-                        }
-                        draw_text(rt, brush, &fonts.body, "+ 扩展虚屏", vdd_ext_rc, t_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        draw_text(rt, brush, if ui.vdd_solo_active { &fonts.body_bold } else { &fonts.body }, "独占熄屏", vdd_solo_rc, if ui.vdd_solo_active { rgba(255, 255, 255, body_a) } else { t_pri }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        push_hit(vdd_ext_rc, UiHitId::VddCreateExtend);
-                        push_hit(vdd_solo_rc, UiHitId::VddCreateSolo);
                         y += 43.0 * s;
                     }
-                    if y + 34.0 * s <= bottom_limit {
+                    {
                         let vdd_off_rc = d2d_rect(bl, y, br, y + 34.0 * s);
-                        draw_glass_card(rt, brush, vdd_off_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddDestroyAll, s);
-                        draw_text(rt, brush, &fonts.body, "关闭虚拟屏", vdd_off_rc, t_sec, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        push_hit(vdd_off_rc, UiHitId::VddDestroyAll);
+                        if vdd_available {
+                            draw_glass_card(rt, brush, vdd_off_rc, 9.5 * s, body_a, hovered_now == UiHitId::VddDestroyAll, s);
+                            draw_text(rt, brush, &fonts.body, "关闭虚拟屏", vdd_off_rc, t_sec, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            push_hit(vdd_off_rc, UiHitId::VddDestroyAll);
+                        } else {
+                            let hint = match ui.vdd_status.as_str() {
+                                "error" => "被控端虚拟屏驱动异常，请在被控端修复驱动",
+                                _ => "被控端未安装虚拟屏驱动，暂不可创建虚拟屏",
+                            };
+                            draw_glass_card(rt, brush, vdd_off_rc, 9.5 * s, body_a * 0.42, false, s);
+                            draw_text(rt, brush, &fonts.tile, hint, vdd_off_rc, rgba(156, 165, 182, 0.78 * body_a), DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
                     }
                 }
                 HubTab::Security => {
@@ -711,7 +796,7 @@ unsafe fn paint_active_popup(
                         y += row_h * rows.len() as f32 + 10.0 * s;
 
                         let wp_meta = qlink_advanced::privacy_wallpapers::wallpaper_meta(&ui.privacy_wallpaper);
-                        if y + row_h <= bottom_limit {
+                        {
                             let wp_nav_rc = d2d_rect(bl, y, br, y + row_h);
                             draw_glass_card(rt, brush, wp_nav_rc, 10.0 * s, body_a, hovered_now == UiHitId::ToggleSecurityWallpaperView, s);
                             draw_vector_icon(factory, rt, brush, st_ref, IconKind::Shield, bl + 18.0 * s, y + row_h * 0.5, 14.5 * s, acc);
@@ -721,7 +806,7 @@ unsafe fn paint_active_popup(
                             push_hit(wp_nav_rc, UiHitId::ToggleSecurityWallpaperView);
                             y += row_h + 10.0 * s;
                         }
-                        if ui.host_session_locked && ui.auto_unlock_configured && y + 36.0 * s <= bottom_limit {
+                        if ui.host_session_locked && ui.auto_unlock_configured {
                             let unlock_rc = d2d_rect(bl, y, br, y + 36.0 * s);
                             fill_rrect(rt, brush, unlock_rc, 10.0 * s, rgba(52, 199, 89, if hovered_now == UiHitId::UnlockHostNow { 0.32 } else { 0.20 } * body_a));
                             stroke_rrect(rt, brush, unlock_rc, 10.0 * s, rgba(52, 199, 89, 0.45 * body_a), 0.9 * s);
@@ -730,7 +815,7 @@ unsafe fn paint_active_popup(
                             push_hit(unlock_rc, UiHitId::UnlockHostNow);
                             y += 44.0 * s;
                         }
-                        if y + 36.0 * s <= bottom_limit {
+                        {
                             let lock_rc = d2d_rect(bl, y, br, y + 36.0 * s);
                             draw_glass_card(rt, brush, lock_rc, 10.0 * s, body_a, hovered_now == UiHitId::LockWorkstation, s);
                             draw_vector_icon(factory, rt, brush, st_ref, IconKind::Lock, bl + 18.0 * s, y + 18.0 * s, 14.5 * s, rgba(255, 159, 10, body_a));
@@ -749,8 +834,9 @@ unsafe fn paint_active_popup(
                         y += 40.0 * s;
 
                         let grid_top = y;
-                        let grid_bottom = bottom_limit.max(grid_top + 60.0 * s);
-                        let view_h = (grid_bottom - grid_top).max(1.0);
+                        let grid_bottom = bottom_limit;
+                        if grid_bottom > grid_top + 8.0 * s {
+                        let view_h = grid_bottom - grid_top;
                         let grid_vp = d2d_rect(bl, grid_top, br, grid_bottom);
                         next_scroll_vp = grid_vp;
 
@@ -817,18 +903,20 @@ unsafe fn paint_active_popup(
                             let bar_y = grid_top + (scroll_y / max_scroll) * (view_h - thumb_bar_h);
                             fill_rrect(rt, brush, d2d_rect(track_x + 1.0 * s, bar_y, br - 1.0 * s, bar_y + thumb_bar_h), 2.0 * s, rgba(255, 255, 255, 0.24 * body_a));
                         }
+                        }
                     }
                 }
                 HubTab::Tools => {
                     let list_top = y;
-                    let list_bottom = bottom_limit.max(list_top + 80.0 * s);
-                    let view_h = (list_bottom - list_top).max(1.0);
+                    let list_bottom = bottom_limit;
+                    if list_bottom > list_top + 8.0 * s {
+                    let view_h = list_bottom - list_top;
                     let vp = d2d_rect(bl, list_top, br, list_bottom);
                     next_scroll_vp = vp;
 
                     let sb_w = 5.0 * s;
                     let lr = br - sb_w - 3.0 * s;
-                    let total_content_h = 3.0 * row_h + 30.0 * s + 5.0 * row_h + 30.0 * s + 8.0 * row_h + 10.0 * s;
+                    let total_content_h = 3.0 * row_h + 30.0 * s + 5.0 * row_h + 30.0 * s + 9.0 * row_h + 10.0 * s;
                     let max_scroll = (total_content_h - view_h).max(0.0);
                     next_max_scroll = max_scroll;
                     let sy = cur_scroll_y.clamp(0.0, max_scroll);
@@ -933,6 +1021,7 @@ unsafe fn paint_active_popup(
                         let bar_y = list_top + (sy / max_scroll) * (view_h - thumb_h);
                         fill_rrect(rt, brush, d2d_rect(track_x + 1.0 * s, bar_y, br - 1.0 * s, bar_y + thumb_h), 2.0 * s, rgba(255, 255, 255, 0.24 * body_a));
                     }
+                    }
                 }
                 HubTab::Network => {
                     let enc_tag = if ui.host_encoder.is_empty() { "硬编".to_string() } else { ui.host_encoder.clone() };
@@ -946,8 +1035,8 @@ unsafe fn paint_active_popup(
                     let kvs = [
                         ("线路", if ui.route_label.is_empty() { "直连".into() } else { ui.route_label.clone() }),
                         ("管线", pipe_label),
-                        ("延迟", format!("{:.1} ms", ui.rtt_ms)),
-                        ("采集 / 编码", format!("{:.1} / {:.1} ms", ui.cap_p50_ms, ui.enc_p50_ms)),
+                        ("RTT / 帧延迟", format!("{:.1} / {:.1} ms", ui.rtt_ms, ui.frame_delay_ms)),
+                        ("采集 / 编码 / 网络", format!("{:.1} / {:.1} / {:.1} ms", ui.cap_p50_ms, ui.enc_p50_ms, ui.net_fec_p50_ms)),
                         ("解码 / 呈现", format!("{:.1} / {:.1} ms", ui.dec_p50_ms, ui.present_p50_ms)),
                         ("光标", if ui.mouse_locked { "游戏锁鼠".into() } else if ui.hw_cursor_active { "硬件光标".into() } else { "软件光标".into() }),
                         ("丢包 / FEC", format!("{:.1}% · {}", ui.loss_pct, ui.fec_frames)),
@@ -958,8 +1047,8 @@ unsafe fn paint_active_popup(
                     draw_glass_card(rt, brush, d2d_rect(bl, y, br, y + kh * kvs.len() as f32), 10.0 * s, body_a, false, s);
                     for (i, (k, v)) in kvs.iter().enumerate() {
                         let ry = y + i as f32 * kh;
-                        draw_text(rt, brush, &fonts.sub, k, d2d_rect(bl + 14.0 * s, ry, bl + 116.0 * s, ry + kh), t_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
-                        draw_text(rt, brush, &fonts.body_bold, v, d2d_rect(bl + 112.0 * s, ry, br - 14.0 * s, ry + kh), t_pri, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        draw_text(rt, brush, &fonts.sub, k, d2d_rect(bl + 14.0 * s, ry, bl + 126.0 * s, ry + kh), t_sec, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        draw_text(rt, brush, &fonts.body_bold, v, d2d_rect(bl + 120.0 * s, ry, br - 14.0 * s, ry + kh), t_pri, DWRITE_TEXT_ALIGNMENT_TRAILING);
                         if i < kvs.len() - 1 {
                             brush.SetColor(&d_col);
                             rt.DrawLine(d2d_pt(bl + 14.0 * s, ry + kh), d2d_pt(br - 14.0 * s, ry + kh), brush, 0.7 * s, None);
@@ -967,7 +1056,7 @@ unsafe fn paint_active_popup(
                     }
                     y += kh * kvs.len() as f32 + 12.0 * s;
 
-                    if y + row_h * 2.0 <= bottom_limit {
+                    {
                         draw_glass_card(rt, brush, d2d_rect(bl, y, br, y + row_h * 2.0), 10.0 * s, body_a, false, s);
                         let r1 = d2d_rect(bl, y, br, y + row_h);
                         if hovered_now == UiHitId::ToggleRelayAssist { fill_rrect(rt, brush, r1, 9.5 * s, c_hov); }
@@ -1072,8 +1161,9 @@ unsafe fn paint_active_popup(
                     y += 17.0 * s;
 
                     let list_top = y;
-                    let list_bottom = bottom_limit.max(list_top + 60.0 * s);
-                    let view_h = (list_bottom - list_top).max(1.0);
+                    let list_bottom = bottom_limit;
+                    if list_bottom > list_top + 8.0 * s {
+                    let view_h = list_bottom - list_top;
                     let vp = d2d_rect(bl, list_top, br, list_bottom);
                     next_scroll_vp = vp;
 
@@ -1132,13 +1222,39 @@ unsafe fn paint_active_popup(
                             brush.SetColor(&d_col);
                             rt.DrawLine(d2d_pt(bl + 34.0 * s, ry + item_row_h), d2d_pt(lr - 10.0 * s, ry + item_row_h), brush, 0.7 * s, None);
                         }
-                        let ht = rrc.top.max(list_top);
-                        let hb = rrc.bottom.min(list_bottom);
-                        if hb > ht + 4.0 * s && is_open_logical {
-                            ov.hit_boxes.push(HitBox { rect: d2d_rect(row_hit_rc.left, ht, row_hit_rc.right, hb), id: tog_id });
-                            ov.hit_boxes.push(HitBox { rect: d2d_rect(sw_rc.left - 2.0 * s, ht, lr, hb), id: tog_id });
-                            if idx > 0 { ov.hit_boxes.push(HitBox { rect: d2d_rect(up_rc.left, ht, up_rc.right, hb), id: up_id }); }
-                            if idx + 1 < entries.len() { ov.hit_boxes.push(HitBox { rect: d2d_rect(dn_rc.left, ht, dn_rc.right, hb), id: dn_id }); }
+                        let clip_t = body_top.max(list_top);
+                        let clip_b = bottom_limit.min(list_bottom);
+                        push_clipped_hit(&mut ov.hit_boxes, is_open_logical, clip_t, clip_b, s, row_hit_rc, tog_id);
+                        push_clipped_hit(
+                            &mut ov.hit_boxes,
+                            is_open_logical,
+                            clip_t,
+                            clip_b,
+                            s,
+                            d2d_rect(sw_rc.left - 2.0 * s, rrc.top, lr, rrc.bottom),
+                            tog_id,
+                        );
+                        if idx > 0 {
+                            push_clipped_hit(
+                                &mut ov.hit_boxes,
+                                is_open_logical,
+                                clip_t,
+                                clip_b,
+                                s,
+                                d2d_rect(up_rc.left, rrc.top, up_rc.right, rrc.bottom),
+                                up_id,
+                            );
+                        }
+                        if idx + 1 < entries.len() {
+                            push_clipped_hit(
+                                &mut ov.hit_boxes,
+                                is_open_logical,
+                                clip_t,
+                                clip_b,
+                                s,
+                                d2d_rect(dn_rc.left, rrc.top, dn_rc.right, rrc.bottom),
+                                dn_id,
+                            );
                         }
                     }
                     rt.PopAxisAlignedClip();
@@ -1148,6 +1264,23 @@ unsafe fn paint_active_popup(
                         let bar_y = list_top + (sy / max_scroll) * (view_h - thumb_h);
                         fill_rrect(rt, brush, d2d_rect(track_x + 1.0 * s, bar_y, br - 1.0 * s, bar_y + thumb_h), 2.0 * s, rgba(255, 255, 255, 0.24 * body_a));
                     }
+                    }
+                }
+            }
+            if uses_body_scroll {
+                rt.PopAxisAlignedClip();
+                if body_has_sb {
+                    let track_x = in_r - body_sb_w;
+                    let thumb_h = (body_view_h * (body_view_h / body_content_h.max(1.0)))
+                        .clamp(24.0 * s, body_view_h * 0.85);
+                    let bar_y = body_top + (body_scroll_y / body_max_scroll) * (body_view_h - thumb_h);
+                    fill_rrect(
+                        rt,
+                        brush,
+                        d2d_rect(track_x + 1.0 * s, bar_y, in_r - 1.0 * s, bar_y + thumb_h),
+                        2.0 * s,
+                        rgba(255, 255, 255, 0.24 * body_a),
+                    );
                 }
             }
             rt.PopAxisAlignedClip();

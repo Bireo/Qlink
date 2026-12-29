@@ -74,6 +74,7 @@ private struct IOSVirtualCursorOverlay: View {
         }
         .frame(width: bw, height: bh, alignment: .topLeading)
         .clipped()
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -104,7 +105,7 @@ private final class IOSEdgePanDriver: ObservableObject {
     private var keyboardPanY: CGFloat = 0
     private var isPointerDown: Bool = false
     private var onPanUpdate: ((CGPoint, CGPoint) -> Void)? = nil
-    private(set) var isDriving: Bool = false
+    var isDriving: Bool { displayLink != nil }
 
     func syncExternalPan(_ pan: CGPoint, zoom: CGFloat) {
         zoomScale = zoom
@@ -161,7 +162,6 @@ private final class IOSEdgePanDriver: ObservableObject {
         displayLink = nil
         lastTs = 0
         isPointerDown = false
-        isDriving = false
         panVelX = 0
         panVelY = 0
         if reset {
@@ -210,7 +210,7 @@ private final class IOSEdgePanDriver: ObservableObject {
     }
 
     fileprivate func step(timestamp: CFTimeInterval) {
-        guard zoomScale > 1.01 else {
+        guard displayLink != nil, zoomScale > 1.01 else {
             stop(reset: true)
             return
         }
@@ -295,9 +295,7 @@ private final class IOSEdgePanDriver: ObservableObject {
                     y: min(1.0, max(0.0, cursorNorm.y - deltaPan.y / (vidH * zoomScale)))
                 )
             }
-            isDriving = true
             onPanUpdate?(currentPan, deltaPan)
-            isDriving = false
         } else if !inBandX && !inBandY {
             stop(reset: false)
         }
@@ -457,6 +455,7 @@ private final class IOSCursorModelBox {
 }
 
 private final class IOSTouchScratchState {
+    weak var stage: UIView?
     var touchStartTs: CFTimeInterval = 0
     var lastTouchMoveTime: CFTimeInterval = 0
     var touchDownViewPt: CGPoint = .zero
@@ -471,7 +470,9 @@ private final class IOSTouchScratchState {
     var isPotentialDoubleTapDrag = false
     var longPressFired = false
     var dragMouseDownSent = false
-    var rightClickFired = false
+    var pencilDown = false
+    var orbButtonsDown = Set<UInt32>()
+    var orbOwnsClick = false
     var isOneFingerScrolling = false
     var isZoomPanning = false
     var lastTapAtDate: Date = .distantPast
@@ -479,12 +480,13 @@ private final class IOSTouchScratchState {
     var oneFingerScrollAccumY: CGFloat = 0
     var lastScrollViewPt: CGPoint = .zero
     var oneFingerScrollAnchored = false
+    var physicalKeys = Set<UInt32>()
+    var physicalButtons = Set<UInt32>()
     var gcMouseAccumX: Double = 0
     var gcMouseAccumY: Double = 0
     var gcScrollAccumX: Double = 0
     var gcScrollAccumY: Double = 0
     var longPressTask: Task<Void, Never>? = nil
-    var stage2Task: Task<Void, Never>? = nil
 }
 
 /// Complete Modular iOS Compact Standard Remote Desktop Workspace Shell (Zero Liquid Glass).
@@ -512,7 +514,8 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var imeKeyboardHeight: CGFloat = 0
     @State private var customKeyboardHeight: CGFloat = 0
     @State private var keyboardPanY: CGFloat = 0
-    @State private var preKeyboardPan: CGPoint? = nil
+    @State private var keyboardAnchorY: CGFloat?
+    @State private var keyboardScreenFrame: CGRect = .null
     @State private var liveAspect: CGFloat = 16.0 / 9.0
     @State private var stageSize: CGSize = QlinkOrientationManager.currentWindowBounds().size
     @State private var resetZoomTick: Int = 0
@@ -551,6 +554,9 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var drawerDismissing: Bool = false
     @State private var drawerDismissToken: UInt64 = 0
     @State private var showExitConfirm: Bool = false
+    @State private var showMicPermissionAlert: Bool = false
+    @State private var measuredSafeInsets: EdgeInsets = EdgeInsets()
+    @State private var hasMeasuredSafeInsets: Bool = false
     @State private var annStrokeSeq: UInt64 = 1
     @State private var annStrokes: [(points: [CGPoint], createdAt: Date)] = []
     @State private var currentAnnStroke: [CGPoint] = []
@@ -613,11 +619,19 @@ struct IOSRemoteWorkspaceShell: View {
         let nextLand = !QlinkOrientationManager.isCurrentWindowLandscape()
         // Wait for geometry update / bounds change to settle before flipping `store.isLandscape`
         // so the drawer never flashes sideways mid-rotation.
-        QlinkOrientationManager.setLandscape(nextLand) { settledLand in
-            if store.isLandscape != settledLand {
-                store.isLandscape = settledLand
+        QlinkOrientationManager.setLandscape(
+            nextLand,
+            completion: { settledLand in
+                if store.isLandscape != settledLand {
+                    store.isLandscape = settledLand
+                }
+            },
+            onRejected: {
+                if QlinkOrientationManager.isPad {
+                    store.showTransientToast("分屏模式下无法自动旋转")
+                }
             }
-        }
+        )
         bumpUiActivity()
     }
 
@@ -676,7 +690,7 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     private func maybeShowTextFieldPill() {
-        guard store.inputMode == .touch,
+        guard !usesTrackpad,
               !store.viewOnly,
               !store.showKeyboard,
               imeKeyboardHeight <= 24,
@@ -701,11 +715,39 @@ struct IOSRemoteWorkspaceShell: View {
         lastUiInteractionTick &+= 1
     }
 
+    // On iPad the free area of a keyboard profile is a trackpad. Native tablet
+    // contacts and game camera profiles keep their own explicitly selected routing.
+    private var usesTrackpad: Bool {
+        store.inputMode == .mousePointer ||
+            (QlinkOrientationManager.isPad && store.keymapEnabled && !store.tabletTouchMode &&
+             !keymapStore.activeProfile.camera3D.enabled && !store.precisionPointerMode)
+    }
+
+    private var captureCamera: Bool {
+        store.keymapEnabled && keymapStore.activeProfile.camera3D.enabled &&
+            !(QlinkOrientationManager.isPad && store.inputMode == .mousePointer)
+    }
+
+    private var runtimeProfile: IOSKeymapProfile {
+        var profile = keymapStore.activeProfile
+        profile.camera3D.enabled = captureCamera
+        return profile
+    }
+
+    private var mappedMouseControls: Set<UInt32> {
+        guard store.keymapEnabled else { return [] }
+        return Set(keymapStore.activeProfile.widgets.compactMap { widget -> UInt32? in
+            if widget.type == .mouseButton { return widget.mouseButton }
+            if widget.type == .scrollWheel { return 0 }
+            return nil
+        })
+    }
+
     private var shouldUseLocalVirtualCursor: Bool {
         !store.viewOnly
-            && !(store.keymapEnabled && keymapStore.activeProfile.camera3D.enabled)
+            && !captureCamera
             && GCMouse.current == nil
-            && (store.inputMode == .mousePointer || store.virtualMouseInTouch || store.precisionPointerMode)
+            && (usesTrackpad || store.virtualMouseInTouch || store.precisionPointerMode)
     }
 
     private func syncHostCursorVisibility() {
@@ -718,7 +760,7 @@ struct IOSRemoteWorkspaceShell: View {
         onExit()
     }
 
-    private func togglePrecisionPointerMode(at centroidNorm: CGPoint? = nil) {
+    private func togglePrecisionPointerMode(at centroidNorm: CGPoint? = nil, fromThreeFingerTap: Bool = false) {
         guard GCMouse.current == nil else {
             if store.precisionPointerMode {
                 store.precisionPointerMode = false
@@ -726,7 +768,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
             return
         }
-        guard !store.viewOnly, store.inputMode == .touch, !store.tabletTouchMode else { return }
+        guard !store.viewOnly, !usesTrackpad, !store.tabletTouchMode else { return }
         releaseHeldDragIfNeeded()
         cancelLongPressHalo()
         store.precisionPointerMode.toggle()
@@ -738,9 +780,9 @@ struct IOSRemoteWorkspaceShell: View {
             if bridge.isConnected {
                 bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
             }
-            store.showTransientToast("已开启精准微调光标")
+            store.showTransientToast(fromThreeFingerTap ? "已唤出虚拟鼠标" : "已开启精准微调光标")
         } else {
-            store.showTransientToast("已返回直触模式")
+            store.showTransientToast(fromThreeFingerTap ? "已收起虚拟鼠标" : "已返回直触模式")
         }
         syncHostCursorVisibility()
     }
@@ -783,7 +825,11 @@ struct IOSRemoteWorkspaceShell: View {
         if store.hostMuted { store.applyHostMute(true, bridge: bridge) }
         if store.privacyMode != .off { store.applyPrivacy(store.privacyMode, bridge: bridge) }
         if store.lockOnDisconnect { store.applyLockOnDisconnect(true, bridge: bridge) }
-        bridge.setMicCaptureEnabled(store.micActive && !store.viewOnly)
+        if store.micActive && !store.viewOnly {
+            bridge.setMicCaptureEnabled(true)
+        } else {
+            bridge.setMicCaptureEnabled(false)
+        }
     }
 
     private func maybePromptAutoUnlockForLockedHost() {
@@ -811,50 +857,49 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    /// Automatically shifts the remote desktop upward above the soft keyboard / virtual keyboard panel
-    /// so the active text input area remains clearly visible, and smoothly restores the exact prior
-    /// viewport position once the keyboard is dismissed. Never resizes `AVSampleBufferDisplayLayer`.
+    private func followKeyboardTarget() {
+        keyboardAnchorY = cursorModel.norm.y
+        updateKeyboardViewportPan()
+    }
+
+    // Convert the keyboard from its screen to this specific stage, including Split View
+    // and Stage Manager offsets. A floating keyboard does not cover the entire bottom.
     private func updateKeyboardViewportPan() {
-        let occludedH: CGFloat = store.showKeyboard
-            ? max(imeKeyboardHeight + 46, customKeyboardHeight)
-            : imeKeyboardHeight
-        if occludedH <= 16 {
-            if abs(keyboardPanY) > 0.5 || preKeyboardPan != nil {
-                let restorePan = preKeyboardPan
-                preKeyboardPan = nil
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
-                    keyboardPanY = 0
-                    if let rp = restorePan, zoomScale > 1.01 {
-                        panOffset = rp
-                    }
-                }
-            }
-            return
-        }
-        if preKeyboardPan == nil {
-            preKeyboardPan = panOffset
-        }
-        let bw = max(1, stageSize.width)
-        let bh = max(1, stageSize.height)
-        let aspect = max(0.3, min(4.0, liveAspect))
-        let vidH = (bw / bh > aspect) ? bh : bw / aspect
-        let vy0 = (bh - vidH) * 0.5
-        let baseY = vy0 + cursorModel.norm.y * vidH
-        let anchorScreenY = (baseY - bh * 0.5) * max(1.0, zoomScale) + bh * 0.5 + panOffset.y
-        let safeBottomY = max(58, bh - occludedH - 44)
-        let targetPanY: CGFloat
-        if anchorScreenY > safeBottomY {
-            let needed = -(anchorScreenY - safeBottomY)
-            let maxShift = -min(bh * 0.78, occludedH + 44)
-            targetPanY = max(maxShift, needed)
-        } else {
-            targetPanY = 0
-        }
-        if abs(targetPanY - keyboardPanY) > 1.0 {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
-                keyboardPanY = targetPanY
+        let bh = stageSize.height
+        let bw = stageSize.width
+        guard bh > 1, bw > 1 else { return }
+        var dock: CGFloat = 0
+        if !keyboardScreenFrame.isNull, let stage = touchScratch.stage, let win = stage.window {
+            let frame = stage.convert(keyboardScreenFrame, from: win.screen.coordinateSpace)
+            let overlap = frame.intersection(stage.bounds)
+            if !overlap.isNull && frame.maxY >= stage.bounds.maxY - 2 && overlap.width >= bw * 0.75 {
+                dock = overlap.height
             }
         }
+        if imeKeyboardHeight != dock { imeKeyboardHeight = dock }
+        let panel = store.showKeyboard ? customKeyboardHeight + 2 : 0
+        let covered = min(bh, dock + panel)
+        let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
+        let center = bh * 0.5 + panOffset.y
+        let visible = bh - covered
+        let anchor = center + ((keyboardAnchorY ?? cursorModel.norm.y) - 0.5) * height
+        // Move just enough to expose the insertion point. Never lift the video bottom
+        // above the visible region or restore stale pan after a manual gesture.
+        let bottomSlack = max(0, center + height * 0.5 - visible)
+        let needed = max(0, anchor - max(0, visible - 36))
+        let shift = covered > 16 ? -min(bottomSlack, needed) : 0
+        if shift == 0 || abs(shift - keyboardPanY) > 0.5 { keyboardPanY = shift }
+    }
+
+    // A manual pan or a zoom around the center can reduce the available space even
+    // when the keyboard frame is unchanged. Do not pull the viewport back to the cursor.
+    private func clampKeyboardShift() {
+        guard keyboardPanY < 0 else { return }
+        let height = min(stageSize.height, stageSize.width / max(0.3, min(4, liveAspect))) * zoomScale
+        let panel = store.showKeyboard ? customKeyboardHeight + 2 : 0
+        let covered = min(stageSize.height, imeKeyboardHeight + panel)
+        let slack = (height - stageSize.height) * 0.5 + panOffset.y + covered
+        if -keyboardPanY > max(0, slack) { keyboardPanY = -max(0, slack) }
     }
 
     /// Smooth frame-rate-independent damped linear edge-panning when zoomed in (`zoomScale > 1.01`).
@@ -876,7 +921,7 @@ struct IOSRemoteWorkspaceShell: View {
                 panOffset = nextPan
                 // While dragging with a stationary finger at the screen edge during zoom,
                 // advance `cursorModel.norm` in lockstep with the revealed desktop viewport!
-                if dragButtonHeld || touchScratch.dragMouseDownSent {
+                if dragButtonHeld || touchScratch.dragMouseDownSent || !touchScratch.orbButtonsDown.isEmpty {
                     let bw = max(1, stageSize.width)
                     let bh = max(1, stageSize.height)
                     let aspect = max(0.3, min(4.0, liveAspect))
@@ -912,18 +957,47 @@ struct IOSRemoteWorkspaceShell: View {
         bridge.requestIdr()
     }
 
+    private func interruptRemoteInput() {
+        (touchScratch.stage as? H264DisplayLayerView.TouchDisplayView)?.interruptInput()
+        edgePanDriver.stop(reset: false)
+        releaseHeldDragIfNeeded()
+        cancelLongPressHalo()
+        for button in Array(touchScratch.orbButtonsDown) { handleOrbButton(button, false) }
+        keymapReleaseToken &+= 1
+        releasePhysicalInputs()
+    }
+
     private func releaseHeldDragIfNeeded() {
+        if touchScratch.pencilDown {
+            touchScratch.pencilDown = false
+            bridge.sendMouseButton(1, pressed: false)
+        }
         touchScratch.longPressTask?.cancel()
         touchScratch.longPressTask = nil
-        touchScratch.stage2Task?.cancel()
-        touchScratch.stage2Task = nil
+        touchScratch.lastTapEndTs = 0
         if dragButtonHeld {
             dragButtonHeld = false
         }
         if touchScratch.dragMouseDownSent {
             touchScratch.dragMouseDownSent = false
-            bridge.sendMouseButton(1, pressed: false)
+            bridge.sendMouseButtonAt(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y), button: 1, pressed: false)
         }
+    }
+
+    private func releasePhysicalInputs() {
+        for vk in touchScratch.physicalKeys { bridge.sendKey(vk: vk, pressed: false) }
+        for button in touchScratch.physicalButtons { bridge.sendMouseButton(button, pressed: false) }
+        touchScratch.physicalKeys.removeAll()
+        touchScratch.physicalButtons.removeAll()
+    }
+
+    @MainActor
+    private static func acceptsPeripheralInput(_ store: RemoteSessionStore, _ bridge: QlinkBridge) -> Bool {
+        UIApplication.shared.applicationState == .active && bridge.isConnected &&
+            !bridge.authChallengeRequired && !store.viewOnly && !store.showKeyboard &&
+            !store.showDrawer && !store.showKeymapEditor && !store.showGuideOverlay &&
+            !store.showTerminalModal && !store.showFileTransferModal &&
+            !store.showPortForwardModal && !store.isPipMode && !store.isExiting
     }
 
     private func teardownKeyboardHandlers() {
@@ -994,20 +1068,22 @@ struct IOSRemoteWorkspaceShell: View {
         }
 
         if let kb = GCKeyboard.coalesced?.keyboardInput {
-            kb.keyChangedHandler = { [weak bridge, weak store] _, _, keyCode, pressed in
-                guard let bridge, let store, !store.viewOnly else { return }
-                if let vk = Self.hidUsageToWinVk(keyCode.rawValue) {
-                    Task { @MainActor in
-                        bridge.sendKey(vk: vk, pressed: pressed)
-                    }
+            kb.keyChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, _, keyCode, pressed in
+                Task { @MainActor in
+                    guard let bridge, let store, let scratch,
+                          let vk = Self.hidUsageToWinVk(keyCode.rawValue) else { return }
+                    if pressed {
+                        guard Self.acceptsPeripheralInput(store, bridge), scratch.physicalKeys.insert(vk).inserted else { return }
+                    } else if scratch.physicalKeys.remove(vk) == nil { return }
+                    bridge.sendKey(vk: vk, pressed: pressed)
                 }
             }
         }
 
         if let mouse = GCMouse.current?.mouseInput {
             mouse.mouseMovedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, dx, dy in
-                guard let bridge, let store, let scratch, !store.viewOnly else { return }
                 Task { @MainActor in
+                    guard let bridge, let store, let scratch, Self.acceptsPeripheralInput(store, bridge) else { return }
                     scratch.gcMouseAccumX += Double(dx) * 1.6
                     scratch.gcMouseAccumY += Double(-dy) * 1.6
                     let ix = Int32(scratch.gcMouseAccumX.rounded(.towardZero))
@@ -1020,8 +1096,8 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
             mouse.scroll.valueChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, dx, dy in
-                guard let bridge, let store, let scratch, !store.viewOnly else { return }
                 Task { @MainActor in
+                    guard let bridge, let store, let scratch, Self.acceptsPeripheralInput(store, bridge) else { return }
                     scratch.gcScrollAccumX += Double(dx) * 120.0
                     scratch.gcScrollAccumY += Double(dy) * 120.0
                     let wx = Int32(scratch.gcScrollAccumX.rounded(.towardZero))
@@ -1033,17 +1109,20 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
             }
-            mouse.leftButton.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
-                guard let bridge, let store, !store.viewOnly else { return }
-                Task { @MainActor in bridge.sendMouseButton(1, pressed: pressed) }
-            }
-            mouse.rightButton?.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
-                guard let bridge, let store, !store.viewOnly else { return }
-                Task { @MainActor in bridge.sendMouseButton(2, pressed: pressed) }
-            }
-            mouse.middleButton?.pressedChangedHandler = { [weak bridge, weak store] _, _, pressed in
-                guard let bridge, let store, !store.viewOnly else { return }
-                Task { @MainActor in bridge.sendMouseButton(3, pressed: pressed) }
+            let buttons: [(UInt32, GCControllerButtonInput?)] = [
+                (1, mouse.leftButton), (2, mouse.rightButton), (3, mouse.middleButton)
+            ]
+            for (code, input) in buttons {
+                input?.pressedChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, _, pressed in
+                    Task { @MainActor in
+                        guard let bridge, let store, let scratch else { return }
+                        if pressed {
+                            guard Self.acceptsPeripheralInput(store, bridge),
+                                  scratch.physicalButtons.insert(code).inserted else { return }
+                        } else if scratch.physicalButtons.remove(code) == nil { return }
+                        bridge.sendMouseButton(code, pressed: pressed)
+                    }
+                }
             }
         }
     }
@@ -1089,15 +1168,91 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, viewPt: CGPoint, phase: UITouch.Phase) {
-        guard !store.viewOnly else { return }
+    // Reconcile the visible hotspot before either a pointer stroke or a button down.
+    // The arrow can be clipped to the stage while the original desktop point is offscreen.
+    private func alignVisibleCursor() {
+        guard shouldUseLocalVirtualCursor, zoomScale > 1.01 || keyboardPanY != 0 else { return }
+        let bw = stageSize.width
+        let bh = stageSize.height
+        guard bw > 1, bh > 1 else { return }
+        let aspect = max(0.3, min(4, liveAspect))
+        let width = min(bw, bh * aspect) * zoomScale
+        let height = min(bh, bw / aspect) * zoomScale
+        func axis(_ value: CGFloat, _ extent: CGFloat, _ image: CGFloat, _ pan: CGFloat) -> CGFloat {
+            let start = (extent - image) / 2 + pan
+            return min(1, max(0, min((extent - start) / image, max(-start / image, value))))
+        }
+        let old = cursorModel.norm
+        let visible = CGPoint(x: axis(old.x, bw, width, panOffset.x),
+                              y: axis(old.y, bh, height, panOffset.y + keyboardPanY))
+        if visible != old { cursorModel.norm = visible }
+    }
+
+    private func handleOrbButton(_ button: UInt32, _ pressed: Bool) {
+        let scratch = touchScratch
+        if pressed {
+            guard !store.viewOnly, !scratch.pencilDown,
+                  !(button == 1 && scratch.dragMouseDownSent),
+                  scratch.orbButtonsDown.insert(button).inserted else { return }
+            alignVisibleCursor()
+            scratch.orbOwnsClick = true
+            scratch.isPotentialDoubleTapDrag = false
+            scratch.lastTapEndTs = 0
+            scratch.longPressTask?.cancel()
+            cancelLongPressHalo()
+        } else if scratch.orbButtonsDown.remove(button) == nil {
+            return
+        }
+        if button == 3 { middleButtonHeld = pressed }
+        if !shouldUseLocalVirtualCursor {
+            bridge.sendMouseButton(button, pressed: pressed)
+        } else {
+            bridge.sendMouseButtonAt(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y),
+                                     button: button, pressed: pressed)
+        }
+    }
+
+    // Pencil ink bypasses tap recognition, pointer acceleration and scroll handling.
+    private func handlePencil(x: Float, y: Float, phase: UITouch.Phase) {
+        guard !store.viewOnly, bridge.isConnected else {
+            if touchScratch.pencilDown { releaseHeldDragIfNeeded() }
+            return
+        }
+        switch phase {
+        case .began:
+            releaseHeldDragIfNeeded()
+            if touchScratch.orbButtonsDown.contains(1) {
+                handleOrbButton(1, false)
+            }
+            cancelLongPressHalo()
+            touchScratch.lastTapEndTs = 0
+            touchScratch.pencilDown = true
+            bridge.sendMouseButtonAt(x: x, y: y, button: 1, pressed: true)
+        case .moved:
+            guard touchScratch.pencilDown else { return }
+            bridge.sendPenSample(x: x, y: y)
+        case .ended, .cancelled:
+            guard touchScratch.pencilDown else { return }
+            touchScratch.pencilDown = false
+            bridge.sendMouseButtonAt(x: x, y: y, button: 1, pressed: false)
+        default:
+            return
+        }
+        cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+    }
+
+    private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, viewPt: CGPoint, phase: UITouch.Phase, timestamp: TimeInterval) {
+        guard !store.viewOnly, !touchScratch.pencilDown else { return }
         let pt = CGPoint(x: CGFloat(x), y: CGFloat(y))
+        let pointerSlop: CGFloat = QlinkOrientationManager.isPad && usesTrackpad ? 5 : 6
 
         switch phase {
         case .began:
+            edgePanDriver.stop(reset: false)
+            if usesTrackpad || store.precisionPointerMode { alignVisibleCursor() }
             let nowTs = CACurrentMediaTime()
             touchScratch.touchStartTs = nowTs
-            touchScratch.lastTouchMoveTime = nowTs
+            touchScratch.lastTouchMoveTime = timestamp
             touchScratch.touchDownViewPt = viewPt
             touchScratch.touchMaxDispPt = 0
             touchScratch.touchMovedDist = 0
@@ -1106,7 +1261,6 @@ struct IOSRemoteWorkspaceShell: View {
             touchScratch.peakVelocityPtPerSec = 0
             touchScratch.longPressFired = false
             touchScratch.dragMouseDownSent = false
-            touchScratch.rightClickFired = false
             touchScratch.isOneFingerScrolling = false
             touchScratch.isZoomPanning = false
             touchScratch.oneFingerScrollAccumX = 0
@@ -1114,112 +1268,56 @@ struct IOSRemoteWorkspaceShell: View {
             touchScratch.lastScrollViewPt = viewPt
             touchScratch.longPressTask?.cancel()
             touchScratch.longPressTask = nil
-            touchScratch.stage2Task?.cancel()
-            touchScratch.stage2Task = nil
             cancelLongPressHalo()
 
+            touchScratch.orbOwnsClick = !touchScratch.orbButtonsDown.isEmpty
+            if touchScratch.orbOwnsClick {
+                touchScratch.isPotentialDoubleTapDrag = false
+                touchScratch.lastTapEndTs = 0
+                return
+            }
             let dtSinceLastTap = nowTs - touchScratch.lastTapEndTs
             let distFromLastTap = hypot(viewPt.x - touchScratch.lastTapViewPt.x, viewPt.y - touchScratch.lastTapViewPt.y)
-            let validDoubleTapHold = touchScratch.lastTapEndTs > 0 && dtSinceLastTap <= 0.30 && distFromLastTap <= 32.0
+            let validDoubleTapHold = touchScratch.lastTapEndTs > 0 && dtSinceLastTap <= 0.36 && distFromLastTap <= 20
+            touchScratch.lastTapEndTs = 0
 
-            if store.inputMode == .touch {
+            if !usesTrackpad {
                 if store.precisionPointerMode && GCMouse.current != nil {
                     store.precisionPointerMode = false
                     syncHostCursorVisibility()
                 }
-                if store.precisionPointerMode {
-                    // 1:1 Precision Pointer Mode: NEVER snap cursor on .began.
-                    // - Double-tap-hold (140ms / >6pt): atomic Left-Drag
-                    // - Single-finger long-press (380ms, <=10pt): radial halo + atomic Right-Click!
-                    touchScratch.tapAnchorNorm = cursorModel.norm
-                    touchScratch.isPotentialDoubleTapDrag = validDoubleTapHold
-                    let scratch = touchScratch
-                    if validDoubleTapHold {
-                        scratch.longPressTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 140_000_000)
-                            guard !Task.isCancelled,
-                                  scratch.isPotentialDoubleTapDrag,
-                                  !scratch.longPressFired,
-                                  !scratch.dragMouseDownSent,
-                                  !dragButtonHeld,
-                                  !store.viewOnly,
-                                  scratch.touchMaxDispPt <= 10.0 else { return }
-                            scratch.longPressFired = true
-                            dragButtonHeld = true
-                            scratch.dragMouseDownSent = true
-                            store.triggerHapticClick()
-                            bridge.sendMouseButtonAt(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y), button: 1, pressed: true)
-                        }
+                guard !store.tabletTouchMode else { return }
+                let scratch = touchScratch
+                // Keep both clicks on one host pixel, including on high-DPI desktops.
+                if !validDoubleTapHold {
+                    scratch.tapAnchorNorm = store.precisionPointerMode ? cursorModel.norm : pt
+                }
+                scratch.oneFingerScrollAnchored = false
+                scratch.isPotentialDoubleTapDrag = validDoubleTapHold
+                if !validDoubleTapHold { startLongPressHalo(at: viewPt, durationSec: 0.38) }
+                scratch.longPressTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: validDoubleTapHold ? 120_000_000 : 380_000_000)
+                    guard !Task.isCancelled, !scratch.dragMouseDownSent, !scratch.pencilDown,
+                          !scratch.isOneFingerScrolling, !scratch.isZoomPanning,
+                          !dragButtonHeld, !store.viewOnly, scratch.touchMaxDispPt <= 10 else { return }
+                    scratch.longPressFired = true
+                    cursorModel.norm = scratch.tapAnchorNorm
+                    confirmLongPressHalo(at: viewPt)
+                    let useRightClick = !validDoubleTapHold
+                        && !store.precisionPointerMode
+                        && store.directTouchLongPressAction == .rightClick
+                    if useRightClick {
+                        store.triggerHapticLock()
+                        bridge.sendMouseButtonAt(x: Float(scratch.tapAnchorNorm.x),
+                                                 y: Float(scratch.tapAnchorNorm.y), button: 2, pressed: true)
+                        bridge.sendMouseButtonAt(x: Float(scratch.tapAnchorNorm.x),
+                                                 y: Float(scratch.tapAnchorNorm.y), button: 2, pressed: false)
                     } else {
-                        startLongPressHalo(at: viewPt, durationSec: 0.38)
-                        scratch.longPressTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 380_000_000)
-                            guard !Task.isCancelled,
-                                  !scratch.dragMouseDownSent,
-                                  !scratch.rightClickFired,
-                                  !dragButtonHeld,
-                                  !store.viewOnly,
-                                  scratch.touchMaxDispPt <= 10.0 else { return }
-                            scratch.longPressFired = true
-                            scratch.rightClickFired = true
-                            confirmLongPressHalo(at: viewPt)
-                            store.triggerHapticLock()
-                            let cx = Float(cursorModel.norm.x)
-                            let cy = Float(cursorModel.norm.y)
-                            bridge.sendMouseButtonAt(x: cx, y: cy, button: 2, pressed: true)
-                            try? await Task.sleep(nanoseconds: 16_000_000)
-                            bridge.sendMouseButtonAt(x: cx, y: cy, button: 2, pressed: false)
-                        }
-                    }
-                } else if !store.tabletTouchMode {
-                    // Phone Direct Touch:
-                    // Do NOT eagerly teleport Host cursor on `.began` (prevents cursor jump when 2nd finger lands!).
-                    touchScratch.tapAnchorNorm = pt
-                    touchScratch.oneFingerScrollAnchored = false
-                    touchScratch.isPotentialDoubleTapDrag = validDoubleTapHold
-                    let scratch = touchScratch
-                    if validDoubleTapHold {
-                        // Double-tap second press: stationary >= 120ms (or move > 5pt) engages atomic left-button drag.
-                        scratch.longPressTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 120_000_000)
-                            guard !Task.isCancelled,
-                                  scratch.isPotentialDoubleTapDrag,
-                                  !scratch.dragMouseDownSent,
-                                  !scratch.rightClickFired,
-                                  !dragButtonHeld,
-                                  !store.viewOnly,
-                                  scratch.touchMaxDispPt <= 10.0 else { return }
-                            scratch.longPressFired = true
-                            dragButtonHeld = true
-                            scratch.dragMouseDownSent = true
-                            cursorModel.norm = scratch.tapAnchorNorm
-                            store.triggerHapticClick()
-                            bridge.sendMouseButtonAt(x: Float(scratch.tapAnchorNorm.x), y: Float(scratch.tapAnchorNorm.y), button: 1, pressed: true)
-                        }
-                    } else {
-                        // Direct touch stationary long-press (380ms, <= 10pt) -> radial halo + atomic Right-Click.
-                        startLongPressHalo(at: viewPt, durationSec: 0.38)
-                        scratch.longPressTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 380_000_000)
-                            guard !Task.isCancelled,
-                                  !scratch.dragMouseDownSent,
-                                  !scratch.rightClickFired,
-                                  !scratch.isOneFingerScrolling,
-                                  !scratch.isZoomPanning,
-                                  !dragButtonHeld,
-                                  !store.viewOnly,
-                                  scratch.touchMaxDispPt <= 10.0 else { return }
-                            scratch.longPressFired = true
-                            scratch.rightClickFired = true
-                            cursorModel.norm = scratch.tapAnchorNorm
-                            confirmLongPressHalo(at: viewPt)
-                            store.triggerHapticLock()
-                            let ax = Float(scratch.tapAnchorNorm.x)
-                            let ay = Float(scratch.tapAnchorNorm.y)
-                            bridge.sendMouseButtonAt(x: ax, y: ay, button: 2, pressed: true)
-                            try? await Task.sleep(nanoseconds: 16_000_000)
-                            bridge.sendMouseButtonAt(x: ax, y: ay, button: 2, pressed: false)
-                        }
+                        scratch.dragMouseDownSent = true
+                        dragButtonHeld = true
+                        store.triggerHapticClick()
+                        bridge.sendMouseButtonAt(x: Float(scratch.tapAnchorNorm.x),
+                                                 y: Float(scratch.tapAnchorNorm.y), button: 1, pressed: true)
                     }
                 }
             } else {
@@ -1245,9 +1343,8 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
         case .moved:
-            let nowTs = CACurrentMediaTime()
-            let dt = max(0.004, min(0.05, nowTs - touchScratch.lastTouchMoveTime))
-            touchScratch.lastTouchMoveTime = nowTs
+            let dt = max(0.004, min(0.05, timestamp - touchScratch.lastTouchMoveTime))
+            touchScratch.lastTouchMoveTime = timestamp
             let bw = max(1, stageSize.width)
             let bh = max(1, stageSize.height)
             let aspect = max(0.3, min(4.0, liveAspect))
@@ -1265,15 +1362,17 @@ struct IOSRemoteWorkspaceShell: View {
                 touchScratch.peakVelocityPtPerSec = instVel
             }
             // Stationary sub-pixel tremor deadzone prevents pointer drift while aiming or lifting off
-            if touchScratch.touchMovedPt < 3.5 && stepPt < 0.35 {
+            if touchScratch.dragMouseDownSent && touchScratch.touchMaxDispPt <= 3.5 { return }
+            if !touchScratch.dragMouseDownSent && !touchScratch.orbOwnsClick && touchScratch.touchMaxDispPt < pointerSlop &&
+                (usesTrackpad || store.precisionPointerMode || stepPt < 0.35) {
                 return
             }
             let stepMag = CGFloat(hypot(relDx, relDy))
             touchScratch.touchMovedDist += stepMag
             touchScratch.touchMovedPt += stepPt
 
-            if store.inputMode == .mousePointer {
-                if touchScratch.touchMaxDispPt >= 12.0 || touchScratch.touchMovedPt >= 12.0 {
+            if usesTrackpad {
+                if touchScratch.touchMaxDispPt >= pointerSlop {
                     touchScratch.longPressTask?.cancel()
                 }
                 if touchScratch.isPotentialDoubleTapDrag && !dragButtonHeld && touchScratch.touchMaxDispPt >= 7.0 {
@@ -1290,7 +1389,10 @@ struct IOSRemoteWorkspaceShell: View {
                 let baseGain = CGFloat(store.pointerSpeed)
                 let accel: CGFloat
                 if store.smartMouseEnabled {
-                    if vel < 45.0 {
+                    if QlinkOrientationManager.isPad {
+                        // A bounded continuous curve avoids large jumps on batched iPad events.
+                        accel = 0.85 + 0.55 * vel / (vel + 360)
+                    } else if vel < 45.0 {
                         accel = 0.70 + (vel / 45.0) * 0.30
                     } else if vel < 240.0 {
                         accel = 1.0 + ((vel - 45.0) / 195.0) * 0.38
@@ -1303,18 +1405,18 @@ struct IOSRemoteWorkspaceShell: View {
                 let gain = baseGain * accel
                 // Geometric-mean reference span balances landscape horizontal reach with portrait vertical precision
                 let refSpan = max(160.0, sqrt(vidW * vidH) * max(1.0, zoomScale))
+                let horizontalGain = QlinkOrientationManager.isPad ? gain : gain * 1.12
                 let next = CGPoint(
-                    x: min(1, max(0, cursorModel.norm.x + (dxPt / (refSpan * sqrt(aspect))) * gain * 1.12)),
+                    x: min(1, max(0, cursorModel.norm.x + dxPt * horizontalGain / (refSpan * sqrt(aspect)))),
                     y: min(1, max(0, cursorModel.norm.y + (dyPt / (refSpan / sqrt(aspect))) * gain))
                 )
                 cursorModel.norm = next
                 autoPanViewportForCursor(next, pointerDown: true)
                 bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
             } else if store.precisionPointerMode {
-                // 1:1 Precision Pointer Mode: hover by default; double-tap-drag (>6pt) engages atomic left-drag;
-                // stationary 380ms hold fires right-click (cancelled on slide >8pt).
+                // Keep click slop separate from relative motion.
                 if !touchScratch.dragMouseDownSent {
-                    if touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt > 6.0 {
+                    if touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt > 8.0 {
                         touchScratch.longPressTask?.cancel()
                         touchScratch.longPressTask = nil
                         cancelLongPressHalo()
@@ -1322,7 +1424,7 @@ struct IOSRemoteWorkspaceShell: View {
                         touchScratch.dragMouseDownSent = true
                         store.triggerHapticClick()
                         bridge.sendMouseButtonAt(x: Float(touchScratch.tapAnchorNorm.x), y: Float(touchScratch.tapAnchorNorm.y), button: 1, pressed: true)
-                    } else if !touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt > 8.0 {
+                    } else if !touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt >= pointerSlop {
                         touchScratch.longPressTask?.cancel()
                         touchScratch.longPressTask = nil
                         cancelLongPressHalo()
@@ -1337,15 +1439,13 @@ struct IOSRemoteWorkspaceShell: View {
                 bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
             } else if !store.tabletTouchMode {
                 // Phone Direct Touch:
-                // - Double-tap & move (>5pt): atomic left-button drag!
-                // - 1-finger swipe (>8pt) when ZOOMED (scale > 1.05): smoothly pans the zoomed viewport like iOS Photos!
-                // - 1-finger swipe (>8pt) when UNZOOMED (scale <= 1.05): phone-native smooth 1-finger inertial scroll!
-                if !touchScratch.rightClickFired && !touchScratch.dragMouseDownSent {
-                    if touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt > 5.0 {
+                // - Double-tap & move: atomic left-button drag
+                // - 1-finger swipe (>8pt) when ZOOMED (scale > 1.01): smoothly pans the zoomed viewport like iOS Photos!
+                // - 1-finger swipe (>8pt) when UNZOOMED (scale <= 1.01): phone-native smooth 1-finger inertial scroll!
+                if !touchScratch.dragMouseDownSent && !touchScratch.longPressFired {
+                    if touchScratch.isPotentialDoubleTapDrag && touchScratch.touchMaxDispPt > 8.0 {
                         touchScratch.longPressTask?.cancel()
                         touchScratch.longPressTask = nil
-                        touchScratch.stage2Task?.cancel()
-                        touchScratch.stage2Task = nil
                         cancelLongPressHalo()
                         dragButtonHeld = true
                         touchScratch.dragMouseDownSent = true
@@ -1355,15 +1455,13 @@ struct IOSRemoteWorkspaceShell: View {
                     } else if !touchScratch.isPotentialDoubleTapDrag && (touchScratch.isOneFingerScrolling || touchScratch.isZoomPanning || touchScratch.touchMaxDispPt > 8.0) {
                         touchScratch.longPressTask?.cancel()
                         touchScratch.longPressTask = nil
-                        touchScratch.stage2Task?.cancel()
-                        touchScratch.stage2Task = nil
                         cancelLongPressHalo()
 
                         let stepXRaw = viewPt.x - touchScratch.lastScrollViewPt.x
                         let stepYRaw = viewPt.y - touchScratch.lastScrollViewPt.y
                         touchScratch.lastScrollViewPt = viewPt
 
-                        if zoomScale > 1.05 {
+                        if zoomScale > 1.01 {
                             touchScratch.isZoomPanning = true
                             let maxX = max(0, (vidW * zoomScale - bw) * 0.5)
                             let maxY = max(0, (vidH * zoomScale - bh) * 0.5)
@@ -1420,11 +1518,7 @@ struct IOSRemoteWorkspaceShell: View {
         case .ended:
             touchScratch.longPressTask?.cancel()
             touchScratch.longPressTask = nil
-            touchScratch.stage2Task?.cancel()
-            touchScratch.stage2Task = nil
-            if !touchScratch.rightClickFired {
-                cancelLongPressHalo()
-            }
+            cancelLongPressHalo()
             edgePanDriver.endPointer()
             let nowTs = CACurrentMediaTime()
             let totalDur = nowTs - touchScratch.touchStartTs
@@ -1432,24 +1526,26 @@ struct IOSRemoteWorkspaceShell: View {
             let finalMaxDisp = max(touchScratch.touchMaxDispPt, dispFromDown)
 
             if dragButtonHeld || touchScratch.dragMouseDownSent {
+                if !usesTrackpad && !store.precisionPointerMode && finalMaxDisp > 3.5 {
+                    cursorModel.norm = pt
+                }
                 releaseHeldDragIfNeeded()
                 touchScratch.isPotentialDoubleTapDrag = false
-            } else if store.inputMode == .touch && store.precisionPointerMode {
-                // Zero dead-zone: lifting before long-press fires with <= 12pt movement ALWAYS fires an atomic tap.
-                if !touchScratch.rightClickFired && !touchScratch.longPressFired && finalMaxDisp <= 12.0 {
-                    let clickNorm = cursorModel.norm
+            } else if touchScratch.orbOwnsClick {
+                // The floating button owns both edges, even if it was released first.
+                touchScratch.lastTapEndTs = 0
+            } else if !usesTrackpad && store.precisionPointerMode {
+                if !touchScratch.longPressFired && finalMaxDisp < pointerSlop {
+                    let clickNorm = touchScratch.tapAnchorNorm
                     let cx = Float(clickNorm.x)
                     let cy = Float(clickNorm.y)
                     store.triggerHapticClick()
                     bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: true)
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 16_000_000)
-                        bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
-                    }
+                    bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
                     if store.showKeyboard || imeKeyboardHeight > 16 {
-                        updateKeyboardViewportPan()
+                        followKeyboardTarget()
                     }
-                    touchScratch.lastTapEndTs = nowTs
+                    touchScratch.lastTapEndTs = touchScratch.isPotentialDoubleTapDrag ? 0 : nowTs
                     touchScratch.lastTapViewPt = touchScratch.touchDownViewPt
                     touchScratch.lastTapAtDate = Date()
                     maybeShowTextFieldPill()
@@ -1458,11 +1554,10 @@ struct IOSRemoteWorkspaceShell: View {
                         store.fullscreenWindowGuideActive = false
                     }
                 }
-            } else if store.inputMode == .touch && !store.tabletTouchMode {
+            } else if !usesTrackpad && !store.tabletTouchMode {
                 // Zero tap/long-press dead-zone: if finger lifts before 380ms long-press fires and displacement <= 12pt,
                 // ALWAYS execute atomic tap with soft ripple + haptic!
-                if !touchScratch.rightClickFired
-                    && !touchScratch.longPressFired
+                if !touchScratch.longPressFired
                     && !touchScratch.isOneFingerScrolling
                     && !touchScratch.isZoomPanning
                     && finalMaxDisp <= 12.0 {
@@ -1473,14 +1568,11 @@ struct IOSRemoteWorkspaceShell: View {
                     triggerTapRipple(at: touchScratch.touchDownViewPt)
                     store.triggerHapticClick()
                     bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: true)
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 16_000_000)
-                        bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
-                    }
+                    bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
                     if store.showKeyboard || imeKeyboardHeight > 16 {
-                        updateKeyboardViewportPan()
+                        followKeyboardTarget()
                     }
-                    touchScratch.lastTapEndTs = nowTs
+                    touchScratch.lastTapEndTs = touchScratch.isPotentialDoubleTapDrag ? 0 : nowTs
                     touchScratch.lastTapViewPt = touchScratch.touchDownViewPt
                     touchScratch.lastTapAtDate = Date()
                     maybeShowTextFieldPill()
@@ -1489,20 +1581,17 @@ struct IOSRemoteWorkspaceShell: View {
                         store.fullscreenWindowGuideActive = false
                     }
                 }
-            } else if !touchScratch.longPressFired && finalMaxDisp < 7.0 && totalDur <= 0.21 {
+            } else if !touchScratch.longPressFired && finalMaxDisp < pointerSlop && totalDur <= 0.38 {
                 let clickNorm = touchScratch.tapAnchorNorm
                 let cx = Float(clickNorm.x)
                 let cy = Float(clickNorm.y)
                 cursorModel.norm = clickNorm
                 bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: true)
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 16_000_000)
-                    bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
-                }
+                bridge.sendMouseButtonAt(x: cx, y: cy, button: 1, pressed: false)
                 if store.showKeyboard || imeKeyboardHeight > 16 {
-                    updateKeyboardViewportPan()
+                    followKeyboardTarget()
                 }
-                touchScratch.lastTapEndTs = nowTs
+                touchScratch.lastTapEndTs = touchScratch.isPotentialDoubleTapDrag ? 0 : nowTs
                 touchScratch.lastTapViewPt = touchScratch.touchDownViewPt
                 if store.fullscreenWindowGuideActive {
                     bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
@@ -1514,13 +1603,13 @@ struct IOSRemoteWorkspaceShell: View {
 
         default:
             cancelLongPressHalo()
-            edgePanDriver.endPointer()
+            edgePanDriver.stop(reset: false)
             releaseHeldDragIfNeeded()
             touchScratch.isPotentialDoubleTapDrag = false
             touchScratch.isOneFingerScrolling = false
             touchScratch.isZoomPanning = false
             touchScratch.longPressFired = false
-            touchScratch.rightClickFired = false
+            touchScratch.lastTapEndTs = 0
             touchScratch.touchMaxDispPt = 0
             touchScratch.touchMovedPt = 0
             touchScratch.touchMovedDist = 0
@@ -1537,42 +1626,82 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     var body: some View {
-        GeometryReader { shellGeo in
-            let shellSize = shellGeo.size
-            let isPad = QlinkOrientationManager.isPad
-            let effectiveLandscape = shellSize.width > shellSize.height
-            let imeActive = imeKeyboardHeight > 24
-            let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
-            let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? (isPad ? 52 : 44) : 0
-            let rightReserve: CGFloat = (effectiveLandscape && showControlBars) ? (isPad ? 58 : 48) : 0
-            let screenLong = max(shellSize.width, shellSize.height)
-            let landscapeDrawerWidth: CGFloat = isPad
-                ? min(392, max(348, shellSize.width * 0.32))
-                : min(336, max(308, screenLong * 0.39))
-            let winSafe = Self.currentWindowSafeInsets()
-            // Real Dynamic Island / Notch anti-occlusion: when enabled, inset the remote video stage
-            // cleanly away from hardware cutouts (left/right in landscape, top in portrait).
-            let notchLead: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? winSafe.left : 0
-            let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? winSafe.right : 0
-            let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !effectiveLandscape) ? winSafe.top : 0
-
-            ZStack {
+        ZStack {
             Color.black.ignoresSafeArea()
 
-            ZStack {
-                videoAndOverlaysStage
-                    .padding(.leading, notchLead)
-                    .padding(.trailing, max(rightReserve, notchTrail))
-                    .padding(.top, notchTop)
-                    .padding(.bottom, bottomReserve)
-                    // Isolate video GeometryReader / AVSampleBufferDisplayLayer from keyboard & Chinese IME
-                    // candidate-bar height animations (eliminates `ios_vt_hevc_layer_failed` crashes & typing freezes!).
-                    .ignoresSafeArea(.keyboard, edges: .bottom)
+            // Measure live SwiftUI safeAreaInsets ONCE (reactive to rotation, Split View, Stage Manager)
+            // so the full-screen remote video canvas uses `.ignoresSafeArea(.container)` with zero double deduction.
+            // Ignore `.keyboard` on this probe so drawer/auth password IME never inflates hardware safe insets by +300pt.
+            Color.clear
+                .background(
+                    GeometryReader { safeGeo in
+                        Color.clear
+                            .onAppear {
+                                hasMeasuredSafeInsets = true
+                                if measuredSafeInsets != safeGeo.safeAreaInsets {
+                                    measuredSafeInsets = safeGeo.safeAreaInsets
+                                }
+                            }
+                            .onChange(of: safeGeo.safeAreaInsets) { newInsets in
+                                hasMeasuredSafeInsets = true
+                                if measuredSafeInsets != newInsets {
+                                    measuredSafeInsets = newInsets
+                                }
+                            }
+                    }
+                )
+                .ignoresSafeArea(.keyboard)
+                .allowsHitTesting(false)
+
+            GeometryReader { shellGeo in
+                let shellSize = shellGeo.size
+                let isPad = QlinkOrientationManager.isPad
+                let effectiveLandscape = shellSize.width > shellSize.height
+                let winSafe = Self.currentWindowSafeInsets()
+                let safeInsets: EdgeInsets = hasMeasuredSafeInsets
+                    ? measuredSafeInsets
+                    : EdgeInsets(top: winSafe.top, leading: winSafe.left, bottom: winSafe.bottom, trailing: winSafe.right)
+                let imeActive = imeKeyboardHeight > 24
+                let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
+                let bottomBarContentH: CGFloat = isPad ? 52 : 44
+                let rightRailContentW: CGFloat = isPad ? 58 : 48
+                let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? bottomBarContentH : 0
+                let rightReserve: CGFloat = (effectiveLandscape && showControlBars) ? rightRailContentW : 0
+                let bottomBarTotalReserve: CGFloat = (!effectiveLandscape && showControlBars) ? (bottomBarContentH + safeInsets.bottom) : 0
+                let rightRailTotalReserve: CGFloat = (effectiveLandscape && showControlBars) ? (rightRailContentW + safeInsets.trailing) : 0
+                let screenLong = max(shellSize.width, shellSize.height)
+                let landscapeDrawerWidth: CGFloat = isPad
+                    ? min(392, max(348, shellSize.width * 0.32))
+                    : min(336, max(308, screenLong * 0.39))
+                // Single-pass Dynamic Island / Notch anti-occlusion on full-screen video canvas
+                // (never double-deducted because `shellGeo` uses `.ignoresSafeArea(.container)`).
+                let notchLead: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? safeInsets.leading : 0
+                let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? safeInsets.trailing : 0
+                let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !effectiveLandscape) ? safeInsets.top : 0
+                let videoTrailPad = max(rightRailTotalReserve, notchTrail)
+                let hudTopPad = max(0, safeInsets.top - notchTop) + 8
+                let hudLeadPad = max(0, safeInsets.leading - notchLead) + (store.adaptiveNotchAvoidance ? 12 : 8)
+                let zoomTrailPad = max(0, safeInsets.trailing - videoTrailPad) + (store.adaptiveNotchAvoidance ? 12 : 8)
+
+                ZStack {
+                    videoAndOverlaysStage(
+                        hudTopPad: hudTopPad,
+                        hudLeadPad: hudLeadPad,
+                        zoomTrailPad: zoomTrailPad
+                    )
+                        .padding(.leading, notchLead)
+                        .padding(.trailing, videoTrailPad)
+                        .padding(.top, notchTop)
+                        .padding(.bottom, bottomBarTotalReserve)
+                        // Isolate video GeometryReader / AVSampleBufferDisplayLayer from keyboard & Chinese IME
+                        // candidate-bar height animations (eliminates `ios_vt_hevc_layer_failed` crashes & typing freezes!).
+                        .ignoresSafeArea(.keyboard, edges: .bottom)
 
                 // Runtime Virtual Keymap Overlay anchored to the unpadded full-stage coordinate frame
                 // (matching IOSKeymapEditorView so keys NEVER drift when toggling bars or exiting the editor!)
                 if !store.viewOnly
                     && store.keymapEnabled
+                    && !store.annotateMode
                     && !store.showKeymapEditor
                     && !store.showDrawer
                     && !store.showKeyboard
@@ -1584,10 +1713,15 @@ struct IOSRemoteWorkspaceShell: View {
                         IOSKeymapRuntimeOverlay(
                             bridge: bridge,
                             store: store,
-                            profile: keymapStore.activeProfile,
+                            profile: runtimeProfile,
                             onOpenKeyboard: {
                                 store.showDrawer = false
                                 store.showKeyboard = true
+                            },
+                            onMouseButton: handleOrbButton,
+                            onCameraTransform: { center, factor in
+                                let stage = touchScratch.stage as? H264DisplayLayerView.TouchDisplayView
+                                stage?.transformFromCamera(center: center, factor: factor)
                             },
                             onCanvasTap: { viewNormX, viewNormY in
                                 guard !store.viewOnly else { return }
@@ -1609,13 +1743,11 @@ struct IOSRemoteWorkspaceShell: View {
                                 let vy0 = (bh - vidH) * 0.5
                                 let nx = Float(max(0, min(1, (unzoomedX - vx0) / max(1, vidW))))
                                 let ny = Float(max(0, min(1, (unzoomedY - vy0) / max(1, vidH))))
+                                guard !touchScratch.orbButtonsDown.contains(1), !touchScratch.dragMouseDownSent,
+                                      (vx0...(vx0 + vidW)).contains(unzoomedX), (vy0...(vy0 + vidH)).contains(unzoomedY) else { return }
                                 cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
-                                bridge.sendMouseAbs(x: nx, y: ny)
-                                bridge.sendMouseButton(1, pressed: true)
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 16_000_000)
-                                    bridge.sendMouseButton(1, pressed: false)
-                                }
+                                bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: true)
+                                bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: false)
                             },
                             releaseToken: keymapReleaseToken
                         )
@@ -1624,10 +1756,10 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Fixed Mouse Buttons + Visual Scroll Slider anchored to the unpadded full-stage coordinate frame
-                // (never drifts when toggling toolbar bars; hidden while IME keyboard or Keymap is open!)
+                // (never drifts when toggling toolbar bars; hidden while typing or editing the keymap)
                 if !store.viewOnly &&
-                    !store.keymapEnabled &&
-                    (store.inputMode == .mousePointer || store.precisionPointerMode) &&
+                    !captureCamera && !store.annotateMode &&
+                    (usesTrackpad || store.precisionPointerMode) &&
                     store.showMouseButtons &&
                     !store.showDrawer &&
                     !store.showKeyboard &&
@@ -1638,15 +1770,11 @@ struct IOSRemoteWorkspaceShell: View {
                     IOSFloatingMouseOrbsView(
                         store: store,
                         isLandscape: effectiveLandscape,
-                        onButton: { btn, pressed in
-                            if btn == 3 { middleButtonHeld = pressed }
-                            if !store.viewOnly {
-                                if pressed {
-                                    bridge.sendMouseAbs(x: Float(cursorModel.norm.x), y: Float(cursorModel.norm.y))
-                                }
-                                bridge.sendMouseButton(btn, pressed: pressed)
-                            }
-                        },
+                        safeInsets: safeInsets,
+                        rightReserve: rightReserve,
+                        bottomReserve: bottomReserve,
+                        mappedControls: mappedMouseControls,
+                        onButton: handleOrbButton,
                         onScroll: { dy in
                             if !store.viewOnly { bridge.sendMouseWheel(dx: 0, dy: dy) }
                         }
@@ -1674,11 +1802,14 @@ struct IOSRemoteWorkspaceShell: View {
                     if !effectiveLandscape {
                         let screenH = max(480, shellSize.height)
                         let bottomBarVisible = !store.toolbarCollapsed && !store.viewOnly
-                        // Exact bottom action bar height (36+4+2 = 42pt on iPhone, 42+6+4 = 52pt on iPad)
+                        // Exact bottom action bar total height (content + bottom safe inset)
                         // so the portrait drawer docks flush onto the bar with ZERO floating gap!
-                        let bottomDockInset: CGFloat = bottomBarVisible ? (isPad ? 52 : 42) : 0
+                        let bottomDockInset: CGFloat = bottomBarVisible ? (safeInsets.bottom + (isPad ? 52 : 42)) : 0
                         let compactH = (isPad ? min(440, screenH * 0.40) : max(332, screenH * 0.41)) + bottomDockInset
-                        let expandedH = (isPad ? min(740, screenH * 0.68) : min(screenH * 0.72, screenH - 72)) + bottomDockInset
+                        let expandedH = min(
+                            screenH - safeInsets.top - 24,
+                            (isPad ? min(740, screenH * 0.68) : screenH * 0.72) + bottomDockInset
+                        )
                         let effectiveExpanded = drawerCanExpand && drawerExpanded
                         let baseH = effectiveExpanded ? expandedH : compactH
                         let rawDelta = drawerDragOffset
@@ -1870,9 +2001,10 @@ struct IOSRemoteWorkspaceShell: View {
                                 }
                             )
                             .frame(width: landscapeDrawerWidth)
-                            .frame(maxHeight: isPad ? min(680, shellSize.height - 28) : .infinity)
-                            .padding(.vertical, 6)
-                            .padding(.trailing, (!store.toolbarCollapsed && !store.viewOnly) ? (isPad ? 68 : 56) : 6)
+                            .frame(maxHeight: isPad ? min(680, shellSize.height - safeInsets.top - safeInsets.bottom - 24) : .infinity)
+                            .padding(.top, max(6, safeInsets.top))
+                            .padding(.bottom, max(6, safeInsets.bottom))
+                            .padding(.trailing, safeInsets.trailing + ((!store.toolbarCollapsed && !store.viewOnly) ? (isPad ? 68 : 56) : 6))
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
@@ -1905,8 +2037,8 @@ struct IOSRemoteWorkspaceShell: View {
                                     }
                             }
                         )
-                        .padding(.horizontal, effectiveLandscape ? 10 : 6)
-                        .padding(.bottom, 2)
+                        .padding(.horizontal, effectiveLandscape ? max(10, max(safeInsets.leading, safeInsets.trailing)) : 6)
+                        .padding(.bottom, imeKeyboardHeight > 0 ? (imeKeyboardHeight + 2) : max(2, safeInsets.bottom))
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -1918,6 +2050,7 @@ struct IOSRemoteWorkspaceShell: View {
                         IOSPortraitBottomActionBar(
                             drawerOpen: store.showDrawer,
                             keyboardOpen: store.showKeyboard,
+                            safeBottom: safeInsets.bottom,
                             onExit: performExit,
                             onExpandWindows: {
                                 if !store.viewOnly { bridge.sendChord(modVk: 0x5B, keyVk: 0x09) }
@@ -1979,8 +2112,9 @@ struct IOSRemoteWorkspaceShell: View {
                                 bumpUiActivity()
                             }
                         )
-                        .padding(.vertical, 6)
-                        .padding(.trailing, 4)
+                        .padding(.top, max(6, safeInsets.top))
+                        .padding(.bottom, max(6, safeInsets.bottom))
+                        .padding(.trailing, safeInsets.trailing + 4)
                     }
                     .ignoresSafeArea(.keyboard)
                 }
@@ -2031,8 +2165,8 @@ struct IOSRemoteWorkspaceShell: View {
                                     .buttonStyle(.plain)
                                 }
                             }
-                            .padding(.trailing, 12)
-                            .padding(.top, 10)
+                            .padding(.trailing, safeInsets.trailing + 12)
+                            .padding(.top, safeInsets.top + 10)
                         }
                         Spacer()
                     }
@@ -2044,6 +2178,7 @@ struct IOSRemoteWorkspaceShell: View {
                     GeometryReader { orbGeo in
                         IOSFloatingControlOrb(
                             canvasSize: orbGeo.size,
+                            safeInsets: safeInsets,
                             isLandscape: effectiveLandscape,
                             avoidKeyboardBottom: store.showKeyboard || imeActive,
                             onExpandToolbar: {
@@ -2074,7 +2209,6 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                     .ignoresSafeArea(.keyboard)
                 }
-            }
 
             // PiP Active Dimmer
             if store.isPipMode {
@@ -2137,7 +2271,7 @@ struct IOSRemoteWorkspaceShell: View {
                             .strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.8)
                     )
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
-                    .padding(.top, 10)
+                    .padding(.top, safeInsets.top + 10)
                     Spacer()
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
@@ -2163,11 +2297,11 @@ struct IOSRemoteWorkspaceShell: View {
                             .strokeBorder(RemotePalette.primaryBlue.opacity(0.65), lineWidth: 1)
                     )
                     .shadow(color: .black.opacity(0.32), radius: 12, y: 4)
-                    .padding(.top, 14)
+                    .padding(.top, safeInsets.top + 14)
                     .padding(
                         .trailing,
                         (effectiveLandscape && store.showDrawer)
-                            ? (landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
+                            ? (safeInsets.trailing + landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
                             : 0
                     )
                     Spacer()
@@ -2177,7 +2311,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             // Smart Text-Field Input Pill (appears for 4s in Touch mode when Host reports I-Beam cursor after a tap)
-            if showTextFieldInputPill && store.inputMode == .touch && !store.viewOnly && !store.showKeyboard && !imeActive && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+            if showTextFieldInputPill && !usesTrackpad && !store.viewOnly && !store.showKeyboard && !imeActive && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
                 VStack {
                     Spacer()
                     Button {
@@ -2203,13 +2337,13 @@ struct IOSRemoteWorkspaceShell: View {
                         .shadow(color: .black.opacity(0.30), radius: 10, y: 3)
                     }
                     .buttonStyle(.plain)
-                    .padding(.bottom, max(24, bottomReserve + 18))
+                    .padding(.bottom, max(24, bottomBarTotalReserve + 18))
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             // Active Drag Badge in Direct Touch Mode
-            if dragButtonHeld && store.inputMode == .touch && !store.tabletTouchMode && !store.precisionPointerMode && bridge.isConnected && bridge.hasFirstVideoFrame {
+            if dragButtonHeld && !usesTrackpad && !store.tabletTouchMode && !store.precisionPointerMode && bridge.isConnected && bridge.hasFirstVideoFrame {
                 VStack {
                     HStack(spacing: 5) {
                         Circle()
@@ -2223,7 +2357,7 @@ struct IOSRemoteWorkspaceShell: View {
                     .padding(.vertical, 4.5)
                     .background(Color.black.opacity(0.68), in: Capsule())
                     .overlay(Capsule().strokeBorder(RemotePalette.primaryBlue.opacity(0.65), lineWidth: 0.8))
-                    .padding(.top, 12)
+                    .padding(.top, safeInsets.top + 12)
                     Spacer()
                 }
                 .allowsHitTesting(false)
@@ -2240,18 +2374,27 @@ struct IOSRemoteWorkspaceShell: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.88))
-                        .padding(.bottom, 24)
+                        .padding(.bottom, max(24, bottomBarTotalReserve + 16))
                         .padding(
                             .trailing,
                             (effectiveLandscape && store.showDrawer)
-                                ? (landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
+                                ? (safeInsets.trailing + landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
                                 : 0
                         )
                 }
                 .allowsHitTesting(false)
             }
+                }
+                .onChange(of: shellSize) { newSize in
+                    let actualLand = newSize.width > newSize.height
+                    if store.isLandscape != actualLand {
+                        store.isLandscape = actualLand
+                    }
+                }
+            }
+            .ignoresSafeArea(.container)
 
-            // Immersive Keymap Editor
+            // Immersive Keymap Editor (handles its own safe area)
             if store.showKeymapEditor {
                 IOSKeymapEditorView(keymapStore: keymapStore) {
                     store.showKeymapEditor = false
@@ -2340,16 +2483,15 @@ struct IOSRemoteWorkspaceShell: View {
         .persistentSystemOverlays(.hidden)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            let screenH = max(shellSize.height, QlinkOrientationManager.currentWindowBounds().height)
-            let h = max(0, screenH - endFrame.minY)
-            imeKeyboardHeight = h > 20 ? h : 0
+            keyboardScreenFrame = endFrame
             updateKeyboardViewportPan()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            imeKeyboardHeight = 0
+            keyboardScreenFrame = .null
             updateKeyboardViewportPan()
         }
         .onChange(of: store.showKeyboard) { shown in
+            keyboardAnchorY = shown ? cursorModel.norm.y : nil
             if !shown {
                 customKeyboardHeight = 0
             }
@@ -2364,8 +2506,19 @@ struct IOSRemoteWorkspaceShell: View {
         } message: {
             Text("确认断开与「\(targetName)」的远程桌面连接？")
         }
+        .alert("未开启麦克风权限", isPresented: $showMicPermissionAlert) {
+            Button("前往系统设置") {
+                SystemPermissionsManager.openAppSettings()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("需要麦克风权限才能将您的语音实时传至被控电脑。请前往系统设置开启 Qlink 的麦克风访问权限。")
+        }
         .onAppear {
-            let actualLand = shellSize.width > shellSize.height
+            // Never carry stale `micActive = true` across remote sessions!
+            store.micActive = false
+            bridge.setMicCaptureEnabled(false)
+            let actualLand = QlinkOrientationManager.isCurrentWindowLandscape()
             if store.isLandscape != actualLand {
                 store.isLandscape = actualLand
             }
@@ -2392,9 +2545,13 @@ struct IOSRemoteWorkspaceShell: View {
                 if !active && store.micActive {
                     store.micActive = false
                 }
-                if let errMsg, !errMsg.isEmpty {
+                if let errMsg, !errMsg.isEmpty, !showMicPermissionAlert {
                     store.showTransientToast(errMsg)
                 }
+            }
+            bridge.onMicPermissionDenied = {
+                store.micActive = false
+                showMicPermissionAlert = true
             }
             bridge.onGamepadRumble = { _, large, small in
                 if store.gamepadRumbleHaptic && (large > 20 || small > 20) {
@@ -2406,6 +2563,7 @@ struct IOSRemoteWorkspaceShell: View {
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in setupHardwarePeripherals() }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in setupHardwarePeripherals() }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in
+            releasePhysicalInputs()
             teardownKeyboardHandlers()
             setupHardwarePeripherals()
         }
@@ -2415,6 +2573,7 @@ struct IOSRemoteWorkspaceShell: View {
             syncHostCursorVisibility()
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidDisconnect)) { _ in
+            releasePhysicalInputs()
             teardownMouseHandlers()
             setupHardwarePeripherals()
             syncHostCursorVisibility()
@@ -2429,13 +2588,16 @@ struct IOSRemoteWorkspaceShell: View {
                 connectHapticPlayed = false
                 promptedForCurrentLock = false
                 authUnlockInFlight = false
-                releaseHeldDragIfNeeded()
+                store.micActive = false
+                bridge.setMicCaptureEnabled(false)
+                store.showKeyboard = false
+                interruptRemoteInput()
                 store.precisionPointerMode = false
             }
         }
         .onChange(of: bridge.cursorShapeId) { shape in
             if shape == 1 {
-                if store.inputMode == .touch && Date().timeIntervalSince(touchScratch.lastTapAtDate) <= 1.2 {
+                if !usesTrackpad && Date().timeIntervalSince(touchScratch.lastTapAtDate) <= 1.2 {
                     maybeShowTextFieldPill()
                 }
             } else if showTextFieldInputPill {
@@ -2506,6 +2668,7 @@ struct IOSRemoteWorkspaceShell: View {
         }
         .onChange(of: zoomScale) { z in
             edgePanDriver.syncExternalPan(panOffset, zoom: z)
+            if z == 1 && store.showKeyboard { updateKeyboardViewportPan() } else { clampKeyboardShift() }
             if z > 1.03 {
                 zoomPillDimmed = false
                 zoomPillIdleTick &+= 1
@@ -2513,10 +2676,14 @@ struct IOSRemoteWorkspaceShell: View {
                 zoomPillDimmed = false
             }
         }
+        .onChange(of: liveAspect) { _ in
+            if store.showKeyboard { updateKeyboardViewportPan() }
+        }
         .onChange(of: panOffset) { p in
             if !edgePanDriver.isDriving {
                 edgePanDriver.syncExternalPan(p, zoom: zoomScale)
             }
+            clampKeyboardShift()
             if zoomScale > 1.03 {
                 zoomPillDimmed = false
                 zoomPillIdleTick &+= 1
@@ -2531,12 +2698,21 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                interruptRemoteInput()
+            }
             // Native iOS Background Lifecycle Guard:
             // - Respects iOS `beginBackgroundTask` budget (~25-30s) plus a 35s soft ceiling.
             // - Exempts PiP, file-transfer sheet, and user-initiated exit (zero false-kill!).
             // - Gracefully releases inputs, audio, and Host control before iOS suspends or times out.
             let bgAutoDisconnectSec: TimeInterval = 35.0
             if phase == .background {
+                // Release microphone capture & audio session immediately on non-PiP backgrounding so
+                // iOS clears the orange mic indicator on Home Screen / Dynamic Island right away.
+                if !store.isPipMode && !pipManager.isActive && (store.micActive || bridge.isMicCaptureActive) {
+                    store.micActive = false
+                    bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
+                }
                 let exempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
                 if !exempt && bridge.isConnected {
                     wasBackgrounded = true
@@ -2621,15 +2797,15 @@ struct IOSRemoteWorkspaceShell: View {
                         if !bridge.isConnected {
                             onToggleRelayReconnect(store.forceRelayBoost)
                         } else {
-                            let prevRenderedAt = videoController.lastRenderedFrameAt?.timeIntervalSinceReferenceDate ?? 0
+                            let prevSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
                             bridge.requestIdr()
                             resumeWatchdogTask?.cancel()
                             resumeWatchdogTask = Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                                 guard !Task.isCancelled else { return }
-                                let curRenderedAt = videoController.lastRenderedFrameAt?.timeIntervalSinceReferenceDate ?? 0
-                                // Verify real VideoToolbox rendered frames (NOT just raw network packets!).
-                                if !bridge.isConnected || curRenderedAt <= prevRenderedAt {
+                                let curSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
+                                // Confirm that the recreated layer is accepting new video samples.
+                                if !bridge.isConnected || curSubmittedAt <= prevSubmittedAt {
                                     onToggleRelayReconnect(store.forceRelayBoost)
                                 }
                             }
@@ -2641,17 +2817,19 @@ struct IOSRemoteWorkspaceShell: View {
                 // Update changeCount silently without reading UIPasteboard.general.string (zero privacy banner!).
                 lastPasteboardChangeCount = UIPasteboard.general.changeCount
             }
-            if phase != .active {
-                releaseHeldDragIfNeeded()
-                keymapReleaseToken &+= 1
-            }
         }
+        .onChange(of: store.showTerminalModal || store.showFileTransferModal || store.showPortForwardModal ||
+                  store.showGuideOverlay || bridge.authChallengeRequired) { blocked in
+            if blocked { interruptRemoteInput() }
+        }
+        .onChange(of: store.annotateMode) { _ in interruptRemoteInput() }
+        .onChange(of: store.showKeymapEditor) { _ in interruptRemoteInput() }
         .onChange(of: store.viewOnly) { vo in
             if vo {
-                keymapReleaseToken &+= 1
-                releaseHeldDragIfNeeded()
+                interruptRemoteInput()
                 store.precisionPointerMode = false
                 store.showKeyboard = false
+                store.micActive = false
                 bridge.setMicCaptureEnabled(false)
             } else if store.micActive && bridge.isConnected {
                 bridge.setMicCaptureEnabled(true)
@@ -2659,68 +2837,77 @@ struct IOSRemoteWorkspaceShell: View {
             syncHostCursorVisibility()
         }
         .onChange(of: store.inputMode) { mode in
-            releaseHeldDragIfNeeded()
+            interruptRemoteInput()
             if mode != .touch {
                 store.precisionPointerMode = false
+                store.tabletTouchMode = false
             }
             syncHostCursorVisibility()
         }
         .onChange(of: store.tabletTouchMode) { tablet in
-            releaseHeldDragIfNeeded()
+            interruptRemoteInput()
             if tablet {
                 store.precisionPointerMode = false
+                if store.inputMode != .touch {
+                    store.inputMode = .touch
+                }
             }
+            syncHostCursorVisibility()
         }
         .onChange(of: store.virtualMouseInTouch) { _ in
             syncHostCursorVisibility()
         }
-        .onChange(of: store.precisionPointerMode) { _ in
-            syncHostCursorVisibility()
-        }
-        .onChange(of: store.keymapEnabled) { enabled in
+        .onChange(of: store.precisionPointerMode) { enabled in
+            interruptRemoteInput()
             if enabled {
-                releaseHeldDragIfNeeded()
+                store.tabletTouchMode = false
+                if store.inputMode != .touch {
+                    store.inputMode = .touch
+                }
             }
             syncHostCursorVisibility()
         }
+        .onChange(of: store.keymapEnabled) { _ in
+            interruptRemoteInput()
+            syncHostCursorVisibility()
+        }
         .onChange(of: keymapStore.activeProfileId) { _ in
+            interruptRemoteInput()
             syncHostCursorVisibility()
         }
         .onChange(of: keymapStore.activeProfile.camera3D.enabled) { _ in
+            interruptRemoteInput()
             syncHostCursorVisibility()
         }
         .onChange(of: store.connectedMouseName) { name in
+            interruptRemoteInput()
             if name != "无" || GCMouse.current != nil {
                 store.precisionPointerMode = false
             }
             syncHostCursorVisibility()
         }
         .onChange(of: bridge.activeDisplayIndex) { _ in
-            releaseHeldDragIfNeeded()
+            interruptRemoteInput()
             store.precisionPointerMode = false
         }
         .onChange(of: store.showDrawer) { shown in
             if shown {
-                releaseHeldDragIfNeeded()
-                keymapReleaseToken &+= 1
+                interruptRemoteInput()
             }
         }
         .onChange(of: store.showKeyboard) { shown in
             if shown {
-                releaseHeldDragIfNeeded()
-                keymapReleaseToken &+= 1
+                interruptRemoteInput()
             }
         }
         .onChange(of: imeKeyboardHeight > 24) { active in
             if active {
-                releaseHeldDragIfNeeded()
-                keymapReleaseToken &+= 1
+                interruptRemoteInput()
             }
         }
         .onChange(of: store.isPipMode) { active in
             if active {
-                releaseHeldDragIfNeeded()
-                keymapReleaseToken &+= 1
+                interruptRemoteInput()
             }
         }
         .onChange(of: store.isExiting) { exiting in
@@ -2762,6 +2949,7 @@ struct IOSRemoteWorkspaceShell: View {
             textFieldPillTask?.cancel()
             longPressHaloShowTask?.cancel()
             bridge.onMicCaptureStateChanged = nil
+            bridge.onMicPermissionDenied = nil
             bgEpoch &+= 1
             bgTimeoutTask?.cancel()
             bgTimeoutTask = nil
@@ -2772,32 +2960,30 @@ struct IOSRemoteWorkspaceShell: View {
             }
             store.precisionPointerMode = false
             teardownHardwarePeripherals()
-            releaseHeldDragIfNeeded()
+            interruptRemoteInput()
             edgePanDriver.stop(reset: true)
             promptedForCurrentLock = false
             authUnlockInFlight = false
             store.canvasExtraTouchActive = false
             pipManager.teardown()
-            bridge.setMicCaptureEnabled(false)
+            store.micActive = false
+            bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
             if !QlinkOrientationManager.isPad {
                 store.isLandscape = false
                 QlinkOrientationManager.resetToHomeDefault()
-            }
-        }
-        .onChange(of: shellSize) { newSize in
-            let actualLand = newSize.width > newSize.height
-            if store.isLandscape != actualLand {
-                store.isLandscape = actualLand
             }
         }
         .onChange(of: store.isLandscape) { _ in
             drawerExpanded = false
             drawerDragOffset = 0
         }
-        }
+        .preferredColorScheme(store.showFileTransferModal ? .light : .dark)
+        // Keep the stage and orientation fixed while the IME is appearing. Only the
+        // input dock moves with the measured keyboard overlap.
+        .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
     }
 
-    private var videoAndOverlaysStage: some View {
+    private func videoAndOverlaysStage(hudTopPad: CGFloat, hudLeadPad: CGFloat, zoomTrailPad: CGFloat) -> some View {
         GeometryReader { geo in
             let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
             let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
@@ -2818,46 +3004,50 @@ struct IOSRemoteWorkspaceShell: View {
                     onTwoFingerRightClick: {
                         if !store.viewOnly {
                             store.triggerHapticClick()
+                            alignVisibleCursor()
                             let cx = Float(cursorModel.norm.x)
                             let cy = Float(cursorModel.norm.y)
                             bridge.sendMouseButtonAt(x: cx, y: cy, button: 2, pressed: true)
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 20_000_000)
-                                bridge.sendMouseButtonAt(x: cx, y: cy, button: 2, pressed: false)
-                            }
+                            bridge.sendMouseButtonAt(x: cx, y: cy, button: 2, pressed: false)
                         }
                     },
                     onThreeFingerMiddleClick: {
-                        if !store.viewOnly {
-                            if store.inputMode == .touch {
-                                // 3-finger tap in Screen Touch mode quickly toggles the soft keyboard!
-                                store.triggerHapticClick()
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                    store.showDrawer = false
-                                    store.showKeyboard.toggle()
-                                }
-                                bumpUiActivity()
-                            } else {
-                                store.triggerHapticClick()
-                                let cx = Float(cursorModel.norm.x)
-                                let cy = Float(cursorModel.norm.y)
-                                bridge.sendMouseButtonAt(x: cx, y: cy, button: 3, pressed: true)
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 20_000_000)
-                                    bridge.sendMouseButtonAt(x: cx, y: cy, button: 3, pressed: false)
-                                }
-                            }
-                        }
+                        guard !store.viewOnly, usesTrackpad else { return }
+                        store.triggerHapticClick()
+                        alignVisibleCursor()
+                        let cx = Float(cursorModel.norm.x)
+                        let cy = Float(cursorModel.norm.y)
+                        bridge.sendMouseButtonAt(x: cx, y: cy, button: 3, pressed: true)
+                        bridge.sendMouseButtonAt(x: cx, y: cy, button: 3, pressed: false)
+                    },
+                    onThreeFingerQuickTap: { cx, cy in
+                        togglePrecisionPointerMode(
+                            at: CGPoint(x: CGFloat(cx), y: CGFloat(cy)),
+                            fromThreeFingerTap: true
+                        )
+                    },
+                    onThreeFingerHoldRightClick: { cx, cy in
+                        guard !store.viewOnly, !usesTrackpad, !store.tabletTouchMode else { return }
+                        releaseHeldDragIfNeeded()
+                        cancelLongPressHalo()
+                        let clamped = CGPoint(x: CGFloat(min(1, max(0, cx))), y: CGFloat(min(1, max(0, cy))))
+                        let targetNorm = store.precisionPointerMode ? cursorModel.norm : clamped
+                        cursorModel.norm = targetNorm
+                        store.triggerHapticLock()
+                        let rx = Float(targetNorm.x)
+                        let ry = Float(targetNorm.y)
+                        bridge.sendMouseButtonAt(x: rx, y: ry, button: 2, pressed: true)
+                        bridge.sendMouseButtonAt(x: rx, y: ry, button: 2, pressed: false)
                     },
                     onCanvasTouchActiveChanged: { active in
                         if store.canvasExtraTouchActive != active {
                             store.canvasExtraTouchActive = active
                         }
                     },
-                    isTouchMode: store.inputMode == .touch,
+                    isTouchMode: !usesTrackpad,
                     isPrecisionPointerMode: store.precisionPointerMode,
                     isTabletTouchMode: store.tabletTouchMode,
-                    allowOneFingerInertiaScroll: store.inputMode == .touch && !store.tabletTouchMode && !store.precisionPointerMode && zoomScale <= 1.05,
+                    allowOneFingerInertiaScroll: !usesTrackpad && !store.tabletTouchMode && !store.precisionPointerMode && zoomScale <= 1.01,
                     onTwoFingerPrecisionToggle: { cx, cy in
                         togglePrecisionPointerMode(at: CGPoint(x: CGFloat(cx), y: CGFloat(cy)))
                     },
@@ -2877,25 +3067,23 @@ struct IOSRemoteWorkspaceShell: View {
                         touchScratch.isOneFingerScrolling
                     },
                     onNativeTouchFrame: { pointerIds, phases, xs, ys in
-                        if !store.viewOnly {
+                        if !store.viewOnly || phases.allSatisfy({ $0 == 4 }) {
                             bridge.sendTouchFrame(pointerIds: pointerIds, phases: phases, xs: xs, ys: ys)
                         }
                     },
-                    onNativeTouchRightClick: { rx, ry in
-                        if !store.viewOnly {
-                            store.triggerHapticLock()
-                            bridge.sendMouseButtonAt(x: rx, y: ry, button: 2, pressed: true)
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 16_000_000)
-                                bridge.sendMouseButtonAt(x: rx, y: ry, button: 2, pressed: false)
-                            }
-                        }
-                    }
+                    onPencil: handlePencil,
+                    onNativeTap: { x, y in
+                        guard !store.viewOnly else { return }
+                        cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                        if store.showKeyboard { followKeyboardTarget() }
+                    },
+                    onStageAttached: { touchScratch.stage = $0 },
+                    onViewportGesture: { edgePanDriver.stop(reset: false) }
                 )
                 .onAppear { stageSize = geo.size }
                 .onChange(of: geo.size) { newSize in
                     stageSize = newSize
-                    if store.showKeyboard || imeKeyboardHeight > 16 {
+                    if store.showKeyboard || !keyboardScreenFrame.isNull {
                         updateKeyboardViewportPan()
                     }
                 }
@@ -3029,8 +3217,8 @@ struct IOSRemoteWorkspaceShell: View {
                 // Top-left Compact Expandable Network HUD (only after first frame)
                 if bridge.isConnected && bridge.hasFirstVideoFrame && store.showDesktopNetworkHud {
                     IOSRemoteNetworkHudView(bridge: bridge, store: store)
-                        .padding(.leading, store.adaptiveNotchAvoidance ? 12 : 6)
-                        .padding(.top, 8)
+                        .padding(.leading, hudLeadPad)
+                        .padding(.top, hudTopPad)
                 }
 
                 // Ultra-compact translucent Zoom Reset Pill tucked in top-end safe corner, auto-dimming to 0.38 after 2s idle
@@ -3057,8 +3245,8 @@ struct IOSRemoteWorkspaceShell: View {
                         .buttonStyle(.plain)
                         .opacity(zoomPillDimmed ? 0.38 : 0.92)
                     }
-                    .padding(.trailing, store.adaptiveNotchAvoidance ? 12 : 6)
-                    .padding(.top, (store.viewOnly || store.annotateMode) ? 48 : 8)
+                    .padding(.trailing, zoomTrailPad)
+                    .padding(.top, hudTopPad + ((store.viewOnly || store.annotateMode) ? 40 : 0))
                 }
 
                 // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option

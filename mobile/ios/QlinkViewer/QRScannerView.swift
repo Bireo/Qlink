@@ -34,6 +34,7 @@ struct QRScannerView: View {
     let onClose: () -> Void
 
     @State private var permissionDenied = false
+    @State private var cameraAuthStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var showManual = false
     @State private var manualCode = ""
     @State private var torchOn = false
@@ -96,7 +97,10 @@ struct QRScannerView: View {
                         onLockedValidQr: { raw in
                             beginVerification(raw: raw)
                         },
-                        onPermissionDenied: { permissionDenied = true }
+                        onPermissionDenied: {
+                            cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                            permissionDenied = true
+                        }
                     )
                     .frame(width: fullWidth, height: fullHeight)
 
@@ -368,10 +372,32 @@ struct QRScannerView: View {
                             Text(permissionDenied ? "需要相机权限以扫码授权" : "手动输入二维码口令")
                                 .font(.headline)
                                 .foregroundStyle(.white)
-                            Text("请粘贴电脑端 Qlink 登录二维码口令（qlink://qr-login?id=...）")
+                            Text(
+                                permissionDenied
+                                ? (cameraAuthStatus == .restricted
+                                    ? "当前设备受系统策略限制无法使用相机，可粘贴下方口令完成登录。"
+                                    : "请在「设置 → Qlink → 相机」中开启相机权限，返回后将自动恢复扫码；也可粘贴下方口令完成登录。")
+                                : "请粘贴电脑端 Qlink 登录二维码口令（qlink://qr-login?id=...）"
+                            )
                                 .font(.footnote)
-                                .foregroundStyle(Color.white.opacity(0.70))
+                                .foregroundStyle(Color.white.opacity(0.76))
                                 .multilineTextAlignment(.center)
+                        }
+
+                        if permissionDenied {
+                            Button {
+                                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(settingsURL)
+                                }
+                            } label: {
+                                Label("前往系统设置开启相机", systemImage: "gearshape.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 13)
+                                    .background(Color(red: 0.08, green: 0.52, blue: 1.0), in: Capsule())
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         TextField("qlink://qr-login?id=...", text: $manualCode)
@@ -476,9 +502,36 @@ struct QRScannerView: View {
             .frame(width: fullWidth, height: fullHeight)
             .ignoresSafeArea()
         }
+        .onAppear {
+            refreshCameraPermission(resumeIfAuthorized: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            refreshCameraPermission(resumeIfAuthorized: true)
+        }
         .onDisappear {
             verifyTask?.cancel()
             verifyTask = nil
+        }
+    }
+
+    private func refreshCameraPermission(resumeIfAuthorized: Bool) {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        cameraAuthStatus = status
+        switch status {
+        case .authorized:
+            if permissionDenied {
+                permissionDenied = false
+                if resumeIfAuthorized {
+                    showManual = false
+                    restartScanning()
+                }
+            }
+        case .denied, .restricted:
+            permissionDenied = true
+        case .notDetermined:
+            permissionDenied = false
+        @unknown default:
+            break
         }
     }
 

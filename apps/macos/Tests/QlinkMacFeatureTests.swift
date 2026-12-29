@@ -1,13 +1,14 @@
 import AppKit
 import Carbon.HIToolbox
 import CryptoKit
+import Darwin
 import XCTest
 @testable import Qlink
 
 /// Milestone 6（M6）macOS 全量核心能力黑盒/单元回归测试套件。
 /// 覆盖：
 /// 1. `MacKeyCodeMap` 双向键码映射（含 Mac/Win 修饰键模式、F1–F20、方向键、控制键与无冲突校验）
-/// 2. `MacViewerUiConfig` 移植准确性（4 预设、31 工具项、normalize、4 形态布局、UserDefaults 持久化、6 档画质/帧率与 4 剪贴板模式）
+/// 2. `MacViewerUiConfig` 移植准确性（4 预设、30 工具项、normalize、4 形态布局、UserDefaults 持久化、6 档画质/帧率与 4 剪贴板模式）
 /// 3. `MacAccountStore`（客户端锁屏 PIN）& `HubAccountClient`（PoW / ControlSessionResult / AccountSession）& `MacPrivacyWallpaperPreset`（14 壁纸）
 /// 4. `MacSystemServices` & `QlinkBridge` FFI 边界（本机 MAC、代理设空、已安装应用扫描、硬件快照、Keychain 临时凭据生命周期）
 /// 5. `Qlink.app` 宿主 Bundle 元信息、隐私权限描述键与 RGBA 图标通道断言
@@ -160,9 +161,9 @@ final class QlinkMacFeatureTests: XCTestCase {
     // MARK: - 2. MacViewerUiConfig 移植准确性测试
 
     func testViewerUiConfigToolbarCompletenessAndFourPresets() {
-        XCTAssertEqual(MacToolbarItemId.all.count, 31)
-        XCTAssertEqual(MacToolbarItemId.allCases.count, 31)
-        XCTAssertEqual(Set(MacToolbarItemId.all).count, 31)
+        XCTAssertEqual(MacToolbarItemId.all.count, 30)
+        XCTAssertEqual(MacToolbarItemId.allCases.count, 30)
+        XCTAssertEqual(Set(MacToolbarItemId.all).count, 30)
         XCTAssertEqual(Set(MacToolbarItemId.all), Set(MacToolbarItemId.allCases))
 
         for item in MacToolbarItemId.all {
@@ -175,8 +176,8 @@ final class QlinkMacFeatureTests: XCTestCase {
         var config = MacViewerUiConfig.default
         for preset in MacBarPreset.allCases {
             config.applyPreset(preset)
-            XCTAssertEqual(config.items.count, 31, "预设 \(preset.rawValue) 应保留完整 31 个工具项")
-            XCTAssertEqual(Set(config.items.map(\.id)).count, 31)
+            XCTAssertEqual(config.items.count, 30, "预设 \(preset.rawValue) 应保留完整 30 个工具项")
+            XCTAssertEqual(Set(config.items.map(\.id)).count, 30)
             XCTAssertEqual(config.activePreset(), preset)
             XCTAssertEqual(config.enabledItems, MacViewerUiConfig.enabledOrder(for: preset))
         }
@@ -207,7 +208,7 @@ final class QlinkMacFeatureTests: XCTestCase {
         )
         broken.normalize()
         XCTAssertEqual(broken.version, 2)
-        XCTAssertEqual(broken.items.count, 31)
+        XCTAssertEqual(broken.items.count, 30)
         XCTAssertEqual(broken.items.filter { $0.id == .displays }.count, 1)
         XCTAssertTrue(broken.items.first(where: { $0.id == .displays })?.enabled == true)
         XCTAssertEqual(broken.customXRatio, 0.02, accuracy: 0.0001)
@@ -608,7 +609,7 @@ final class QlinkMacFeatureTests: XCTestCase {
         XCTAssertTrue(extreme.customYRatio.isFinite && extreme.customYRatio >= 0.0 && extreme.customYRatio <= 0.94)
         XCTAssertTrue(extreme.railYRatio.isFinite && extreme.railYRatio >= 0.12 && extreme.railYRatio <= 0.88)
         XCTAssertTrue(extreme.ballYRatio.isFinite && extreme.ballYRatio >= 0.10 && extreme.ballYRatio <= 0.90)
-        XCTAssertEqual(extreme.items.count, 31)
+        XCTAssertEqual(extreme.items.count, 30)
     }
 
     func testPrivacyWallpaperResolveVariantsAndEdgeCases() {
@@ -728,6 +729,314 @@ final class QlinkMacFeatureTests: XCTestCase {
         let dict = HubAccountClient.httpSession.configuration.connectionProxyDictionary
         XCTAssertEqual(dict?[kCFNetworkProxiesHTTPProxy as String] as? String, "127.0.0.1")
         XCTAssertEqual(dict?[kCFNetworkProxiesHTTPPort as String] as? Int, 7890)
+    }
+
+    func testPrivacyPaneSettingsURLsAndLazyFileAccessErrorMapping() {
+        XCTAssertEqual(
+            MacPrivacyPane.inputMonitoring.settingsURL?.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        )
+        XCTAssertEqual(
+            MacPrivacyPane.localNetwork.settingsURL?.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+        )
+        XCTAssertEqual(
+            MacPrivacyPane.microphone.settingsURL?.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        )
+
+        let eperm = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM), userInfo: nil)
+        let eacces = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES), userInfo: nil)
+        let cocoaNoPerm = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError, userInfo: nil)
+        let notFound = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT), userInfo: nil)
+
+        XCTAssertTrue(MacSystemServices.isFilePermissionDeniedError(eperm))
+        XCTAssertTrue(MacSystemServices.isFilePermissionDeniedError(eacces))
+        XCTAssertTrue(MacSystemServices.isFilePermissionDeniedError(cocoaNoPerm))
+        XCTAssertFalse(MacSystemServices.isFilePermissionDeniedError(notFound))
+
+        let desktopPath = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+        let warn = MacSystemServices.filePermissionWarning(for: eperm, path: desktopPath)
+        XCTAssertNotNil(warn)
+        XCTAssertTrue(warn?.contains("桌面") == true)
+        XCTAssertNil(MacSystemServices.filePermissionWarning(for: notFound, path: desktopPath))
+    }
+
+    @MainActor
+    func testAutoUnlockPreferencePersistenceAndUnlockFailureMapping() {
+        let devId = "QL-TEST-AUTOUNLOCK-\(UUID().uuidString)"
+        let services = MacSystemServices.shared
+        defer { services.clearAutoUnlockEnabled(deviceId: devId) }
+
+        XCTAssertFalse(services.isAutoUnlockEnabled(deviceId: devId))
+        services.setAutoUnlockEnabled(true, deviceId: devId)
+        XCTAssertTrue(services.isAutoUnlockEnabled(deviceId: devId))
+        services.setAutoUnlockEnabled(false, deviceId: devId)
+        XCTAssertFalse(services.isAutoUnlockEnabled(deviceId: devId))
+
+        let state = MacRemoteSessionState()
+        state.handleHostStatusMessage("unlock_failed:SECURE_DESKTOP_PRIVILEGE_REQUIRED: OpenInputDesktop denied")
+        XCTAssertTrue(state.unlockFailureBanner?.contains("QlinkHostService") == true)
+
+        state.handleHostStatusMessage("unlock_failed:UNLOCK_STILL_LOCKED: still locked")
+        XCTAssertTrue(state.unlockFailureBanner?.contains("仍处于锁屏") == true)
+
+        state.handleHostStatusMessage("unlock_failed:UNLOCK_DESKTOP_ATTACH_FAILED(0x00000005)")
+        XCTAssertTrue(state.unlockFailureBanner?.contains("Winlogon") == true)
+    }
+
+    func testViewerUiConfigMigratesLegacyRetiredVsyncItemWithoutResettingLayout() throws {
+        let suiteName = "io.qlink.macos.tests.uiconfig.legacyvsync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyJson = """
+        {
+          "version": 2,
+          "mode": "floating_ball",
+          "topbarAlign": "right",
+          "customXRatio": 0.5,
+          "customYRatio": 0.02,
+          "sideEdge": "left",
+          "railYRatio": 0.4,
+          "ballYRatio": 0.65,
+          "pinned": false,
+          "desktopNetHud": true,
+          "items": [
+            { "id": "displays", "enabled": true },
+            { "id": "vsync", "enabled": true },
+            { "id": "quality", "enabled": true }
+          ]
+        }
+        """
+        defaults.set(Data(legacyJson.utf8), forKey: MacViewerUiConfig.storageKey)
+        let loaded = MacViewerUiConfig.load(from: defaults)
+        XCTAssertEqual(loaded.mode, .floatingBall)
+        XCTAssertEqual(loaded.sideEdge, .left)
+        XCTAssertTrue(loaded.desktopNetHud)
+        XCTAssertEqual(loaded.items.count, 30)
+        XCTAssertTrue(loaded.enabledItems.contains(.displays))
+        XCTAssertTrue(loaded.enabledItems.contains(.quality))
+    }
+
+    func testDisplaySelectionHelperNonContiguousIdsAndFullResolutionModes() {
+        let modes9 = [
+            "3840x2160", "3440x1440", "2560x1440", "2560x1080",
+            "1920x1200", "1920x1080", "1600x900", "1920x1080"
+        ]
+        let displays: [RemoteDisplayInfo] = [
+            RemoteDisplayInfo(
+                index: 1,
+                device_name: "\\\\.\\DISPLAY2",
+                friendly_name: "Studio Display",
+                width: 5120,
+                height: 2880,
+                refresh_hz: 60,
+                scale_pct: 200,
+                is_primary: true,
+                supported_modes: ["5120x2880", "2560x1440"]
+            ),
+            RemoteDisplayInfo(
+                index: 4,
+                device_name: "\\\\.\\DISPLAY5",
+                friendly_name: "ProMotion Panel",
+                width: 3456,
+                height: 2234,
+                refresh_hz: 120,
+                scale_pct: 200,
+                is_primary: false,
+                supported_modes: ["3456x2234", "2560x1600", "1920x1200", "1680x1050"]
+            ),
+            RemoteDisplayInfo(
+                index: 9,
+                device_name: "\\\\.\\DISPLAY10",
+                friendly_name: "Virtual HDR",
+                width: 3840,
+                height: 2160,
+                refresh_hz: 120,
+                scale_pct: 150,
+                is_primary: false,
+                supported_modes: modes9
+            ),
+        ]
+
+        // Non-contiguous lookup must match by display.index (never direct array index)
+        XCTAssertEqual(MacDisplaySelectionHelper.activeDisplay(in: displays, activeIndex: 1)?.friendly_name, "Studio Display")
+        XCTAssertEqual(MacDisplaySelectionHelper.activeDisplay(in: displays, activeIndex: 4)?.friendly_name, "ProMotion Panel")
+        XCTAssertEqual(MacDisplaySelectionHelper.activeDisplay(in: displays, activeIndex: 9)?.friendly_name, "Virtual HDR")
+        XCTAssertNil(MacDisplaySelectionHelper.activeDisplay(in: displays, activeIndex: 0))
+        XCTAssertNil(MacDisplaySelectionHelper.activeDisplay(in: displays, activeIndex: 99))
+
+        // 1-based ordinal labels follow array position, not raw display.index
+        XCTAssertEqual(MacDisplaySelectionHelper.activeOrdinal(in: displays, activeIndex: 1), 1)
+        XCTAssertEqual(MacDisplaySelectionHelper.activeOrdinal(in: displays, activeIndex: 4), 2)
+        XCTAssertEqual(MacDisplaySelectionHelper.activeOrdinal(in: displays, activeIndex: 9), 3)
+        XCTAssertEqual(MacDisplaySelectionHelper.activeOrdinal(in: displays, activeIndex: 77), 1)
+
+        // Cycling advances/wraps by array position, yielding real display.index IDs
+        XCTAssertEqual(MacDisplaySelectionHelper.cycledDisplayIndex(in: displays, activeIndex: 1, step: 1), 4)
+        XCTAssertEqual(MacDisplaySelectionHelper.cycledDisplayIndex(in: displays, activeIndex: 4, step: 1), 9)
+        XCTAssertEqual(MacDisplaySelectionHelper.cycledDisplayIndex(in: displays, activeIndex: 9, step: 1), 1)
+        XCTAssertEqual(MacDisplaySelectionHelper.cycledDisplayIndex(in: displays, activeIndex: 1, step: -1), 9)
+        XCTAssertEqual(MacDisplaySelectionHelper.cycledDisplayIndex(in: displays, activeIndex: 9, step: -1), 4)
+        XCTAssertNil(MacDisplaySelectionHelper.cycledDisplayIndex(in: [], activeIndex: 0, step: 1))
+
+        // Resolution modes preserve all unique modes (no 3-mode prefix truncation) + trailing "restore"
+        let resolved = MacDisplaySelectionHelper.resolutionModes(in: displays, activeIndex: 9)
+        XCTAssertEqual(
+            resolved,
+            ["3840x2160", "3440x1440", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1600x900", "restore"]
+        )
+    }
+
+    func testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency() {
+        var t = RemoteTelemetry()
+        t.fps = 58.0
+        t.submittedFps = 0
+        t.renderedFps = nil
+        XCTAssertEqual(t.displayFps, 58.0, accuracy: 0.01)
+
+        t.submittedFps = 118.0
+        XCTAssertEqual(t.displayFps, 118.0, accuracy: 0.01)
+
+        t.renderedFps = 120.0
+        XCTAssertEqual(t.displayFps, 120.0, accuracy: 0.01)
+
+        t.capP50Ms = 2.5
+        t.encP50Ms = 4.0
+        t.netFecP50Ms = 8.5
+        t.decP50Ms = 1.2
+        t.presentP50Ms = 1.8
+        XCTAssertEqual(t.segmentedSumMs, 18.0, accuracy: 0.01)
+
+        // When frameDelayMs <= 0.5, displayFrameDelayMs falls back to additive segmentedSumMs
+        t.frameDelayMs = 0.0
+        XCTAssertEqual(t.displayFrameDelayMs, 18.0, accuracy: 0.01)
+
+        // When measured frameDelayMs > 0.5, displayFrameDelayMs reports measured delay directly
+        t.frameDelayMs = 19.6
+        XCTAssertEqual(t.displayFrameDelayMs, 19.6, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testMicCaptureStateChangedCleanStopVsFailureBanner() {
+        let state = MacRemoteSessionState()
+        state.micEnabled = true
+        state.feedbackBanner = "已开启麦克风语音透传"
+
+        // Clean stop (nil errorMessage) must NOT raise micFailureBanner
+        state.handleMicCaptureStateChanged(active: false, errorMessage: nil)
+        XCTAssertFalse(state.micEnabled)
+        XCTAssertNil(state.micFailureBanner)
+
+        // Clean stop with empty/whitespace errorMessage must NOT raise micFailureBanner
+        state.micEnabled = true
+        state.handleMicCaptureStateChanged(active: false, errorMessage: "   \n ")
+        XCTAssertFalse(state.micEnabled)
+        XCTAssertNil(state.micFailureBanner)
+
+        // Real failure must revert micEnabled, clear feedbackBanner, and display error banner
+        state.micEnabled = true
+        state.feedbackBanner = "正在请求麦克风权限..."
+        state.handleMicCaptureStateChanged(active: false, errorMessage: "麦克风音频会话初始化失败")
+        XCTAssertFalse(state.micEnabled)
+        XCTAssertNil(state.feedbackBanner)
+        XCTAssertEqual(state.micFailureBanner, "麦克风音频会话初始化失败")
+
+        // Successful activation clears prior micFailureBanner
+        state.handleMicCaptureStateChanged(active: true, errorMessage: nil)
+        XCTAssertTrue(state.micEnabled)
+        XCTAssertNil(state.micFailureBanner)
+    }
+
+    func testMacAppUpdaterOfficialGitHubValidationAndMirrorExpansion() {
+        let canonicalDmg = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"
+        let canonicalManifest = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
+
+        // Official GitHub Releases URLs are accepted
+        XCTAssertTrue(MacAppUpdater.isOfficialGitHubReleaseURL(canonicalDmg))
+        XCTAssertTrue(MacAppUpdater.isOfficialGitHubReleaseURL(canonicalManifest))
+
+        // Aliyun /downloads/, HTTP downgrade, and foreign domains are strictly blocked
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://8.156.41.13/downloads/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://qlinkapp.top/downloads/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://github.com/Bireo/Qlink/downloads/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("http://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://evil.example.com/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://github.com/OtherRepo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL(""))
+
+        // Canonical GitHub URL expands to canonical + all verified mirrors in order
+        let candidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: canonicalDmg)
+        XCTAssertEqual(candidates.count, 1 + MacAppUpdater.githubMirrorPrefixes.count)
+        XCTAssertEqual(candidates.first?.absoluteString, canonicalDmg)
+        for (idx, prefix) in MacAppUpdater.githubMirrorPrefixes.enumerated() {
+            XCTAssertEqual(candidates[idx + 1].absoluteString, prefix + canonicalDmg)
+        }
+
+        // Non-GitHub URLs (e.g. dev channel or foreign host) must NOT be mirrored
+        let nonGitHub = "https://hub.example.com/api/update/dev"
+        let nonGitHubCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: nonGitHub)
+        XCTAssertEqual(nonGitHubCandidates.map(\.absoluteString), [nonGitHub])
+
+        let aliyunLegacy = "https://8.156.41.13/downloads/Qlink-macOS-2.3.0.dmg"
+        let aliyunCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: aliyunLegacy)
+        XCTAssertEqual(aliyunCandidates.map(\.absoluteString), [aliyunLegacy])
+    }
+
+    func testMacAppUpdaterRouteRankingAndContentTypeFiltering() throws {
+        let canonicalStr = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"
+        let canonicalURL = try XCTUnwrap(URL(string: canonicalStr))
+        let allCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: canonicalStr)
+        XCTAssertGreaterThanOrEqual(allCandidates.count, 6)
+
+        let mirror0 = allCandidates[1]
+        let mirror1 = allCandidates[2]
+        let mirror2 = allCandidates[3]
+
+        // Case 1: Direct GitHub <= 0.45s wins #1 even if a mirror is slightly faster
+        let directFastRanked = MacAppUpdater.rankDownloadCandidates(
+            canonicalURL: canonicalURL,
+            allCandidates: allCandidates,
+            probeLatencies: [canonicalURL: 0.30, mirror0: 0.22, mirror1: 0.40]
+        )
+        XCTAssertEqual(directFastRanked.first, canonicalURL)
+        XCTAssertEqual(directFastRanked.count, allCandidates.count)
+        XCTAssertEqual(Set(directFastRanked), Set(allCandidates))
+
+        // Case 2: Direct failed -> fastest mirror #1, Direct guaranteed fallback at end
+        let mirrorFastRanked = MacAppUpdater.rankDownloadCandidates(
+            canonicalURL: canonicalURL,
+            allCandidates: allCandidates,
+            probeLatencies: [mirror1: 0.18, mirror2: 0.35]
+        )
+        XCTAssertEqual(mirrorFastRanked.first, mirror1)
+        XCTAssertEqual(mirrorFastRanked[1], mirror2)
+        XCTAssertEqual(mirrorFastRanked.last, canonicalURL)
+        XCTAssertEqual(mirrorFastRanked.count, allCandidates.count)
+
+        // Content-Type filter rejects HTML/JSON error pages and accepts binary DMG
+        let htmlResp = HTTPURLResponse(
+            url: mirror0,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html; charset=utf-8"]
+        )
+        let jsonResp = HTTPURLResponse(
+            url: mirror0,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )
+        let dmgResp = HTTPURLResponse(
+            url: mirror0,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/octet-stream"]
+        )
+        XCTAssertTrue(MacAppUpdater.isRejectedBinaryContentType(htmlResp))
+        XCTAssertTrue(MacAppUpdater.isRejectedBinaryContentType(jsonResp))
+        XCTAssertFalse(MacAppUpdater.isRejectedBinaryContentType(dmgResp))
     }
 
     // MARK: - Helpers

@@ -239,6 +239,10 @@ export const DeviceInfoModal: React.FC<{
   const handleToggleAutoUnlock = async () => {
     if (unlockSaving) return;
     const nextEnabled = !unlockEnabled;
+    if (nextEnabled && !unlockHasPassword) {
+      onToast("请先输入并保存 Windows 解锁密码，再开启自动解锁");
+      return;
+    }
     setUnlockSaving(true);
     try {
       await native.setDeviceUnlockConfig(device.device_id, nextEnabled, null);

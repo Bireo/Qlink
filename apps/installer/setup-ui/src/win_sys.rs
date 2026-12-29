@@ -758,12 +758,31 @@ pub fn get_disk_free_bytes(target: &Path) -> Option<u64> {
 }
 
 fn quote_win_arg(arg: &str) -> String {
-    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-        let escaped = arg.replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        arg.to_string()
+    if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+        return arg.to_string();
     }
+    let mut out = String::from("\"");
+    let mut bs = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                out.extend(std::iter::repeat('\\').take(bs * 2 + 1));
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat('\\').take(bs));
+                bs = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Win32 CommandLineToArgvW treats `\"` as an escaped quote, so trailing backslashes
+    // immediately preceding the closing `"` must be doubled.
+    out.extend(std::iter::repeat('\\').take(bs * 2));
+    out.push('"');
+    out
 }
 
 pub fn relaunch_elevated(exe_path: &Path, args: &[String]) -> Result<(), String> {
@@ -846,25 +865,320 @@ pub fn stop_host_service() {
     }
 }
 
+/// Ensures Windows `SoftwareSASGeneration` policy allows SYSTEM services to call `SendSAS(FALSE)`.
+#[cfg(windows)]
+fn ensure_software_sas_policy() {
+    use std::ffi::c_void;
+    const HKEY_LOCAL_MACHINE: isize = -2147483646;
+    const KEY_READ_WRITE: u32 = 0x20019 | 0x20006;
+    const REG_DWORD: u32 = 4;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            security: *const c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+    let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "SoftwareSASGeneration"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_READ_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return;
+        }
+        let mut cur_val: u32 = 0;
+        let mut cur_type: u32 = 0;
+        let mut cur_len: u32 = std::mem::size_of::<u32>() as u32;
+        let qrc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &mut cur_type,
+            &mut cur_val as *mut u32 as *mut u8,
+            &mut cur_len,
+        );
+        let desired = if qrc == 0 && cur_type == REG_DWORD && (cur_val & 1) != 0 {
+            cur_val
+        } else if qrc == 0 && cur_type == REG_DWORD && (cur_val & 2) != 0 {
+            3u32
+        } else {
+            1u32
+        };
+        if qrc != 0 || cur_type != REG_DWORD || cur_val != desired {
+            let _ = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_DWORD,
+                &desired as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+/// Best-effort idempotent Windows Firewall inbound allow rules for installed Qlink binaries + LAN discovery.
+#[cfg(windows)]
+fn ensure_firewall_rules(install_dir: &Path) {
+    let run_netsh = |args: &[&str]| {
+        let _ = Command::new("netsh")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    let ensure_prog = |rule_name: &str, prog: PathBuf| {
+        if !prog.exists() {
+            return;
+        }
+        let name_arg = format!("name={rule_name}");
+        let prog_arg = format!("program={}", prog.to_string_lossy());
+        run_netsh(&["advfirewall", "firewall", "delete", "rule", &name_arg]);
+        run_netsh(&[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &name_arg,
+            "dir=in",
+            "action=allow",
+            &prog_arg,
+            "enable=yes",
+            "profile=any",
+        ]);
+    };
+    if let Some(host_bin) = resolve_host_bin_in_dir(install_dir) {
+        ensure_prog("Qlink Host Service", host_bin);
+    }
+    ensure_prog("Qlink Desktop", install_dir.join("Qlink.exe"));
+    let viewer_sub = install_dir.join("bin").join("qlink-viewer-win.exe");
+    ensure_prog(
+        "Qlink Viewer",
+        if viewer_sub.exists() {
+            viewer_sub
+        } else {
+            install_dir.join("qlink-viewer-win.exe")
+        },
+    );
+    run_netsh(&[
+        "advfirewall",
+        "firewall",
+        "delete",
+        "rule",
+        "name=Qlink LAN Discovery UDP 38443",
+    ]);
+    run_netsh(&[
+        "advfirewall",
+        "firewall",
+        "add",
+        "rule",
+        "name=Qlink LAN Discovery UDP 38443",
+        "dir=in",
+        "action=allow",
+        "protocol=UDP",
+        "localport=38443",
+        "enable=yes",
+        "profile=any",
+    ]);
+}
+
+/// Hardens the DACL on a service-executable directory or file so only `LOCAL SYSTEM` (`SY`) and
+/// `Administrators` (`BA`) have full access, while standard `Users` (`BU`) have read/execute only
+/// (preventing non-admin binary replacement or `sas.dll` sideloading).
+#[cfg(windows)]
+fn harden_service_path_dacl(path: &Path, is_dir: bool) -> bool {
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const ERROR_SUCCESS: u32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            security_descriptor: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let sddl = if is_dir {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)"
+    } else {
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;BU)"
+    };
+    let sddl_w = to_wide(sddl);
+    let mut path_w = to_wide_path(path);
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    let native_ok = unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !sd.is_null()
+        {
+            let mut dacl_present: i32 = 0;
+            let mut dacl: *mut c_void = std::ptr::null_mut();
+            let mut dacl_defaulted: i32 = 0;
+            let ok = if GetSecurityDescriptorDacl(
+                sd,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            ) != 0
+                && dacl_present != 0
+                && !dacl.is_null()
+            {
+                SetNamedSecurityInfoW(
+                    path_w.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                ) == ERROR_SUCCESS
+            } else {
+                false
+            };
+            let _ = LocalFree(sd);
+            ok
+        } else {
+            false
+        }
+    };
+    if native_ok {
+        return true;
+    }
+    let mut cmd = Command::new("icacls");
+    cmd.arg(path).arg("/inheritance:r");
+    if is_dir {
+        cmd.args([
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+            "/T",
+            "/C",
+        ]);
+    } else {
+        cmd.args([
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            "*S-1-5-32-545:RX",
+            "/C",
+        ]);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Best-effort install & start `QlinkHostService` (`LOCAL SYSTEM`) for Winlogon lock-screen
-/// capture/input/auto-unlock. Skips silently when not elevated so portable/non-admin installs
-/// succeed cleanly.
+/// capture/input/auto-unlock, plus `SoftwareSASGeneration` policy and Windows Firewall allow rules.
+/// Skips silently when not elevated so portable/non-admin installs succeed cleanly.
 pub fn install_host_service(install_dir: &Path) -> bool {
     #[cfg(windows)]
     {
         if !is_process_elevated() {
             return false;
         }
-        let Some(host_bin) = resolve_host_bin_in_dir(install_dir) else {
-            return false;
-        };
-        let mut cmd = Command::new(&host_bin);
-        cmd.arg("--install-service")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        let bin_dir = install_dir.join("bin");
+        if bin_dir.is_dir() {
+            let _ = harden_service_path_dacl(&bin_dir, true);
+        }
+        if let Some(host_bin) = resolve_host_bin_in_dir(install_dir) {
+            if let Some(parent) = host_bin.parent() {
+                if parent != bin_dir {
+                    let _ = harden_service_path_dacl(parent, true);
+                }
+            }
+            let _ = harden_service_path_dacl(&host_bin, false);
+            let mut cmd = Command::new(&host_bin);
+            cmd.arg("--install-service")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+        // Fallback: apply SAS policy & firewall rules directly only if `--install-service` failed or exe is missing.
+        ensure_software_sas_policy();
+        ensure_firewall_rules(install_dir);
+        false
     }
     #[cfg(not(windows))]
     {
@@ -1351,5 +1665,18 @@ mod autostart_xml_tests {
         assert_eq!(resolve_host_bin_in_dir(&base).as_deref(), Some(nested.as_path()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quote_win_arg_doubles_trailing_backslashes_and_escapes_quotes() {
+        assert_eq!(quote_win_arg("simple"), "simple");
+        assert_eq!(quote_win_arg(""), "\"\"");
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\Qlink\"),
+            r#""C:\Program Files\Qlink\\""#
+        );
+        assert_eq!(quote_win_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_win_arg(r"foo bar\\"), r#""foo bar\\\\""#);
+        assert_eq!(quote_win_arg(r#"foo"bar"#), r#""foo\"bar""#);
     }
 }

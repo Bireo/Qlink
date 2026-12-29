@@ -48,6 +48,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -66,7 +68,6 @@ import io.qlink.viewer.QlinkIconClipboard
 import io.qlink.viewer.QlinkIconClose
 import io.qlink.viewer.QlinkNative
 import io.qlink.viewer.QlinkRemoteKeyboardIcon
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -191,11 +192,13 @@ fun TriModalKeyboardPanel(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var activeTab by remember { mutableIntStateOf(0) } // 0=输入法 1=快捷键 2=电脑键盘
-    LaunchedEffect(activeTab) {
-        onActiveTabChanged(activeTab)
-    }
     var composingPreview by remember { mutableStateOf("") }
     var sentinelRef by remember { mutableStateOf<SentinelImeEditText?>(null) }
+    LaunchedEffect(activeTab) {
+        controller.keyboardActiveTab = activeTab
+        if (activeTab != 0) sentinelRef?.clearFocus()
+        onActiveTabChanged(activeTab)
+    }
     var editingShortcuts by remember { mutableStateOf(false) }
     var showAddShortcut by remember { mutableStateOf(false) }
     val shortcuts = remember { mutableStateListOf<ShortcutTileDef>().apply { addAll(loadPersistedShortcuts(context)) } }
@@ -213,7 +216,7 @@ fun TriModalKeyboardPanel(
     var altHeld by remember { mutableStateOf(false) }
     var winHeld by remember { mutableStateOf(false) }
 
-    fun ensureControllable(): Boolean = !controller.viewOnly
+    fun ensureControllable(): Boolean = !controller.viewOnly && controller.showKeyboard && !controller.isPipMode
 
     fun releaseStickyModifiers() {
         if (ctrlHeld) { controller.nativeClient.sendKey(0x11, 0, false); ctrlHeld = false }
@@ -222,6 +225,27 @@ fun TriModalKeyboardPanel(
         if (winHeld) { controller.nativeClient.sendKey(0x5B, 0, false); winHeld = false }
     }
 
+    fun pasteLocalText() {
+        if (!ensureControllable()) return
+        onInteraction()
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        var oversize = false
+        val text = cm?.readClipboardText(context, onOversize = { oversize = true })
+        if (oversize) {
+            controller.inlineToast = "文字超过 128 KB，请分段粘贴"
+            return
+        }
+        if (text.isNullOrEmpty()) {
+            controller.inlineToast = "剪贴板没有可用文字，请检查粘贴权限"
+            return
+        }
+        releaseStickyModifiers()
+        controller.inlineToast = when (controller.nativeClient.sendText(text)) {
+            1 -> "已发送剪贴板文字"
+            -1 -> "文字超过 128 KB，请分段粘贴"
+            else -> "文字未发送，请检查连接后重试"
+        }
+    }
     fun toggleModifier(vk: Int, currentlyHeld: Boolean, setHeld: (Boolean) -> Unit) {
         if (!ensureControllable()) return
         onInteraction()
@@ -292,11 +316,11 @@ fun TriModalKeyboardPanel(
         }
         val ordered = orderedChordVks(tile.vks)
         if (ordered.isEmpty()) return
-        scope.launch {
-            ordered.forEach { vk -> controller.nativeClient.sendKey(vk, 0, true) }
-            delay(20L)
-            ordered.reversed().forEach { vk -> controller.nativeClient.sendKey(vk, 0, false) }
+        val transient = ordered.filterNot { vk ->
+            (vk == 0x11 && ctrlHeld) || (vk == 0x10 && shiftHeld) ||
+                (vk == 0x12 && altHeld) || (vk == 0x5B && winHeld)
         }
+        controller.sendChord(*transient.toIntArray())
     }
 
     fun tapPcKey(vk: Int) {
@@ -322,8 +346,21 @@ fun TriModalKeyboardPanel(
         onClose()
     }
 
+    LaunchedEffect(controller.inputEpoch, controller.showKeyboard) {
+        releaseStickyModifiers()
+        if (!controller.showKeyboard) {
+            sentinelRef?.clearFocus()
+            controller.keyboardLocalDialogOpen = false
+        }
+    }
+    LaunchedEffect(renamingTile, showSaveCustomDialog) {
+        controller.keyboardLocalDialogOpen = (renamingTile != null || showSaveCustomDialog)
+    }
     DisposableEffect(Unit) {
-        onDispose { releaseStickyModifiers() }
+        onDispose {
+            releaseStickyModifiers()
+            controller.keyboardLocalDialogOpen = false
+        }
     }
 
     if (activeTab == 0) {
@@ -334,13 +371,12 @@ fun TriModalKeyboardPanel(
         val pillH = if (isLand) 26.dp else 30.dp
 
         fun showSystemIme() {
-            onInteraction()
             val v = sentinelRef ?: return
             v.post {
+                if (!ensureControllable() || activeTab != 0 || sentinelRef !== v || !v.isAttachedToWindow) return@post
                 v.requestFocus()
                 val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
-                kbCtrl?.show()
+                if (imm?.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT) != true) kbCtrl?.show()
             }
         }
 
@@ -402,7 +438,11 @@ fun TriModalKeyboardPanel(
                             onCommitText = { text ->
                                 if (ensureControllable() && text.isNotEmpty()) {
                                     onInteraction()
-                                    controller.nativeClient.sendText(text)
+                                    when (controller.nativeClient.sendText(text)) {
+                                        -1 -> controller.inlineToast = "文字超过 128 KB，请分段粘贴"
+                                        0 -> controller.inlineToast = "文字未发送，请检查连接"
+                                        else -> Unit
+                                    }
                                 }
                             },
                             onComposingTextChanged = { comp ->
@@ -413,14 +453,13 @@ fun TriModalKeyboardPanel(
                         ).apply {
                             alpha = 0.01f
                             sentinelRef = this
-                            post {
-                                requestFocus()
-                                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-                            }
+                            showSystemIme()
                         }
                     },
-                    onRelease = { sentinelRef = null },
+                    onRelease = { old ->
+                        old.clearFocus()
+                        if (sentinelRef === old) sentinelRef = null
+                    },
                     // Valid non-zero frame so OEM Android IMEs & Voice Dictation never reject focus
                     modifier = Modifier.size(48.dp, if (isLand) 24.dp else 30.dp),
                 )
@@ -449,7 +488,7 @@ fun TriModalKeyboardPanel(
                             )
                         }
                         Surface(
-                            onClick = { showSystemIme() },
+                            onClick = { onInteraction(); showSystemIme() },
                             shape = CircleShape,
                             color = RemoteColors.PrimaryBlue.copy(alpha = 0.24f),
                             modifier = Modifier.height(pillH),
@@ -464,24 +503,13 @@ fun TriModalKeyboardPanel(
                             }
                         }
                         Surface(
-                            onClick = {
-                                if (!ensureControllable()) return@Surface
-                                onInteraction()
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                                if (clip.isNotEmpty()) {
-                                    controller.nativeClient.sendText(clip)
-                                    controller.inlineToast = "已粘贴剪贴板"
-                                } else {
-                                    controller.sendChord(0x11, 0x56)
-                                }
-                            },
+                            onClick = ::pasteLocalText,
                             shape = CircleShape,
                             color = Color.White.copy(alpha = 0.10f),
-                            modifier = Modifier.size(pillH),
+                            modifier = Modifier.size(pillH).semantics { contentDescription = "粘贴本机剪贴板文字" },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                QlinkIconClipboard(tint = Color.White, size = 14.dp)
+                                QlinkIconClipboard(tint = Color.White, size = 17.dp)
                             }
                         }
                         Surface(
@@ -498,6 +526,7 @@ fun TriModalKeyboardPanel(
                             onClick = {
                                 onInteraction()
                                 composingPreview = ""
+                                sentinelRef?.clearFocus()
                                 kbCtrl?.hide()
                                 activeTab = 1
                             },
@@ -513,6 +542,7 @@ fun TriModalKeyboardPanel(
                             onClick = {
                                 onInteraction()
                                 composingPreview = ""
+                                sentinelRef?.clearFocus()
                                 kbCtrl?.hide()
                                 activeTab = 2
                             },
@@ -756,21 +786,17 @@ fun TriModalKeyboardPanel(
                     }
 
                     Surface(
-                        onClick = {
-                            if (!ensureControllable()) return@Surface
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                            if (!clip.isNullOrEmpty()) {
-                                controller.nativeClient.sendText(clip)
-                            } else {
-                                controller.sendChord(0x11, 0x56)
-                            }
-                        },
+                        onClick = ::pasteLocalText,
                         shape = CircleShape,
                         color = RemoteColors.CardSurfaceAlt,
                         modifier = Modifier.padding(end = 6.dp).height(24.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 9.dp)) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            QlinkIconClipboard(tint = Color.White, size = 14.dp)
                             Text("粘贴", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         }
                     }
@@ -1283,6 +1309,8 @@ internal fun PcKeyCap(
  *   appends and live dictation/autocorrect revisions (`VK_BACK` + replacement) to Host PC.
  * - Reliably forwards `VK_BACK (0x08)` even when empty and `VK_RETURN (0x0D)` without closing IME.
  */
+internal const val SENTINEL_IME_TAG = "qlink_sentinel_ime"
+
 private class SentinelImeEditText(
     context: Context,
     hintText: String,
@@ -1304,6 +1332,7 @@ private class SentinelImeEditText(
     }
 
     init {
+        tag = SENTINEL_IME_TAG
         background = null
         setTextColor(AndroidColor.WHITE)
         setHintTextColor(AndroidColor.argb(120, 255, 255, 255))
@@ -1315,7 +1344,7 @@ private class SentinelImeEditText(
         maxLines = 4
         // Full system language, Chinese Pinyin candidates, glide typing & voice dictation support
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-        imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
     }
 
     override fun onDetachedFromWindow() {
@@ -1391,6 +1420,15 @@ private class SentinelImeEditText(
         }
     }
 
+    private fun compactAfterEnter() {
+        val committed = syncedText
+        post {
+            if (isAttachedToWindow && !isComposingNow() && batchDepth == 0 &&
+                syncedText == committed && editableText.toString() == committed
+            ) resetBufferCleanly()
+        }
+    }
+
     private fun resetBufferCleanly() {
         compacting = true
         try {
@@ -1416,12 +1454,12 @@ private class SentinelImeEditText(
         if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             syncFromEditable()
             onEnter()
-            post {
-                if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
-            }
+            compactAfterEnter()
             return true
         }
-        return super.onKeyDown(keyCode, event)
+        val handled = super.onKeyDown(keyCode, event)
+        if (handled && batchDepth == 0) syncFromEditable()
+        return handled
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
@@ -1506,9 +1544,7 @@ private class SentinelImeEditText(
                         super.finishComposingText()
                         syncFromEditable()
                         onEnter()
-                        post {
-                            if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
-                        }
+                        compactAfterEnter()
                         return true
                     }
                 }
@@ -1519,11 +1555,65 @@ private class SentinelImeEditText(
                 super.finishComposingText()
                 syncFromEditable()
                 onEnter()
-                post {
-                    if (!isComposingNow() && batchDepth == 0) resetBufferCleanly()
-                }
+                compactAfterEnter()
                 return true
             }
         }
     }
+}
+
+internal const val MAX_CLIPBOARD_UTF8_BYTES = 128 * 1024
+
+internal fun exceedsClipboardUtf8Cap(
+    text: CharSequence,
+    maxUtf8Bytes: Int = MAX_CLIPBOARD_UTF8_BYTES,
+): Boolean {
+    if (maxUtf8Bytes <= 0) return text.isNotEmpty()
+    if (text.length > maxUtf8Bytes) return true
+    if (text.length <= maxUtf8Bytes / 3) return false
+    var bytes = 0
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val cp = Character.codePointAt(text, i)
+        bytes += when {
+            cp <= 0x7F -> 1
+            cp <= 0x7FF -> 2
+            cp <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (bytes > maxUtf8Bytes) return true
+        i += Character.charCount(cp)
+    }
+    return false
+}
+
+internal fun ClipboardManager.readClipboardText(
+    context: Context,
+    maxUtf8Bytes: Int = MAX_CLIPBOARD_UTF8_BYTES,
+    onOversize: (() -> Unit)? = null,
+): String? {
+    val clip = runCatching { primaryClip }.getOrNull() ?: return null
+    for (index in 0 until clip.itemCount) {
+        var itemOversize = false
+        val extracted = runCatching {
+            val item = clip.getItemAt(index) ?: return@runCatching null
+            // Prefer direct plain text; never call coerceToText() on content:// URIs on the main thread
+            // (avoids ContentResolver ANRs and leaking "content://media/..." strings into remote clipboard).
+            val candidate: CharSequence = item.text?.takeIf { it.isNotEmpty() }
+                ?: (if (item.uri == null) item.coerceToText(context)?.takeIf { it.isNotEmpty() } else null)
+                ?: return@runCatching null
+            if (exceedsClipboardUtf8Cap(candidate, maxUtf8Bytes)) {
+                itemOversize = true
+                return@runCatching null
+            }
+            candidate.toString().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+        if (itemOversize) {
+            onOversize?.invoke()
+            return null
+        }
+        if (extracted != null) return extracted
+    }
+    return null
 }

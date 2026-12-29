@@ -115,6 +115,39 @@ message TelemetryFeedback {
   float rtt_ms = 6;
   float jitter_ms = 7;
   uint32 rendered_fps = 8;
+  float cap_p50_ms = 9;
+  float cap_p99_ms = 10;
+  float enc_p50_ms = 11;
+  float enc_p99_ms = 12;
+  float net_fec_p50_ms = 13;
+  float net_fec_p99_ms = 14;
+  float dec_p50_ms = 15;
+  float dec_p99_ms = 16;
+  float present_p50_ms = 17;
+  float present_p99_ms = 18;
+  float transport_loss_percent = 19;
+  float fec_unrecoverable_percent = 20;
+  uint32 fec_unrecoverable_frames = 21;
+  uint32 local_drop_frames = 22;
+  uint32 present_fps = 23;
+  uint32 transport_sent_packets = 24;
+  uint32 thermal_level = 25;
+  uint32 telemetry_schema_ver = 26;
+  float one_way_delay_gradient_ms = 27;
+  float filtered_queue_delay_ms = 28;
+  uint32 feedback_interval_ms = 29;
+  uint32 rx_packets_delta = 30;
+  uint64 rx_bytes_delta = 31;
+  uint32 rx_fps = 32;
+  uint32 decoded_fps = 33;
+  uint32 submitted_fps = 34;
+  uint32 displayed_fps = 35;
+  uint32 merged_outputs = 36;
+  uint32 display_window_ms = 37;
+  float decode_p95_ms = 38;
+  uint64 path_epoch = 39;
+  uint32 confirmed_missing_shards = 40;
+  uint32 dependency_drops = 41;
 }
 
 message RequestIdr {
@@ -157,6 +190,22 @@ message HostStatus {
   bool privacy_screen_active = 3;
   bool host_muted = 4;
   bool gamepad_driver_ready = 5;
+  // Tags 6..30 defined in crates/qlink-proto/src/control.rs.
+  bool supports_relay_rollback = 31; // True when Host handles SwitchPath(route_kind >= 3) explicit Relay rollback
+}
+
+message SwitchPath {
+  uint64 epoch = 1;
+  uint32 route_kind = 2;             // 0=Lan, 1=Direct/IPv6, 2=P2p, 3=RelayUdp, 4=RelayWs, 5=RelayMasque
+  string peer_addr = 3;
+  uint32 overlap_ms = 4;
+}
+
+message CandidateUpdate {
+  repeated string addrs = 1;
+  uint32 nat_hint = 2;
+  bool network_changed = 3;
+  uint64 generation = 4;             // Monotonic sender network generation (0 = legacy peer)
 }
 
 message ControlMessage {
@@ -175,5 +224,7 @@ message ControlMessage {
     AuthResponse auth_response = 19;
     HostCommand host_command = 20;
     HostStatus host_status = 21;
+    SwitchPath switch_path = 22;
+    CandidateUpdate candidate_update = 33;
   }
 }

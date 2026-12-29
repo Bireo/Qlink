@@ -869,6 +869,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
     });
+    let mut received_ids = Vec::new();
     let mut rel_rx = 0u32;
     let rel_t0 = Instant::now();
     let rel_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -876,7 +877,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
         tokio::select! {
             _ = tokio::time::sleep_until(rel_deadline) => break,
             f = v_relay.recv_video_frame() => {
-                if f.is_some() { rel_rx += 1; } else { break; }
+                if let Some(frame) = f { received_ids.push(frame.frame_id); rel_rx += 1; } else { break; }
             }
         }
     }
@@ -890,7 +891,8 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
         rel_rx,
         rel_fps
     );
-    assert!(rel_rx >= 55, "Pure Relay must deliver >=55/60 frames steadily, got {rel_rx}");
+    println!("relay final RTT: {:?}", h_relay.conn.rtt());
+    assert!(rel_rx >= 55, "Pure Relay must deliver >=55/60 frames steadily, got {rel_rx}, ids={received_ids:?}, pacer={:?}", h_relay.pacer_stats());
     v_relay.close();
     h_relay.close();
 

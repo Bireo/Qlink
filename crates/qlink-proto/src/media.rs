@@ -190,6 +190,10 @@ impl VideoShardHeader {
     pub fn is_ltr_recovery(&self) -> bool {
         self.flags & FLAG_LTR_RECOVERY != 0
     }
+
+    pub fn is_intra_refresh(&self) -> bool {
+        self.flags & FLAG_INTRA_REFRESH != 0
+    }
 }
 
 /// Fixed 9-byte header for audio datagrams:
@@ -861,6 +865,10 @@ impl RlncSourceHeader {
 
     pub fn is_end_of_frame(&self) -> bool {
         (self.flags & FLAG_RLNC_END_OF_FRAME) != 0
+    }
+
+    pub fn is_intra_refresh(&self) -> bool {
+        (self.flags & FLAG_INTRA_REFRESH) != 0
     }
 }
 

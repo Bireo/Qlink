@@ -294,8 +294,33 @@ impl DelayGradientEstimator {
     }
 }
 
+/// Bounded stage counts in the same one-second monotonic window. An absent
+/// display callback is unknown, never evidence of a stalled decoder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameRates {
+    pub decoded: u32,
+    pub submitted: u32,
+    pub displayed: u32,
+    pub merged: u32,
+    pub decode_p95_ms: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OutputWindow {
+    decoded: VecDeque<Instant>,
+    submitted: VecDeque<Instant>,
+    displayed: VecDeque<Instant>,
+    merged: VecDeque<Instant>,
+}
+
+fn record_output(q: &mut VecDeque<Instant>, at: Instant) {
+    if q.len() == 512 { q.pop_front(); }
+    q.push_back(at);
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SegmentedLatencyTracker {
+    output: OutputWindow,
     cap: SampleRing,
     enc: SampleRing,
     net_fec: SampleRing,
@@ -336,11 +361,49 @@ impl SegmentedLatencyTracker {
         (cap_ms, enc_ms, net_fec_ms)
     }
 
+    pub fn record_displayed(&mut self, age: Duration) {
+        if age < Duration::from_secs(1) {
+            if let Some(at) = Instant::now().checked_sub(age) {
+                record_output(&mut self.output.displayed, at);
+            }
+        }
+    }
+
+    pub fn record_merged_output(&mut self) {
+        let now = Instant::now();
+        record_output(&mut self.output.decoded, now);
+        record_output(&mut self.output.merged, now);
+    }
+
+    pub fn record_decoded_output(&mut self) {
+        record_output(&mut self.output.decoded, Instant::now());
+    }
+
+    pub fn frame_rates(&self) -> FrameRates {
+        let now = Instant::now();
+        let recent = |ts: Instant| now.saturating_duration_since(ts) < Duration::from_secs(1);
+        let count = |q: &VecDeque<Instant>| q.iter().filter(|&&at| recent(at)).count() as u32;
+        let mut timings: Vec<_> = self.dec.buf.iter()
+            .filter_map(|&(ts, ms)| recent(ts).then_some(ms)).collect();
+        let p95 = timings.len().saturating_sub(1) * 95 / 100;
+        let decode_p95_ms = if timings.is_empty() { 0.0 } else {
+            *timings.select_nth_unstable_by(p95, f32::total_cmp).1
+        };
+        FrameRates {
+            decoded: count(&self.output.decoded),
+            submitted: count(&self.output.submitted),
+            displayed: count(&self.output.displayed),
+            merged: count(&self.output.merged),
+            decode_p95_ms,
+        }
+    }
     pub fn record_decode_ms(&mut self, dec_ms: f32) {
+        self.record_decoded_output();
         self.dec.push(dec_ms);
     }
 
     pub fn record_present_ms(&mut self, present_ms: f32, interval_jitter_ms: Option<f32>) {
+        record_output(&mut self.output.submitted, Instant::now());
         self.present.push(present_ms);
         if let Some(j) = interval_jitter_ms {
             self.present_jitter.push(j);
@@ -379,15 +442,9 @@ impl SegmentedLatencyTracker {
         let (net_fec_p50_ms, net_fec_p99_ms) = self.net_fec.p50_p99();
         let (dec_p50_ms, dec_p99_ms) = self.dec.p50_p99();
         let (present_p50_ms, present_p99_ms) = self.present.p50_p99();
-        let (present_jitter_p50_ms, _) = self.present_jitter.p50_p99();
-        let present_jitter_p99_ms = present_jitter_p50_ms;
-        let (mut total_p50_ms, mut total_p99_ms) = self.total.p50_p99();
-        if total_p50_ms <= 0.0 {
-            total_p50_ms = cap_p50_ms + enc_p50_ms + net_fec_p50_ms + dec_p50_ms + present_p50_ms;
-        }
-        if total_p99_ms <= 0.0 {
-            total_p99_ms = cap_p99_ms + enc_p99_ms + net_fec_p99_ms + dec_p99_ms + present_p99_ms;
-        }
+        let (_, present_jitter_p99_ms) = self.present_jitter.p50_p99();
+        // Quantiles of different frames cannot be added into an end-to-end latency.
+        let (total_p50_ms, total_p99_ms) = self.total.p50_p99();
         LatencySnapshot {
             cap_p50_ms,
             cap_p99_ms,
@@ -485,4 +542,19 @@ mod tests {
         ring.push_at(t0 + Duration::from_millis(2510), 28.0);
         assert_eq!(ring.p50_p99_at(t0 + Duration::from_millis(2520)), (28.0, 28.0));
     }
+}
+
+#[test]
+fn frame_stages_are_independent_and_tail_jitter_is_not_the_median() {
+    let mut t = SegmentedLatencyTracker::default();
+    t.record_decode_ms(7.0);
+    t.record_merged_output();
+    for jitter in [0.5, 1.0, 35.0] { t.record_present_ms(2.0, Some(jitter)); }
+    assert_eq!(t.frame_rates().displayed, 0);
+    t.record_displayed(Duration::ZERO);
+    t.record_displayed(Duration::from_secs(2));
+    let f = t.frame_rates();
+    assert_eq!((f.decoded, f.submitted, f.displayed, f.merged), (2, 3, 1, 1));
+    assert_eq!(t.snapshot().present_jitter_p99_ms, 35.0);
+    assert_eq!(t.snapshot().total_p99_ms, 0.0);
 }

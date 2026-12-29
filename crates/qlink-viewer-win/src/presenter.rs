@@ -954,6 +954,44 @@ pub struct DedicatedPresenter {
     thread_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+/// DXGI may report the preceding scan-out right after Present. Keep a bounded
+/// list so a final video frame on a static desktop can still be confirmed.
+#[derive(Default)]
+struct PendingPresents {
+    ids: std::collections::VecDeque<u32>,
+    last_submit: Option<Instant>,
+}
+
+impl PendingPresents {
+    fn submit(&mut self, id: u32, now: Instant) {
+        if self.ids.len() >= 32 { self.ids.pop_front(); }
+        self.ids.push_back(id);
+        self.last_submit = Some(now);
+    }
+
+    fn pending(&mut self, now: Instant) -> bool {
+        if self.last_submit.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(200)) {
+            self.ids.clear();
+        }
+        !self.ids.is_empty()
+    }
+
+    fn confirm(&mut self, id: u32) -> usize {
+        // DXGI PresentCount advances on UI/cursor-only Presents as well; confirm all
+        // pending video frames with wrap-safe `v <= id` so no video scan-out is skipped.
+        let Some(i) = self
+            .ids
+            .iter()
+            .rposition(|&v| id.wrapping_sub(v) < 0x8000_0000)
+        else {
+            return 0;
+        };
+        let count = i + 1;
+        self.ids.drain(..=i);
+        count
+    }
+}
+
 impl DedicatedPresenter {
     /// Initializes DXGI 1.3 Waitable `FLIP_DISCARD` SwapChain + Single-Pass HLSL Shader +
     /// Offscreen Transparent UI Texture and spawns the dedicated MMCSS Presentation Thread!
@@ -1553,18 +1591,52 @@ impl DedicatedPresenter {
         let mut last_ui_seq = 0u64;
         let mut last_waited_ui_seq = 0u64;
         let mut next_read_gen = 0u64;
+        let mut video_presents = PendingPresents::default();
+        let mut last_chain = (0usize, 0u32, 0u32);
         let mut last_present_at: Option<Instant> = None;
         let mut ema_interval_ms: f32 = 0.0;
 
-        loop {
+        'present: loop {
             let (waitable_handle, allow_tearing, vsync_now, closed) = {
                 let (lock, cv) = &*shared;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while st.frame_seq == last_frame_seq && st.ui_seq == last_ui_seq && !st.closed {
-                    let (g, _) = cv
+                    let (g, timeout) = cv
                         .wait_timeout(st, Duration::from_millis(50))
                         .unwrap_or_else(|e| e.into_inner());
                     st = g;
+                    if timeout.timed_out() && !st.closed && st.frame_seq == last_frame_seq
+                        && st.ui_seq == last_ui_seq && video_presents.pending(Instant::now())
+                    {
+                        // Preserve swapchain -> shared lock order and never issue
+                        // an extra Present just to advance the statistics.
+                        drop(st);
+                        let guard = swapchain_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let (chain, size, tracker) = {
+                            let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.closed { break 'present; }
+                            (state.swap_chain.clone(), state.swap_size, state.latency.clone())
+                        };
+                        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+                        let confirmed = if (chain.as_raw() as usize, size.0, size.1) == last_chain
+                            && unsafe { chain.GetFrameStatistics(&mut stats) }.is_ok()
+                        {
+                            video_presents.confirm(stats.PresentCount)
+                        } else {
+                            0
+                        };
+                        drop(guard);
+                        if confirmed > 0 {
+                            if let Some(lt) = tracker {
+                                if let Ok(mut g) = lt.lock() {
+                                    for _ in 0..confirmed {
+                                        g.record_displayed(Duration::ZERO);
+                                    }
+                                }
+                            }
+                        }
+                        continue 'present;
+                    }
                 }
                 (st.waitable_handle, st.allow_tearing, st.vsync_enabled, st.closed)
             };
@@ -1663,6 +1735,7 @@ impl DedicatedPresenter {
 
             let use_ctx_lock = present_fences.is_none();
             let mut presented_video = false;
+            let mut displayed_video_count = 0usize;
             let present_ok = if let Some(ref rtv) = backbuffer_rtv {
                 let draw_ok = {
                     // Only acquire `d3d_ctx_lock` when this presenter was spawned in locked/fallback
@@ -1761,7 +1834,26 @@ impl DedicatedPresenter {
                     } else {
                         DXGI_PRESENT(0)
                     };
-                    unsafe { swap_chain.Present(sync_interval, pflags).is_ok() }
+                    let hr = unsafe { swap_chain.Present(sync_interval, pflags) };
+                    if hr.0 == 0 {
+                        let chain = (swap_chain.as_raw() as usize, dst_w as u32, dst_h as u32);
+                        if last_chain != chain {
+                            last_chain = chain;
+                            video_presents = PendingPresents::default();
+                        }
+                        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+                        if let Ok(id) = unsafe { swap_chain.GetLastPresentCount() } {
+                            if presented_video {
+                                video_presents.submit(id, Instant::now());
+                            }
+                            if unsafe { swap_chain.GetFrameStatistics(&mut stats) }.is_ok() {
+                                displayed_video_count = video_presents.confirm(stats.PresentCount);
+                            }
+                        }
+                    } else {
+                        presented_video = false;
+                    }
+                    hr.is_ok()
                 } else {
                     false
                 }
@@ -1776,15 +1868,18 @@ impl DedicatedPresenter {
                 break;
             }
 
+            if displayed_video_count > 0 {
+                if let Some(ref lt) = lat_opt {
+                    if let Ok(mut g) = lt.lock() {
+                        for _ in 0..displayed_video_count {
+                            g.record_displayed(std::time::Duration::ZERO);
+                        }
+                    }
+                }
+            }
             if presented_video {
                 let now = Instant::now();
-                // Exclude VSync VBlank wait when vsync_enabled so Host telemetry never mistakes
-                // monitor refresh pacing for Viewer GPU/decode lag.
-                let present_ms = if vsync_enabled {
-                    t0.elapsed().as_secs_f32().min(0.008) * 1000.0
-                } else {
-                    t0.elapsed().as_secs_f32() * 1000.0
-                };
+                let present_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 let jitter_opt = if let Some(prev) = last_present_at {
                     let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
                     if dt_ms < 80.0 {
@@ -1846,6 +1941,33 @@ impl Drop for DedicatedPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_presents_confirm_once_and_expire_without_another_frame() {
+        let now = Instant::now();
+        let mut frames = PendingPresents::default();
+        frames.submit(7, now);
+        assert_eq!(frames.confirm(6), 0);
+        assert!(frames.pending(now + Duration::from_millis(50)));
+        assert_eq!(frames.confirm(7), 1);
+        assert_eq!(frames.confirm(7), 0);
+        // An intervening UI/cursor Present (9) must confirm pending video frame 8 without losing 10.
+        frames.submit(8, now);
+        frames.submit(10, now);
+        assert_eq!(frames.confirm(9), 1);
+        assert!(frames.pending(now + Duration::from_millis(50)));
+        assert_eq!(frames.confirm(10), 1);
+        assert_eq!(frames.confirm(8), 0);
+        // Multiple pending video frames confirmed in a single catch-up stat read.
+        frames.submit(u32::MAX - 1, now);
+        frames.submit(u32::MAX, now);
+        assert_eq!(frames.confirm(0), 2);
+        assert!(!frames.pending(now + Duration::from_millis(10)));
+        // Expiration without another frame.
+        frames.submit(11, now);
+        assert!(!frames.pending(now + Duration::from_millis(200)));
+        assert_eq!(frames.confirm(11), 0);
+    }
     use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_SHADER_RESOURCE_VIEW_DESC,

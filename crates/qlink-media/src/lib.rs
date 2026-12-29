@@ -9,6 +9,8 @@ pub mod audio_jitter;
 pub mod av_sync;
 pub mod diagnostics;
 pub mod fec;
+pub mod feedback;
+pub mod weak_link;
 pub mod governor;
 pub mod idr;
 pub mod link_coordinator;

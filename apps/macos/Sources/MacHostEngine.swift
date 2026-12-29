@@ -1426,6 +1426,7 @@ final class MacHostManager: ObservableObject {
     // TCC & System Services state
     @Published var screenRecordingGranted: Bool = false
     @Published var accessibilityGranted: Bool = false
+    @Published var inputMonitoringGranted: Bool = false
     @Published var microphoneStatus: AVAuthorizationStatus = .notDetermined
     @Published var automationStatus: MacAutomationStatus = .notDetermined
     @Published var isAdHocSigned: Bool = false
@@ -1482,6 +1483,7 @@ final class MacHostManager: ObservableObject {
     private var internalPushedFrames: UInt64 = 0
     private var lastPublishedFramesAt: CFAbsoluteTime = 0
     nonisolated(unsafe) private var wakeObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var appActiveObserver: NSObjectProtocol? = nil
     nonisolated(unsafe) private var wakeRecoveryTask: Task<Void, Never>? = nil
     private var lastHostingHubHttp: String? = nil
     private var lastHostingDeviceName: String? = nil
@@ -1521,6 +1523,7 @@ final class MacHostManager: ObservableObject {
 
         wirePrivacyCurtainCallbacks()
         installWorkspaceWakeObservers()
+        installAppActiveObserver()
         applyPolicyFlags()
         refreshAssistCode()
         refreshPermissions()
@@ -1532,9 +1535,24 @@ final class MacHostManager: ObservableObject {
         for obs in wakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        if let obs = appActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let h = hostHandle {
             qlink_host_set_desktop_input_callback(h, nil, nil)
             qlink_host_destroy(h)
+        }
+    }
+
+    private func installAppActiveObserver() {
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPermissions()
+            }
         }
     }
 
@@ -1652,9 +1670,12 @@ final class MacHostManager: ObservableObject {
 
     // MARK: - Permissions & System Service Controls
 
+    /// Silent read-only permission status refresh. Never calls ScreenCaptureKit enumeration
+    /// or scans Desktop/Documents/Downloads so app launch & focus changes never trigger TCC popups.
     func refreshPermissions() {
         screenRecordingGranted = sys.isScreenRecordingGranted()
         accessibilityGranted = sys.isAccessibilityGranted()
+        inputMonitoringGranted = sys.isInputMonitoringGranted()
         microphoneStatus = sys.microphoneAuthorizationStatus()
         automationStatus = sys.automationStatusForSystemEvents()
         let sigDiag = sys.codeSignatureDiagnostics()
@@ -1663,18 +1684,16 @@ final class MacHostManager: ObservableObject {
         autostartStatus = sys.autostartStatus()
         preventSleepEnabled = sys.isPreventSleepEnabled()
         hostMuted = sys.isSystemMuted()
-        fileAccessWarning = sys.probeFileAccessStatus(rootPath: fileRootPath).warningMessage
+    }
 
-        // Live ScreenCaptureKit verification in case CGPreflightScreenCaptureAccess is stale
-        if !screenRecordingGranted {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let liveOk = await self.sys.probeScreenRecordingLive()
-                if liveOk {
-                    self.screenRecordingGranted = true
-                }
-            }
+    func reportFileAccessError(_ error: Error, path: String) {
+        if let warning = MacSystemServices.filePermissionWarning(for: error, path: path) {
+            fileAccessWarning = warning
         }
+    }
+
+    func clearFileAccessWarning() {
+        fileAccessWarning = nil
     }
 
     func requestAutomationPermission(completion: ((MacAutomationStatus) -> Void)? = nil) {
@@ -1703,6 +1722,13 @@ final class MacHostManager: ObservableObject {
 
     func requestAccessibilityPermission() {
         _ = sys.requestAccessibilityPermission(prompt: true, openSettings: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshPermissions()
+        }
+    }
+
+    func requestInputMonitoringPermission() {
+        _ = sys.requestInputMonitoringPermission(openSettings: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.refreshPermissions()
         }
@@ -1783,7 +1809,6 @@ final class MacHostManager: ObservableObject {
             )
             fileRootPath.withCString { qlink_host_set_file_root(h, $0) }
         }
-        fileAccessWarning = sys.probeFileAccessStatus(rootPath: fileRootPath).warningMessage
     }
 
     // MARK: - Assist Code & Hosting Lifecycle

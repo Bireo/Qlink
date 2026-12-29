@@ -30,8 +30,10 @@ let package = Package(
             path: "QlinkViewer",
             exclude: [
                 "Info.plist",
+                "Info-Dev.plist",
                 "Assets.xcassets",
                 "DevMonitorOverlay.swift",
+                "QlinkMulticast.entitlements.example",
             ],
             linkerSettings: [
                 .linkedLibrary("resolv"),

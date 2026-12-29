@@ -65,6 +65,7 @@ pub struct MediaCcBridge {
     pub last_pacing_rate_bps: AtomicU64,
     /// Last observed congestion window (bytes) reported by CC.
     pub last_cwnd_bytes: AtomicU64,
+    pub last_in_flight_bytes: AtomicU64,
 }
 
 impl MediaCcBridge {
@@ -224,6 +225,7 @@ impl ControllerFactory for MediaFriendlyCcConfig {
 ///   and applies a gentle `0.85×` safety cap only on persistent congestion or heavy loss bursts.
 #[derive(Clone)]
 pub struct MediaFriendlyCc {
+    adaptive_floor: bool,
     config: Arc<MediaFriendlyCcConfig>,
     current_mtu: u64,
     cwnd: u64,
@@ -243,6 +245,7 @@ impl MediaFriendlyCc {
         let min_cwnd = (16 * mtu).max(192 * 1024);
         let init_cwnd = config.initial_window.max(min_cwnd).min(MAX_MEDIA_CWND_BYTES);
         Self {
+            adaptive_floor: std::env::var("QLINK_ADAPTIVE_CWND").is_ok_and(|v| v == "1"),
             config,
             current_mtu: mtu,
             cwnd: init_cwnd,
@@ -256,7 +259,27 @@ impl MediaFriendlyCc {
 
     #[inline]
     fn min_cwnd(&self) -> u64 {
-        (16 * self.current_mtu).max(192 * 1024)
+        let base = 16 * self.current_mtu;
+        let default_floor = base.max(192 * 1024);
+        if self.adaptive_floor
+            && self.tracker.smoothed_rtt_secs >= 0.015
+            && self
+                .config
+                .bridge
+                .as_ref()
+                .is_some_and(|b| (1..=12_000_000).contains(&b.target_pacing_bps()))
+        {
+            // Keep at least two 60 Hz frame budgets and 32 MTUs during recovery.
+            let bps = self.config.bridge.as_ref().unwrap().target_pacing_bps();
+            let adaptive = (32 * self.current_mtu).max(bps / 240).min(192 * 1024);
+            if adaptive != default_floor {
+                qlink_proto::exp_flags::record_exp_flag_trigger(
+                    qlink_proto::exp_flags::ExpFlag::AdaptiveCwnd,
+                );
+            }
+            return adaptive;
+        }
+        default_floor
     }
 
     fn sync_epoch_if_changed(&mut self) {
@@ -306,6 +329,9 @@ impl Controller for MediaFriendlyCc {
         largest_packet_num_acked: Option<u64>,
     ) {
         self.sync_epoch_if_changed();
+        if let Some(bridge) = self.config.bridge.as_ref() {
+            bridge.last_in_flight_bytes.store(in_flight, Ordering::Relaxed);
+        }
         let (acked_bytes, sample_rtt_ms) =
             self.tracker.on_end_acks(now, in_flight, largest_packet_num_acked);
 
@@ -912,5 +938,82 @@ mod tests {
             assert!(cc.window() > prev_w, "AIMD mode must grow on clean ACK even if queue > 8ms");
         }
         assert!(!is_bulk_ledbat_disabled());
+    }
+
+    struct AdaptiveCwndGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+    impl AdaptiveCwndGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("QLINK_ADAPTIVE_CWND");
+            match val {
+                Some(v) => unsafe { std::env::set_var("QLINK_ADAPTIVE_CWND", v) },
+                None => unsafe { std::env::remove_var("QLINK_ADAPTIVE_CWND") },
+            }
+            Self { prev }
+        }
+    }
+    impl Drop for AdaptiveCwndGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var("QLINK_ADAPTIVE_CWND", v) },
+                None => unsafe { std::env::remove_var("QLINK_ADAPTIVE_CWND") },
+            }
+        }
+    }
+
+    fn exercise_adaptive_cwnd_workload() -> (u64, u64) {
+        let before = qlink_proto::exp_flags::exp_flag_trigger_count(
+            qlink_proto::exp_flags::ExpFlag::AdaptiveCwnd,
+        );
+        let bridge = Arc::new(MediaCcBridge::new());
+        bridge.set_target_bitrate_kbps(2_000);
+        let cfg = Arc::new(MediaFriendlyCcConfig {
+            initial_window: 512 * 1024,
+            bridge: Some(bridge),
+        });
+        let mut cc = MediaFriendlyCc::new(cfg, 1200);
+        let t0 = Instant::now();
+        cc.on_sent(t0, 1200, 1);
+        cc.on_end_acks(t0 + Duration::from_millis(40), 0, false, Some(1));
+        let win = cc.window();
+        let after = qlink_proto::exp_flags::exp_flag_trigger_count(
+            qlink_proto::exp_flags::ExpFlag::AdaptiveCwnd,
+        );
+        (win, after.saturating_sub(before))
+    }
+
+    #[test]
+    fn adaptive_cwnd_flag_triggers_only_when_enabled() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean_cc = SingleLoopCcGuard::set(None);
+
+        let (win_off, delta_off) = {
+            let _g = AdaptiveCwndGuard::set(Some("0"));
+            exercise_adaptive_cwnd_workload()
+        };
+        assert_eq!(delta_off, 0, "QLINK_ADAPTIVE_CWND=0 must not record triggers");
+        assert!(win_off >= 192 * 1024, "default floor stays >= 192 KiB, got {win_off}");
+
+        let (win_on, delta_on) = {
+            let _g = AdaptiveCwndGuard::set(Some("1"));
+            exercise_adaptive_cwnd_workload()
+        };
+        assert!(delta_on > 0, "QLINK_ADAPTIVE_CWND=1 must record triggers on WAN bitrate <= 12 Mbps");
+        assert!(win_on < win_off, "adaptive floor ({win_on}) must lower cwnd below default ({win_off})");
+    }
+
+    #[test]
+    fn adaptive_cwnd_env_activation_probe() {
+        let _lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean_cc = SingleLoopCcGuard::set(None);
+        let enabled = std::env::var("QLINK_ADAPTIVE_CWND").is_ok_and(|v| v == "1");
+        let (_win, delta) = exercise_adaptive_cwnd_workload();
+        println!("EXP_FLAG_TRIGGER:QLINK_ADAPTIVE_CWND={delta}");
+        if enabled {
+            assert!(delta > 0, "QLINK_ADAPTIVE_CWND=1 probe must trigger");
+        } else {
+            assert_eq!(delta, 0, "QLINK_ADAPTIVE_CWND=0 probe must not trigger");
+        }
     }
 }

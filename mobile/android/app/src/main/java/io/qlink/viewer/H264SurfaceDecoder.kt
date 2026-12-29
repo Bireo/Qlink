@@ -26,10 +26,11 @@ class H264SurfaceDecoder(
     private val surface: Surface,
     private val releaseSurfaceOnStop: Boolean = false,
     private val onNeedIdr: (() -> Unit)? = null,
-    private val onFirstFrameRendered: (() -> Unit)? = null,
+    private val onFirstFrameReady: ((H264SurfaceDecoder) -> Unit)? = null,
     private val onVideoAspectChanged: ((Float) -> Unit)? = null,
     private val onRequestCodecFallback: ((Int, Int, String) -> Unit)? = null,
-    private val onDecodePresent: ((Float, Float) -> Unit)? = null,
+    private val onOutput: ((Int, Long) -> Unit)? = null,
+    private val onDecodeSubmit: ((Float, Float) -> Unit)? = null,
 ) {
     private data class QueuedFrame(
         val annexB: ByteArray,
@@ -46,7 +47,10 @@ class H264SurfaceDecoder(
         val nalRanges: List<Pair<Int, Int>>, // (nalStartWithoutStartCode, nalEndExclusive)
     )
 
-    private var codec: MediaCodec? = null
+    @Volatile private var codec: MediaCodec? = null
+    private val outputEpoch = AtomicLong()
+    @Volatile private var codecOutputEpoch = -1L
+    private val frameReadiness = SurfaceFrameReadiness()
     private val fallbackState = DecoderFallbackStateMachine()
     private var activeCodecType: Int
         get() = fallbackState.activeCodecType
@@ -68,7 +72,7 @@ class H264SurfaceDecoder(
     @Volatile
     private var receivedAnyFrame: Boolean = false
     @Volatile
-    private var lastOutputRenderedMs: Long = 0L
+    private var lastOutputSubmittedMs: Long = 0L
     @Volatile
     private var lastFrameSubmittedMs: Long = 0L
     @Volatile
@@ -78,8 +82,6 @@ class H264SurfaceDecoder(
 
     @Volatile
     private var waitingKeyframe = true
-    @Volatile
-    private var notifiedFirstFrame = false
     private var lastIdrReqMs = 0L
     private var cachedVps: ByteArray? = null
     private var cachedSps: ByteArray? = null
@@ -102,7 +104,8 @@ class H264SurfaceDecoder(
     private var workerThread: Thread? = null
     @Volatile
     private var outputThread: Thread? = null
-    private var lastPtsUs = 0L
+    @Volatile private var lastPtsUs = 0L
+    private var stalePtsFloorUs = 0L
     private val submitTimeNsRing = LongArray(64)
     private val submitPtsUsRing = LongArray(64)
     private var submitRingPos = 0
@@ -127,13 +130,13 @@ class H264SurfaceDecoder(
             consecutiveSubmitFailures = 0
             consecutiveInitFailures = 0
             receivedAnyFrame = false
-            lastOutputRenderedMs = 0L
+            lastPtsUs = 0L
+            invalidateOutputLocked(resetFirstFrame = true)
             lastFrameSubmittedMs = 0L
             framesSubmittedSinceOutput = 0
             midSessionStallCount = 0
             configuredHevcSps = null
             waitingKeyframe = true
-            notifiedFirstFrame = false
             cachedVps = null
             cachedSps = null
             cachedPps = null
@@ -142,7 +145,6 @@ class H264SurfaceDecoder(
             hasOutputFormatAspect = false
             pendingCodecReset = false
             lastIdrReqMs = 0L
-            lastPtsUs = 0L
             pendingQueue.clear()
         }
         allowSurfaceReleaseOnExit.set(true)
@@ -185,6 +187,7 @@ class H264SurfaceDecoder(
         val mc = synchronized(queueLock) {
             val c = codec
             codec = null
+            invalidateOutputLocked()
             c
         }
         val outT = outputThread
@@ -200,6 +203,28 @@ class H264SurfaceDecoder(
                 runCatching { mc.release() }
             }
         }
+    }
+
+    private fun invalidateOutputLocked(resetFirstFrame: Boolean = false) {
+        frameReadiness.reset(outputEpoch.incrementAndGet(), resetFirstFrame)
+        stalePtsFloorUs = lastPtsUs
+        lastOutputSubmittedMs = 0L
+        firstIdrSubmittedMs = 0L
+    }
+
+    private fun flushCodec(mc: MediaCodec) {
+        val flushed = synchronized(codecFlushLock) {
+            synchronized(queueLock) {
+                if (codec !== mc || pendingCodecReset) return
+                invalidateOutputLocked()
+                runCatching { mc.flush() }.isSuccess.also { success ->
+                    if (success) {
+                        codecOutputEpoch = outputEpoch.get()
+                    }
+                }
+            }
+        }
+        if (!flushed) teardownCodec()
     }
 
     private fun findSoftwareAvcName(): String? {
@@ -333,7 +358,18 @@ class H264SurfaceDecoder(
 
     fun hasReceivedFrames(): Boolean = receivedAnyFrame
 
-    fun hasRenderedFirstFrame(): Boolean = notifiedFirstFrame
+    fun hasReadyFirstFrame(): Boolean = synchronized(queueLock) { frameReadiness.firstFrameReady }
+
+    // TextureView can confirm that it acquired the current buffer when a driver omits
+    // or delays the MediaCodec callback. It supplies the buffer timestamp in nanoseconds.
+    fun onSurfaceTextureUpdated(timestampNs: Long) {
+        if (timestampNs % 1000L != 0L) return
+        val notify = synchronized(queueLock) {
+            running.get() && !pendingCodecReset &&
+                frameReadiness.onTextureAcquired(outputEpoch.get(), timestampNs / 1000L)
+        }
+        if (notify) onFirstFrameReady?.invoke(this)
+    }
 
     /**
      * Non-blocking enqueue safe to call directly from JNI / Tokio threads.
@@ -344,13 +380,16 @@ class H264SurfaceDecoder(
         receivedAnyFrame = true
         // Trust Rust's already-parsed keyframe flag to avoid full O(N) Annex-B byte scanning on every P-frame.
         val independent = keyframe
-        var dropped = false
-        synchronized(queueLock) {
+        var overflow = false
+        val dropped = synchronized(queueLock) {
             if (!running.get()) return
-            dropped = !pendingQueue.offer(QueuedFrame(annexB, independent, rtpTs90k, codecType), independent)
+            overflow = !independent && pendingQueue.size() >= 3
+            val rejected = !pendingQueue.offer(QueuedFrame(annexB, independent, rtpTs90k, codecType), independent)
             queueLock.notifyAll()
+            rejected
         }
         if (dropped) {
+            if (overflow) onOutput?.invoke(4, 0L)
             triggerIdrThrottled()
         }
     }
@@ -361,7 +400,14 @@ class H264SurfaceDecoder(
             // HW_HEVC_LL -> HW_HEVC_STD -> CodecFallback(H264) -> HW_AVC_LL -> HW_AVC_STD -> SW_AVC
             val activeMc = synchronized(queueLock) { codec }
             val nowMs = SystemClock.elapsedRealtime()
-            when (val action = fallbackState.onTick(nowMs, activeMc != null, notifiedFirstFrame)) {
+            val startupAction = synchronized(queueLock) {
+                val action = fallbackState.onTick(
+                    nowMs, activeMc != null, lastOutputSubmittedMs > 0L,
+                )
+                if (action != DecoderFallbackStateMachine.WatchdogAction.None) invalidateOutputLocked()
+                action
+            }
+            when (val action = startupAction) {
                 is DecoderFallbackStateMachine.WatchdogAction.RequestHevcFallback -> {
                     waitingKeyframe = true
                     if (activeMc != null) teardownCodec()
@@ -374,13 +420,13 @@ class H264SurfaceDecoder(
                     triggerIdrThrottled(force = true)
                 }
                 DecoderFallbackStateMachine.WatchdogAction.None -> {
-                    if (activeMc != null && notifiedFirstFrame && framesSubmittedSinceOutput >= 6 && lastFrameSubmittedMs > 0L) {
-                        // Mid-session 0-FPS / static-screen self-heal watchdog: catches driver stalls after first frame rendered!
-                        val sinceOutMs = nowMs - maxOf(lastOutputRenderedMs, firstIdrSubmittedMs)
+                    if (activeMc != null && lastOutputSubmittedMs > 0L && framesSubmittedSinceOutput >= 6 && lastFrameSubmittedMs > 0L) {
+                        // Detect a decoder stall from missing output while input is still arriving.
+                        val sinceOutMs = nowMs - lastOutputSubmittedMs
                         val activeInputRecent = (nowMs - lastFrameSubmittedMs) < 1500L
                         if (activeInputRecent && sinceOutMs >= 1000L) {
                             framesSubmittedSinceOutput = 0
-                            lastOutputRenderedMs = nowMs
+                            lastOutputSubmittedMs = nowMs
                             midSessionStallCount += 1
                             if (midSessionStallCount >= 2) {
                                 midSessionStallCount = 0
@@ -398,9 +444,7 @@ class H264SurfaceDecoder(
                                     triggerIdrThrottled(force = true)
                                 }
                             } else {
-                                synchronized(codecFlushLock) {
-                                    runCatching { activeMc.flush() }
-                                }
+                                flushCodec(activeMc)
                                 waitingKeyframe = true
                                 triggerIdrThrottled(force = true)
                             }
@@ -439,8 +483,10 @@ class H264SurfaceDecoder(
             val activeNow = synchronized(queueLock) { codec === mc }
             if (!activeNow) break
 
+            val epoch = outputEpoch.get()
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
+                if (codecOutputEpoch != epoch || outputEpoch.get() != epoch) return@synchronized -1
                 runCatching { mc.dequeueOutputBuffer(info, 2_000L) }.getOrDefault(-1)
             }
             if (firstIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -448,17 +494,32 @@ class H264SurfaceDecoder(
             }
             if (firstIdx >= 0) {
                 // Drain any additional ready outputs and render ONLY the newest decoded frame immediately!
+                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                    synchronized(codecFlushLock) {
+                        if (outputEpoch.get() == epoch) runCatching { mc.releaseOutputBuffer(firstIdx, false) }
+                    }
+                    continue
+                }
                 var newestIdx = firstIdx
+                var outPts = info.presentationTimeUs
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val nextIdx = synchronized(codecFlushLock) {
-                        if (!running.get()) -1
+                        if (!running.get() || outputEpoch.get() != epoch) -1
                         else runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
                     }
                     if (nextIdx >= 0) {
-                        synchronized(codecFlushLock) {
-                            runCatching { mc.releaseOutputBuffer(newestIdx, false) }
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            synchronized(codecFlushLock) {
+                                if (outputEpoch.get() == epoch) runCatching { mc.releaseOutputBuffer(nextIdx, false) }
+                            }
+                            continue
                         }
+                        synchronized(codecFlushLock) {
+                            if (outputEpoch.get() == epoch) runCatching { mc.releaseOutputBuffer(newestIdx, false) }
+                        }
+                        onOutput?.invoke(2, 0L)
                         newestIdx = nextIdx
+                        outPts = info.presentationTimeUs
                     } else if (nextIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         handleOutputFormatChanged(mc)
                     } else {
@@ -467,7 +528,6 @@ class H264SurfaceDecoder(
                 }
                 val decodedNowNs = System.nanoTime()
                 var matchedSubmitNs = 0L
-                val outPts = info.presentationTimeUs
                 synchronized(queueLock) {
                     for (i in submitPtsUsRing.indices) {
                         if (submitPtsUsRing[i] == outPts) {
@@ -476,26 +536,46 @@ class H264SurfaceDecoder(
                         }
                     }
                 }
-                val renderStartNs = System.nanoTime()
-                synchronized(codecFlushLock) {
-                    if (running.get()) {
-                        runCatching { mc.releaseOutputBuffer(newestIdx, true) }
+                var submitStartNs = 0L
+                var invalidatedOrNonPicture = false
+                val submitted = synchronized(codecFlushLock) {
+                    synchronized(queueLock) submit@{
+                        if (!running.get() || codec !== mc || outputEpoch.get() != epoch) {
+                            invalidatedOrNonPicture = true
+                            false
+                        } else if (outPts <= stalePtsFloorUs) {
+                            invalidatedOrNonPicture = true
+                            runCatching { mc.releaseOutputBuffer(newestIdx, false) }
+                            false
+                        } else {
+                            submitStartNs = System.nanoTime()
+                            if (runCatching { mc.releaseOutputBuffer(newestIdx, true) }.isFailure) {
+                                return@submit false
+                            }
+                            frameReadiness.onSubmitted(epoch, outPts)
+                            lastOutputSubmittedMs = SystemClock.elapsedRealtime()
+                            framesSubmittedSinceOutput = 0
+                            midSessionStallCount = 0
+                            true
+                        }
                     }
                 }
-                val afterRenderNs = System.nanoTime()
+                if (!submitted) {
+                    if (!invalidatedOrNonPicture && running.get() && codec === mc && outputEpoch.get() == epoch) {
+                        onOutput?.invoke(4, 0L)
+                        triggerIdrThrottled()
+                    }
+                    continue
+                }
+                if (codec !== mc || outputEpoch.get() != epoch) continue
+                val afterSubmitNs = System.nanoTime()
                 if (matchedSubmitNs > 0L && decodedNowNs >= matchedSubmitNs) {
                     val decMs = ((decodedNowNs - matchedSubmitNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 200f)
-                    val presentMs = ((afterRenderNs - renderStartNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 100f)
-                    onDecodePresent?.invoke(decMs, presentMs)
-                }
-                lastOutputRenderedMs = SystemClock.elapsedRealtime()
-                framesSubmittedSinceOutput = 0
-                midSessionStallCount = 0
-                fallbackState.onFirstFrameRendered(activeCodecType)
-                if (!notifiedFirstFrame) {
-                    notifiedFirstFrame = true
-                    Log.i("QlinkDecoder", "First video frame rendered (${configuredWidth}x${configuredHeight}, codec=$activeCodecType, profile=$codecProfile)")
-                    onFirstFrameRendered?.invoke()
+                    val submitMs = ((afterSubmitNs - submitStartNs) / 1_000_000.0).toFloat().coerceIn(0.1f, 100f)
+                    onDecodeSubmit?.invoke(decMs, submitMs)
+                } else {
+                    onOutput?.invoke(3, 0L)
+                    onDecodeSubmit?.invoke(0f, ((afterSubmitNs - submitStartNs) / 1_000_000f).coerceAtLeast(0.1f))
                 }
             } else if (firstIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 handleOutputFormatChanged(mc)
@@ -731,10 +811,26 @@ class H264SurfaceDecoder(
                 return null
             }
             codec = mc
+            codecOutputEpoch = outputEpoch.get()
             activeCodecType = codecType
             codecProfile = usedProfile
             firstIdrSubmittedMs = 0L
             configuredHevcSps = if (isHevc) sps.copyOf() else null
+        }
+        // Optional Surface feedback. Late callbacks from a released codec are ignored.
+        runCatching {
+            mc.setOnFrameRenderedListener({ source, ptsUs, renderNs ->
+                val notify = synchronized(queueLock) {
+                    if (!running.get() || codec !== source || pendingCodecReset) {
+                        return@setOnFrameRenderedListener
+                    }
+                    frameReadiness.onRendered(outputEpoch.get(), ptsUs)
+                        ?: return@setOnFrameRenderedListener
+                }
+                val age = System.nanoTime() - renderNs
+                if (age in 0L until 1_000_000_000L) onOutput?.invoke(1, age)
+                if (notify) onFirstFrameReady?.invoke(this)
+            }, android.os.Handler(android.os.Looper.getMainLooper()))
         }
         spawnOutputThread(mc)
         return mc
@@ -872,9 +968,7 @@ class H264SurfaceDecoder(
                         teardownCodec()
                     }
                 } else {
-                    synchronized(codecFlushLock) {
-                        runCatching { mc.flush() }
-                    }
+                    flushCodec(mc)
                 }
                 waitingKeyframe = true
                 triggerIdrThrottled(force = true)
@@ -893,9 +987,7 @@ class H264SurfaceDecoder(
                     teardownCodec()
                 }
             } else {
-                synchronized(codecFlushLock) {
-                    runCatching { mc.flush() }
-                }
+                flushCodec(mc)
             }
             waitingKeyframe = true
             triggerIdrThrottled(force = true)
@@ -909,9 +1001,9 @@ class H264SurfaceDecoder(
      */
     fun resetForNewSession() {
         val shouldTeardownInline = synchronized(queueLock) {
+            invalidateOutputLocked(resetFirstFrame = true)
             pendingQueue.clear()
             waitingKeyframe = true
-            notifiedFirstFrame = false
             fallbackState.reset()
             framesSubmittedSinceOutput = 0
             midSessionStallCount = 0
@@ -1259,6 +1351,44 @@ internal fun submitPayloadWithSink(
     return true
 }
 
+// Called under queueLock. PTS values are unique across flushes of the same codec.
+internal class SurfaceFrameReadiness {
+    private val pendingRenderCallbacks = LinkedHashSet<Long>()
+    private var epoch = 0L
+    var firstFrameReady = false
+        private set
+
+    fun reset(epoch: Long, resetFirstFrame: Boolean) {
+        this.epoch = epoch
+        pendingRenderCallbacks.clear()
+        if (resetFirstFrame) firstFrameReady = false
+    }
+
+    fun onSubmitted(epoch: Long, ptsUs: Long) {
+        if (epoch != this.epoch) return
+        if (pendingRenderCallbacks.size >= 160) {
+            pendingRenderCallbacks.remove(pendingRenderCallbacks.first())
+        }
+        pendingRenderCallbacks.add(ptsUs)
+    }
+
+    /** Null indicates that this callback does not belong to a current submission. */
+    fun onRendered(epoch: Long, ptsUs: Long): Boolean? {
+        if (epoch != this.epoch || !pendingRenderCallbacks.remove(ptsUs)) return null
+        return markReady()
+    }
+
+    fun onTextureAcquired(epoch: Long, ptsUs: Long): Boolean {
+        return epoch == this.epoch && ptsUs in pendingRenderCallbacks && markReady()
+    }
+
+    private fun markReady(): Boolean {
+        if (firstFrameReady) return false
+        firstFrameReady = true
+        return true
+    }
+}
+
 internal class DecoderFallbackStateMachine {
     sealed interface WatchdogAction {
         data object None : WatchdogAction
@@ -1286,8 +1416,8 @@ internal class DecoderFallbackStateMachine {
         lastHevcFallbackReqMs = 0L
     }
 
-    fun onTick(nowMs: Long, hasActiveCodec: Boolean, notifiedFirstFrame: Boolean): WatchdogAction {
-        if (notifiedFirstFrame) return WatchdogAction.None
+    fun onTick(nowMs: Long, hasActiveCodec: Boolean, hasSubmittedOutput: Boolean): WatchdogAction {
+        if (hasSubmittedOutput) return WatchdogAction.None
         if (hevcFallbackRequested) {
             if (nowMs - lastHevcFallbackReqMs >= 1000L) {
                 lastHevcFallbackReqMs = nowMs
@@ -1342,12 +1472,6 @@ internal class DecoderFallbackStateMachine {
         return IncomingAction.Process
     }
 
-    fun onFirstFrameRendered(codecType: Int) {
-        if (codecType == CODEC_H264) {
-            hevcFallbackRequested = false
-            lastHevcFallbackReqMs = 0L
-        }
-    }
 }
 
 /**

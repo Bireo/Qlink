@@ -165,6 +165,7 @@ struct RemoteDesktopView: View {
     @StateObject private var bridge = QlinkBridge()
     @StateObject private var remoteStore = RemoteSessionStore()
     @StateObject private var updateManager = AppUpdateManager()
+    @StateObject private var permissionsManager = SystemPermissionsManager()
 
     @State private var detailFileTarget: AccountDevice? = nil
     @State private var detailTerminalTarget: AccountDevice? = nil
@@ -464,6 +465,7 @@ struct RemoteDesktopView: View {
                                     if mac.isEmpty {
                                         showToast("该设备未上报 MAC 地址，请先在电脑端上线一次以自动同步")
                                     } else {
+                                        permissionsManager.probeLocalNetworkIfNeeded()
                                         showToast("正在发送 WoL 唤醒包...")
                                         Task {
                                             do {
@@ -602,6 +604,10 @@ struct RemoteDesktopView: View {
             }
         }
         .applyRoundedFont()
+        .preferredColorScheme((activeTargetId != nil && !remoteStore.showFileTransferModal) ? .dark : .light)
+        .onChange(of: activeTargetId != nil && !remoteStore.showFileTransferModal) { darkStyle in
+            Self.applyWindowInterfaceStyle(dark: darkStyle)
+        }
         .animation(.spring(response: 0.36, dampingFraction: 0.86), value: activeTargetId)
         .animation(.spring(response: 0.36, dampingFraction: 0.86), value: authToken.isEmpty)
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: selectedDevice?.id)
@@ -610,11 +616,15 @@ struct RemoteDesktopView: View {
             UIApplication.shared.isIdleTimerDisabled = val && activeTargetId != nil
         }
         .onAppear {
+            Self.applyWindowInterfaceStyle(dark: activeTargetId != nil && !remoteStore.showFileTransferModal)
             let trimmed = hubHttp.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.contains("workers.dev") || trimmed.contains("typeflow.l.cd/api/qlink") || trimmed.contains("hub.qlinkapp.top:8443") {
                 hubHttp = HubAccountClient.defaultHubHttp
             }
-            wireMediaPipelines()
+        }
+        .onDisappear {
+            remoteStore.micActive = false
+            bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
         }
         .task(id: "\(hubHttp)|\(authToken)|\(activeTargetId ?? "")") {
             guard !authToken.isEmpty, activeTargetId == nil else { return }
@@ -841,29 +851,6 @@ struct RemoteDesktopView: View {
         }
     }
 
-    private func wireMediaPipelines() {
-        let vc = bridge.videoController
-        let ae = bridge.audioEngine
-        bridge.onVideoFrame = { codec, keyframe, ts90k, data in
-            vc.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
-        }
-        vc.onNeedIdr = { [weak bridge] in
-            Task { @MainActor in bridge?.requestIdr() }
-        }
-        vc.onRequestCodecFallback = { [weak bridge] fromCodec, toCodec, reason in
-            Task { @MainActor in bridge?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason) }
-        }
-        vc.onFirstFrameDisplayed = { [weak bridge] in
-            Task { @MainActor in bridge?.markFirstVideoFrame() }
-        }
-        bridge.onAudioPcm = { [weak bridge] sr, ch, samples in
-            guard let bridge else { return }
-            if !bridge.audioOutputMuted {
-                ae.writePcm(sampleRate: sr, channels: ch, samples: samples)
-            }
-        }
-    }
-
     private var localDeviceDisplayName: String {
         let own = devices.first(where: { $0.device_id == bridge.localDeviceId })?.displayLabel
         if let own, !own.isEmpty { return own }
@@ -1017,8 +1004,13 @@ struct RemoteDesktopView: View {
             // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
             let effectiveForceRelay = allowPureRelay ? (forceRelayOverride ?? forceRelay) : false
             let effectiveRelayAssist = (relayAssistOverride ?? false) && !effectiveForceRelay
+            if !effectiveForceRelay {
+                permissionsManager.probeLocalNetworkIfNeeded()
+            }
             sessionRelayBoost = effectiveRelayAssist
             remoteStore.isExiting = false
+            remoteStore.micActive = false
+            bridge.setMicCaptureEnabled(false)
             activeTargetId = targetId
             activeTargetName = title
             activeViewOnly = viewOnly
@@ -1043,7 +1035,6 @@ struct RemoteDesktopView: View {
             remoteStore.inlineToast = nil
             remoteStore.isLandscape = QlinkOrientationManager.isCurrentWindowLandscape()
             remoteStore.toolbarCollapsed = (remoteStore.autoHideToolbar == .always)
-            wireMediaPipelines()
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             let wsUrl = HubAccountClient.httpToWs(hub)
             IOSRecentConnectionStore.record(deviceId: targetId, alias: title, assistCode: assistCode)
@@ -1123,6 +1114,8 @@ struct RemoteDesktopView: View {
         let pendingExitToast = remoteStore.inlineToast
         remoteStore.inlineToast = nil
         remoteStore.isExiting = true
+        remoteStore.micActive = false
+        bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
         remoteStore.showKeyboard = false
         remoteStore.showDrawer = false
         remoteStore.controlNudgeBanner = nil
@@ -1153,6 +1146,7 @@ struct RemoteDesktopView: View {
         // so the frozen last video frame never flashes black/disconnected mid-transition.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.17) {
             guard activeTargetId == nil else { return }
+            remoteStore.micActive = false
             bridge.disconnect()
             bridge.videoController.flush()
             remoteStore.isExiting = false
@@ -1190,6 +1184,7 @@ struct RemoteDesktopView: View {
                         hasLoadedOnce: hasLoadedOnce,
                         refreshing: refreshing,
                         nudgingDeviceId: nudgingDeviceId,
+                        permissionsManager: permissionsManager,
                         onRefresh: { Task { await refreshDevices(silent: false) } },
                         onSelect: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -1218,6 +1213,7 @@ struct RemoteDesktopView: View {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
                         localDeviceId: bridge.localDeviceId,
+                        permissionsManager: permissionsManager,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1286,6 +1282,7 @@ struct RemoteDesktopView: View {
                             }
                         },
                         updateManager: updateManager,
+                        permissionsManager: permissionsManager,
                         autoCheckUpdate: $autoCheckUpdate,
                         onToast: showToast,
                         onLogout: logout
@@ -1309,6 +1306,7 @@ struct RemoteDesktopView: View {
                         hasLoadedOnce: hasLoadedOnce,
                         refreshing: refreshing,
                         nudgingDeviceId: nudgingDeviceId,
+                        permissionsManager: permissionsManager,
                         onRefresh: { Task { await refreshDevices(silent: false) } },
                         onSelect: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -1332,6 +1330,7 @@ struct RemoteDesktopView: View {
                     IOSRemoteAssistTab(
                         favorites: devices.filter { $0.is_favorite ?? false },
                         localDeviceId: bridge.localDeviceId,
+                        permissionsManager: permissionsManager,
                         onConnectPartner: { pid, code in
                             startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
                         },
@@ -1386,6 +1385,7 @@ struct RemoteDesktopView: View {
                         },
                         onScanQr: { showQrScanner = true },
                         updateManager: updateManager,
+                        permissionsManager: permissionsManager,
                         autoCheckUpdate: $autoCheckUpdate,
                         onToast: showToast,
                         onLogout: logout
@@ -1403,6 +1403,15 @@ struct RemoteDesktopView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, QlinkOrientationManager.isPad ? 14 : 12)
             .ignoresSafeArea(.keyboard, edges: .bottom)
+        }
+    }
+
+    private static func applyWindowInterfaceStyle(dark: Bool) {
+        let style: UIUserInterfaceStyle = dark ? .dark : .light
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows {
+                window.overrideUserInterfaceStyle = style
+            }
         }
     }
 
@@ -2283,6 +2292,74 @@ private struct IOSSwipeToDeleteCard<Content: View>: View {
     }
 }
 
+// MARK: - Local Network Denied Banner (Apple TN3179)
+private struct IOSLocalNetworkDeniedBanner: View {
+    @ObservedObject var permissionsManager: SystemPermissionsManager
+
+    var body: some View {
+        if permissionsManager.localNetworkStatus == .denied {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.85, green: 0.34, blue: 0.12))
+                        .frame(width: 32, height: 32)
+                        .background(Color(red: 0.95, green: 0.45, blue: 0.16).opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("本地网络权限未开启")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(qTextPrimary)
+                        Text("局域网设备发现与低延迟局域网直连已受限，连接将自动回退公网中转。")
+                            .font(.caption)
+                            .foregroundStyle(qTextSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        SystemPermissionsManager.openAppSettings()
+                    } label: {
+                        Label("前往系统设置", systemImage: "gearshape.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(qBrandBlue, in: Capsule())
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+
+                    Button {
+                        permissionsManager.probeLocalNetwork(force: true)
+                    } label: {
+                        Text(permissionsManager.isProbingLocalNetwork ? "检测中..." : "重新检测")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(qTextSecondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.black.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(permissionsManager.isProbingLocalNetwork)
+
+                    Spacer()
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.white)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color(red: 0.95, green: 0.45, blue: 0.16).opacity(0.28), lineWidth: 1)
+                    )
+                    .shadow(color: Color.black.opacity(0.03), radius: 8, y: 2)
+            )
+        }
+    }
+}
+
 // MARK: - 2. Controllable Devices Tab (matches Screenshot 3!)
 private struct IOSControllableDevicesTab: View {
     let devices: [AccountDevice]
@@ -2290,6 +2367,7 @@ private struct IOSControllableDevicesTab: View {
     let hasLoadedOnce: Bool
     let refreshing: Bool
     var nudgingDeviceId: String? = nil
+    @ObservedObject var permissionsManager: SystemPermissionsManager
     let onRefresh: () -> Void
     let onSelect: (AccountDevice) -> Void
     var onQuickConnect: ((AccountDevice) -> Void)? = nil
@@ -2363,6 +2441,7 @@ private struct IOSControllableDevicesTab: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
+                    IOSLocalNetworkDeniedBanner(permissionsManager: permissionsManager)
 
                     if !hasLoadedOnce && visibleDevices.isEmpty {
                         if colCount > 1 {
@@ -3977,6 +4056,7 @@ private struct IOSQrAuthConfirmView: View {
 private struct IOSRemoteAssistTab: View {
     let favorites: [AccountDevice]
     var localDeviceId: String = ""
+    @ObservedObject var permissionsManager: SystemPermissionsManager
     let onConnectPartner: (String, String) -> Void
     let onOpenDevice: (AccountDevice) -> Void
     @State private var partnerId = ""
@@ -4068,6 +4148,8 @@ private struct IOSRemoteAssistTab: View {
                         .font(.system(size: isWide ? 30 : 28, weight: .bold))
                         .foregroundStyle(qTextPrimary)
                         .padding(.top, 8)
+
+                    IOSLocalNetworkDeniedBanner(permissionsManager: permissionsManager)
 
                     partnerCard
 
@@ -4330,17 +4412,19 @@ private struct IOSProfileTab: View {
     let onSavedHub: () -> Void
     let onScanQr: () -> Void
     @ObservedObject var updateManager: AppUpdateManager
+    @ObservedObject var permissionsManager: SystemPermissionsManager
     @Binding var autoCheckUpdate: Bool
     let onToast: (String) -> Void
     let onLogout: () -> Void
 
     private enum ProfileSubPage: String, Identifiable {
-        case account, prefs, network, gestures, storage, about
+        case account, prefs, permissions, network, gestures, storage, about
         var id: String { rawValue }
         var title: String {
             switch self {
             case .account: return "账号与安全"
             case .prefs: return "远控偏好"
+            case .permissions: return "系统权限中心"
             case .network: return "网络与本机"
             case .gestures: return "操控与手势指南"
             case .storage: return "缓存与存储管理"
@@ -4829,6 +4913,15 @@ private struct IOSProfileTab: View {
                 // Group 4: 通用与关于
                 VStack(spacing: 0) {
                     navEntryRow(
+                        icon: "checkmark.shield",
+                        title: "系统权限中心",
+                        subtitle: "本地网络、麦克风、相机、面容 ID 与剪贴板",
+                        trailingValue: permissionsManager.hasAnyDeniedPermission ? "有未开启项" : "查看状态"
+                    ) { activeSubPage = .permissions }
+
+                    Divider().padding(.leading, 64)
+
+                    navEntryRow(
                         icon: "internaldrive",
                         title: "缓存与存储管理",
                         subtitle: "临时下载与运行缓存",
@@ -4841,7 +4934,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.9")"
+                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0")"
                     ) { activeSubPage = .about }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -5467,7 +5560,129 @@ private struct IOSProfileTab: View {
                             }
                         }
 
+                    case .permissions:
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 14) {
+                                permissionCenterRow(
+                                    icon: "network",
+                                    title: "本地网络",
+                                    subtitle: "用于局域网设备发现、WoL 唤醒与超低延迟局域网直连",
+                                    badgeText: permissionsManager.isProbingLocalNetwork ? "检测中..." : permissionsManager.localNetworkStatus.label,
+                                    badgeTextColor: permissionsManager.localNetworkStatus.badgeTextColor,
+                                    badgeFillColor: permissionsManager.localNetworkStatus.badgeFillColor,
+                                    actionTitle: permissionsManager.localNetworkStatus == .denied
+                                        ? "前往设置"
+                                        : (permissionsManager.localNetworkStatus == .granted ? "重新检测" : "检测/授权"),
+                                    actionDisabled: permissionsManager.isProbingLocalNetwork
+                                ) {
+                                    if permissionsManager.localNetworkStatus == .denied {
+                                        SystemPermissionsManager.openAppSettings()
+                                    } else {
+                                        permissionsManager.probeLocalNetwork(force: true)
+                                    }
+                                }
+
+                                Divider()
+
+                                permissionCenterRow(
+                                    icon: "mic.fill",
+                                    title: "麦克风",
+                                    subtitle: "仅主动开启远程语音传声时使用，退出会话后立即释放",
+                                    badgeText: permissionsManager.microphoneStatus.label,
+                                    badgeTextColor: permissionsManager.microphoneStatus.badgeTextColor,
+                                    badgeFillColor: permissionsManager.microphoneStatus.badgeFillColor,
+                                    actionTitle: permissionsManager.microphoneStatus == .notDetermined
+                                        ? "申请权限"
+                                        : (permissionsManager.microphoneStatus == .granted ? nil : "前往设置")
+                                ) {
+                                    permissionsManager.requestMicrophonePermission()
+                                }
+
+                                Divider()
+
+                                permissionCenterRow(
+                                    icon: "camera.fill",
+                                    title: "相机",
+                                    subtitle: "仅在扫描电脑端登录二维码时按需调用",
+                                    badgeText: permissionsManager.cameraStatus.label,
+                                    badgeTextColor: permissionsManager.cameraStatus.badgeTextColor,
+                                    badgeFillColor: permissionsManager.cameraStatus.badgeFillColor,
+                                    actionTitle: permissionsManager.cameraStatus == .notDetermined
+                                        ? "申请权限"
+                                        : (permissionsManager.cameraStatus == .granted ? nil : "前往设置")
+                                ) {
+                                    permissionsManager.requestCameraPermission()
+                                }
+
+                                Divider()
+
+                                permissionCenterRow(
+                                    icon: permissionsManager.biometricsIcon,
+                                    title: permissionsManager.biometricsTitle,
+                                    subtitle: "用于验证机主身份，安全解锁本机 Keychain 保存的电脑锁屏密码",
+                                    badgeText: permissionsManager.biometricsStatus == .notDetermined ? "未录入" : permissionsManager.biometricsStatus.label,
+                                    badgeTextColor: permissionsManager.biometricsStatus.badgeTextColor,
+                                    badgeFillColor: permissionsManager.biometricsStatus.badgeFillColor,
+                                    actionTitle: permissionsManager.biometricsStatus == .granted
+                                        ? "验证/测试"
+                                        : (permissionsManager.biometricsStatus == .unavailable ? nil : "前往设置")
+                                ) {
+                                    if permissionsManager.biometricsStatus == .granted {
+                                        let bioTitle = permissionsManager.biometricsTitle
+                                        permissionsManager.requestBiometricsPermission { ok in
+                                            onToast(ok ? "\(bioTitle)验证通过" : "\(bioTitle)验证未通过")
+                                        }
+                                    } else {
+                                        SystemPermissionsManager.openAppSettings()
+                                    }
+                                }
+
+                                Divider()
+
+                                permissionCenterRow(
+                                    icon: "doc.on.clipboard",
+                                    title: "剪贴板说明",
+                                    subtitle: permissionsManager.clipboardNote,
+                                    badgeText: "系统托管",
+                                    badgeTextColor: qBrandBlue,
+                                    badgeFillColor: qBrandBlueSoft,
+                                    actionTitle: "系统设置"
+                                ) {
+                                    SystemPermissionsManager.openAppSettings()
+                                }
+                            }
+                        }
+                        .onAppear {
+                            permissionsManager.refreshNonIntrusiveStatuses()
+                        }
+
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Button {
+                                    SystemPermissionsManager.openAppSettings()
+                                } label: {
+                                    HStack {
+                                        Label("打开系统设置中的 Qlink 权限页", systemImage: "gearshape.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(qBrandBlue)
+                                        Spacer()
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(qBrandBlue)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Text("在系统设置中修改权限后返回 Qlink，以上各项权限状态将自动刷新。")
+                                    .font(.caption)
+                                    .foregroundStyle(qTextSecondary)
+                            }
+                        }
+
                     case .network:
+                        IOSLocalNetworkDeniedBanner(permissionsManager: permissionsManager)
                         subPageCard {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
@@ -5627,13 +5842,15 @@ private struct IOSProfileTab: View {
                                 Divider()
                                 row("双击按住拖拽", "左键拖拽窗口或框选文字")
                                 Divider()
-                                row("单指长按", "光环进度触发右键菜单")
+                                row("单指长按", "左键拖动窗口或框选（可在抽屉切换为右键）")
                                 Divider()
                                 row("双指轻点", "切换精准微调光标 / 返回直触")
                                 Divider()
-                                row("双指捏合 / 滑动", "画面缩放 / 放大后双指滚动页面")
+                                row("双指捏合 / 滑动", "画面缩放 / 放大后双指平移画面")
                                 Divider()
-                                row("三指轻点", "快捷展开或收起键盘")
+                                row("三指长按", "在触点中心触发右键菜单")
+                                Divider()
+                                row("三指轻点", "唤出或收起虚拟鼠标")
                                 Divider()
                                 row("平板触控模式", "原生多点触控直通 Windows（最高 5 指）")
                             }
@@ -5918,6 +6135,53 @@ private struct IOSProfileTab: View {
         }
     }
 
+    private func permissionCenterRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        badgeTextColor: Color,
+        badgeFillColor: Color,
+        actionTitle: String? = nil,
+        actionDisabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(qTextPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(Color(red: 0.94, green: 0.95, blue: 0.97), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(qTextPrimary)
+                Spacer(minLength: 6)
+                Text(badgeText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(badgeTextColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(badgeFillColor, in: Capsule())
+                if let actionTitle {
+                    Button(actionTitle, action: action)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(qBrandBlue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(qBrandBlueSoft, in: Capsule())
+                        .buttonStyle(.plain)
+                        .disabled(actionDisabled)
+                        .opacity(actionDisabled ? 0.5 : 1.0)
+                }
+            }
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(qTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func row(_ k: String, _ v: String) -> some View {
         HStack {
             Text(k).font(.subheadline).foregroundStyle(qTextSecondary)
@@ -6106,7 +6370,7 @@ private enum IOSLegalDocs {
     static let privacySections: [(String, String)] = [
         ("隐私保护摘要", "轻连 Qlink 团队遵循合法、正当、必要和诚信原则，仅收集实现远程连接与账号服务所必需的最少信息，不接入任何第三方商业广告或行为画像 SDK。"),
         ("一、我们收集和使用的信息", "1. 账号鉴权：仅收集电子邮箱及单向加盐哈希后的密码摘要（不存明文密码）。\n2. 设备与连接协商：仅处理设备唯一标识、Ed25519 公钥指纹、设备备注、系统基础参数及临时网络候选地址（协商结束后即从内存清除）。\n3. 会话内容零留存：屏幕视频、系统音频、麦克风语音、剪贴板、文件与终端数据均端到端加密传输，服务器不留存明文。\n4. 本地诊断日志：脱敏诊断日志仅存本机，绝不后台静默上传。"),
-        ("二、iOS 系统权限调用说明", "• 本地网络权限：用于局域网设备发现与低延迟直连。\n• 相机权限：仅点击扫码登录或快捷连接时按需申请。\n• 麦克风权限：仅主动开启远程语音时按需申请。\n• 文件与照片访问：仅用于主动文件传输与导出本地诊断包。上述权限均可随时在系统设置中关闭。"),
+        ("二、iOS 系统权限调用说明", "• 本地网络权限：用于局域网设备发现与低延迟直连。\n• 相机权限：仅点击扫码登录时按需申请。\n• 麦克风权限：仅主动开启远程语音传声时按需申请，退出会话后立即释放。\n• 面容 ID / 触控 ID：仅在开启本机自动解锁时用于身份核验。\n• 系统文件选择器与剪贴板：仅在主动传输文件或点击粘贴按钮时通过系统托管组件访问，不申请系统相册权限。上述权限均可随时在系统设置中管理。"),
         ("三、信息存储、安全与基础设施", "账号基础数据依法存储于中国境内服务器，iOS 本地凭证采用系统 Keychain 安全存储。必要云基础设施仅提供打洞协商、轻量信令、受限网络无状态密文中继与安装包分发，不接触会话明文。"),
         ("四、您的权利与未成年人保护", "依据《个人信息保护法》，您享有查询、更正、解绑设备、撤回权限及彻底注销账号的权利。如需注销账号或隐私咨询，可通过官网（https://qlinkapp.top）服务通道联系我们，我们将在 15 个工作日内办结。未满 18 周岁请在监护人同意与指导下使用。"),
     ]

@@ -44,6 +44,92 @@ enum SlotState {
     InUseByEncoder,
 }
 
+/// Maximum number of per-frame DXGI dirty rectangles carried in a `CapturedSlotMeta` slot
+/// without heap allocation on the capture/encode hot path.
+pub const MAX_SLOT_DIRTY_RECTS: usize = 16;
+
+/// Compact, allocation-free dirty rectangle in pixel coordinates (`[left, right) x [top, bottom)`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl DirtyRect {
+    #[inline]
+    pub const fn new(left: u32, top: u32, right: u32, bottom: u32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
+    #[inline]
+    pub fn clamp_to_bounds(self, width: u32, height: u32) -> Option<Self> {
+        let left = self.left.min(width);
+        let top = self.top.min(height);
+        let right = self.right.min(width);
+        let bottom = self.bottom.min(height);
+        if right <= left || bottom <= top {
+            None
+        } else {
+            Some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        }
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            left: if self.left < other.left { self.left } else { other.left },
+            top: if self.top < other.top { self.top } else { other.top },
+            right: if self.right > other.right { self.right } else { other.right },
+            bottom: if self.bottom > other.bottom { self.bottom } else { other.bottom },
+        }
+    }
+
+    /// Proportionally scales this rectangle from source capture dimensions `(src_w, src_h)`
+    /// into target encode dimensions `(dst_w, dst_h)` (rounding outward so edge blocks are covered).
+    #[inline]
+    pub fn scale(self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Self> {
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let clamped = self.clamp_to_bounds(src_w, src_h)?;
+        if src_w == dst_w && src_h == dst_h {
+            return Some(clamped);
+        }
+        let sw = u64::from(src_w);
+        let sh = u64::from(src_h);
+        let dw = u64::from(dst_w);
+        let dh = u64::from(dst_h);
+        let left = ((u64::from(clamped.left) * dw) / sw) as u32;
+        let top = ((u64::from(clamped.top) * dh) / sh) as u32;
+        let right = ((u64::from(clamped.right) * dw + sw - 1) / sw) as u32;
+        let bottom = ((u64::from(clamped.bottom) * dh + sh - 1) / sh) as u32;
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+        .clamp_to_bounds(dst_w, dst_h)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CapturedSlotMeta {
     pub capture_started: Instant,
@@ -53,6 +139,98 @@ pub struct CapturedSlotMeta {
     pub cursor_baked_needed: bool,
     pub cursor_patch: Option<(i32, i32, u32, u32, Arc<[u8]>)>,
     pub force_idr: bool,
+    pub ring_seq: u64,
+    pub dirty_rects: [DirtyRect; MAX_SLOT_DIRTY_RECTS],
+    pub dirty_rect_count: u8,
+    pub dirty_src_w: u32,
+    pub dirty_src_h: u32,
+}
+
+impl Default for CapturedSlotMeta {
+    fn default() -> Self {
+        Self {
+            capture_started: Instant::now(),
+            cap_delta_10us: 0,
+            extra_flags: 0,
+            hdr_tonemapped: false,
+            cursor_baked_needed: false,
+            cursor_patch: None,
+            force_idr: false,
+            ring_seq: 0,
+            dirty_rects: [DirtyRect::default(); MAX_SLOT_DIRTY_RECTS],
+            dirty_rect_count: 0,
+            dirty_src_w: 0,
+            dirty_src_h: 0,
+        }
+    }
+}
+
+impl CapturedSlotMeta {
+    #[inline]
+    pub fn dirty_rects_slice(&self) -> &[DirtyRect] {
+        let len = (self.dirty_rect_count as usize).min(MAX_SLOT_DIRTY_RECTS);
+        &self.dirty_rects[..len]
+    }
+
+    #[inline]
+    pub fn clear_dirty_rects(&mut self) {
+        self.dirty_rect_count = 0;
+        self.dirty_src_w = 0;
+        self.dirty_src_h = 0;
+    }
+
+    /// Populates up to `MAX_SLOT_DIRTY_RECTS` clamped dirty rects without heap allocation.
+    /// Any overflow beyond the 16th rect is unioned into the last slot so no dirty area is dropped.
+    pub fn set_dirty_rects(&mut self, rects: &[DirtyRect], src_w: u32, src_h: u32) {
+        self.clear_dirty_rects();
+        if src_w == 0 || src_h == 0 || rects.is_empty() {
+            return;
+        }
+        let mut count = 0usize;
+        for &r in rects {
+            let Some(clamped) = r.clamp_to_bounds(src_w, src_h) else {
+                continue;
+            };
+            if count < MAX_SLOT_DIRTY_RECTS {
+                self.dirty_rects[count] = clamped;
+                count += 1;
+            } else {
+                self.dirty_rects[MAX_SLOT_DIRTY_RECTS - 1] =
+                    self.dirty_rects[MAX_SLOT_DIRTY_RECTS - 1].union(clamped);
+            }
+        }
+        if count > 0 {
+            self.dirty_rect_count = count as u8;
+            self.dirty_src_w = src_w;
+            self.dirty_src_h = src_h;
+        }
+    }
+
+    /// Merges dirty rectangles from a superseded unconsumed slot into `self`.
+    /// If either frame lacked dirty metadata (e.g. WGC/full refresh), clears dirty rects so ROI
+    /// conservatively skips the frame rather than using partial coverage.
+    pub fn merge_dirty_rects_from(&mut self, prev: &CapturedSlotMeta) {
+        let prev_n = (prev.dirty_rect_count as usize).min(MAX_SLOT_DIRTY_RECTS);
+        let cur_n = (self.dirty_rect_count as usize).min(MAX_SLOT_DIRTY_RECTS);
+        if prev_n == 0 || cur_n == 0 || prev.dirty_src_w != self.dirty_src_w || prev.dirty_src_h != self.dirty_src_h {
+            self.clear_dirty_rects();
+            return;
+        }
+        let mut count = cur_n;
+        for &r in &prev.dirty_rects[..prev_n] {
+            if r.is_empty() {
+                continue;
+            }
+            if count < MAX_SLOT_DIRTY_RECTS {
+                self.dirty_rects[count] = r;
+                count += 1;
+            } else {
+                self.dirty_rects[MAX_SLOT_DIRTY_RECTS - 1] =
+                    self.dirty_rects[MAX_SLOT_DIRTY_RECTS - 1].union(r);
+            }
+        }
+        self.dirty_rect_count = count as u8;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -65,12 +243,24 @@ pub struct VramRingStats {
     pub last_capture_copy_us: u64,
 }
 
+/// Outcome of `VramInputRing::snapshot_latest_to_texture` for secondary (`Low`) consumers.
+#[derive(Clone, Debug)]
+pub enum SnapshotLatestOutcome {
+    /// Copied the latest published frame into `dst_tex` and flushed the D3D11 context.
+    Copied(CapturedSlotMeta),
+    /// Ring is active, but no frame has been published yet.
+    Empty,
+    /// Ring has been shut down (`High` stopped or rebuilt); caller must exit or re-attach.
+    Shutdown,
+}
+
 struct RingSlot {
     tex: ID3D11Texture2D,
     state: SlotState,
     seq: u64,
     fence_val: u64,
     meta: Option<CapturedSlotMeta>,
+    snapshot_readers: u32,
 }
 
 // D3D11 textures created on a `SetMultithreadProtected(true)` device are safe to transfer across threads.
@@ -80,10 +270,36 @@ struct RingInner {
     slots: Vec<RingSlot>,
     latest_slot: Option<usize>,
     last_valid_slot: Option<usize>,
+    last_valid_meta: Option<CapturedSlotMeta>,
+    last_valid_fence_val: u64,
     pending_republish: Option<CapturedSlotMeta>,
     next_seq: u64,
     shutdown: bool,
     stats: VramRingStats,
+}
+
+impl RingInner {
+    /// Finds a writable slot that is neither in use by the encoder nor pinned by an in-flight
+    /// `snapshot_latest_to_texture` copy, preferring `Free` slots other than `last_valid_slot`.
+    fn find_free_slot(&self) -> Option<usize> {
+        let keep_idx = self.last_valid_slot;
+        self.slots
+            .iter()
+            .enumerate()
+            .position(|(i, s)| {
+                s.state == SlotState::Free && s.snapshot_readers == 0 && Some(i) != keep_idx
+            })
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|s| s.state == SlotState::Free && s.snapshot_readers == 0)
+            })
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|s| s.state == SlotState::LatestReady && s.snapshot_readers == 0)
+            })
+    }
 }
 
 /// Lease returned to the Encode consumer thread; automatically releases the VRAM slot on `Drop`!
@@ -145,14 +361,16 @@ impl Drop for ConsumedVramSlot {
         if !inner.shutdown && inner.latest_slot.is_none() {
             if let Some(idx) = inner.last_valid_slot {
                 if inner.slots[idx].state == SlotState::Free {
-                    if let Some(pending) = inner.pending_republish.take() {
+                    if let Some(mut pending) = inner.pending_republish.take() {
                         let seq = inner.next_seq;
                         inner.next_seq += 1;
+                        pending.ring_seq = seq;
                         inner.slots[idx].state = SlotState::LatestReady;
                         inner.slots[idx].seq = seq;
                         inner.slots[idx].fence_val = 0;
-                        inner.slots[idx].meta = Some(pending);
+                        inner.slots[idx].meta = Some(pending.clone());
                         inner.latest_slot = Some(idx);
+                        inner.last_valid_meta = Some(pending);
                         inner.stats.frames_produced += 1;
                         self.ring.ready_cv.notify_one();
                     }
@@ -215,6 +433,7 @@ impl VramInputRing {
                     seq: 0,
                     fence_val: 0,
                     meta: None,
+                    snapshot_readers: 0,
                 });
             }
             Ok(Arc::new(Self {
@@ -228,6 +447,8 @@ impl VramInputRing {
                     slots,
                     latest_slot: None,
                     last_valid_slot: None,
+                    last_valid_meta: None,
+                    last_valid_fence_val: 0,
                     pending_republish: None,
                     next_seq: 1,
                     shutdown: false,
@@ -264,15 +485,27 @@ impl VramInputRing {
             if inner.shutdown {
                 return Err(anyhow!("VramInputRing is shut down"));
             }
-            let keep_idx = inner.last_valid_slot;
             let free_idx = inner
-                .slots
-                .iter()
-                .enumerate()
-                .position(|(i, s)| s.state == SlotState::Free && Some(i) != keep_idx)
-                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::Free))
-                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::LatestReady))
+                .find_free_slot()
                 .ok_or_else(|| anyhow!("all 4 VramInputRing slots locked"))?;
+            if inner.slots[free_idx].state == SlotState::LatestReady {
+                if let Some(stolen_meta) = inner.slots[free_idx].meta.take() {
+                    if stolen_meta.force_idr {
+                        meta.force_idr = true;
+                    }
+                    meta.merge_dirty_rects_from(&stolen_meta);
+                }
+                inner.slots[free_idx].fence_val = 0;
+                inner.stats.frames_superseded += 1;
+                if inner.latest_slot == Some(free_idx) {
+                    inner.latest_slot = None;
+                }
+            }
+            if inner.last_valid_slot == Some(free_idx) {
+                inner.last_valid_slot = None;
+                inner.last_valid_meta = None;
+                inner.last_valid_fence_val = 0;
+            }
             inner.slots[free_idx].state = SlotState::Filling;
             (free_idx, inner.slots[free_idx].tex.clone())
         };
@@ -311,12 +544,15 @@ impl VramInputRing {
         }
         let seq = inner.next_seq;
         inner.next_seq += 1;
+        meta.ring_seq = seq;
         inner.slots[slot_idx].state = SlotState::LatestReady;
         inner.slots[slot_idx].seq = seq;
         inner.slots[slot_idx].fence_val = fence_val;
-        inner.slots[slot_idx].meta = Some(meta);
+        inner.slots[slot_idx].meta = Some(meta.clone());
         inner.latest_slot = Some(slot_idx);
         inner.last_valid_slot = Some(slot_idx);
+        inner.last_valid_meta = Some(meta);
+        inner.last_valid_fence_val = fence_val;
         inner.stats.frames_produced += 1;
         self.ready_cv.notify_one();
         Ok(())
@@ -324,7 +560,7 @@ impl VramInputRing {
 
     /// Zero-copy static-desktop / cursor-only / forced-IDR re-emit of the last valid VRAM slot!
     /// Returns `true` if the encode thread was signaled to re-encode the cached desktop texture.
-    pub fn republish_last(&self, meta: CapturedSlotMeta) -> bool {
+    pub fn republish_last(&self, mut meta: CapturedSlotMeta) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.shutdown {
             return false;
@@ -337,10 +573,12 @@ impl VramInputRing {
                 inner.pending_republish = None;
                 let seq = inner.next_seq;
                 inner.next_seq += 1;
+                meta.ring_seq = seq;
                 inner.slots[idx].state = SlotState::LatestReady;
                 inner.slots[idx].seq = seq;
-                inner.slots[idx].meta = Some(meta);
+                inner.slots[idx].meta = Some(meta.clone());
                 inner.latest_slot = Some(idx);
+                inner.last_valid_meta = Some(meta);
                 inner.stats.frames_produced += 1;
                 self.ready_cv.notify_one();
                 true
@@ -352,6 +590,7 @@ impl VramInputRing {
                     existing.extra_flags = meta.extra_flags;
                     existing.cursor_baked_needed = meta.cursor_baked_needed;
                     existing.cursor_patch = meta.cursor_patch;
+                    inner.last_valid_meta = Some(existing.clone());
                 }
                 true
             }
@@ -388,23 +627,26 @@ impl VramInputRing {
             if inner.shutdown {
                 return Err(anyhow!("VramInputRing is shut down"));
             }
-            let keep_idx = inner.last_valid_slot;
             let free_idx = inner
-                .slots
-                .iter()
-                .enumerate()
-                .position(|(i, s)| s.state == SlotState::Free && Some(i) != keep_idx)
-                .or_else(|| inner.slots.iter().position(|s| s.state == SlotState::Free))
-                .or_else(|| {
-                    // Steal unconsumed stale `LatestReady` slot (encoder is busy on another slot)
-                    inner.slots.iter().position(|s| s.state == SlotState::LatestReady)
-                })
+                .find_free_slot()
                 .ok_or_else(|| anyhow!("all 4 VramInputRing slots unexpectedly locked"))?;
             if inner.slots[free_idx].state == SlotState::LatestReady {
+                if let Some(stolen_meta) = inner.slots[free_idx].meta.take() {
+                    if stolen_meta.force_idr {
+                        meta.force_idr = true;
+                    }
+                    meta.merge_dirty_rects_from(&stolen_meta);
+                }
+                inner.slots[free_idx].fence_val = 0;
                 inner.stats.frames_superseded += 1;
                 if inner.latest_slot == Some(free_idx) {
                     inner.latest_slot = None;
                 }
+            }
+            if inner.last_valid_slot == Some(free_idx) {
+                inner.last_valid_slot = None;
+                inner.last_valid_meta = None;
+                inner.last_valid_fence_val = 0;
             }
             inner.slots[free_idx].state = SlotState::Filling;
             (free_idx, inner.slots[free_idx].tex.clone())
@@ -474,12 +716,11 @@ impl VramInputRing {
         }
         if let Some(prev_idx) = inner.latest_slot {
             if prev_idx != slot_idx && inner.slots[prev_idx].state == SlotState::LatestReady {
-                if inner.slots[prev_idx]
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.force_idr)
-                {
-                    meta.force_idr = true;
+                if let Some(prev_meta) = inner.slots[prev_idx].meta.as_ref() {
+                    if prev_meta.force_idr {
+                        meta.force_idr = true;
+                    }
+                    meta.merge_dirty_rects_from(prev_meta);
                 }
                 inner.slots[prev_idx].state = SlotState::Free;
                 inner.slots[prev_idx].fence_val = 0;
@@ -489,12 +730,15 @@ impl VramInputRing {
         }
         let seq = inner.next_seq;
         inner.next_seq += 1;
+        meta.ring_seq = seq;
         inner.slots[slot_idx].state = SlotState::LatestReady;
         inner.slots[slot_idx].seq = seq;
         inner.slots[slot_idx].fence_val = fence_val;
-        inner.slots[slot_idx].meta = Some(meta);
+        inner.slots[slot_idx].meta = Some(meta.clone());
         inner.latest_slot = Some(slot_idx);
         inner.last_valid_slot = Some(slot_idx);
+        inner.last_valid_meta = Some(meta);
+        inner.last_valid_fence_val = fence_val;
         inner.stats.frames_produced += 1;
         inner.stats.last_capture_copy_us = copy_us;
         inner.stats.max_capture_copy_us = inner.stats.max_capture_copy_us.max(copy_us);
@@ -581,22 +825,68 @@ impl VramInputRing {
 
     /// Secondary Rendition (`Low`) zero-capture-thread consumer (Invariant I1/I2):
     /// Copies the most recently published VRAM slot into `dst_tex` via one GPU `CopyResource`
-    /// (`< 0.3ms`) without disturbing `High`'s exclusive `direct_consumer` lease or spawning a
-    /// second DXGI capture thread!
+    /// (`< 0.3ms`) + `Flush` while pinning `snapshot_readers` so capture cannot overwrite the
+    /// slot mid-copy, and without disturbing `High`'s exclusive `direct_consumer` lease!
     pub fn snapshot_latest_to_texture(
         &self,
         dst_tex: &ID3D11Texture2D,
-    ) -> Option<(u64, CapturedSlotMeta)> {
-        let inner = self.inner.lock().unwrap();
-        if inner.shutdown {
-            return None;
+    ) -> SnapshotLatestOutcome {
+        struct SnapshotReaderGuard<'a> {
+            ring: &'a VramInputRing,
+            slot_idx: usize,
         }
-        let idx = inner.latest_slot.or(inner.last_valid_slot)?;
-        let src_tex = inner.slots[idx].tex.clone();
-        let fence_val = inner.slots[idx].fence_val;
-        let meta = inner.slots[idx].meta.clone()?;
-        let seq = inner.stats.frames_produced;
-        drop(inner);
+        impl Drop for SnapshotReaderGuard<'_> {
+            fn drop(&mut self) {
+                let mut inner = self.ring.inner.lock().unwrap();
+                if let Some(slot) = inner.slots.get_mut(self.slot_idx) {
+                    slot.snapshot_readers = slot.snapshot_readers.saturating_sub(1);
+                }
+            }
+        }
+
+        let (idx, src_tex, fence_val, meta) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.shutdown {
+                return SnapshotLatestOutcome::Shutdown;
+            }
+            let chosen = if let Some(idx) = inner.latest_slot {
+                if inner.slots[idx].state != SlotState::Filling {
+                    inner.slots[idx].meta.clone().map(|m| {
+                        (
+                            idx,
+                            inner.slots[idx].tex.clone(),
+                            inner.slots[idx].fence_val,
+                            m,
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                let idx = inner.last_valid_slot?;
+                if inner.slots[idx].state == SlotState::Filling {
+                    return None;
+                }
+                let meta = inner.last_valid_meta.clone()?;
+                let fv = inner.last_valid_fence_val;
+                Some((idx, inner.slots[idx].tex.clone(), fv, meta))
+            });
+
+            let Some((idx, src_tex, fence_val, meta)) = chosen else {
+                return SnapshotLatestOutcome::Empty;
+            };
+            inner.slots[idx].snapshot_readers =
+                inner.slots[idx].snapshot_readers.saturating_add(1);
+            (idx, src_tex, fence_val, meta)
+        };
+
+        let _pin_guard = SnapshotReaderGuard {
+            ring: self,
+            slot_idx: idx,
+        };
         unsafe {
             if !is_gpu_fence_disabled() && fence_val > 0 {
                 if let Some((ref ctx4, ref fence)) = self.fence {
@@ -604,8 +894,9 @@ impl VramInputRing {
                 }
             }
             self.context.CopyResource(dst_tex, &src_tex);
+            self.context.Flush();
         }
-        Some((seq, meta))
+        SnapshotLatestOutcome::Copied(meta)
     }
 
     pub fn stats(&self) -> VramRingStats {
@@ -691,6 +982,7 @@ mod tests {
                     cursor_baked_needed: false,
                     cursor_patch: None,
                     force_idr: i == 0,
+                    ..Default::default()
                 },
             )?;
             if i >= 5 {
@@ -741,6 +1033,7 @@ mod tests {
                 cursor_baked_needed: false,
                 cursor_patch: None,
                 force_idr: false,
+                ..Default::default()
             },
         )?;
 
@@ -759,6 +1052,7 @@ mod tests {
             cursor_baked_needed: false,
             cursor_patch: None,
             force_idr: true,
+            ..Default::default()
         });
         assert!(queued, "republish_last during InUseByEncoder must queue pending_republish");
 
@@ -821,6 +1115,7 @@ mod tests {
             cursor_baked_needed: false,
             cursor_patch: None,
             force_idr: false,
+            ..Default::default()
         };
 
         // 1. Fence 模式：先进行 2 帧预热发布/消费，随后采集 20 帧稳态 `CopyResource+Signal` 耗时
@@ -897,6 +1192,84 @@ mod tests {
             .fence_sync()
             .expect("fence_sync must resume after QLINK_DISABLE_GPU_FENCE=0");
         assert!(fv_resumed > prev_fv);
+        Ok(())
+    }
+
+    #[test]
+    fn c4_snapshot_latest_survives_high_consume_and_reports_empty_and_shutdown() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(320, 180, 320, 180, None)?;
+        let ring = VramInputRing::new(gpu.device(), 320, 180)?;
+
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: 320,
+            Height: 180,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut dst_tex = None;
+        unsafe { gpu.device().CreateTexture2D(&td, None, Some(&mut dst_tex))? };
+        let dst_tex = dst_tex.unwrap();
+
+        // 1. Before High publishes any frame, snapshot must return Empty (not Shutdown)
+        assert!(matches!(
+            ring.snapshot_latest_to_texture(&dst_tex),
+            SnapshotLatestOutcome::Empty
+        ));
+
+        // 2. Publish frame -> High consumes it via acquire_latest_for_encode AND drops the lease
+        let seed = vec![0x55u8; 320 * 180 * 4];
+        let mut meta = CapturedSlotMeta {
+            capture_started: Instant::now(),
+            cap_delta_10us: 42,
+            extra_flags: 0x03,
+            ..Default::default()
+        };
+        meta.set_dirty_rects(&[DirtyRect::new(10, 10, 100, 80)], 320, 180);
+        ring.publish_bgra_cpu_seed(&seed, 320 * 4, meta)?;
+
+        let consumed = ring
+            .acquire_latest_for_encode(Duration::from_millis(50))
+            .expect("High must acquire published slot");
+        // Snapshot while High still holds `InUseByEncoder` must STILL succeed!
+        match ring.snapshot_latest_to_texture(&dst_tex) {
+            SnapshotLatestOutcome::Copied(snap_meta) => {
+                assert_eq!(snap_meta.cap_delta_10us, 42);
+                assert_eq!(snap_meta.extra_flags, 0x03);
+                assert!(snap_meta.ring_seq >= 1);
+                assert_eq!(snap_meta.dirty_rects_slice().len(), 1);
+            }
+            other => panic!("expected Copied while High holds slot, got {other:?}"),
+        }
+
+        // Snapshot AFTER High drops ConsumedVramSlot must ALSO still succeed!
+        drop(consumed);
+        match ring.snapshot_latest_to_texture(&dst_tex) {
+            SnapshotLatestOutcome::Copied(snap_meta) => {
+                assert_eq!(snap_meta.cap_delta_10us, 42);
+                assert!(snap_meta.ring_seq >= 1);
+            }
+            other => panic!("expected Copied after High dropped slot, got {other:?}"),
+        }
+
+        // Verify snapshot_readers returned to 0 cleanly
+        {
+            let inner = ring.inner.lock().unwrap();
+            assert!(inner.slots.iter().all(|s| s.snapshot_readers == 0));
+        }
+
+        // 3. Shutdown must report Shutdown
+        ring.shutdown();
+        assert!(matches!(
+            ring.snapshot_latest_to_texture(&dst_tex),
+            SnapshotLatestOutcome::Shutdown
+        ));
         Ok(())
     }
 }

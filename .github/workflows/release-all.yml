@@ -25,10 +25,10 @@ on:
           - dev
 
 env:
-  RELEASE_VER: "2.2.9"
-  RELEASE_FILE_TAG: "2.2.9"
-  DEV_RELEASE_VER: "2.2.9"
-  DEV_FILE_TAG: "2.2.9-dev"
+  RELEASE_VER: "2.3.0"
+  RELEASE_FILE_TAG: "2.3.0"
+  DEV_RELEASE_VER: "2.3.0"
+  DEV_FILE_TAG: "2.3.0-dev"
   QLINK_CHANNEL: ${{ inputs.channel || 'prod' }}
 
 jobs:
@@ -192,7 +192,7 @@ jobs:
           echo "$PLIST_DUMP" | grep -q "\"CFBundleShortVersionString\" => \"${EXPECTED_VER}\""
           echo "$PLIST_DUMP" | grep -qE '"DTSDKName" => "iphoneos2[6-9]'
           echo "$PLIST_DUMP" | grep -q '"UISupportedInterfaceOrientations~ipad"'
-          echo "$PLIST_DUMP" | grep -q '"UIUserInterfaceStyle" => "Light"'
+          echo "$PLIST_DUMP" | grep -q '"NSBonjourServices"'
           echo "$PLIST_DUMP" | grep -qE '"CADisableMinimumFrameDurationOnPhone" => (1|true)'
           ! echo "$PLIST_DUMP" | grep -q "CADisableMinimumFrameRateOnPhone"
           ! grep -rn --exclude-dir=build --exclude-dir=Payload "CADisableMinimumFrameRateOnPhone" .

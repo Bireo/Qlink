@@ -12,6 +12,7 @@ apps/desktop/node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/bin/
 apps/desktop/src-tauri/target/
+apps/installer/target/
 dist-release/
 dist-local-lab/
 release/

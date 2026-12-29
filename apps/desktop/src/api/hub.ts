@@ -227,6 +227,26 @@ export interface DeviceUnlockConfig {
   has_password: boolean;
 }
 
+export interface HostServiceStatus {
+  installed: boolean;
+  running: boolean;
+  state: string;
+  service_name: string;
+}
+
+export interface WindowsSystemReadiness {
+  is_windows: boolean;
+  is_elevated: boolean;
+  host_service: HostServiceStatus;
+  host_running_as_system: boolean;
+  sas_policy_enabled: boolean;
+  firewall_rule_present: boolean;
+  vdd_installed: boolean;
+  vdd_status: string;
+  rollback_available: boolean;
+  rollback_version?: string | null;
+}
+
 export function formatShortId(raw: string): string {
   const digits = (raw || "").replace(/\D/g, "");
   if (digits.length === 9) {
@@ -1355,6 +1375,13 @@ export const native = {
   stopLocalHub: () => auditedInvoke<void>("stop_local_hub"),
   startHostDaemon: (opts: HostLaunchOptions) => auditedInvoke<void>("start_host_daemon", { opts }),
   stopHostDaemon: () => auditedInvoke<void>("stop_host_daemon"),
+  getHostServiceStatus: () => auditedInvoke<HostServiceStatus>("get_host_service_status"),
+  getWindowsSystemReadiness: () =>
+    auditedInvoke<WindowsSystemReadiness>("get_windows_system_readiness"),
+  installHostService: (opts?: HostLaunchOptions | null) =>
+    auditedInvoke<HostServiceStatus>("install_host_service", { opts: opts ?? null }),
+  uninstallHostService: () => auditedInvoke<HostServiceStatus>("uninstall_host_service"),
+  openWindowsMicPrivacySettings: () => auditedInvoke<void>("open_windows_mic_privacy_settings"),
   getVddStatus: () => auditedInvoke<VddStatusSnapshot>("get_vdd_status"),
   emergencyRestoreVdd: () => auditedInvoke<void>("emergency_restore_vdd"),
   setLocalShortId: (shortId: string) => auditedInvoke<void>("set_local_short_id", { shortId }),

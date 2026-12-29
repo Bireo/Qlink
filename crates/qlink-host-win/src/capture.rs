@@ -234,7 +234,9 @@ pub struct DxgiCapturer {
     pub width: u32,
     pub height: u32,
     pub last_damage_ratio: f32,
+    is_rotated: bool,
     dirty_rect_buf: Vec<windows::Win32::Foundation::RECT>,
+    move_rect_buf: Vec<windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT>,
 }
 
 #[cfg(windows)]
@@ -393,9 +395,13 @@ impl DxgiCapturer {
                     })?,
                 }
             };
+            let dupl_desc = duplication.GetDesc();
+            let is_rotated = dupl_desc.Rotation
+                != windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
             tracing::info!(
                 adapter = %adapter_name,
                 display_index,
+                is_rotated,
                 "DXGI duplication bound to owning adapter"
             );
 
@@ -410,7 +416,9 @@ impl DxgiCapturer {
                 width,
                 height,
                 last_damage_ratio: 0.0,
+                is_rotated,
                 dirty_rect_buf: Vec::with_capacity(64),
+                move_rect_buf: Vec::with_capacity(64),
             })
         }
     }
@@ -474,12 +482,13 @@ impl DxgiCapturer {
         timeout_ms: u32,
         ring: &qlink_win_codec::vram_ring::VramInputRing,
         hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
-        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+        mut meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
     ) -> Result<DxgiAcquireOutcome> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         use windows::Win32::Graphics::Dxgi::*;
 
+        meta.clear_dirty_rects();
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -509,27 +518,100 @@ impl DxgiCapturer {
                     let rect_sz = std::mem::size_of::<windows::Win32::Foundation::RECT>() as u32;
                     let max_rects = (info.TotalMetadataBufferSize / rect_sz).clamp(1, 512) as usize;
                     if self.dirty_rect_buf.len() < max_rects {
-                        self.dirty_rect_buf.resize(max_rects, windows::Win32::Foundation::RECT::default());
+                        self.dirty_rect_buf.resize(
+                            max_rects,
+                            windows::Win32::Foundation::RECT::default(),
+                        );
                     }
+                    let move_sz = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() as u32;
+                    let max_moves = (info.TotalMetadataBufferSize / move_sz).clamp(1, 512) as usize;
+                    if self.move_rect_buf.len() < max_moves {
+                        self.move_rect_buf
+                            .resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+                    }
+
+                    let mut dirty_px: u64 = 0;
+                    let mut slot_rects = [qlink_win_codec::vram_ring::DirtyRect::default();
+                        qlink_win_codec::vram_ring::MAX_SLOT_DIRTY_RECTS];
+                    let mut slot_n = 0usize;
+                    let mut got_any_rects = false;
+                    let mut more_data_overflow = false;
+
+                    let mut push_rect = |r: windows::Win32::Foundation::RECT| {
+                        let w = (i64::from(r.right) - i64::from(r.left)).max(0) as u64;
+                        let h = (i64::from(r.bottom) - i64::from(r.top)).max(0) as u64;
+                        dirty_px = dirty_px.saturating_add(w.saturating_mul(h));
+                        let raw = qlink_win_codec::vram_ring::DirtyRect::new(
+                            r.left.max(0) as u32,
+                            r.top.max(0) as u32,
+                            r.right.max(0) as u32,
+                            r.bottom.max(0) as u32,
+                        );
+                        if let Some(clamped) = raw.clamp_to_bounds(self.width, self.height) {
+                            if slot_n < slot_rects.len() {
+                                slot_rects[slot_n] = clamped;
+                                slot_n += 1;
+                            } else {
+                                let last = slot_rects.len() - 1;
+                                slot_rects[last] = slot_rects[last].union(clamped);
+                            }
+                        }
+                    };
+
                     let buf_bytes = (self.dirty_rect_buf.len() * rect_sz as usize) as u32;
                     let mut req_bytes = 0u32;
-                    if self
-                        .duplication
-                        .GetFrameDirtyRects(
-                            buf_bytes,
-                            self.dirty_rect_buf.as_mut_ptr(),
-                            &mut req_bytes,
-                        )
-                        .is_ok()
-                        && req_bytes > 0
-                    {
-                        let count = (req_bytes as usize / rect_sz as usize)
-                            .min(self.dirty_rect_buf.len());
-                        let mut dirty_px: u64 = 0;
-                        for r in &self.dirty_rect_buf[..count] {
-                            let w = (r.right - r.left).max(0) as u64;
-                            let h = (r.bottom - r.top).max(0) as u64;
-                            dirty_px = dirty_px.saturating_add(w.saturating_mul(h));
+                    match self.duplication.GetFrameDirtyRects(
+                        buf_bytes,
+                        self.dirty_rect_buf.as_mut_ptr(),
+                        &mut req_bytes,
+                    ) {
+                        Ok(()) if req_bytes > 0 => {
+                            got_any_rects = true;
+                            let count = (req_bytes as usize / rect_sz as usize)
+                                .min(self.dirty_rect_buf.len());
+                            for &r in &self.dirty_rect_buf[..count] {
+                                push_rect(r);
+                            }
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
+                            more_data_overflow = true;
+                        }
+                        _ => {}
+                    }
+
+                    if !more_data_overflow {
+                        let move_buf_bytes = (self.move_rect_buf.len() * move_sz as usize) as u32;
+                        let mut move_req_bytes = 0u32;
+                        match self.duplication.GetFrameMoveRects(
+                            move_buf_bytes,
+                            self.move_rect_buf.as_mut_ptr(),
+                            &mut move_req_bytes,
+                        ) {
+                            Ok(()) if move_req_bytes > 0 => {
+                                got_any_rects = true;
+                                let move_count = (move_req_bytes as usize / move_sz as usize)
+                                    .min(self.move_rect_buf.len());
+                                for m in &self.move_rect_buf[..move_count] {
+                                    push_rect(m.DestinationRect);
+                                }
+                            }
+                            Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
+                                more_data_overflow = true;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if more_data_overflow {
+                        // Overflowed metadata buffer -> treat as full-frame damage and skip ROI cleanly.
+                        meta.clear_dirty_rects();
+                        1.0
+                    } else if got_any_rects {
+                        // Rotated outputs misalign DXGI dirty rect coords vs rotated texture; disable ROI cleanly.
+                        if self.is_rotated {
+                            meta.clear_dirty_rects();
+                        } else if slot_n > 0 {
+                            meta.set_dirty_rects(&slot_rects[..slot_n], self.width, self.height);
                         }
                         let total_px = u64::from(self.width.max(1)) * u64::from(self.height.max(1));
                         (dirty_px as f32 / total_px as f32).clamp(0.0, 1.0)
@@ -1023,12 +1105,13 @@ impl WgcCapturer {
         timeout_ms: u32,
         ring: &qlink_win_codec::vram_ring::VramInputRing,
         hdr_converter: &qlink_win_codec::gpu_convert::GpuConverter,
-        meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
+        mut meta: qlink_win_codec::vram_ring::CapturedSlotMeta,
     ) -> Result<DxgiAcquireOutcome> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
+        meta.clear_dirty_rects();
         let Some(frame) = self.drain_latest_frame(timeout_ms)? else {
             return Ok(DxgiAcquireOutcome::Timeout);
         };

@@ -3,6 +3,7 @@ import Foundation
 import Network
 import QlinkCore
 #if os(iOS)
+import AVFAudio
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -42,12 +43,16 @@ struct RemoteTelemetry: Equatable {
     var routeName: String = "智能选路中"
     var isRelayOnly: Bool = false
     var fps: Float = 0
+    var submittedFps: Float = 0
+    var renderedFps: Float? = nil
     var kbps: Float = 0
     var rttMs: Float = 0
     var frameDelayMs: Float = 0
+    var capP50Ms: Float = 0
     var encP50Ms: Float = 0
     var netFecP50Ms: Float = 0
     var decP50Ms: Float = 0
+    var presentP50Ms: Float = 0
     var lossPct: Float = 0
     var fecUnrecFrames: UInt32 = 0
     var fecRecovered: UInt32 = 0
@@ -61,6 +66,21 @@ struct RemoteTelemetry: Equatable {
     var codecName: String = "H264"
     var captureMode: String = "DXGI"
     var encoderName: String = ""
+
+    var displayFps: Float {
+        if let r = renderedFps, r > 0 { return r }
+        if submittedFps > 0 { return submittedFps }
+        return fps
+    }
+
+    var segmentedSumMs: Float {
+        capP50Ms + encP50Ms + netFecP50Ms + decP50Ms + presentP50Ms
+    }
+
+    var displayFrameDelayMs: Float {
+        if frameDelayMs > 0.5 { return frameDelayMs }
+        return segmentedSumMs
+    }
 }
 
 struct PortForwardEntry: Identifiable, Equatable {
@@ -228,7 +248,8 @@ final class QlinkTelemetryStore: ObservableObject {
 @MainActor
 final class QlinkBridge: ObservableObject {
     @Published var isConnected = false
-    @Published var hasFirstVideoFrame = false
+    // Apple surfaces use a successful submission as their readiness signal.
+    @Published private(set) var hasFirstVideoFrame = false
     @Published var statusText = "未连接"
     /// Non-published atomic timestamp updated from Rust video callback thread (ZERO MainActor/SwiftUI overhead!).
     nonisolated var lastVideoFrameAt: Date {
@@ -268,13 +289,16 @@ final class QlinkBridge: ObservableObject {
     let videoController = H264DisplayLayerController()
     let audioEngine = LowLatencyAudioEngine()
     private var micCaptureEngine: AVAudioEngine? = nil
+    private var desiredMicEnabled: Bool = false
+    private var micToggleGeneration: UInt64 = 0
+    var isMicCaptureActive: Bool { desiredMicEnabled || micCaptureEngine != nil }
 
     private var handle: OpaquePointer?
     private nonisolated let mediaCallbacks = MediaCallbackBox()
     private var lastTelemetryExAt: Date = .distantPast
     private(set) var lastTelemetryAt: Date = .distantPast
-    var lastPresentedFrameAt: Date? { videoController.lastRenderedFrameAt }
-    var presentedFps: Float { videoController.presentedFps }
+    var lastSubmittedFrameAt: Date? { videoController.lastSubmittedFrameAt }
+    var submittedFps: Float { videoController.submittedFps }
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "io.qlink.ios.netmon", qos: .utility)
@@ -294,12 +318,7 @@ final class QlinkBridge: ObservableObject {
     var onRemoteClipboard: ((String) -> Void)?
     var onGamepadRumble: ((_ slot: Int, _ largeMotor: Int, _ smallMotor: Int) -> Void)?
     var onMicCaptureStateChanged: ((_ active: Bool, _ errorMessage: String?) -> Void)?
-
-    func markFirstVideoFrame() {
-        if !hasFirstVideoFrame {
-            hasFirstVideoFrame = true
-        }
-    }
+    var onMicPermissionDenied: (() -> Void)?
 
     init() {
         DevTelemetry.start()
@@ -318,13 +337,37 @@ final class QlinkBridge: ObservableObject {
             self.handle = qlink_client_create(nil)
         }
         if let h = self.handle {
-            self.mediaCallbacks.rawHandle = h
+            let cbBox = self.mediaCallbacks
+            cbBox.rawHandle = h
+            let video = videoController
+            onVideoFrame = { codec, keyframe, ts90k, data in
+                video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
+            }
+            let audio = audioEngine
+            onAudioPcm = { [weak cbBox] sr, ch, samples in
+                guard let cbBox, !cbBox.audioOutputMuted else { return }
+                audio.writePcm(sampleRate: sr, channels: ch, samples: samples)
+            }
+            video.onNeedIdr = { [weak self] in
+                Task { @MainActor in self?.requestIdr() }
+            }
+            video.onRequestCodecFallback = { [weak self] fromCodec, toCodec, reason in
+                Task { @MainActor in
+                    self?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason)
+                }
+            }
+            video.onFirstFrameSubmitted = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.isConnected, self.lastSubmittedFrameAt != nil else { return }
+                    self.hasFirstVideoFrame = true
+                }
+            }
             self.audioEngine.isMicActiveProvider = { [weak self] in
                 self?.micCaptureEngine != nil
             }
-            self.videoController.onDecodePresent = { [weak self] decMs, presentMs in
+            self.videoController.onDecodeSubmit = { [weak self] decMs, submitMs in
                 if let rawH = self?.mediaCallbacks.rawHandle {
-                    qlink_client_record_decode_present(rawH, decMs, presentMs)
+                    qlink_client_record_decode_present(rawH, decMs, submitMs)
                 }
             }
             self.videoController.onLocalFrameDropped = { [weak self] count in
@@ -373,7 +416,6 @@ final class QlinkBridge: ObservableObject {
                 }
             }
             // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
-            let cbBox = self.mediaCallbacks
             pathMonitor.pathUpdateHandler = { path in
                 let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
                 if let rawH = cbBox.rawHandle {
@@ -414,10 +456,18 @@ final class QlinkBridge: ObservableObject {
             var t = telemetry
             if let v = obj["rtt_ms"] as? NSNumber { t.rttMs = v.floatValue }
             if let v = obj["frame_delay_ms"] as? NSNumber { t.frameDelayMs = v.floatValue }
+            if let v = obj["cap_p50_ms"] as? NSNumber { t.capP50Ms = v.floatValue }
             if let v = obj["enc_p50_ms"] as? NSNumber { t.encP50Ms = v.floatValue }
             if let v = obj["net_fec_p50_ms"] as? NSNumber { t.netFecP50Ms = v.floatValue }
             if let v = obj["dec_p50_ms"] as? NSNumber { t.decP50Ms = v.floatValue }
+            if let v = obj["present_p50_ms"] as? NSNumber { t.presentP50Ms = v.floatValue }
             if let v = obj["fps"] as? NSNumber { t.fps = v.floatValue }
+            if let v = obj["submitted_fps"] as? NSNumber { t.submittedFps = v.floatValue }
+            if let v = obj["rendered_fps"] as? NSNumber {
+                t.renderedFps = v.floatValue > 0 ? v.floatValue : nil
+            } else if obj["rendered_fps"] is NSNull {
+                t.renderedFps = nil
+            }
             if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
             if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
             if let v = obj["fec_unrec_frames"] as? NSNumber { t.fecUnrecFrames = v.uint32Value }
@@ -631,6 +681,7 @@ final class QlinkBridge: ObservableObject {
         let isCellular = curPath.usesInterfaceType(.cellular) && !curPath.usesInterfaceType(.wifi) && !curPath.usesInterfaceType(.wiredEthernet)
         setCellularNetwork(isCellular)
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
+        setMicCaptureEnabled(false, deactivateOnStop: false)
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
@@ -660,9 +711,11 @@ final class QlinkBridge: ObservableObject {
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_CONNECTED:
                         bridge.isConnected = true
+                        bridge.hasFirstVideoFrame = bridge.lastSubmittedFrameAt != nil
                         var t = bridge.telemetry
                         if !route.isEmpty { t.routeName = route }
                         t.isRelayOnly = route.contains("纯中转") || route.localizedCaseInsensitiveContains("relay")
@@ -673,11 +726,13 @@ final class QlinkBridge: ObservableObject {
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_DISCONNECTED:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         let localized = QlinkBridge.localizeStatusDetail(detail)
                         if detail.contains("接管") || detail.contains("主动断开") {
                             bridge.authRejectedMessage = localized
@@ -772,58 +827,150 @@ final class QlinkBridge: ObservableObject {
         trimmed.withCString { _ = qlink_client_submit_assist_code(h, $0) }
     }
 
-    func setMicCaptureEnabled(_ enabled: Bool) {
+    func setMicCaptureEnabled(_ enabled: Bool, deactivateOnStop: Bool = false, notifyIfActive: Bool = false) {
+        let wasActive = desiredMicEnabled || (micCaptureEngine != nil)
+        desiredMicEnabled = enabled
+        micToggleGeneration &+= 1
+        let currentGen = micToggleGeneration
+
         if !enabled {
+            let hadEngine = micCaptureEngine != nil
             if let eng = micCaptureEngine {
                 eng.inputNode.removeTap(onBus: 0)
                 eng.stop()
                 micCaptureEngine = nil
-                audioEngine.restorePlaybackCategoryIfNeeded()
             }
+            #if os(iOS)
+            if deactivateOnStop {
+                audioEngine.deactivateAudioSessionAfterMicStop()
+            } else if hadEngine {
+                audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
+            }
+            #else
+            if hadEngine && !deactivateOnStop {
+                audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
+            }
+            #endif
+            if notifyIfActive && wasActive {
+                onMicCaptureStateChanged?(false, nil)
+            }
+            return
+        }
+        guard isConnected else {
+            desiredMicEnabled = false
+            onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
             return
         }
         guard micCaptureEngine == nil else { return }
         #if os(iOS)
-        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-            Task { @MainActor in
-                guard let self else { return }
-                guard granted else {
-                    self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
-                    return
+        let handlePermissionResult: @MainActor (Bool) -> Void = { [weak self] granted in
+            guard let self else { return }
+            // Generation + desiredMicEnabled guard prevents async permission callbacks from
+            // turning the microphone back ON after the user disabled it or disconnected.
+            guard self.micToggleGeneration == currentGen, self.desiredMicEnabled else {
+                return
+            }
+            guard self.isConnected else {
+                self.desiredMicEnabled = false
+                self.onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+                return
+            }
+            guard granted else {
+                self.desiredMicEnabled = false
+                self.audioEngine.restorePlaybackCategoryIfNeeded(reactivate: self.isConnected)
+                self.onMicPermissionDenied?()
+                self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
+                return
+            }
+            self.startMicEngineInternal(generation: currentGen)
+        }
+
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                handlePermissionResult(true)
+            case .denied:
+                handlePermissionResult(false)
+            case .undetermined:
+                AVAudioApplication.requestRecordPermission { granted in
+                    Task { @MainActor in handlePermissionResult(granted) }
                 }
-                self.startMicEngineInternal()
+            @unknown default:
+                handlePermissionResult(false)
+            }
+        } else {
+            let session = AVAudioSession.sharedInstance()
+            switch session.recordPermission {
+            case .granted:
+                handlePermissionResult(true)
+            case .denied:
+                handlePermissionResult(false)
+            case .undetermined:
+                session.requestRecordPermission { granted in
+                    Task { @MainActor in handlePermissionResult(granted) }
+                }
+            @unknown default:
+                handlePermissionResult(false)
             }
         }
         #else
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             Task { @MainActor in
                 guard let self else { return }
+                guard self.micToggleGeneration == currentGen, self.desiredMicEnabled else {
+                    return
+                }
+                guard self.isConnected else {
+                    self.desiredMicEnabled = false
+                    self.onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+                    return
+                }
                 guard granted else {
+                    self.desiredMicEnabled = false
+                    self.onMicPermissionDenied?()
                     self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
                     return
                 }
-                self.startMicEngineInternal()
+                self.startMicEngineInternal(generation: currentGen)
             }
         }
         #endif
     }
 
-    private func startMicEngineInternal() {
-        guard micCaptureEngine == nil else { return }
+    private func startMicEngineInternal(generation: UInt64) {
+        guard micToggleGeneration == generation, desiredMicEnabled, micCaptureEngine == nil else {
+            return
+        }
+        guard isConnected else {
+            desiredMicEnabled = false
+            onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+            return
+        }
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            desiredMicEnabled = false
+            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
+            onMicCaptureStateChanged?(false, "麦克风音频会话初始化失败")
+            return
+        }
         #endif
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let hwFormat = input.inputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 else {
+            desiredMicEnabled = false
+            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
             onMicCaptureStateChanged?(false, "麦克风初始化失败")
             return
         }
         guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true),
               let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else {
+            desiredMicEnabled = false
+            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
             onMicCaptureStateChanged?(false, "麦克风音频格式不支持")
             return
         }
@@ -842,9 +989,12 @@ final class QlinkBridge: ObservableObject {
         do {
             try engine.start()
             micCaptureEngine = engine
+            onMicCaptureStateChanged?(true, nil)
         } catch {
             input.removeTap(onBus: 0)
-            audioEngine.restorePlaybackCategoryIfNeeded()
+            engine.stop()
+            desiredMicEnabled = false
+            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
             onMicCaptureStateChanged?(false, "麦克风启动失败")
         }
     }
@@ -878,6 +1028,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     func sendMouseAbs(x: Float, y: Float) { if let h = handle { qlink_client_send_mouse_abs(h, x, y) } }
+    func sendPenSample(x: Float, y: Float) { if let h = handle { qlink_client_send_pen_sample(h, x, y) } }
     func sendMouseRel(dx: Int32, dy: Int32) { if let h = handle { qlink_client_send_mouse_rel(h, dx, dy) } }
     func sendMouseButton(_ btn: UInt32, pressed: Bool) { if let h = handle { qlink_client_send_mouse_button(h, btn, pressed) } }
     func sendMouseButtonAt(x: Float, y: Float, button: UInt32, pressed: Bool) {
@@ -918,9 +1069,10 @@ final class QlinkBridge: ObservableObject {
         for vk in vks { sendKey(vk: vk, pressed: true) }
         for vk in vks.reversed() { sendKey(vk: vk, pressed: false) }
     }
-    func sendText(_ text: String) {
-        guard let h = handle else { return }
-        text.withCString { qlink_client_send_text(h, $0) }
+    @discardableResult
+    func sendText(_ text: String) -> Int32 {
+        guard let h = handle, isConnected, !text.utf8.contains(0) else { return 0 }
+        return text.withCString { qlink_client_try_send_text(h, $0) }
     }
     func sendGamepad(
         slot: UInt32,
@@ -1016,6 +1168,10 @@ final class QlinkBridge: ObservableObject {
     /// Watch-only & direct-touch modes set `true` (native Windows cursor shown).
     func setHostCursorVisible(_ visible: Bool) {
         sendHostCommand(action: 14, enabled: visible)
+    }
+
+    func setRelayAssistHotToggle(_ enabled: Bool) {
+        sendHostCommand(action: 0, enabled: enabled, arg: enabled ? "assist:on" : "assist:off")
     }
 
     #if os(macOS)
@@ -1370,7 +1526,7 @@ final class QlinkBridge: ObservableObject {
 
     func disconnect() {
         DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
-        setMicCaptureEnabled(false)
+        setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()
         isConnected = false

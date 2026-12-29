@@ -292,6 +292,24 @@ fn build_verdict(
 /// Anonymous connection telemetry summary reported asynchronously to `qlink-hub` (`/api/telemetry/connect`).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ConnectTelemetryReport {
+    /// Random per user request. Absent on legacy event-only reports.
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub event_seq: u32,
+    #[serde(default)]
+    pub path_epoch: u64,
+    #[serde(default)]
+    pub cellular: bool,
+    #[serde(default)]
+    pub authorized: bool,
+    #[serde(default)]
+    pub stable_direct_30s: Option<bool>,
+    #[serde(default)]
+    pub observation_ms: u32,
+    /// `Some(true)` on attempt close (Drop), `Some(false)` on in-flight updates; `None` on legacy v2 senders.
+    #[serde(default)]
+    pub is_final: Option<bool>,
     pub platform: String,
     pub local_nat: String,
     pub remote_nat: String,
@@ -306,6 +324,40 @@ pub struct ConnectTelemetryReport {
     pub total_ms: u32,
     pub success: bool,
     pub fail_reason: Option<String>,
+}
+
+impl ConnectTelemetryReport {
+    /// Accept only anonymous category labels before saving or forwarding a report.
+    pub fn sanitize(&mut self) -> bool {
+        fn category(value: &mut String, allowed: &[&str], fallback: &str) {
+            if !allowed.contains(&value.as_str()) {
+                *value = fallback.into();
+            }
+        }
+        if !self.attempt_id.is_empty() {
+            if self.attempt_id.len() != 32 || !self.attempt_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            self.attempt_id.make_ascii_lowercase();
+        }
+        category(&mut self.platform, &["windows", "macos", "linux", "android", "ios"], "other");
+        for nat in [&mut self.local_nat, &mut self.remote_nat] {
+            if nat.starts_with("Symmetric {") {
+                *nat = "Symmetric".into();
+            }
+            category(nat, &["OpenInternet", "Cone", "Symmetric", "UdpBlocked", "Unknown"], "Unknown");
+        }
+        category(&mut self.mode, &["fast", "safe_plan1", "force_relay"], "unknown");
+        let routes = ["lan", "ipv6", "ipv4_p2p", "aliyun_udp", "aliyun_ws", "masque_h3", "cf_ws", "assist"];
+        category(&mut self.initial_route, &routes, "unknown");
+        category(&mut self.final_route, &routes, "unknown");
+        if let Some(reason) = &mut self.fail_reason {
+            category(reason, &["interrupted", "cancelled", "auth_incomplete", "relay_policy",
+                "offline", "rejected", "timeout", "direct_failed", "quic", "connect_failed"],
+                "connect_failed");
+        }
+        true
+    }
 }
 
 /// Maps `ws(s)://host[:port]/.../ws` -> `(is_tls, host, port, "/.../api/telemetry/connect")`.
@@ -345,59 +397,483 @@ pub fn parse_telemetry_endpoint(hub_ws_url: &str) -> Option<(bool, String, u16, 
     Some((is_tls, host, port, path))
 }
 
-/// Fire-and-forget POST of anonymous connection telemetry (2s hard cap, errors silently ignored).
-pub fn report_connect_telemetry_async(hub_ws_url: &str, report: ConnectTelemetryReport) {
-    let Some((is_tls, host, port, path)) = parse_telemetry_endpoint(hub_ws_url) else {
-        return;
-    };
-    let Ok(body) = serde_json::to_vec(&report) else {
-        return;
-    };
-    tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-            use tokio::io::AsyncWriteExt;
-            let host_header = if (is_tls && port == 443) || (!is_tls && port == 80) {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
+const TELEMETRY_QUEUE_CAP: usize = 64;
+const TELEMETRY_ENDPOINT_CAP: usize = 8;
+const TELEMETRY_QUEUE_BYTES: u64 = 64 * 1024;
+const TELEMETRY_QUEUE_TTL: u64 = 24 * 60 * 60;
+
+type TelemetryEndpoint = (bool, String, u16, String);
+type OutboxKey = (TelemetryEndpoint, Option<std::path::PathBuf>);
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct QueuedTelemetry {
+    enqueued_at: u64,
+    report: ConnectTelemetryReport,
+}
+
+/// Local delivery queue containing only anonymous samples. The Hub receives the
+/// same attempt ID and sequence if it handled a POST whose response was lost.
+pub struct ConnectTelemetryOutbox {
+    endpoint: TelemetryEndpoint,
+    file: Option<std::path::PathBuf>,
+    queue: std::sync::Mutex<std::collections::VecDeque<QueuedTelemetry>>,
+    disk_lock: Arc<std::sync::Mutex<()>>,
+    sender: Arc<tokio::sync::Semaphore>,
+}
+
+impl ConnectTelemetryOutbox {
+    pub fn open(hub_ws_url: &str, data_dir: Option<&std::path::Path>) -> Option<Arc<Self>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock, Weak};
+
+        static OUTBOXES: OnceLock<Mutex<HashMap<OutboxKey, Weak<ConnectTelemetryOutbox>>>> =
+            OnceLock::new();
+        let endpoint = parse_telemetry_endpoint(hub_ws_url)?;
+        let (_, host, _, path) = &endpoint;
+        if host.parse::<IpAddr>().is_err()
+            && !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        if path.len() > 512 || !path.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let data_dir = data_dir.map(ToOwned::to_owned).or_else(telemetry_data_dir);
+        let file = data_dir.map(|dir| {
+            // Keep queues isolated by destination without storing a Hub URL or its query.
+            let id = blake3::hash(format!("{endpoint:?}").as_bytes());
+            dir.join("connect-telemetry").join(format!("{id}.json"))
+        });
+        let key = (endpoint.clone(), file.clone());
+        {
+            let mut outboxes = OUTBOXES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            outboxes.retain(|_, outbox| outbox.strong_count() != 0);
+            if let Some(outbox) = outboxes.get(&key).and_then(Weak::upgrade) {
+                return Some(outbox);
+            }
+        }
+        // Perform blocking disk load outside the global OUTBOXES map mutex.
+        let loaded = Self::load_locked(file.as_deref());
+        let mut outboxes = OUTBOXES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        outboxes.retain(|_, outbox| outbox.strong_count() != 0);
+        if let Some(outbox) = outboxes.get(&key).and_then(Weak::upgrade) {
+            return Some(outbox);
+        }
+        let outbox = Arc::new(Self {
+            endpoint,
+            queue: Mutex::new(loaded),
+            file,
+            disk_lock: Arc::new(Mutex::new(())),
+            sender: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        outboxes.insert(key, Arc::downgrade(&outbox));
+        Some(outbox)
+    }
+
+    pub fn enqueue(self: &Arc<Self>, mut report: ConnectTelemetryReport) {
+        if !report.sanitize() || report.attempt_id.is_empty() {
+            return;
+        }
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            Self::insert(&mut queue, report.clone());
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let outbox = self.clone();
+            let disk_report = report;
+            runtime.spawn_blocking(move || {
+                outbox.update_disk(|disk| {
+                    // Only persist if this sample was not already acknowledged and removed
+                    // from the in-memory queue before this blocking task ran.
+                    let still_pending = outbox
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|q| {
+                            q.report.attempt_id == disk_report.attempt_id
+                                && q.report.event_seq >= disk_report.event_seq
+                        });
+                    if still_pending {
+                        Self::insert(disk, disk_report);
+                    }
+                });
+            });
+            if let Ok(permit) = self.sender.clone().try_acquire_owned() {
+                let outbox = self.clone();
+                runtime.spawn(async move { outbox.flush(permit).await; });
+            }
+        } else {
+            self.update_disk(|disk| Self::insert(disk, report));
+        }
+    }
+
+    fn insert(queue: &mut std::collections::VecDeque<QueuedTelemetry>, report: ConnectTelemetryReport) {
+        let now = unix_secs();
+        queue.retain(|queued| now.saturating_sub(queued.enqueued_at) < TELEMETRY_QUEUE_TTL);
+        let mut enqueued_at = now;
+        if let Some(index) = queue.iter().position(|queued| queued.report.attempt_id == report.attempt_id) {
+            if queue[index].report.event_seq >= report.event_seq {
+                return;
+            }
+            if let Some(previous) = queue.remove(index) {
+                enqueued_at = previous.enqueued_at;
+            }
+        }
+        if queue.len() >= TELEMETRY_QUEUE_CAP {
+            queue.pop_front();
+        }
+        queue.push_back(QueuedTelemetry { enqueued_at, report });
+    }
+
+    fn with_dir_lock<R>(dir: &std::path::Path, create_dir: bool, f: impl FnOnce() -> R) -> Option<R> {
+        if create_dir {
+            std::fs::create_dir_all(dir).ok()?;
+        } else if !dir.exists() {
+            return None;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false)
+            .open(dir.join(".lock"))
+            .ok()?;
+        lock.lock().ok()?;
+        Some(f())
+    }
+
+    fn load_locked(file: Option<&std::path::Path>) -> std::collections::VecDeque<QueuedTelemetry> {
+        let Some(file) = file else { return Default::default(); };
+        let Some(dir) = file.parent() else { return Self::load(Some(file)); };
+        Self::with_dir_lock(dir, false, || Self::load(Some(file))).unwrap_or_default()
+    }
+
+    fn update_disk(&self, update: impl FnOnce(&mut std::collections::VecDeque<QueuedTelemetry>)) {
+        let Some(file) = self.file.as_ref() else { return; };
+        let Some(dir) = file.parent() else { return; };
+        // Serialize disk mutations per outbox (and across processes via directory lock) without
+        // holding `self.queue` or stalling Tokio worker threads.
+        let _disk_guard = self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = Self::with_dir_lock(dir, true, || {
+            let mut disk = Self::load(Some(file));
+            update(&mut disk);
+            self.save(file, dir, &disk);
+        });
+    }
+
+    fn load(file: Option<&std::path::Path>) -> std::collections::VecDeque<QueuedTelemetry> {
+        use std::io::Read;
+
+        let Some(file) = file.and_then(|path| std::fs::File::open(path).ok()) else {
+            return Default::default();
+        };
+        let mut bytes = Vec::new();
+        if file.take(TELEMETRY_QUEUE_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > TELEMETRY_QUEUE_BYTES
+        {
+            return Default::default();
+        }
+        let mut queue: std::collections::VecDeque<QueuedTelemetry> =
+            serde_json::from_slice(&bytes).unwrap_or_default();
+        let now = unix_secs();
+        queue.retain_mut(|entry| {
+            now.saturating_sub(entry.enqueued_at) < TELEMETRY_QUEUE_TTL
+                && entry.report.sanitize()
+                && !entry.report.attempt_id.is_empty()
+        });
+        queue.truncate(TELEMETRY_QUEUE_CAP);
+        queue
+    }
+
+    fn save(
+        &self,
+        file: &std::path::Path,
+        dir: &std::path::Path,
+        queue: &std::collections::VecDeque<QueuedTelemetry>,
+    ) {
+        use std::io::Write;
+
+        if queue.is_empty() {
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        let temp = file.with_extension(format!("tmp.{}", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut snapshot = options.open(&temp)?;
+            serde_json::to_writer(&mut snapshot, queue)?;
+            snapshot.flush()?;
+            drop(snapshot);
+            // Retry briefly on Windows transient sharing-violation (AV / indexer) during rename.
+            let mut last_err = None;
+            for attempt in 0..4 {
+                match std::fs::rename(&temp, file) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 3 {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        } else {
+            Self::prune_other_endpoints(dir, file);
+        }
+    }
+
+    fn prune_other_endpoints(dir: &std::path::Path, current: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return; };
+        let mut recent = Vec::new();
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == current {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else { continue; };
+            let Some((stem, suffix)) = file_name.split_once('.') else { continue; };
+            if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let is_json = suffix == "json";
+            let is_tmp = suffix == "tmp"
+                || suffix
+                    .strip_prefix("tmp.")
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+            if !is_json && !is_tmp {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else { continue; };
+            let Ok(modified) = metadata.modified() else { continue; };
+            if now.duration_since(modified).unwrap_or_default().as_secs() >= TELEMETRY_QUEUE_TTL {
+                let _ = std::fs::remove_file(path);
+            } else if is_json {
+                recent.push((modified, path));
+            }
+        }
+        recent.sort_unstable();
+        let excess = recent.len().saturating_sub(TELEMETRY_ENDPOINT_CAP - 1);
+        for (_, path) in recent.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    async fn flush(self: &Arc<Self>, permit: tokio::sync::OwnedSemaphorePermit) {
+        let mut permit = Some(permit);
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let (report_opt, expired_changed) = {
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let old_len = queue.len();
+                let now = unix_secs();
+                queue.retain(|queued| now.saturating_sub(queued.enqueued_at) < TELEMETRY_QUEUE_TTL);
+                let changed = queue.len() != old_len;
+                match queue.front() {
+                    Some(queued) => (Some(queued.report.clone()), changed),
+                    None => {
+                        // Release ownership while holding the queue lock so a concurrent enqueue
+                        // can always acquire a sender after the queue becomes empty.
+                        let _ = permit.take();
+                        (None, changed)
+                    }
+                }
             };
-            let mut req = format!(
-                "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            req.extend_from_slice(&body);
-            let Ok(tcp) = tokio::net::TcpStream::connect((host.as_str(), port)).await else {
+            if expired_changed {
+                let outbox = self.clone();
+                let _ = tokio::task::spawn_blocking(move || outbox.update_disk(|_| {})).await;
+            }
+            let Some(report) = report_opt else {
                 return;
             };
-            if is_tls {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let cfg = rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
-                let Ok(sni) = rustls::pki_types::ServerName::try_from(host.clone()) else {
-                    return;
-                };
-                if let Ok(mut tls) = connector.connect(sni, tcp).await {
-                    let _ = tls.write_all(&req).await;
-                    let _ = tls.shutdown().await;
+            let status = tokio::time::timeout(
+                Duration::from_secs(2), post_connect_telemetry(&self.endpoint, &report),
+            ).await.ok().flatten();
+            if status.is_some_and(|code| (200..300).contains(&code)
+                || ((400..500).contains(&code) && code != 408 && code != 429))
+            {
+                let ack_attempt_id = report.attempt_id.clone();
+                let ack_seq = report.event_seq;
+                {
+                    let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.retain(|queued| {
+                        queued.report.attempt_id != ack_attempt_id
+                            || queued.report.event_seq > ack_seq
+                    });
                 }
+                let outbox = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    outbox.update_disk(|disk| {
+                        disk.retain(|queued| {
+                            queued.report.attempt_id != ack_attempt_id
+                                || queued.report.event_seq > ack_seq
+                        });
+                    });
+                }).await;
+                delay = Duration::from_secs(1);
             } else {
-                let mut tcp = tcp;
-                let _ = tcp.write_all(&req).await;
-                let _ = tcp.shutdown().await;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
             }
-        })
-        .await;
-    });
+        }
+    }
+}
+
+/// Submit a telemetry report without retaining a client-side outbox handle.
+pub fn report_connect_telemetry_async(hub_ws_url: &str, mut report: ConnectTelemetryReport) {
+    let Some(outbox) = ConnectTelemetryOutbox::open(hub_ws_url, None) else { return; };
+    if !report.attempt_id.is_empty() {
+        outbox.enqueue(report);
+    } else if report.sanitize() {
+        // Legacy event-only reports have no replay key.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    post_connect_telemetry(&outbox.endpoint, &report),
+                ).await;
+            });
+        }
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn telemetry_data_dir() -> Option<std::path::PathBuf> {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map(|path| std::path::PathBuf::from(path).join("Qlink"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|path| std::path::PathBuf::from(path).join("Library/Application Support/Qlink"))
+    } else if cfg!(target_os = "linux") {
+        std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|path| std::path::PathBuf::from(path).join(".local/state")))
+            .map(|path| path.join("qlink"))
+    } else {
+        None
+    }
+}
+
+async fn post_connect_telemetry(endpoint: &TelemetryEndpoint, report: &ConnectTelemetryReport) -> Option<u16> {
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+    async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(mut stream: T, request: &[u8]) -> Option<u16> {
+        stream.write_all(request).await.ok()?;
+        let mut line = String::new();
+        BufReader::new(stream.take(256)).read_line(&mut line).await.ok()?;
+        line.strip_prefix("HTTP/1.")?.split_ascii_whitespace().nth(1)?.parse().ok()
+    }
+
+    let (is_tls, host, port, path) = endpoint;
+    let body = serde_json::to_vec(report).ok()?;
+    let mut host_header = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    if !((*is_tls && *port == 443) || (!*is_tls && *port == 80)) {
+        host_header = format!("{host_header}:{port}");
+    }
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ).into_bytes();
+    request.extend_from_slice(&body);
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), *port)).await.ok()?;
+    if !is_tls {
+        return exchange(tcp, &request).await;
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let sni = rustls::pki_types::ServerName::try_from(host.clone()).ok()?;
+    exchange(connector.connect(sni, tcp).await.ok()?, &request).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn telemetry_offline_sample_persists_and_retries_until_acknowledged() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("qlink-telemetry-{}", rand::random::<u64>()));
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        let url = format!("ws://{addr}/ws?token=private-token");
+        let outbox = ConnectTelemetryOutbox::open(&url, Some(&dir)).unwrap();
+        let file = outbox.file.as_ref().unwrap().clone();
+
+        outbox.enqueue(ConnectTelemetryReport {
+            attempt_id: "a".repeat(32), event_seq: 3,
+            platform: "some-user".into(), local_nat: "192.0.2.7".into(),
+            fail_reason: Some("private peer name".into()), ..Default::default()
+        });
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&file) {
+                    if !s.is_empty() {
+                        break s;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("enqueue inside Tokio must persist snapshot via spawn_blocking");
+        for private in ["some-user", "192.0.2.7", "private peer name", "private-token"] {
+            assert!(!snapshot.contains(private));
+        }
+        let restored = ConnectTelemetryOutbox::load(Some(&file));
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].report.event_seq, 3);
+        assert_eq!(restored[0].report.fail_reason.as_deref(), Some("connect_failed"));
+
+        // The first POST is consumed but its HTTP response is dropped.
+        reserved.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(reserved).unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            for replay in [false, true] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = Some(value.trim().parse().unwrap());
+                    }
+                }
+                let mut bytes = vec![0; length.unwrap()];
+                reader.read_exact(&mut bytes).await.unwrap();
+                let report: ConnectTelemetryReport = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(report.attempt_id, "a".repeat(32));
+                assert_eq!(report.event_seq, 3);
+                if replay {
+                    reader.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            }
+            while file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("queued report should retry and be removed after its HTTP acknowledgement");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn maps_ws_signaling_urls_to_telemetry_http_endpoint() {
@@ -409,5 +885,33 @@ mod tests {
             parse_telemetry_endpoint("ws://127.0.0.1:9000/api/qlink/ws"),
             Some((false, "127.0.0.1".into(), 9000, "/api/qlink/api/telemetry/connect".into()))
         );
+    }
+
+    #[test]
+    fn prunes_stale_pid_suffixed_temp_files() {
+        let dir = std::env::temp_dir().join(format!("qlink-prune-tmp-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hex_a = "a".repeat(64);
+        let hex_b = "b".repeat(64);
+        let current = dir.join(format!("{hex_a}.json"));
+        let stale_pid_tmp = dir.join(format!("{hex_a}.tmp.4242"));
+        let stale_plain_tmp = dir.join(format!("{hex_b}.tmp"));
+        let fresh_pid_tmp = dir.join(format!("{hex_b}.tmp.9999"));
+        let unrelated = dir.join("keep.txt");
+        for p in [&current, &stale_pid_tmp, &stale_plain_tmp, &fresh_pid_tmp, &unrelated] {
+            std::fs::write(p, b"[]").unwrap();
+        }
+        let expired = std::time::SystemTime::now() - Duration::from_secs(TELEMETRY_QUEUE_TTL + 60);
+        for p in [&stale_pid_tmp, &stale_plain_tmp] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(expired).unwrap();
+        }
+        ConnectTelemetryOutbox::prune_other_endpoints(&dir, &current);
+        assert!(current.exists());
+        assert!(!stale_pid_tmp.exists(), "stale <64hex>.tmp.<pid> must be pruned");
+        assert!(!stale_plain_tmp.exists(), "stale <64hex>.tmp must be pruned");
+        assert!(fresh_pid_tmp.exists(), "fresh temp file must not be pruned");
+        assert!(unrelated.exists(), "unrelated file must not be pruned");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

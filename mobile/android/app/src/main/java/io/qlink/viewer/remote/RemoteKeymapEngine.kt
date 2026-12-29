@@ -10,6 +10,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -29,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -421,6 +426,10 @@ private fun triggerLightHaptic(context: Context, enabled: Boolean) {
 fun KeymapRuntimeOverlay(
     controller: RemoteSessionController,
     profile: KeymapProfile,
+    onCanvasTap: (Offset) -> Unit,
+    cameraZoom: Float,
+    onCameraTransform: (Offset, Offset, Float) -> Unit,
+    onMouseButton: (Int, Boolean) -> Unit,
     onOpenKeyboard: () -> Unit,
     onInteraction: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -441,41 +450,92 @@ fun KeymapRuntimeOverlay(
         // 3D Camera Control relative drag zone (Fullscreen or Right-half)
         if (profile.camera3D.enabled && !controller.viewOnly) {
             val cam = profile.camera3D
+            val currentTap by rememberUpdatedState(onCanvasTap)
+            val currentZoom by rememberUpdatedState(cameraZoom)
+            val currentTransform by rememberUpdatedState(onCameraTransform)
+            var cameraOrigin by remember { mutableStateOf(Offset.Zero) }
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(if (cam.zone == Camera3DZone.RIGHT_HALF) 0.5f else 1f)
                     .align(Alignment.CenterEnd)
-                    .pointerInput(cam, controller.cameraSensitivity) {
-                        var holdBtn = 0
-                        detectDragGestures(
-                            onDragStart = {
-                                onInteraction()
-                                holdBtn = when (cam.triggerMode) {
-                                    Camera3DTriggerMode.HOLD_LEFT -> 1
-                                    Camera3DTriggerMode.HOLD_RIGHT -> 2
-                                    Camera3DTriggerMode.HOLD_MIDDLE -> 3
-                                    Camera3DTriggerMode.FOLLOW_MOUSE -> 0
+                    .onGloballyPositioned { cameraOrigin = it.positionInRoot() }
+                    .pointerInput(cam, controller.cameraSensitivity, controller.inputEpoch, profile.id) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            onInteraction()
+                            val sequence = controller.mouseSequence
+                            var canClick = !cam.disableGameCanvasClick && !controller.anyMouseHeld
+                            var dragging = false
+                            var holdBtn = 0
+                            var residual = Offset.Zero
+                            var transforming = false
+                            val pinch = PinchAccumulator()
+                            val scaleFilter = StablePinchScale(currentZoom)
+                            val filterX = PinchTranslation(0.6.dp.toPx())
+                            val filterY = PinchTranslation(0.6.dp.toPx())
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val count = event.changes.count { it.pressed }
+                                    if (count >= 2 && !transforming) {
+                                        transforming = true
+                                        if (holdBtn > 0) controller.mouseButton(holdBtn, false)
+                                        holdBtn = 0
+                                    }
+                                    if (transforming) {
+                                        if (count == 2) {
+                                            val center = event.calculateCentroid()
+                                            val pan = event.calculatePan()
+                                            val step = Offset(filterX.update(pan.x), filterY.update(pan.y))
+                                            val factor = if (controller.pinchZoomEnabled) pinch.update(event.calculateZoom()) else null
+                                            if (center != Offset.Unspecified && (factor != null || step != Offset.Zero)) {
+                                                currentTransform(cameraOrigin + center, step, scaleFilter.update(factor ?: 1f))
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                        if (count < 2) break
+                                        continue
+                                    }
+                                    if (event.changes.size > 1) canClick = false
+                                    val point = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (point.isConsumed || controller.viewOnly) break
+                                    val travel = (point.position - down.position).getDistance()
+                                    if (!point.pressed) {
+                                        if (canClick && !dragging && travel < viewConfiguration.touchSlop &&
+                                            point.previousPressed && controller.mouseSequence == sequence &&
+                                            point.uptimeMillis - down.uptimeMillis <= viewConfiguration.longPressTimeoutMillis
+                                        ) currentTap(cameraOrigin + down.position)
+                                        point.consume()
+                                        break
+                                    }
+                                    if (!dragging) {
+                                        if (travel < viewConfiguration.touchSlop) continue
+                                        dragging = true
+                                        holdBtn = when (cam.triggerMode) {
+                                            Camera3DTriggerMode.HOLD_LEFT -> 1
+                                            Camera3DTriggerMode.HOLD_RIGHT -> 2
+                                            Camera3DTriggerMode.HOLD_MIDDLE -> 3
+                                            Camera3DTriggerMode.FOLLOW_MOUSE -> 0
+                                        }
+                                        if (holdBtn > 0) controller.mouseButton(holdBtn, true)
+                                    }
+                                    val step = point.positionChange()
+                                    point.consume()
+                                    val gain = controller.cameraSensitivity * 1.4f
+                                    residual += Offset(step.x * cam.sensitivityX * gain, step.y * cam.sensitivityY * gain)
+                                    val dx = residual.x.roundToInt()
+                                    val dy = residual.y.roundToInt()
+                                    if (dx != 0 || dy != 0) {
+                                        residual -= Offset(dx.toFloat(), dy.toFloat())
+                                        controller.nativeClient.sendMouseRel(dx, dy)
+                                    }
                                 }
-                                if (holdBtn > 0) controller.nativeClient.sendMouseButton(holdBtn, true)
-                            },
-                            onDragEnd = {
-                                if (holdBtn > 0) controller.nativeClient.sendMouseButton(holdBtn, false)
-                                holdBtn = 0
-                            },
-                            onDragCancel = {
-                                if (holdBtn > 0) controller.nativeClient.sendMouseButton(holdBtn, false)
-                                holdBtn = 0
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val dx = (dragAmount.x * cam.sensitivityX * controller.cameraSensitivity * 1.4f).roundToInt()
-                                val dy = (dragAmount.y * cam.sensitivityY * controller.cameraSensitivity * 1.4f).roundToInt()
-                                if (dx != 0 || dy != 0) {
-                                    controller.nativeClient.sendMouseRel(dx, dy)
-                                }
-                            },
-                        )
+                            } finally {
+                                if (holdBtn > 0) controller.mouseButton(holdBtn, false)
+                            }
+                        }
                     }
             )
         }
@@ -517,6 +577,7 @@ fun KeymapRuntimeOverlay(
                             triggerLightHaptic(context, controller.keyClickHaptic)
                         },
                         controller = controller,
+                        onMouseButton = onMouseButton,
                         onOpenKeyboard = {
                             onInteraction()
                             onOpenKeyboard()
@@ -557,8 +618,10 @@ private fun KeymapWidgetRuntimeItem(
     layout: KeymapWidgetLayout,
     onClickHaptic: () -> Unit,
     controller: RemoteSessionController,
+    onMouseButton: (Int, Boolean) -> Unit,
     onOpenKeyboard: () -> Unit,
 ) {
+    val currentMouseButton by rememberUpdatedState(onMouseButton)
     val sizeDp = layout.widthDp
     when (widget.type) {
         KeymapWidgetType.RADIAL_WHEEL -> {
@@ -571,7 +634,7 @@ private fun KeymapWidgetRuntimeItem(
             Box(
                 modifier = Modifier
                     .size(sizeDp.dp)
-                    .pointerInput(widget, controller.viewOnly) {
+                    .pointerInput(widget, controller.viewOnly, controller.inputEpoch) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             if (controller.viewOnly) return@awaitEachGesture
@@ -588,16 +651,21 @@ private fun KeymapWidgetRuntimeItem(
                             try {
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    val pt = event.changes.firstOrNull { it.pressed } ?: break
+                                    val pt = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (pt.isConsumed) break
+                                    if (!pt.pressed) {
+                                        val sec = widget.sectors.getOrNull(activeSector)
+                                        if (pt.previousPressed && sec != null && !controller.viewOnly) {
+                                            onClickHaptic()
+                                            sec.vks.forEach { controller.mappedKey(it, true) }
+                                            sec.vks.reversed().forEach { controller.mappedKey(it, false) }
+                                        }
+                                        break
+                                    }
                                     pt.consume()
                                     activeSector = hitRadialSector(pt.position, size.width.toFloat(), size.height.toFloat(), widget.sectors.size)
                                 }
                             } finally {
-                                val sec = widget.sectors.getOrNull(activeSector)
-                                if (sec != null) {
-                                    onClickHaptic()
-                                    controller.sendChord(*sec.vks.toIntArray())
-                                }
                                 expanded = false
                                 activeSector = -1
                             }
@@ -650,17 +718,17 @@ private fun KeymapWidgetRuntimeItem(
                 border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.55f)),
                 modifier = Modifier
                     .size(sizeDp.dp)
-                    .pointerInput(widget, controller.viewOnly) {
+                    .pointerInput(widget, controller.viewOnly, controller.inputEpoch) {
                         detectTapGestures(
                             onPress = {
                                 if (controller.viewOnly) return@detectTapGestures
                                 pressed = true
                                 onClickHaptic()
-                                controller.nativeClient.sendMouseButton(widget.mouseButton, true)
+                                currentMouseButton(widget.mouseButton, true)
                                 try {
                                     tryAwaitRelease()
                                 } finally {
-                                    controller.nativeClient.sendMouseButton(widget.mouseButton, false)
+                                    currentMouseButton(widget.mouseButton, false)
                                     pressed = false
                                 }
                             }
@@ -689,7 +757,7 @@ private fun KeymapWidgetRuntimeItem(
                     .height(trackH)
                     .clip(RoundedCornerShape(10.dp))
                     .background(Color(0xD820232A))
-                    .pointerInput(widget, controller.viewOnly) {
+                    .pointerInput(widget, controller.viewOnly, controller.inputEpoch) {
                         var accum = 0f
                         detectDragGestures(
                             onDragStart = {
@@ -755,17 +823,17 @@ private fun KeymapWidgetRuntimeItem(
                 border = BorderStroke(1.2.dp, Color.White.copy(alpha = 0.55f)),
                 modifier = Modifier
                     .size(sizeDp.dp)
-                    .pointerInput(widget, controller.viewOnly) {
+                    .pointerInput(widget, controller.viewOnly, controller.inputEpoch) {
                         detectTapGestures(
                             onPress = {
                                 if (controller.viewOnly) return@detectTapGestures
                                 pressed = true
                                 onClickHaptic()
-                                widget.vks.forEach { controller.nativeClient.sendKey(it, 0, true) }
+                                widget.vks.forEach { controller.mappedKey(it, true) }
                                 try {
                                     tryAwaitRelease()
                                 } finally {
-                                    widget.vks.reversed().forEach { controller.nativeClient.sendKey(it, 0, false) }
+                                    widget.vks.reversed().forEach { controller.mappedKey(it, false) }
                                     pressed = false
                                 }
                             }

@@ -100,7 +100,7 @@ enum MacToolbarGroup: String, CaseIterable, Equatable {
     case window = "窗口控制"
 }
 
-/// 全部 31 个可自定义工具按钮（严格对应 `ToolbarItemId::ALL`）。
+/// 全部 30 个可自定义工具按钮（已移除在 macOS AVSampleBufferDisplayLayer 上无效的空壳垂直同步项）。
 enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
     case displays
     case vddExtend = "vdd_extend"
@@ -121,7 +121,6 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
     case refreshIdr = "refresh_idr"
     case netHud = "net_hud"
     case scaleFill = "scale_fill"
-    case vsync
     case relayAssist = "relay_assist"
     case lockOnDisconnect = "lock_on_disconnect"
     case autoUnlock = "auto_unlock"
@@ -156,7 +155,6 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
         .refreshIdr,
         .netHud,
         .scaleFill,
-        .vsync,
         .relayAssist,
         .lockOnDisconnect,
         .autoUnlock,
@@ -191,7 +189,6 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
         case .refreshIdr: return "刷新画面"
         case .netHud: return "左上角浮窗"
         case .scaleFill: return "拉伸铺满"
-        case .vsync: return "垂直同步"
         case .relayAssist: return "中转辅助"
         case .lockOnDisconnect: return "断开锁屏"
         case .autoUnlock: return "自动解锁"
@@ -227,7 +224,6 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
         case .refreshIdr: return "刷新"
         case .netHud: return "浮窗"
         case .scaleFill: return "铺满"
-        case .vsync: return "同步"
         case .relayAssist: return "中转"
         case .lockOnDisconnect: return "断锁"
         case .autoUnlock: return "解锁"
@@ -263,7 +259,6 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
         case .refreshIdr: return "arrow.clockwise"
         case .netHud: return "gauge.with.dots.needle.33percent"
         case .scaleFill: return "arrow.up.left.and.down.right.magnifyingglass"
-        case .vsync: return "sparkles.tv"
         case .relayAssist: return "antenna.radiowaves.left.and.right"
         case .lockOnDisconnect: return "lock.rotation"
         case .autoUnlock: return "lock.open.fill"
@@ -282,7 +277,7 @@ enum MacToolbarItemId: String, Codable, CaseIterable, Hashable, Identifiable {
         switch self {
         case .displays, .vddExtend, .vddSolo, .scaleFill:
             return .screen
-        case .netStats, .quality, .refreshIdr, .netHud, .vsync, .relayAssist:
+        case .netStats, .quality, .refreshIdr, .netHud, .relayAssist:
             return .quality
         case .mute, .mic, .hostMute:
             return .audio
@@ -358,6 +353,45 @@ struct MacViewerUiConfig: Codable, Equatable {
     var pinned: Bool
     var desktopNetHud: Bool
     var items: [MacToolbarItemEntry]
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case mode
+        case topbarAlign
+        case customXRatio
+        case customYRatio
+        case sideEdge
+        case railYRatio
+        case ballYRatio
+        case pinned
+        case desktopNetHud
+        case items
+    }
+
+    private struct RawToolbarItemEntry: Decodable {
+        let id: String
+        let enabled: Bool
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decode(UInt32.self, forKey: .version)
+        self.mode = try c.decode(MacBarMode.self, forKey: .mode)
+        self.topbarAlign = try c.decode(MacTopBarAlign.self, forKey: .topbarAlign)
+        self.customXRatio = try c.decode(Double.self, forKey: .customXRatio)
+        self.customYRatio = try c.decode(Double.self, forKey: .customYRatio)
+        self.sideEdge = try c.decode(MacSideEdge.self, forKey: .sideEdge)
+        self.railYRatio = try c.decode(Double.self, forKey: .railYRatio)
+        self.ballYRatio = try c.decode(Double.self, forKey: .ballYRatio)
+        self.pinned = try c.decode(Bool.self, forKey: .pinned)
+        self.desktopNetHud = try c.decode(Bool.self, forKey: .desktopNetHud)
+        // Skip retired toolbar IDs (e.g. legacy "vsync") without discarding saved user layout.
+        let rawItems = try c.decode([RawToolbarItemEntry].self, forKey: .items)
+        self.items = rawItems.compactMap { entry in
+            guard let id = MacToolbarItemId(rawValue: entry.id) else { return nil }
+            return MacToolbarItemEntry(id: id, enabled: entry.enabled)
+        }
+    }
 
     init(
         version: UInt32 = 2,
@@ -705,8 +739,9 @@ final class MacRemoteSessionState: ObservableObject {
     @Published var trueColor444: Bool = false
     @Published var scalePct: UInt32 = 100
     @Published var scaleFill: Bool = false
-    @Published var vsyncEnabled: Bool = true
     @Published var relayAssist: Bool = false
+    @Published var localBackingScaleFactor: CGFloat = 1.0
+    @Published var localScreenRefreshHz: Int = 60
 
     // Audio, Input & Security
     @Published var viewOnly: Bool = false
@@ -741,8 +776,10 @@ final class MacRemoteSessionState: ObservableObject {
     @Published var annotationStrokes: [MacAnnotationStroke] = []
     @Published var nextAnnotationStrokeId: UInt64 = 1
 
-    // Subtle inline toast feedback & power double-click arming
+    // Subtle inline toast feedback & persistent actionable banners
     @Published var feedbackBanner: String? = nil
+    @Published var micFailureBanner: String? = nil
+    @Published var unlockFailureBanner: String? = nil
     @Published var pendingPowerConfirm: String? = nil // "reboot" | "shutdown" | "update_host"
     @Published var hostUpdateActive: Bool = false
     @Published var hostUpdateStatusText: String = ""
@@ -786,7 +823,37 @@ final class MacRemoteSessionState: ObservableObject {
         hostUpdateStageIndex = 0
     }
 
+    static func formatUnlockFailureMessage(_ rawDetail: String) -> String {
+        let detail = rawDetail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if detail.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED") {
+            return "自动解锁失败：被控端需开启「系统服务 (QlinkHostService)」权限才能在 Windows 锁屏界面输入密码，请在被控端重新安装或开启服务模式"
+        }
+        if detail.contains("UNLOCK_STILL_LOCKED") {
+            return "自动解锁失败：已投递解锁凭据但系统仍处于锁屏，请检查 Windows 登录密码/PIN 是否正确或锁屏输入框焦点"
+        }
+        if detail.contains("UNLOCK_DESKTOP_ATTACH_FAILED") {
+            return "自动解锁失败：无法附着到 Windows 安全桌面（Winlogon），请确认被控端服务权限正常后重试"
+        }
+        if detail.localizedCaseInsensitiveContains("empty unlock credential") {
+            return "自动解锁失败：尚未为该设备设置解锁密码"
+        }
+        if detail.localizedCaseInsensitiveContains("not locked") {
+            return "远端电脑当前未锁屏，无需自动解锁"
+        }
+        if detail.isEmpty {
+            return "自动解锁失败，请检查被控端锁屏密码或系统服务权限"
+        }
+        return "自动解锁失败：\(detail)"
+    }
+
     func handleHostStatusMessage(_ msg: String) {
+        if msg.hasPrefix("unlock_failed:") {
+            let detail = String(msg.dropFirst("unlock_failed:".count))
+            feedbackClearTask?.cancel()
+            feedbackBanner = nil
+            unlockFailureBanner = Self.formatUnlockFailureMessage(detail)
+            return
+        }
         if msg.hasPrefix("sr_progress:") {
             let body = String(msg.dropFirst("sr_progress:".count))
             if body.hasPrefix("creating") {
@@ -897,6 +964,24 @@ final class MacRemoteSessionState: ObservableObject {
         pendingPowerConfirm = nil
     }
 
+    /// Handles `QlinkBridge.onMicCaptureStateChanged`:
+    /// - Clean stops (`active == false`, `errorMessage == nil` or empty) update `micEnabled = false`
+    ///   without raising a false error banner.
+    /// - Real failures (`active == false` with non-empty `errorMessage`) clear transient feedback
+    ///   and surface the actionable `micFailureBanner`.
+    func handleMicCaptureStateChanged(active: Bool, errorMessage: String?) {
+        micEnabled = active
+        if active {
+            micFailureBanner = nil
+            return
+        }
+        if let detail = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            feedbackClearTask?.cancel()
+            feedbackBanner = nil
+            micFailureBanner = detail
+        }
+    }
+
     func showFeedback(_ message: String) {
         feedbackBanner = message
         feedbackClearTask?.cancel()
@@ -962,6 +1047,82 @@ final class MacRemoteSessionState: ObservableObject {
             thickness: annotationThickness,
             pointsXy: flat
         )
+    }
+}
+
+// MARK: - Safe Display Selection & Resolution Mode Helpers (Non-Contiguous Display ID Safe)
+
+/// Pure helpers for looking up, labeling, cycling, and listing resolution modes for remote displays
+/// without assuming contiguous 0..N-1 `RemoteDisplayInfo.index` values.
+enum MacDisplaySelectionHelper {
+    static let fallbackResolutionModes: [String] = [
+        "3840x2160",
+        "2560x1440",
+        "1920x1080",
+        "1600x900",
+        "1280x720",
+    ]
+
+    /// Finds the active display by matching `display.index == activeIndex` (never indexing the array directly).
+    static func activeDisplay(
+        in displays: [RemoteDisplayInfo],
+        activeIndex: UInt32
+    ) -> RemoteDisplayInfo? {
+        displays.first(where: { $0.index == activeIndex })
+    }
+
+    /// 1-based ordinal position (1...displays.count) of the active display for human-readable UI badges.
+    static func activeOrdinal(
+        in displays: [RemoteDisplayInfo],
+        activeIndex: UInt32
+    ) -> Int {
+        guard !displays.isEmpty else { return 1 }
+        if let pos = displays.firstIndex(where: { $0.index == activeIndex }) {
+            return pos + 1
+        }
+        return 1
+    }
+
+    /// Cycles by array position (never modular arithmetic on `activeIndex`) and returns the target display's real `index`.
+    static func cycledDisplayIndex(
+        in displays: [RemoteDisplayInfo],
+        activeIndex: UInt32,
+        step: Int
+    ) -> UInt32? {
+        guard !displays.isEmpty else { return nil }
+        let count = displays.count
+        guard count > 1 else { return displays[0].index }
+        let currentPos = displays.firstIndex(where: { $0.index == activeIndex }) ?? 0
+        let normalizedStep = ((step % count) + count) % count
+        let nextPos = (currentPos + normalizedStep) % count
+        return displays[nextPos].index
+    }
+
+    /// Returns all supported resolution modes for the active display without 3-mode truncation,
+    /// deduplicated in host order and followed by `"restore"`.
+    static func resolutionModes(
+        in displays: [RemoteDisplayInfo],
+        activeIndex: UInt32
+    ) -> [String] {
+        let rawModes: [String]
+        if let active = activeDisplay(in: displays, activeIndex: activeIndex),
+           let modes = active.supported_modes, !modes.isEmpty {
+            rawModes = modes
+        } else {
+            rawModes = fallbackResolutionModes
+        }
+        var seen = Set<String>()
+        var result: [String] = []
+        for mode in rawModes {
+            let trimmed = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "restore", seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        if result.isEmpty {
+            result = fallbackResolutionModes
+        }
+        result.append("restore")
+        return result
     }
 }
 #endif

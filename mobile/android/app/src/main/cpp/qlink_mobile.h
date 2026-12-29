@@ -135,6 +135,7 @@ int32_t qlink_client_connect_ex(
 void qlink_client_send_mouse_abs(QlinkClient *client, float x, float y);
 void qlink_client_send_mouse_rel(QlinkClient *client, int32_t dx, int32_t dy);
 void qlink_client_send_mouse_button(QlinkClient *client, uint32_t button, bool pressed);
+void qlink_client_send_pen_sample(QlinkClient *client, float x, float y);
 void qlink_client_send_mouse_button_at(QlinkClient *client, float x, float y, uint32_t button, bool pressed);
 void qlink_client_send_mouse_wheel(QlinkClient *client, int32_t dx, int32_t dy);
 void qlink_client_send_touch_frame(
@@ -148,6 +149,8 @@ void qlink_client_send_touch_frame(
 void qlink_client_set_video_paused(QlinkClient *client, bool paused);
 void qlink_client_send_key(QlinkClient *client, uint32_t vk_code, uint32_t scan_code, bool pressed);
 void qlink_client_send_text(QlinkClient *client, const char *utf8_text);
+/* 1 queued, 0 unavailable, -1 exceeds the 128 KiB UTF-8 input limit. */
+int32_t qlink_client_try_send_text(QlinkClient *client, const char *utf8_text);
 void qlink_client_send_gamepad(
     QlinkClient *client,
     uint32_t slot,
@@ -341,10 +344,18 @@ void qlink_client_request_codec_fallback(
 );
 
 /* Reports measured mobile hardware decode (`dec_ms`) and VSync/layer present (`present_ms`) latency. */
+void qlink_client_record_output(QlinkClient *client, uint32_t event, uint64_t age_ns);
+/* submit_ms measures the surface handoff. */
 void qlink_client_record_decode_present(
     QlinkClient *client,
     float dec_ms,
-    float present_ms
+    float submit_ms
+);
+
+/* Reports a local mobile decoder/displayLayer queue drop into 3-domain telemetry (`local_drop_frames`). */
+void qlink_client_record_local_drop(
+    QlinkClient *client,
+    uint32_t count
 );
 
 /* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */

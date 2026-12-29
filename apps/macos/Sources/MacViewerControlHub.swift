@@ -29,7 +29,6 @@ struct MacRemoteActionHandler {
     var onSetQualityTier: (MacQualityTier) -> Void
     var onSetFpsTier: (MacFpsTier) -> Void
     var onSetTrueColor444: (Bool) -> Void
-    var onToggleVsync: () -> Void
     var onToggleRelayAssist: () -> Void
     var onRequestIdr: () -> Void
     var onSwitchDisplay: (UInt32) -> Void
@@ -112,7 +111,8 @@ struct MacViewerControlHub: View {
     }
 
     private var effectiveFps: Float {
-        isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : telemetryStore.telemetry.fps
+        let live = telemetryStore.telemetry.displayFps
+        return isAuditMode && live == 0 ? 60 : live
     }
 
     private var effectiveRouteLabel: String {
@@ -137,26 +137,13 @@ struct MacViewerControlHub: View {
         }
         .padding(14)
         .frame(width: 408, height: 508)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.76))
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.08), Color.clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+        .macGlassSurface(
+            cornerRadius: 15,
+            interactive: false,
+            tint: Color.black.opacity(0.28),
+            borderColor: Color.white.opacity(0.15),
+            borderWidth: 1,
+            fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.72)
         )
         .shadow(color: Color.black.opacity(0.45), radius: 28, y: 12)
         .environment(\.colorScheme, .dark)
@@ -277,7 +264,8 @@ struct MacViewerControlHub: View {
 
                 if !session.viewOnly {
                     let dispCount = max(1, bridge.displays.count)
-                    let dispLbl = dispCount > 1 ? "屏\(bridge.activeDisplayIndex + 1)/\(dispCount)" : "切换屏幕"
+                    let dispOrd = MacDisplaySelectionHelper.activeOrdinal(in: bridge.displays, activeIndex: bridge.activeDisplayIndex)
+                    let dispLbl = dispCount > 1 ? "屏\(dispOrd)/\(dispCount)" : "切换屏幕"
                     hubTile(title: dispLbl, symbol: "display.2", active: false) {
                         actions.onNextDisplay()
                     }
@@ -463,15 +451,6 @@ struct MacViewerControlHub: View {
 
             glassSectionCard {
                 switchRow(
-                    icon: "sparkles.tv",
-                    title: "垂直同步",
-                    isOn: Binding(
-                        get: { session.vsyncEnabled },
-                        set: { _ in actions.onToggleVsync() }
-                    )
-                )
-                cardDivider
-                switchRow(
                     icon: "antenna.radiowaves.left.and.right",
                     title: "中转辅助",
                     iconColor: telemetryStore.telemetry.isRelayOnly ? .orange : (session.relayAssist ? Color(hex: 0x0A84FF) : Color.white.opacity(0.65)),
@@ -529,7 +508,8 @@ struct MacViewerControlHub: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     let dispTotal = max(1, bridge.displays.count)
-                    sectionTitle("多屏 (\(bridge.activeDisplayIndex + 1)/\(dispTotal))")
+                    let dispOrd = MacDisplaySelectionHelper.activeOrdinal(in: bridge.displays, activeIndex: bridge.activeDisplayIndex)
+                    sectionTitle("多屏 (\(dispOrd)/\(dispTotal))")
                     HStack(spacing: 8) {
                         glassPillButton(title: "上一屏") {
                             actions.onPrevDisplay()
@@ -541,19 +521,25 @@ struct MacViewerControlHub: View {
                     if bridge.displays.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(bridge.displays) { d in
+                                ForEach(Array(bridge.displays.enumerated()), id: \.element.index) { pos, d in
                                     let sel = (d.index == bridge.activeDisplayIndex)
                                     Button {
                                         actions.onSwitchDisplay(d.index)
                                     } label: {
-                                        Text("\(d.friendly_name.isEmpty ? "显示器 \(d.index + 1)" : d.friendly_name) (\(d.width)×\(d.height))")
+                                        Text("\(d.friendly_name.isEmpty ? "显示器 \(pos + 1)" : d.friendly_name) (\(d.width)×\(d.height))")
                                             .font(.system(size: 11, weight: sel ? .semibold : .regular))
                                             .foregroundStyle(sel ? .white : Color.white.opacity(0.84))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 5)
                                             .background(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .fill(sel ? Color(hex: 0x0A84FF).opacity(0.85) : Color.white.opacity(0.06))
+                                                Group {
+                                                    if sel {
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .fill(Color(hex: 0x0A84FF).opacity(0.85))
+                                                    } else {
+                                                        glassCardBackground(cornerRadius: 8)
+                                                    }
+                                                }
                                             )
                                     }
                                     .buttonStyle(.plain)
@@ -587,14 +573,18 @@ struct MacViewerControlHub: View {
                                     .foregroundStyle(item.2 ? .white : Color.white.opacity(0.88))
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 28)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(item.2 ? Color(hex: 0x0A84FF).opacity(0.85) : Color.white.opacity(0.065))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .strokeBorder(Color.white.opacity(item.2 ? 0.28 : 0.11), lineWidth: 0.85)
-                                            )
-                                    )
+                                    .background {
+                                        if item.2 {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color(hex: 0x0A84FF).opacity(0.85))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.85)
+                                                )
+                                        } else {
+                                            glassCardBackground(cornerRadius: 8)
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
                         }
@@ -602,21 +592,36 @@ struct MacViewerControlHub: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle("远端分辨率切换")
-                    let modes = availableResolutionModes()
-                    HStack(spacing: 6) {
-                        ForEach(modes, id: \.self) { mode in
-                            Button {
-                                actions.onSetResolution(mode)
-                            } label: {
-                                Text(mode == "restore" ? "恢复原生" : mode)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Color.white.opacity(0.9))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 28)
-                                    .background(glassCardBackground(cornerRadius: 8))
+                    let allModes = availableResolutionModes()
+                    let resolutionChoices = allModes.filter { $0 != "restore" }
+                    let currentRes = "\(telemetryStore.telemetry.activeWidth)x\(telemetryStore.telemetry.activeHeight)"
+                    let cols = Array(repeating: GridItem(.flexible(), spacing: 6), count: 3)
+                    HStack {
+                        sectionTitle("远端分辨率切换 (\(resolutionChoices.count))")
+                        Spacer()
+                        Button {
+                            actions.onSetResolution("restore")
+                        } label: {
+                            Text("恢复原生")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color(hex: 0x6EBFFF))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(hex: 0x0A84FF).opacity(0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color(hex: 0x0A84FF).opacity(0.35), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if resolutionChoices.count > 9 {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVGrid(columns: cols, spacing: 6) {
+                                resolutionModeButtons(resolutionChoices, currentRes: currentRes)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .frame(maxHeight: 110)
+                    } else {
+                        LazyVGrid(columns: cols, spacing: 6) {
+                            resolutionModeButtons(resolutionChoices, currentRes: currentRes)
                         }
                     }
                 }
@@ -707,6 +712,24 @@ struct MacViewerControlHub: View {
                             .background(glassCardBackground(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
+
+                        if let unlockErr = session.unlockFailureBanner, !unlockErr.isEmpty {
+                            HStack(alignment: .top, spacing: 7) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color(hex: 0xFF6961))
+                                    .padding(.top, 1)
+                                Text(unlockErr)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Color.white.opacity(0.88))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(hex: 0xFF453A).opacity(0.18), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color(hex: 0xFF6961).opacity(0.35), lineWidth: 0.8))
+                        }
 
                         if bridge.hostSessionLocked && session.autoUnlockConfigured {
                             Button {
@@ -958,47 +981,70 @@ struct MacViewerControlHub: View {
         let t = telemetryStore.telemetry
         let routeStr = bridge.isConnected ? (t.routeName.isEmpty ? "直连" : t.routeName) : (isAuditMode ? "LAN 直连" : "等待连接")
         let rttVal = isAuditMode && t.rttMs == 0 ? Float(14.2) : t.rttMs
-        let fpsVal = isAuditMode && t.fps == 0 ? Float(60) : t.fps
+        let fpsVal = isAuditMode && t.displayFps == 0 ? Float(60) : t.displayFps
+        let delayVal = isAuditMode && t.displayFrameDelayMs <= 0.5 ? Float(18.4) : t.displayFrameDelayMs
+        let capVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(2.4) : t.capP50Ms
+        let encVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(4.2) : t.encP50Ms
+        let netVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(8.6) : t.netFecP50Ms
+        let subVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.4) : t.decP50Ms
+        let presVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.8) : t.presentP50Ms
+        let hasSegments = isAuditMode || t.segmentedSumMs > 0.1
         let mbpsVal = isAuditMode && t.kbps == 0 ? Float(12.4) : (t.kbps / 1000.0)
         let resW = t.activeWidth > 0 ? t.activeWidth : (isAuditMode ? 2560 : 0)
         let resH = t.activeHeight > 0 ? t.activeHeight : (isAuditMode ? 1440 : 0)
 
-        return VStack(alignment: .leading, spacing: 11) {
-            glassSectionCard {
-                kvRow("线路", routeStr)
-                cardDivider
-                kvRow("编解码 / 采集", "\(t.codecName.uppercased()) · \(t.captureMode)")
-                cardDivider
-                kvRow("延迟 (RTT)", String(format: "%.1f ms", rttVal))
-                cardDivider
-                kvRow("光标模式", session.mouseLocked ? "游戏锁鼠" : (bridge.remoteCursorVisible ? "远端同步" : "隐藏"))
-                cardDivider
-                kvRow("丢包 / FEC", String(format: "%.1f%% · %u", t.lossPct, t.fecRecovered))
-                cardDivider
-                kvRow("帧率 / 码率", String(format: "%.0f FPS · %.1f Mbps", fpsVal, mbpsVal))
-                cardDivider
-                kvRow("分辨率 / 流量", "\(resW)×\(resH) · \(qFormatBytes(t.bytesRxTotal))")
-                cardDivider
-                kvRow("主机 / 本机 IP", "\(t.hostIp) / \(t.clientIp)")
-            }
+        return ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 11) {
+                glassSectionCard {
+                    kvRow("线路", routeStr)
+                    cardDivider
+                    kvRow("编解码 / 采集", "\(t.codecName.uppercased()) · \(t.captureMode)")
+                    cardDivider
+                    kvRow("延迟 (RTT / 帧)", String(format: "%.1f ms / %.1f ms", rttVal, delayVal))
+                    if hasSegments {
+                        cardDivider
+                        kvRow(
+                            "分项 (采/编/网/提/显)",
+                            String(format: "%.1f+%.1f+%.1f+%.1f+%.1f ms", capVal, encVal, netVal, subVal, presVal)
+                        )
+                    }
+                    cardDivider
+                    kvRow("光标模式", session.mouseLocked ? "游戏锁鼠" : (bridge.remoteCursorVisible ? "远端同步" : "隐藏"))
+                    cardDivider
+                    kvRow("丢包 / FEC", String(format: "%.1f%% · %u", t.lossPct, t.fecRecovered))
+                    cardDivider
+                    kvRow("实测帧率 / 码率", String(format: "%.0f fps · %.1f Mbps", fpsVal, mbpsVal))
+                    cardDivider
+                    kvRow("分辨率 / 流量", "\(resW)×\(resH) · \(qFormatBytes(t.bytesRxTotal))")
+                    cardDivider
+                    kvRow("主机 / 本机 IP", "\(t.hostIp) / \(t.clientIp)")
+                }
 
-            glassSectionCard {
-                switchRow(
-                    icon: "antenna.radiowaves.left.and.right",
-                    title: "中转辅助",
-                    iconColor: t.isRelayOnly ? .orange : (session.relayAssist ? Color(hex: 0x0A84FF) : Color.white.opacity(0.7)),
-                    isOn: Binding(get: { session.relayAssist }, set: { _ in actions.onToggleRelayAssist() })
-                )
-                cardDivider
-                switchRow(
-                    icon: "gauge.with.dots.needle.33percent",
-                    title: "左上角网络浮窗",
-                    isOn: Binding(get: { session.showNetHud }, set: { _ in actions.onToggleNetHud() })
-                )
-            }
+                if hasSegments {
+                    Text("分项 p50：cap 采集 + enc 编码 + net 网络/FEC + sub 解码提交(非解码完成) + pres 上屏")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color.white.opacity(0.48))
+                        .padding(.horizontal, 2)
+                }
 
-            actionBannerButton(icon: "keyboard", title: "查看会话信息与 macOS 快捷键", tint: Color(hex: 0x0A84FF)) {
-                actions.onOpenSessionInfo()
+                glassSectionCard {
+                    switchRow(
+                        icon: "antenna.radiowaves.left.and.right",
+                        title: "中转辅助",
+                        iconColor: t.isRelayOnly ? .orange : (session.relayAssist ? Color(hex: 0x0A84FF) : Color.white.opacity(0.7)),
+                        isOn: Binding(get: { session.relayAssist }, set: { _ in actions.onToggleRelayAssist() })
+                    )
+                    cardDivider
+                    switchRow(
+                        icon: "gauge.with.dots.needle.33percent",
+                        title: "左上角网络浮窗",
+                        isOn: Binding(get: { session.showNetHud }, set: { _ in actions.onToggleNetHud() })
+                    )
+                }
+
+                actionBannerButton(icon: "keyboard", title: "查看会话信息与 macOS 快捷键", tint: Color(hex: 0x0A84FF)) {
+                    actions.onOpenSessionInfo()
+                }
             }
         }
     }
@@ -1149,12 +1195,42 @@ struct MacViewerControlHub: View {
     // MARK: - Helpers & Styled Subviews
 
     private func availableResolutionModes() -> [String] {
-        let idx = Int(bridge.activeDisplayIndex)
-        if idx >= 0 && idx < bridge.displays.count,
-           let modes = bridge.displays[idx].supported_modes, !modes.isEmpty {
-            return Array(modes.prefix(3)) + ["restore"]
+        MacDisplaySelectionHelper.resolutionModes(
+            in: bridge.displays,
+            activeIndex: bridge.activeDisplayIndex
+        )
+    }
+
+    @ViewBuilder
+    private func resolutionModeButtons(_ modes: [String], currentRes: String) -> some View {
+        ForEach(modes, id: \.self) { mode in
+            let isCurrent = !currentRes.hasPrefix("0x") && (mode == currentRes || mode.hasPrefix(currentRes + "@"))
+            Button {
+                actions.onSetResolution(mode)
+            } label: {
+                Text(mode)
+                    .font(.system(size: 11, weight: isCurrent ? .semibold : .medium, design: .monospaced))
+                    .foregroundStyle(isCurrent ? .white : Color.white.opacity(0.9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 28)
+                    .padding(.horizontal, 4)
+                    .background {
+                        if isCurrent {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(hex: 0x0A84FF).opacity(0.85))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.85)
+                                )
+                        } else {
+                            glassCardBackground(cornerRadius: 8)
+                        }
+                    }
+            }
+            .buttonStyle(.plain)
         }
-        return ["3840x2160", "2560x1440", "1920x1080", "restore"]
     }
 
     private func sectionTitle(_ text: String) -> some View {
@@ -1165,12 +1241,16 @@ struct MacViewerControlHub: View {
     }
 
     private func glassCardBackground(cornerRadius: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(Color.white.opacity(0.065))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.85)
-            )
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color.white.opacity(0.045))
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.85)
+        )
     }
 
     private func glassSectionCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -1203,14 +1283,24 @@ struct MacViewerControlHub: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 54)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(active ? Color(hex: 0x0A84FF).opacity(0.24) : (danger ? Color.red.opacity(0.14) : Color.white.opacity(0.065)))
-            )
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(hex: 0x0A84FF).opacity(0.24))
+                } else if danger {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.red.opacity(0.14))
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.045))
+                    }
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        active ? Color(hex: 0x0A84FF).opacity(0.68) : (danger ? Color.red.opacity(0.32) : Color.white.opacity(0.11)),
+                        active ? Color(hex: 0x0A84FF).opacity(0.68) : (danger ? Color.red.opacity(0.32) : Color.white.opacity(0.12)),
                         lineWidth: 0.9
                     )
             )
@@ -1324,13 +1414,20 @@ struct MacViewerControlHub: View {
                 .foregroundStyle(disabled ? Color.white.opacity(0.38) : textColor)
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
-                .background(
-                    RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                        .fill(highlighted ? Color(hex: 0x0A84FF).opacity(0.92) : Color.white.opacity(0.065))
-                )
+                .background {
+                    if highlighted {
+                        RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            .fill(Color(hex: 0x0A84FF).opacity(0.92))
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9.5, style: .continuous).fill(.ultraThinMaterial)
+                            RoundedRectangle(cornerRadius: 9.5, style: .continuous).fill(Color.white.opacity(0.045))
+                        }
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 9.5, style: .continuous)
-                        .strokeBorder(highlighted ? Color.white.opacity(0.24) : Color.white.opacity(0.11), lineWidth: 0.85)
+                        .strokeBorder(highlighted ? Color.white.opacity(0.24) : Color.white.opacity(0.12), lineWidth: 0.85)
                 )
         }
         .buttonStyle(.plain)

@@ -1,5 +1,6 @@
 package io.qlink.viewer
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.ContentUris
 import android.content.ContentValues
@@ -11,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import io.qlink.viewer.remote.AppleModalSheetDialog
 import io.qlink.viewer.remote.FileTransferProgress
 import io.qlink.viewer.remote.RemoteSessionController
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -108,9 +110,13 @@ fun AndroidFileTransferScreen(
     activeTransfer: FileTransferProgress? = null,
     onClearActiveTransfer: () -> Unit = {},
     onClose: (() -> Unit)? = null,
+    permissionController: AndroidPermissionController? = null,
+    remoteController: RemoteSessionController? = null,
     onToast: (String) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val activity = remember(ctx) { AndroidPermissionController.findActivity(ctx) }
+    val permController = permissionController ?: remember(ctx) { AndroidPermissionController(ctx) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
@@ -169,6 +175,8 @@ fun AndroidFileTransferScreen(
     var showMkdirDialog by remember { mutableStateOf(false) }
     var mkdirDraft by remember { mutableStateOf("") }
     var pendingDeleteRemote by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var showStorageSettingsDialog by remember { mutableStateOf(false) }
+    var notifPromptedForTransfer by remember { mutableStateOf(false) }
 
     val legacyDownloadsDir = remember(ctx) {
         File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "QlinkDownloads").apply { mkdirs() }
@@ -220,9 +228,69 @@ fun AndroidFileTransferScreen(
         }
     }
 
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        val snap = permController.onMultiplePermissionsResult(activity, remoteController)
+        val granted = snap.isStorageGranted || MobileFileAgent.hasAllFilesAccess(ctx)
+        val newlyGranted = granted && !hasAllFilesPermission
+        hasAllFilesPermission = granted
+        if (newlyGranted) {
+            localBrowseMode = true
+            val startDir = if (publicDownloadDir != null && publicDownloadDir.exists()) publicDownloadDir else externalRootDir
+            if (startDir != null) openLocalDir(startDir)
+        } else if (!granted) {
+            if (snap.storage == PermissionState.PERMANENTLY_DENIED) {
+                showStorageSettingsDialog = true
+            } else {
+                onToast("未授予存储权限，当前仅显示应用下载目录")
+            }
+        }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permController.onPermissionResult(activity, Manifest.permission.POST_NOTIFICATIONS, granted, remoteController)
+    }
+
+    LaunchedEffect(busyText) {
+        val activeLabel = busyText
+        if (!activeLabel.isNullOrBlank()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPromptedForTransfer) {
+                if (permController.getNotificationState(activity) == PermissionState.NOT_REQUESTED) {
+                    notifPromptedForTransfer = true
+                    permController.preparePermissionRequest(Manifest.permission.POST_NOTIFICATIONS, remoteController)
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            QlinkKeepAliveService.setFileTransferActive(
+                context = ctx,
+                active = true,
+                label = activeLabel,
+                source = QlinkKeepAliveService.FILE_SOURCE_SCREEN,
+            )
+        } else {
+            QlinkKeepAliveService.setFileTransferActive(
+                context = ctx,
+                active = false,
+                source = QlinkKeepAliveService.FILE_SOURCE_SCREEN,
+            )
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            QlinkKeepAliveService.setFileTransferActive(
+                context = ctx,
+                active = false,
+                source = QlinkKeepAliveService.FILE_SOURCE_SCREEN,
+            )
+        }
+    }
+
     DisposableEffect(lifecycleOwner, ctx) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                permController.refresh(activity)
                 val granted = MobileFileAgent.hasAllFilesAccess(ctx)
                 val newlyGranted = granted && !hasAllFilesPermission
                 hasAllFilesPermission = granted
@@ -1021,11 +1089,25 @@ fun AndroidFileTransferScreen(
         }
 
         if (subTab == 1) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesPermission) {
+            if (!hasAllFilesPermission) {
+                val isApi30Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                val legacyStorageState = permController.snapshot.storage
+                val legacyPermanentlyDenied = !isApi30Plus && legacyStorageState == PermissionState.PERMANENTLY_DENIED
                 Surface(
                     onClick = {
-                        runCatching { ctx.startActivity(MobileFileAgent.createAllFilesAccessIntent(ctx)) }
-                            .onFailure { onToast("请前往系统设置手动授予全部文件访问权限") }
+                        if (isApi30Plus) {
+                            if (!permController.openAllFilesAccessSettings(ctx, remoteController)) {
+                                onToast("请前往系统设置手动授予全部文件访问权限")
+                            }
+                        } else if (legacyPermanentlyDenied) {
+                            showStorageSettingsDialog = true
+                        } else {
+                            permController.preparePermissionRequests(
+                                AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
+                                remoteController,
+                            )
+                            legacyStorageLauncher.launch(AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS)
+                        }
                     },
                     shape = RoundedCornerShape(16.dp),
                     color = Color.White,
@@ -1049,13 +1131,17 @@ fun AndroidFileTransferScreen(
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                "授予手机全部文件访问权限",
+                                if (isApi30Plus) "授予手机全部文件访问权限" else "授予手机存储读写权限",
                                 color = FtTextPrimary,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                "开启后可浏览手机全部文件夹，并允许电脑读取手机文件",
+                                when {
+                                    isApi30Plus -> "开启后可浏览手机全部文件夹，并允许电脑读取手机文件"
+                                    legacyPermanentlyDenied -> "存储权限已被系统拒绝，请前往系统设置手动开启"
+                                    else -> "开启后可浏览手机本地目录，并允许电脑读取手机文件"
+                                },
                                 color = FtTextSecondary,
                                 fontSize = 11.5.sp,
                             )
@@ -1065,7 +1151,7 @@ fun AndroidFileTransferScreen(
                             color = FtBrandBlue,
                         ) {
                             Text(
-                                "去授权",
+                                if (legacyPermanentlyDenied) "去设置" else "去授权",
                                 color = Color.White,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1890,6 +1976,21 @@ fun AndroidFileTransferScreen(
             dismissButton = {
                 TextButton(onClick = { pendingDeleteRemote = null }) { Text("取消") }
             },
+        )
+    }
+
+    if (showStorageSettingsDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showStorageSettingsDialog = false },
+            title = "需要存储读写权限",
+            subtitle = "存储权限已被系统拒绝，请前往系统设置开启后再浏览或共享手机本地文件。",
+            primaryLabel = "前往系统设置",
+            onPrimary = {
+                showStorageSettingsDialog = false
+                permController.openAppDetailsSettings(ctx, remoteController)
+            },
+            secondaryLabel = "取消",
+            onSecondary = { showStorageSettingsDialog = false },
         )
     }
 }

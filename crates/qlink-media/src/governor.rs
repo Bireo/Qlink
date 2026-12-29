@@ -140,7 +140,7 @@ impl Governor {
     /// Sets the dynamic FEC parity floor (clamped to `0.0..=0.30`).
     /// Honored on both WAN/5G and lossy Wi-Fi/hotspot LAN; wired LAN leaves floor at `0.0`.
     pub fn set_fec_floor(&mut self, floor: f32) {
-        self.fec_floor = floor.clamp(0.0, 0.30);
+        self.fec_floor = floor.clamp(0.0, 0.50);
     }
 
     /// Phase 2.2: Resets stale path RTT/congestion memory after a Relay <-> P2P hot path switch.
@@ -278,7 +278,13 @@ impl Governor {
         // Congestion-collapse & low-bitrate FEC guard: when massive loss (>=20%), RTT queue
         // explosion, or low bitrate (<=3 Mbps) occurs, piling +44-50% extra FEC parity onto a
         // constrained link inflates IDRs and worsens latency. Cap FEC so bitrate backoff drains cleanly.
-        let fec_parity_ratio = if loss_percent >= 20.0
+        // Only after emergency source reduction is visible on the next tick.
+        // Both ends of the queue must agree that the path has drained.
+        let fec_parity_ratio = if self.fec_floor >= 0.50 && !is_lan && current <= 1_200
+            && self.rtt_over == 0 && !severe_rtt
+        {
+            0.50
+        } else if loss_percent >= 20.0
             || severe_rtt
             || (loss_percent >= 12.0 && self.rtt_over >= 1)
         {
@@ -481,6 +487,12 @@ mod tests {
         hotspot.set_fec_floor(0.06);
         let d = hotspot.observe(0.0, Some(40.0), 8000, 60, 60, true, false, t0);
         assert!(d.fec_parity_ratio >= 0.06, "clean hotspot link keeps FEC floor");
+        hotspot.sync_current(750);
+        hotspot.set_fec_floor(0.50);
+        assert_eq!(hotspot.observe(22.0, Some(40.0), 1500, 15, 60, true, false, t0).fec_parity_ratio, 0.50);
+        assert!(hotspot.observe(22.0, Some(160.0), 1500, 15, 60, true, false, t0).fec_parity_ratio <= 0.16);
+        hotspot.set_fec_floor(0.12);
+        assert!(hotspot.observe(22.0, Some(80.0), 1500, 15, 60, true, false, t0).fec_parity_ratio < 0.50);
 
         // Explicit LAN FEC floor (e.g. lossy Xiaomi 14 Wi-Fi hotspot LAN) must be honored
         // rather than wiped back to 0.0 on the next telemetry tick.

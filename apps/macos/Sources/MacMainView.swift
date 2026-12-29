@@ -80,6 +80,7 @@ struct MacMainView: View {
     @State private var nudgingDeviceId: String? = nil
     @State private var connectingDeviceId: String? = nil
     @State private var nowTick: Date = Date()
+    @AppStorage("qlink.mac.permissionGuideDismissed") private var permissionGuideDismissed: Bool = false
 
     private let clockTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -685,6 +686,21 @@ struct MacMainView: View {
             .padding(.top, 12)
             .padding(.bottom, 8)
 
+            if shouldShowPermissionGuideCard {
+                permissionGuideCard
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
+            if let fileWarn = hostManager.fileAccessWarning,
+               !fileWarn.isEmpty,
+               route != .settings,
+               !isFilesRoute {
+                fileAccessWarningBar(fileWarn)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+            }
+
             Group {
                 switch route {
                 case .device(let devId):
@@ -712,6 +728,145 @@ struct MacMainView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(palette.bgCanvas)
+    }
+
+    private var isFilesRoute: Bool {
+        if case .files = route { return true }
+        return false
+    }
+
+    private var shouldShowPermissionGuideCard: Bool {
+        guard initialRouteOverride == nil,
+              route != .settings,
+              !permissionGuideDismissed else {
+            return false
+        }
+        return !hostManager.screenRecordingGranted
+            || !hostManager.accessibilityGranted
+            || !hostManager.inputMonitoringGranted
+    }
+
+    private var permissionGuideCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.accent)
+                Text("macOS 权限授权引导")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Text("按需点击授权，不会自动弹窗打扰")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.textTertiary)
+                Spacer()
+                Button("全部权限") {
+                    route = .settings
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.accent)
+                Button {
+                    permissionGuideDismissed = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("稍后再说（可随时在「设置」中查看）")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if !hostManager.screenRecordingGranted {
+                        permissionGuidePill(title: "屏幕录制", detail: "被控画面采集") {
+                            hostManager.requestScreenRecordingPermission()
+                        }
+                    }
+                    if !hostManager.accessibilityGranted {
+                        permissionGuidePill(title: "辅助功能", detail: "远程键鼠操控") {
+                            hostManager.requestAccessibilityPermission()
+                        }
+                    }
+                    if !hostManager.inputMonitoringGranted {
+                        permissionGuidePill(title: "输入监控", detail: "防窥屏 ⌘⌥P 退出") {
+                            hostManager.requestInputMonitoringPermission()
+                        }
+                    }
+                    permissionGuidePill(title: "本地网络", detail: "局域网直连", buttonTitle: "查看设置") {
+                        hostManager.openSystemPrivacyPane(.localNetwork)
+                    }
+                }
+            }
+
+            if hostManager.isAdHocSigned {
+                Text("提示：当前为 Ad-hoc 签名版本，更新后若系统权限失效，请在系统设置中重新勾选 Qlink 并重启生效。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.textTertiary)
+            } else {
+                Text("提示：授权完成后返回 Qlink 将自动刷新状态；若升级后权限未生效，可在系统设置中重新勾选 Qlink。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.textTertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(palette.bgCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.borderCard, lineWidth: 1))
+    }
+
+    private func permissionGuidePill(
+        title: String,
+        detail: String,
+        buttonTitle: String = "前往授权",
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.textTertiary)
+            }
+            Button(buttonTitle, action: action)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(palette.bgSubtle, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func fileAccessWarningBar(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder.badge.questionmark")
+                .font(.system(size: 12.5))
+                .foregroundStyle(palette.orange)
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(2)
+            Spacer(minLength: 6)
+            Button("前往文件与文件夹设置") {
+                hostManager.openSystemPrivacyPane(.filesAndFolders)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button {
+                hostManager.clearFileAccessWarning()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.textTertiary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(palette.orangeSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 
     private var topUtilityPill: some View {
@@ -1515,6 +1670,7 @@ struct MacMainView: View {
         return MacFileTransferView(
             bridge: bridge,
             account: account,
+            hostManager: hostManager,
             palette: palette,
             initialDeviceId: activeId,
             isCompactDrawer: false

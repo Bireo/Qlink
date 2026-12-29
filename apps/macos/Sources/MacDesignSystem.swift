@@ -616,4 +616,130 @@ func qValidateHubHttpUrl(_ raw: String) -> (ok: Bool, value: String, error: Stri
     }
     return (true, normalized, nil)
 }
+
+// MARK: - Native macOS 26 Liquid Glass (.glassEffect) + macOS 13–15 .ultraThinMaterial Fallback
+
+/// Reusable Liquid Glass surface modifier matching Qlink's iOS 26 `.glassEffect` convention:
+/// uses native Apple `.glassEffect` on Xcode 26 / macOS 26+, falling back to `.ultraThinMaterial`
+/// with a subtle specular gradient and hairline border on macOS 13–15.
+struct MacGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+    let borderColor: Color
+    let borderWidth: CGFloat
+    let activeBorderColor: Color?
+    let fallbackTint: Color?
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            nativeGlass(content)
+        } else {
+            fallbackGlass(content)
+        }
+        #else
+        fallbackGlass(content)
+        #endif
+    }
+
+    #if compiler(>=6.2)
+    @available(macOS 26.0, *)
+    @ViewBuilder
+    private func nativeGlass(_ content: Content) -> some View {
+        if let tint {
+            content
+                .glassEffect(
+                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
+                    in: shape
+                )
+                .overlay {
+                    if let activeBorderColor {
+                        shape.strokeBorder(activeBorderColor, lineWidth: borderWidth)
+                    }
+                }
+        } else {
+            content
+                .glassEffect(
+                    interactive ? .regular.interactive() : .regular,
+                    in: shape
+                )
+                .overlay {
+                    if let activeBorderColor {
+                        shape.strokeBorder(activeBorderColor, lineWidth: borderWidth)
+                    }
+                }
+        }
+    }
+    #endif
+
+    private func fallbackGlass(_ content: Content) -> some View {
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    if let fallbackTint {
+                        shape.fill(fallbackTint)
+                    }
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.08), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(activeBorderColor ?? borderColor, lineWidth: borderWidth)
+            }
+    }
+}
+
+extension View {
+    func macGlassSurface(
+        cornerRadius: CGFloat = 14,
+        interactive: Bool = false,
+        tint: Color? = Color.black.opacity(0.28),
+        borderColor: Color = Color.white.opacity(0.15),
+        borderWidth: CGFloat = 0.9,
+        activeBorderColor: Color? = nil,
+        fallbackTint: Color? = Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.64)
+    ) -> some View {
+        modifier(
+            MacGlassSurfaceModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                interactive: interactive,
+                tint: tint,
+                borderColor: borderColor,
+                borderWidth: borderWidth,
+                activeBorderColor: activeBorderColor,
+                fallbackTint: fallbackTint
+            )
+        )
+    }
+
+    func macGlassSurface<S: InsettableShape>(
+        in shape: S,
+        interactive: Bool = false,
+        tint: Color? = Color.black.opacity(0.28),
+        borderColor: Color = Color.white.opacity(0.16),
+        borderWidth: CGFloat = 0.9,
+        activeBorderColor: Color? = nil,
+        fallbackTint: Color? = Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.64)
+    ) -> some View {
+        modifier(
+            MacGlassSurfaceModifier(
+                shape: shape,
+                interactive: interactive,
+                tint: tint,
+                borderColor: borderColor,
+                borderWidth: borderWidth,
+                activeBorderColor: activeBorderColor,
+                fallbackTint: fallbackTint
+            )
+        )
+    }
+}
 #endif

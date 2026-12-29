@@ -530,6 +530,8 @@ struct IOSKeymapRuntimeOverlay: View {
     @ObservedObject var store: RemoteSessionStore
     let profile: IOSKeymapProfile
     let onOpenKeyboard: () -> Void
+    let onMouseButton: (UInt32, Bool) -> Void
+    let onCameraTransform: (CGPoint, CGFloat?) -> Void
     var onCanvasTap: ((Float, Float) -> Void)? = nil
     var releaseToken: Int = 0
 
@@ -571,6 +573,8 @@ struct IOSKeymapRuntimeOverlay: View {
                     store: store,
                     visual: visual,
                     onOpenKeyboard: onOpenKeyboard,
+                    onMouseButton: onMouseButton,
+                    onCameraTransform: onCameraTransform,
                     onCanvasTap: onCanvasTap,
                     releaseToken: releaseToken
                 )
@@ -757,6 +761,8 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
     let store: RemoteSessionStore
     let visual: IOSKeymapVisualState
     let onOpenKeyboard: () -> Void
+    let onMouseButton: (UInt32, Bool) -> Void
+    let onCameraTransform: (CGPoint, CGFloat?) -> Void
     let onCanvasTap: ((Float, Float) -> Void)?
     let releaseToken: Int
 
@@ -770,6 +776,7 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
         let profileChanged = uiView.profile.id != profile.id
             || uiView.profile.widgets != profile.widgets
             || uiView.profile.camera3D != profile.camera3D
+            || uiView.isLandscapeLayout != isLandscapeLayout
         let releaseTriggered = uiView.lastReleaseToken != releaseToken
         if profileChanged || releaseTriggered || (viewOnly && !uiView.viewOnly) || (keysHidden && !uiView.keysHidden) {
             uiView.releaseAllInputs()
@@ -785,6 +792,8 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
         uiView.store = store
         uiView.visual = visual
         uiView.onOpenKeyboard = onOpenKeyboard
+        uiView.onMouseButton = onMouseButton
+        uiView.onCameraTransform = onCameraTransform
         uiView.onCanvasTap = onCanvasTap
     }
 }
@@ -802,6 +811,11 @@ private final class IOSKeymapMultiTouchUIView: UIView {
     weak var visual: IOSKeymapVisualState?
     var onOpenKeyboard: (() -> Void)?
     var onCanvasTap: ((Float, Float) -> Void)?
+    var onMouseButton: ((UInt32, Bool) -> Void)?
+    var onCameraTransform: ((CGPoint, CGFloat?) -> Void)?
+    private var cameraViewport = false
+    private var cameraSpan: CGFloat = 0
+    private var cameraZooming = false
     var lastReleaseToken: Int = 0
 
     private enum TouchRole {
@@ -918,11 +932,16 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         }
     }
 
+    private func tapChord(_ keys: [UInt32]) {
+        for key in keys { pressVk(key) }
+        for key in keys.reversed() { releaseVk(key) }
+    }
+
     private func pressMouse(_ btn: UInt32) {
         let next = (mouseRefCount[btn] ?? 0) + 1
         mouseRefCount[btn] = next
         if next == 1 {
-            bridge?.sendMouseButton(btn, pressed: true)
+            onMouseButton?(btn, true)
         }
     }
 
@@ -931,13 +950,15 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         let next = cur - 1
         if next == 0 {
             mouseRefCount.removeValue(forKey: btn)
-            bridge?.sendMouseButton(btn, pressed: false)
+            onMouseButton?(btn, false)
         } else {
             mouseRefCount[btn] = next
         }
     }
 
     func releaseAllInputs() {
+        cameraViewport = false
+        cameraSpan = 0
         activeTouches.removeAll()
         toggledWidgets.removeAll()
         for (vk, count) in vkRefCount where count > 0 {
@@ -945,7 +966,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         }
         vkRefCount.removeAll()
         for (btn, count) in mouseRefCount where count > 0 {
-            bridge?.sendMouseButton(btn, pressed: false)
+            onMouseButton?(btn, false)
         }
         mouseRefCount.removeAll()
         visual?.pressedIds.removeAll()
@@ -1042,8 +1063,8 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                             pressMouse(w.mouseButton)
                         }
                     } else if w.triggerMode == .tap {
-                        bridge?.sendMouseButton(w.mouseButton, pressed: true)
-                        bridge?.sendMouseButton(w.mouseButton, pressed: false)
+                        pressMouse(w.mouseButton)
+                        releaseMouse(w.mouseButton)
                     } else {
                         pressMouse(w.mouseButton)
                     }
@@ -1061,7 +1082,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                             for vk in w.vks { pressVk(vk) }
                         }
                     } else if w.triggerMode == .tap {
-                        bridge?.sendMultiChord(w.vks)
+                        tapChord(w.vks)
                     } else {
                         for vk in w.vks { pressVk(vk) }
                     }
@@ -1088,9 +1109,42 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                 )
             }
         }
+        updateCameraViewport(event)
+    }
+
+    // Only free camera contacts count. Holding a joystick or key while looking
+    // around must never be interpreted as a pinch.
+    private func updateCameraViewport(_ event: UIEvent?) {
+        let contacts = (event?.touches(for: self) ?? []).filter { touch in
+            guard let role = activeTouches[ObjectIdentifier(touch)], case .camera3D = role else { return false }
+            return touch.phase != .ended && touch.phase != .cancelled
+        }
+        guard contacts.count == 2 else { cameraSpan = 0; return }
+        if !cameraViewport {
+            cameraViewport = true
+            for role in activeTouches.values {
+                if case .camera3D(_, _, let travel, let button, _, _) = role, travel >= 4, button > 0 {
+                    releaseMouse(button)
+                }
+            }
+        }
+        let points = contacts.map { $0.location(in: nil) }
+        let center = CGPoint(x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2)
+        let span = max(1, hypot(points[0].x - points[1].x, points[0].y - points[1].y))
+        if cameraSpan == 0 {
+            cameraSpan = span
+            cameraZooming = false
+            onCameraTransform?(center, nil)
+        } else {
+            let ratio = span / cameraSpan
+            if abs(ratio - 1) >= 0.05 { cameraZooming = true }
+            onCameraTransform?(center, cameraZooming ? ratio : 1)
+            if cameraZooming { cameraSpan = span }
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        updateCameraViewport(event)
         for t in touches {
             let tid = ObjectIdentifier(t)
             guard let role = activeTouches[tid] else { continue }
@@ -1127,6 +1181,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                 }
 
             case .camera3D(let startPt, let lastPt, var travel, let holdBtn, var accumX, var accumY):
+                if cameraViewport { continue }
                 let stepDx = pt.x - lastPt.x
                 let stepDy = pt.y - lastPt.y
                 let stepMag = hypot(stepDx, stepDy)
@@ -1177,7 +1232,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                     let idx = visual?.radialHighlights.removeValue(forKey: w.id) ?? -1
                     if !cancelled && !viewOnly && idx >= 0 && idx < w.sectors.count {
                         store?.triggerHapticClick()
-                        bridge?.sendMultiChord(w.sectors[idx].vks)
+                        tapChord(w.sectors[idx].vks)
                     }
 
                 case .mouseButton:
@@ -1200,6 +1255,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                 }
 
             case .camera3D(let startPt, _, let travel, let holdBtn, _, _):
+                if cameraViewport { continue }
                 if travel >= 4.0 && holdBtn > 0 {
                     releaseMouse(holdBtn)
                 } else if !cancelled && travel < 4.0 && !profile.camera3D.disableGameCanvasClick {
@@ -1207,6 +1263,13 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                     let ny = Float(max(0, min(1, startPt.y / max(1, bounds.height))))
                     onCanvasTap?(nx, ny)
                 }
+            }
+        }
+        if cameraViewport {
+            cameraSpan = 0
+            cameraViewport = activeTouches.values.contains { role in
+                if case .camera3D = role { return true }
+                return false
             }
         }
     }

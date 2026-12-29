@@ -238,14 +238,14 @@ class DecoderHevcAndFirstFrameTest {
     }
 
     @Test
-    fun hevcFallbackStateMachineBreaksDeadlockAndRetriesUntilH264IdrRenders() {
+    fun hevcFallbackStateMachineBreaksDeadlockAndRetriesUntilH264IdrArrives() {
         val sm = DecoderFallbackStateMachine()
         sm.activeCodecType = CODEC_HEVC
         sm.codecProfile = PROFILE_HW_LOW_LATENCY
         sm.firstIdrSubmittedMs = 1_000L
 
         // 900ms stall on HW_LOW_LATENCY -> tries HW_COMPAT once without requesting H.264 fallback yet
-        val act1 = sm.onTick(nowMs = 1_900L, hasActiveCodec = true, notifiedFirstFrame = false)
+        val act1 = sm.onTick(nowMs = 1_900L, hasActiveCodec = true, hasSubmittedOutput = false)
         assertEquals(DecoderFallbackStateMachine.WatchdogAction.AdvanceProfile(PROFILE_HW_COMPAT), act1)
         assertFalse(sm.hevcFallbackRequested)
 
@@ -260,11 +260,11 @@ class DecoderHevcAndFirstFrameTest {
         )
         assertEquals(
             DecoderFallbackStateMachine.WatchdogAction.None,
-            sm.onTick(nowMs = 2_500L, hasActiveCodec = false, notifiedFirstFrame = false),
+            sm.onTick(nowMs = 2_500L, hasActiveCodec = false, hasSubmittedOutput = false),
         )
         assertEquals(
             DecoderFallbackStateMachine.WatchdogAction.RequestHevcFallback("android_hevc_fallback_retry"),
-            sm.onTick(nowMs = 3_000L, hasActiveCodec = false, notifiedFirstFrame = false),
+            sm.onTick(nowMs = 3_000L, hasActiveCodec = false, hasSubmittedOutput = false),
         )
 
         // A stray H.264 P-frame must NOT clear hevcFallbackRequested prematurely
@@ -274,16 +274,15 @@ class DecoderHevcAndFirstFrameTest {
         )
         assertTrue(sm.hevcFallbackRequested)
 
-        // An H.264 IDR arrives and renders -> clears fallback state and stops retries
+        // An H.264 IDR arrives -> clears fallback state and stops retries
         assertEquals(
             DecoderFallbackStateMachine.IncomingAction.Process,
             sm.onIncomingFrame(CODEC_H264, hasIdr = true, nowMs = 3_200L),
         )
-        sm.onFirstFrameRendered(CODEC_H264)
         assertFalse(sm.hevcFallbackRequested)
         assertEquals(
             DecoderFallbackStateMachine.WatchdogAction.None,
-            sm.onTick(nowMs = 5_000L, hasActiveCodec = true, notifiedFirstFrame = true),
+            sm.onTick(nowMs = 5_000L, hasActiveCodec = true, hasSubmittedOutput = true),
         )
 
         // Also verify HW_COMPAT 900ms stall path directly triggers immediate HEVC->H264 fallback
@@ -293,9 +292,54 @@ class DecoderHevcAndFirstFrameTest {
         sm.firstIdrSubmittedMs = 10_000L
         assertEquals(
             DecoderFallbackStateMachine.WatchdogAction.RequestHevcFallback("android_hevc_watchdog_900ms"),
-            sm.onTick(nowMs = 10_900L, hasActiveCodec = true, notifiedFirstFrame = false),
+            sm.onTick(nowMs = 10_900L, hasActiveCodec = true, hasSubmittedOutput = false),
         )
         assertTrue(sm.hevcFallbackRequested)
+    }
+
+    @Test
+    fun submittedOutputPreventsCodecFallbackWhileRenderFeedbackIsDelayed() {
+        val sm = DecoderFallbackStateMachine().apply {
+            activeCodecType = CODEC_HEVC
+            codecProfile = PROFILE_HW_COMPAT
+            firstIdrSubmittedMs = 1_000L
+        }
+        val readiness = SurfaceFrameReadiness()
+        readiness.reset(epoch = 1, resetFirstFrame = true)
+        readiness.onSubmitted(1, 400)
+        assertFalse(readiness.firstFrameReady)
+        assertEquals(
+            DecoderFallbackStateMachine.WatchdogAction.None,
+            sm.onTick(nowMs = 5_000L, hasActiveCodec = true, hasSubmittedOutput = true),
+        )
+        assertFalse(sm.hevcFallbackRequested)
+        assertEquals(true, readiness.onRendered(1, 400))
+        assertTrue(readiness.firstFrameReady)
+        assertEquals(null, readiness.onRendered(1, 400))
+    }
+
+    @Test
+    fun textureAcquisitionConfirmsOnlyCurrentSubmittedFrames() {
+        val readiness = SurfaceFrameReadiness()
+        readiness.reset(epoch = 1, resetFirstFrame = true)
+        readiness.onSubmitted(1, 400)
+        readiness.reset(epoch = 2, resetFirstFrame = true)
+        readiness.onSubmitted(1, 500)
+        readiness.onSubmitted(2, 600)
+
+        assertEquals(null, readiness.onRendered(1, 400))
+        assertEquals(null, readiness.onRendered(2, 400))
+        assertFalse(readiness.onTextureAcquired(2, 500))
+        assertFalse(readiness.firstFrameReady)
+        assertTrue(readiness.onTextureAcquired(2, 600))
+        assertEquals(false, readiness.onRendered(2, 600))
+        assertTrue(readiness.firstFrameReady)
+
+        readiness.reset(epoch = 3, resetFirstFrame = false)
+        assertTrue(readiness.firstFrameReady)
+        assertEquals(null, readiness.onRendered(3, 600))
+        readiness.reset(epoch = 4, resetFirstFrame = true)
+        assertFalse(readiness.firstFrameReady)
     }
 
     @Test

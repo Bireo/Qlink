@@ -91,9 +91,11 @@ mod wasapi {
     use super::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
     use anyhow::{anyhow, Result};
     use std::cell::RefCell;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
 
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -817,17 +819,46 @@ mod wasapi {
         }
     }
 
+    /// RAII guard balancing `CoInitializeEx` with `CoUninitialize` only when this caller
+    /// initialized COM (`hr.is_ok()`), safely ignoring `RPC_E_CHANGED_MODE`.
+    struct ComInitGuard(bool);
+
+    impl ComInitGuard {
+        unsafe fn init_mta() -> Result<Self> {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if hr.is_ok() {
+                Ok(Self(true))
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self(false))
+            } else {
+                Err(anyhow!("CoInitializeEx failed: {hr:?}"))
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     /// Captures local microphone input via WASAPI (`eCapture`) at 48kHz stereo PCM
     /// for low-latency bidirectional remote microphone streaming (`MEDIA_MIC_ADPCM`).
     pub struct WasapiMicCapture {
         client: IAudioClient,
         capture: IAudioCaptureClient,
+        // Declared LAST so COM interfaces release BEFORE `CoUninitialize()`.
+        _com_guard: ComInitGuard,
     }
 
     impl WasapiMicCapture {
         pub fn open() -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com_guard = ComInitGuard::init_mta()?;
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator
@@ -843,7 +874,11 @@ mod wasapi {
                 let capture: IAudioCaptureClient = client.GetService()?;
                 client.Start()?;
                 tracing::info!("WASAPI microphone capture started (48kHz stereo)");
-                Ok(Self { client, capture })
+                Ok(Self {
+                    client,
+                    capture,
+                    _com_guard: com_guard,
+                })
             }
         }
 

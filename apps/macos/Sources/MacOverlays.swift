@@ -14,7 +14,7 @@ struct MacLaunchSplashView: View {
     @State private var glowOpacity: Double = 0.45
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.9"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0"
     }
 
     var body: some View {
@@ -1296,7 +1296,6 @@ struct MacDeviceInfoModal: View {
 
     @State private var confirmRemove: Bool = false
     @State private var removing: Bool = false
-    @State private var unlockUser: String = ""
     @State private var unlockPassword: String = ""
     @State private var hasSavedUnlock: Bool = false
     @State private var showUnlockPw: Bool = false
@@ -1383,12 +1382,9 @@ struct MacDeviceInfoModal: View {
                                 Spacer()
                             }
 
-                            Text("安全保存在本机 macOS 钥匙串（Keychain），仅在远控 Windows 锁屏时自动下发解锁。")
+                            Text("安全保存在本机 macOS 钥匙串（Keychain），仅在远控 Windows 锁屏时自动下发当前登录用户的解锁密码。")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(palette.textSecondary)
-
-                            TextField("Windows 用户名（可选，如 Administrator）", text: $unlockUser)
-                                .textFieldStyle(.roundedBorder)
 
                             HStack(spacing: 6) {
                                 Group {
@@ -1413,11 +1409,15 @@ struct MacDeviceInfoModal: View {
                                         onToast("请输入 Windows 登录密码")
                                         return
                                     }
+                                    let wasSaved = hasSavedUnlock
                                     if MacSystemServices.shared.saveUnlockCredential(
                                         deviceId: device.device_id,
-                                        username: unlockUser,
+                                        username: "",
                                         password: unlockPassword
                                     ) {
+                                        if !wasSaved {
+                                            MacSystemServices.shared.setAutoUnlockEnabled(true, deviceId: device.device_id)
+                                        }
                                         hasSavedUnlock = true
                                         unlockPassword = ""
                                         onToast("已安全保存至 macOS 钥匙串")
@@ -1436,7 +1436,6 @@ struct MacDeviceInfoModal: View {
                                     Button("清除已保存凭据") {
                                         _ = MacSystemServices.shared.deleteUnlockCredential(deviceId: device.device_id)
                                         hasSavedUnlock = false
-                                        unlockUser = ""
                                         unlockPassword = ""
                                         onToast("已清除钥匙串中的解锁凭据")
                                     }
@@ -1523,10 +1522,7 @@ struct MacDeviceInfoModal: View {
         .frame(width: 440)
         .background(palette.bgCardSolid)
         .onAppear {
-            if let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: device.device_id) {
-                hasSavedUnlock = true
-                unlockUser = cred.username
-            }
+            hasSavedUnlock = MacSystemServices.shared.hasUnlockCredential(deviceId: device.device_id)
         }
     }
 
@@ -1995,8 +1991,15 @@ struct MacRemoteNudgeBanner: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
+        .macGlassSurface(
+            cornerRadius: 12,
+            interactive: false,
+            tint: nil,
+            borderColor: Color.orange.opacity(0.45),
+            borderWidth: 1,
+            activeBorderColor: Color.orange.opacity(0.50),
+            fallbackTint: nil
+        )
         .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
     }
 }

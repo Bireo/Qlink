@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qlink 远端回显测试</title>
+<style>
+body{margin:0;background:#161b23;color:#f3f7ff;font:18px system-ui;text-align:center;user-select:none}
+main{position:fixed;inset:0;display:grid;grid-template-rows:30% 40% 30%;place-items:center;touch-action:none}
+section{background:#101010;width:55%;height:100%}
+main.light section{background:#efefef}
+strong{font-size:1.6rem} small{color:#afc5df}
+</style>
+<main>
+<div><strong>Qlink 远端回显测试</strong><br><small>全屏显示，将鼠标停在下方文字区域</small></div>
+<section></section>
+<div>在此单击，等待中央色块切换后再点下一次<br>远端收到 <output>0</output> 次</div>
+</main>
+<script>
+const panel = document.querySelector('main'), counter = document.querySelector('output');
+let count = 0;
+panel.addEventListener('pointerdown', event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  panel.classList.toggle('light');
+  counter.textContent = String(++count);
+});
+</script>
+</html>

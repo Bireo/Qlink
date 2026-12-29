@@ -566,6 +566,7 @@ impl MuxHandle {
         let sock_ref = socket2::SockRef::from(&*new_sock);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
         self.direct_confirmed.store(false, Ordering::Release);
+        *self.relay_qad_addr.write().unwrap() = None;
         *self.direct_slot.write().unwrap() = None;
         *self.relay_slot.write().unwrap() = SocketSlot::new(new_sock, new_addr);
         let _ = self.socket_swap_tx.try_send(());
@@ -724,13 +725,28 @@ impl MuxHandle {
         }
     }
 
+    /// Clears cached verified direct peer addresses (`known_direct`, `known_direct_v4/v6`, and
+    /// `known_direct_candidates`) on network handover so stale pre-handover IPs cannot hijack
+    /// subsequent `SwitchPath` resolution or unilateral direct-heal matching.
+    pub fn clear_known_direct(&self) {
+        self.known_direct_candidates.write().unwrap().clear();
+        if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
+            alias.known_direct = None;
+            alias.known_direct_v4 = None;
+            alias.known_direct_v6 = None;
+        }
+    }
+
     /// Returns all known verified direct candidate addresses (most recently verified first),
     /// filtering out any unscoped link-local `fe80::` addresses.
     pub fn known_direct_candidates(&self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
         if let Some(ref alias) = *self.peer_alias.read().unwrap() {
             if let PhysicalTarget::Direct(active) = alias.active {
-                if is_usable_direct_addr(active) {
+                let active_not_cleared = alias.known_direct == Some(active)
+                    || alias.known_direct_v4 == Some(active)
+                    || alias.known_direct_v6 == Some(active);
+                if active_not_cleared && is_usable_direct_addr(active) {
                     out.push(active);
                 }
             }
@@ -765,6 +781,33 @@ impl MuxHandle {
         self.known_direct_candidates()
             .into_iter()
             .find(|a| a.is_ipv6() == prefer_v6)
+    }
+
+    /// Returns `true` if the active alias target is `PhysicalTarget::Direct(peer)` at the exact
+    /// switch `epoch`.
+    pub fn is_current_direct(&self, epoch: u64, peer: SocketAddr) -> bool {
+        self.peer_alias.read().unwrap().as_ref().is_some_and(|a| {
+            a.switch_count == epoch && a.active == PhysicalTarget::Direct(unwrap_v4_mapped(peer))
+        })
+    }
+
+    /// Roll back only the provisional transition. A newer rescue must always win.
+    pub fn rollback_unconfirmed_path(&self, epoch: u64, previous: PhysicalTarget) -> bool {
+        let mut guard = self.peer_alias.write().unwrap();
+        let Some(alias) = guard.as_mut() else { return false; };
+        if alias.switch_count != epoch || !matches!(alias.active, PhysicalTarget::Direct(_)) {
+            return false;
+        }
+        alias.active = previous;
+        alias.dual_send = None;
+        alias.rescue_guard_until = Instant::now();
+        alias.switch_count = alias.switch_count.saturating_add(1);
+        self.direct_confirmed.store(false, Ordering::Release);
+        self.unanswered_since_ms_plus1.store(0, Ordering::Release);
+        self.path_epoch.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        let _ = self.refresh_transmit_segments();
+        true
     }
 
     /// Returns `true` only when the active alias target is `PhysicalTarget::Direct(_)` AND at
@@ -1021,6 +1064,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let masque_relay = Arc::new(RwLock::new(None));
     let peer_alias = Arc::new(RwLock::new(None));
     let known_direct_candidates = Arc::new(RwLock::new(Vec::new()));
+    let path_epoch = Arc::new(AtomicU64::new(0));
     let direct_confirmed = Arc::new(AtomicBool::new(false));
     let mux_origin = Instant::now();
     let last_quic_rx_ms = Arc::new(AtomicU64::new(0));
@@ -1061,7 +1105,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
         assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
         assist_bucket_bytes: Arc::new(AtomicU64::new(0)),
-        path_epoch: Arc::new(AtomicU64::new(0)),
+        path_epoch: path_epoch.clone(),
         cached_transmit_segments: Arc::new(AtomicUsize::new(1)),
         ws_was_armed: ws_was_armed.clone(),
         masque_was_armed: masque_was_armed.clone(),
@@ -1074,6 +1118,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         masque_relay,
         peer_alias,
         known_direct_candidates,
+        path_epoch,
         direct_confirmed,
         mux_origin,
         last_quic_rx_ms,
@@ -1495,6 +1540,7 @@ pub struct MuxUdpSocket {
     masque_relay: Arc<RwLock<Option<MasqueRelayRoute>>>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
     known_direct_candidates: Arc<RwLock<Vec<SocketAddr>>>,
+    path_epoch: Arc<AtomicU64>,
     direct_confirmed: Arc<AtomicBool>,
     mux_origin: Instant,
     last_quic_rx_ms: Arc<AtomicU64>,
@@ -1883,6 +1929,8 @@ impl MuxUdpSocket {
                             alias.dual_send = None;
                             alias.rescued_to_relay = true;
                             alias.switch_count = alias.switch_count.saturating_add(1);
+                            self.direct_confirmed.store(false, Ordering::Release);
+                            self.path_epoch.fetch_add(1, Ordering::AcqRel);
                             tracing::warn!(
                                 logical_peer = %alias.logical_peer,
                                 switch_count = alias.switch_count,
@@ -1965,6 +2013,7 @@ impl MuxUdpSocket {
                     alias.dual_send = None;
                     alias.rescued_to_relay = false;
                     alias.switch_count = alias.switch_count.saturating_add(1);
+                    self.path_epoch.fetch_add(1, Ordering::AcqRel);
                     if is_active_direct_socket {
                         confirmed_direct_rx = true;
                     }
@@ -2795,6 +2844,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_rollback_cannot_revert_a_newer_path() {
+        let (_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        mux.set_logical_peer_alias(RELAY_VIRTUAL_PEER_V4, PhysicalTarget::WsRelay, None);
+        let a = "127.0.0.1:45102".parse().unwrap();
+        let b = "127.0.0.1:45103".parse().unwrap();
+        let first = mux.switch_alias_with_dual_send(PhysicalTarget::Direct(a), Duration::ZERO);
+        let next = mux.switch_alias_with_dual_send(PhysicalTarget::Direct(b), Duration::ZERO);
+        assert!(!mux.rollback_unconfirmed_path(first, PhysicalTarget::WsRelay));
+        assert!(mux.is_current_direct(next, b));
+        assert!(mux.rollback_unconfirmed_path(next, PhysicalTarget::WsRelay));
+        assert_eq!(mux.alias_snapshot().unwrap().active, PhysicalTarget::WsRelay);
+    }
+    #[tokio::test]
     async fn gso_disabled_during_dual_send_and_restores_after_expiry() {
         let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap();
         let _env = EnvVarGuard::set("QLINK_DISABLE_GSO", None);
@@ -3543,6 +3605,36 @@ mod tests {
         assert!(all.contains(&scoped_fe80));
         assert_eq!(mux.known_direct_for_family(false), Some("203.0.113.21:44331".parse().unwrap()));
         assert_eq!(mux.known_direct_for_family(true), Some(scoped_fe80));
+
+        // Handover invalidation must wipe both v4/v6 slots and candidate list even when active is Direct.
+        mux.set_logical_peer_alias(
+            RELAY_VIRTUAL_PEER_V4,
+            PhysicalTarget::Direct(pub_v4),
+            None,
+        );
+        mux.register_known_direct(pub_v6);
+        assert_eq!(mux.known_direct_for_family(false), Some(pub_v4));
+        assert_eq!(mux.known_direct_for_family(true), Some(pub_v6));
+        mux.clear_known_direct();
+        assert!(mux.known_direct_candidates().is_empty());
+        assert_eq!(mux.known_direct_for_family(false), None);
+        assert_eq!(mux.known_direct_for_family(true), None);
+    }
+
+    #[tokio::test]
+    async fn rebind_sockets_for_handover_clears_stale_relay_qad_addr() {
+        let (_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+        let pre_handover_pub: SocketAddr = "203.0.113.55:44330".parse().unwrap();
+        *mux.relay_qad_addr.write().unwrap() = Some(pre_handover_pub);
+        assert_eq!(mux.relay_observed_addr(), Some(pre_handover_pub));
+
+        let new_local = mux.rebind_sockets_for_handover().unwrap();
+        assert_ne!(new_local.port(), 0);
+        assert_eq!(
+            mux.relay_observed_addr(),
+            None,
+            "rebind_sockets_for_handover must clear stale pre-handover relay_qad_addr"
+        );
     }
 
     #[test]

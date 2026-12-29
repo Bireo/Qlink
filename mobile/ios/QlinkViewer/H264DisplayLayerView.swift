@@ -31,13 +31,18 @@ final class H264DisplayLayerController {
     private var layerRecreateInFlight = false
     private var isBackgrounded = false
     private var _allowBackgroundDecode = false
-    private var _lastRenderedFrameAt: Date? = nil
-    private var _presentedFrameCount: UInt64 = 0
-    private var _presentedFps: Float = 0
+    private var _lastSubmittedFrameAt: Date? = nil
+    private var _submittedFrameCount: UInt64 = 0
+    private var _submittedFps: Float = 0
     private var generation: UInt64 = 0
     private var waitingForKeyframe: Bool = true
-    private var hasNotifiedFirstFrame: Bool = false
-    private var firstHevcIdrAt: Date?
+    private var hasSubmittedFirstFrame: Bool = false
+    private var hasSubmittedHevcFrame = false
+    private var firstHevcIdrAt: Date? = nil
+    private var hevcStallSince: Date? = nil
+    private var hevcCleanSubmitCount: Int = 0
+    private var hevcWatchdogWork: DispatchWorkItem? = nil
+    private var hevcWatchdogSessionGen: UInt64 = 0
     private var hevcFallbackSent: Bool = false
     private var hevcLayerFailCount: Int = 0
     private var hevcLayerFailWindowStart = Date.distantPast
@@ -59,29 +64,29 @@ final class H264DisplayLayerController {
     private var proMotionDesiredFps: Float = 0
     private var proMotionLinkRunning: Bool = false
     private var userPreferredFps: Float = 60
-    private var lastFrameWallTime: CFAbsoluteTime = 0
+    private var lastEnqueueWallTime: CFAbsoluteTime = 0
     private var idlePauseWorkItem: DispatchWorkItem?
     private var emaFrameInterval: Double = 1.0 / 60.0
     private var lastDisplayRateUpdate: CFAbsoluteTime = 0
 
     /// Timestamp of the last frame cleanly enqueued into a healthy AVSampleBufferDisplayLayer.
-    var lastRenderedFrameAt: Date? {
+    var lastSubmittedFrameAt: Date? {
         stateLock.lock()
-        let v = _lastRenderedFrameAt
+        let v = _lastSubmittedFrameAt
         stateLock.unlock()
         return v
     }
 
-    var presentedFrameCount: UInt64 {
+    var submittedFrameCount: UInt64 {
         stateLock.lock()
-        let v = _presentedFrameCount
+        let v = _submittedFrameCount
         stateLock.unlock()
         return v
     }
 
-    var presentedFps: Float {
+    var submittedFps: Float {
         stateLock.lock()
-        let v = _presentedFps
+        let v = _submittedFps
         stateLock.unlock()
         return v
     }
@@ -109,12 +114,12 @@ final class H264DisplayLayerController {
     }
 
     var onNeedIdr: (() -> Void)?
-    var onFirstFrameDisplayed: (() -> Void)?
+    var onFirstFrameSubmitted: (() -> Void)?
     var onVideoAspectChanged: ((CGFloat) -> Void)?
     var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
-    var onDecodePresent: ((Float, Float) -> Void)?
+    var onDecodeSubmit: ((Float, Float) -> Void)?
     var onLocalFrameDropped: ((UInt32) -> Void)?
-    private var lastPresentAt: CFAbsoluteTime = 0
+    private var lastSubmitAt: CFAbsoluteTime = 0
 
     private func configureDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
         layer.videoGravity = .resizeAspect
@@ -152,7 +157,7 @@ final class H264DisplayLayerController {
         pendingUnits.removeAll(keepingCapacity: true)
         admissionNeedsKeyframe = true
         recreateResetRequested = true
-        _presentedFps = 0
+        _submittedFps = 0
         let shouldSwap = !layerRecreateInFlight
         if shouldSwap {
             layerRecreateInFlight = true
@@ -186,9 +191,17 @@ final class H264DisplayLayerController {
         if reschedule { pumpScheduled = true }
         stateLock.unlock()
         oldLayer.flushAndRemoveImage()
-        oldLayer.removeFromSuperlayer()
         #if os(iOS)
+        oldLayer.removeFromSuperlayer()
         attachedHostView?.ensureDisplayLayerAttached()
+        #elseif os(macOS)
+        if let hostLayer = oldLayer.superlayer {
+            newLayer.frame = oldLayer.frame
+            newLayer.autoresizingMask = oldLayer.autoresizingMask
+            newLayer.contentsScale = oldLayer.contentsScale
+            newLayer.videoGravity = oldLayer.videoGravity
+            hostLayer.replaceSublayer(oldLayer, with: newLayer)
+        }
         #endif
         if reschedule {
             queue.async { [weak self] in self?.drainPendingUnits() }
@@ -233,7 +246,7 @@ final class H264DisplayLayerController {
                 self.generation &+= 1
                 self.pendingUnits.removeAll(keepingCapacity: true)
                 self.admissionNeedsKeyframe = true
-                self._presentedFps = 0
+                self._submittedFps = 0
             }
             self.stateLock.unlock()
             self.setProMotionActive(false)
@@ -242,6 +255,9 @@ final class H264DisplayLayerController {
     }
 
     deinit {
+        let wd = hevcWatchdogWork
+        hevcWatchdogWork = nil
+        wd?.cancel()
         if let obs = foregroundObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -337,7 +353,7 @@ final class H264DisplayLayerController {
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
             self.stateLock.lock()
-            let lastWall = self.lastFrameWallTime
+            let lastWall = self.lastEnqueueWallTime
             self.stateLock.unlock()
             if now - lastWall >= 1.5 {
                 self.proMotionLink?.isPaused = true
@@ -369,10 +385,10 @@ final class H264DisplayLayerController {
         proMotionLinkRunning = false
         _videoWidth = 0
         _videoHeight = 0
-        _lastRenderedFrameAt = nil
-        _presentedFrameCount = 0
-        _presentedFps = 0
-        lastFrameWallTime = 0
+        _lastSubmittedFrameAt = nil
+        _submittedFrameCount = 0
+        _submittedFps = 0
+        lastEnqueueWallTime = 0
         let schedule = !pumpScheduled
         pumpScheduled = true
         stateLock.unlock()
@@ -510,8 +526,12 @@ final class H264DisplayLayerController {
                 pps = nil
                 formatDesc = nil
                 waitingForKeyframe = true
-                hasNotifiedFirstFrame = false
+                hasSubmittedFirstFrame = false
+                hasSubmittedHevcFrame = false
                 firstHevcIdrAt = nil
+                hevcStallSince = nil
+                hevcCleanSubmitCount = 0
+                cancelHevcWatchdogLocked()
                 hevcFallbackSent = false
                 hevcLayerFailCount = 0
                 hevcLayerFailWindowStart = .distantPast
@@ -519,6 +539,7 @@ final class H264DisplayLayerController {
                 lastIdrRecovery = .distantPast
                 lastRtpTs90k = nil
                 monotonicPts90k = 0
+                lastSubmitAt = 0
                 layer.flushAndRemoveImage()
             } else if recreated {
                 vps = nil
@@ -526,8 +547,6 @@ final class H264DisplayLayerController {
                 pps = nil
                 formatDesc = nil
                 waitingForKeyframe = true
-                firstHevcIdrAt = nil
-                hevcLayerFailCount = 0
                 notReadyBackpressureStreak = 0
                 lastRtpTs90k = nil
                 monotonicPts90k = 0
@@ -548,7 +567,7 @@ final class H264DisplayLayerController {
             // (`remaining >= 2`); never inject 5.5-7.5ms artificial latency on normal 1-2 frame LAN/5G cadence!
             if remaining >= 2 && remaining <= 4 && !keyframe {
                 let targetGap = min(0.004, max(0.0025, emaFrameInterval * 0.25))
-                let elapsed = CFAbsoluteTimeGetCurrent() - lastPresentAt
+                let elapsed = CFAbsoluteTimeGetCurrent() - lastSubmitAt
                 if elapsed < targetGap {
                     let waitSec = targetGap - elapsed
                     queue.asyncAfter(deadline: .now() + waitSec) { [weak self] in
@@ -568,8 +587,87 @@ final class H264DisplayLayerController {
         }
     }
 
+    private func cancelHevcWatchdogLocked() {
+        hevcWatchdogWork?.cancel()
+        hevcWatchdogWork = nil
+        hevcWatchdogSessionGen &+= 1
+    }
+
+    private func triggerHevcFallback(reason: String, alreadyRecreated: Bool = false) {
+        guard !hevcFallbackSent else { return }
+        hevcFallbackSent = true
+        cancelHevcWatchdogLocked()
+        waitingForKeyframe = true
+        if !alreadyRecreated {
+            recreateDisplayLayer()
+        }
+        onRequestCodecFallback?(2, 1, reason)
+        if !alreadyRecreated {
+            requestIdrThrottled(force: true)
+        }
+    }
+
+    private func armHevcWatchdogIfNeeded(markStartupIdr: Bool = false) {
+        guard !hevcFallbackSent else { return }
+        if markStartupIdr && firstHevcIdrAt == nil {
+            firstHevcIdrAt = Date()
+        }
+        guard hevcWatchdogWork == nil else { return }
+        hevcWatchdogSessionGen &+= 1
+        let token = hevcWatchdogSessionGen
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.hevcWatchdogSessionGen == token,
+                  self.activeCodec == 2,
+                  !self.hevcFallbackSent else { return }
+            self.hevcWatchdogWork = nil
+            self.stateLock.lock()
+            let bgBlocked = self.isBackgrounded && !self._allowBackgroundDecode
+            let layer = self.displayLayer
+            self.stateLock.unlock()
+            guard !bgBlocked else { return }
+            let layerFailed = (layer.status == .failed || layer.error != nil)
+            let stalledStartup = !self.hasSubmittedHevcFrame && self.firstHevcIdrAt != nil
+            let stalledOutput = layer.requiresFlushToResumeDecoding
+                || (!layer.isReadyForMoreMediaData && self.hevcStallSince != nil)
+            if stalledStartup || layerFailed || stalledOutput {
+                #if os(macOS)
+                let reason = layerFailed ? "macos_vt_hevc_layer_failed" : "macos_vt_hevc_watchdog_1200ms"
+                #else
+                let reason = layerFailed ? "ios_vt_hevc_layer_failed" : "ios_vt_hevc_watchdog_1200ms"
+                #endif
+                self.triggerHevcFallback(reason: reason)
+            }
+        }
+        hevcWatchdogWork = work
+        queue.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func recoverFailedLayer(isHevc: Bool) {
+        onLocalFrameDropped?(1)
+        waitingForKeyframe = true
+        recreateDisplayLayer()
+        if isHevc && !hevcFallbackSent {
+            let now = Date()
+            if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
+                hevcLayerFailWindowStart = now
+                hevcLayerFailCount = 0
+            }
+            hevcLayerFailCount += 1
+            // Fall back immediately if HEVC failed during startup (before 3 clean submits) or >= 3x in 5s.
+            if !hasSubmittedHevcFrame || hevcCleanSubmitCount < 3 || hevcLayerFailCount >= 3 {
+                #if os(macOS)
+                let reason = "macos_vt_hevc_layer_failed"
+                #else
+                let reason = "ios_vt_hevc_layer_failed"
+                #endif
+                triggerHevcFallback(reason: reason, alreadyRecreated: true)
+            }
+        }
+        requestIdrThrottled(force: true)
+    }
+
     private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64, codec: UInt8) {
-        let decodeStart = CFAbsoluteTimeGetCurrent()
         stateLock.lock()
         let curGen = generation
         let bgBlocked = isBackgrounded && !_allowBackgroundDecode
@@ -588,39 +686,44 @@ final class H264DisplayLayerController {
             pps = nil
             formatDesc = nil
             waitingForKeyframe = true
+            hasSubmittedHevcFrame = false
             firstHevcIdrAt = nil
+            hevcStallSince = nil
+            hevcCleanSubmitCount = 0
+            cancelHevcWatchdogLocked()
+            hevcLayerFailCount = 0
+            hevcLayerFailWindowStart = .distantPast
             layer.flush()
         }
 
-        // HEVC watchdog & self-healing:
-        // - If HEVC has ALREADY displayed frames cleanly (`hasNotifiedFirstFrame == true`), a transient
-        //   `layer.status == .failed` (e.g. Control Center, brief background, or 1 corrupt slice)
-        //   MUST recreate the display layer + request IDR and stay on HEVC instead of permanently downgrading!
-        //   Only fall back to H.264 after >=3 consecutive failures within 5s (or 1.2s startup timeout).
+        if layer.status == .failed || layer.error != nil {
+            recoverFailedLayer(isHevc: isHevc)
+            return
+        }
+
+        // 1.2s HEVC silent black-screen watchdog (cross-platform iOS & macOS):
+        // Gate startup arming on `keyframeHint` (or post-NAL IDR / VPS+SPS+PPS below) so
+        // non-keyframe P-frames arriving while `waitingForKeyframe == true` on slow 5G/relay
+        // never falsely downgrade HEVC before the first HEVC keyframe even arrives.
         if isHevc && !hevcFallbackSent {
-            let failedNow = (layer.status == .failed || layer.error != nil)
-            let timedOut = (!hasNotifiedFirstFrame && firstHevcIdrAt != nil && Date().timeIntervalSince(firstHevcIdrAt!) >= 1.2)
-            if failedNow && hasNotifiedFirstFrame {
-                let now = Date()
-                if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
-                    hevcLayerFailWindowStart = now
-                    hevcLayerFailCount = 1
-                } else {
-                    hevcLayerFailCount += 1
+            if !hasSubmittedHevcFrame {
+                if keyframeHint {
+                    armHevcWatchdogIfNeeded(markStartupIdr: true)
                 }
-                if hevcLayerFailCount < 3 {
-                    waitingForKeyframe = true
-                    recreateDisplayLayer()
-                    requestIdrThrottled(force: true)
+                if let started = firstHevcIdrAt, Date().timeIntervalSince(started) >= 1.2 {
+                    #if os(macOS)
+                    triggerHevcFallback(reason: "macos_vt_hevc_watchdog_1200ms")
+                    #else
+                    triggerHevcFallback(reason: "ios_vt_hevc_watchdog_1200ms")
+                    #endif
                     return
                 }
-            }
-            if failedNow || timedOut {
-                hevcFallbackSent = true
-                waitingForKeyframe = true
-                recreateDisplayLayer()
-                let reason = failedNow ? "ios_vt_hevc_layer_failed" : "ios_vt_hevc_watchdog_1200ms"
-                onRequestCodecFallback?(2, 1, reason)
+            } else if let stall = hevcStallSince, Date().timeIntervalSince(stall) >= 1.2 {
+                #if os(macOS)
+                triggerHevcFallback(reason: "macos_vt_hevc_watchdog_1200ms")
+                #else
+                triggerHevcFallback(reason: "ios_vt_hevc_watchdog_1200ms")
+                #endif
                 return
             }
         }
@@ -700,6 +803,19 @@ final class H264DisplayLayerController {
             }
         }
 
+        if isHevc && !hevcFallbackSent && !hasSubmittedHevcFrame
+            && (hasIdrSlice || (vps != nil && sps != nil && pps != nil)) {
+            armHevcWatchdogIfNeeded(markStartupIdr: true)
+            if let started = firstHevcIdrAt, Date().timeIntervalSince(started) >= 1.2 {
+                #if os(macOS)
+                triggerHevcFallback(reason: "macos_vt_hevc_watchdog_1200ms")
+                #else
+                triggerHevcFallback(reason: "ios_vt_hevc_watchdog_1200ms")
+                #endif
+                return
+            }
+        }
+
         if paramChanged {
             let newDesc: CMVideoFormatDescription?
             if isHevc, let vps, let sps, let pps {
@@ -766,16 +882,18 @@ final class H264DisplayLayerController {
 
         var needDecoderReset = paramChanged
         if layer.status == .failed || layer.error != nil {
-            waitingForKeyframe = true
             notReadyBackpressureStreak = 0
-            recreateDisplayLayer()
-            requestIdrThrottled(force: true)
+            recoverFailedLayer(isHevc: isHevc)
             return
         }
         if layer.requiresFlushToResumeDecoding {
             layer.flush()
             notReadyBackpressureStreak = 0
             needDecoderReset = true
+            if isHevc && hevcStallSince == nil {
+                hevcStallSince = Date()
+                armHevcWatchdogIfNeeded()
+            }
             if !isIdr {
                 waitingForKeyframe = true
                 requestIdrThrottled(force: false)
@@ -797,6 +915,10 @@ final class H264DisplayLayerController {
                     notReadyBackpressureStreak = 0
                     layer.flush()
                     waitingForKeyframe = true
+                    if isHevc && hevcStallSince == nil {
+                        hevcStallSince = Date()
+                        armHevcWatchdogIfNeeded()
+                    }
                     onLocalFrameDropped?(1)
                     requestIdrThrottled(force: false)
                     return
@@ -882,19 +1004,23 @@ final class H264DisplayLayerController {
             }
         }
 
-        let enqueueStart = CFAbsoluteTimeGetCurrent()
-        layer.enqueue(sampleBuf)
-        let afterEnqueue = CFAbsoluteTimeGetCurrent()
-        // Never mark a failed layer enqueue as rendered/displayed! Immediately recreate and request IDR.
-        if layer.status == .failed || layer.error != nil {
-            waitingForKeyframe = true
-            recreateDisplayLayer()
-            requestIdrThrottled(force: true)
+        stateLock.lock()
+        guard generation == expectedGen, displayLayer === layer,
+              !sessionResetRequested, !isBackgrounded || _allowBackgroundDecode else {
+            stateLock.unlock()
             return
         }
-        let decMs = Float(max(0.05, (afterEnqueue - decodeStart) * 1000.0))
-        if lastPresentAt > 0 {
-            let rawDt = afterEnqueue - lastPresentAt
+        let enqueueStart = CACurrentMediaTime()
+        layer.enqueue(sampleBuf)
+        let handoffMs = Float(max(0.05, (CACurrentMediaTime() - enqueueStart) * 1000))
+        let afterEnqueue = CFAbsoluteTimeGetCurrent()
+        if layer.status == .failed || layer.error != nil {
+            stateLock.unlock()
+            recoverFailedLayer(isHevc: isHevc)
+            return
+        }
+        if lastSubmitAt > 0 {
+            let rawDt = afterEnqueue - lastSubmitAt
             // Ignore sub-4ms radio burst back-to-back timestamps so HUD/ProMotion doesn't see fake 200fps
             if rawDt >= 0.004 {
                 let dt = max(0.007, min(0.5, rawDt))
@@ -902,34 +1028,33 @@ final class H264DisplayLayerController {
             }
         }
         let liveFps = Float(1.0 / max(0.006, emaFrameInterval))
-        // `DisplayImmediately = true` presents on the next VSync; measure enqueue + display handoff latency.
-        let activeHz: Float = liveFps > 68 ? 120.0 : (liveFps <= 34 ? 30.0 : 60.0)
-        let vsyncHalfMs: Float = 500.0 / activeHz
-        let handoffMs = Float(max(0.0, (afterEnqueue - enqueueStart) * 1000.0))
-        lastPresentAt = afterEnqueue
-        stateLock.lock()
-        lastFrameWallTime = afterEnqueue
-        _lastRenderedFrameAt = Date()
-        _presentedFrameCount &+= 1
-        _presentedFps = liveFps
+        lastSubmitAt = afterEnqueue
+        lastEnqueueWallTime = afterEnqueue
+        _lastSubmittedFrameAt = Date()
+        _submittedFrameCount &+= 1
+        _submittedFps = liveFps
         let currentActiveFps = proMotionActiveFps
         stateLock.unlock()
-        onDecodePresent?(decMs, handoffMs + vsyncHalfMs * 0.5)
+        // AVSampleBufferDisplayLayer supplies submission timing.
+        onDecodeSubmit?(0, handoffMs)
+        if isHevc {
+            hasSubmittedHevcFrame = true
+            hevcCleanSubmitCount += 1
+            hevcStallSince = nil
+            cancelHevcWatchdogLocked()
+        }
         if isIdr {
             waitingForKeyframe = false
-            if isHevc && firstHevcIdrAt == nil {
-                firstHevcIdrAt = Date()
-            }
         }
-        if !hasNotifiedFirstFrame {
-            hasNotifiedFirstFrame = true
+        if !hasSubmittedFirstFrame {
+            hasSubmittedFirstFrame = true
             stateLock.lock()
             proMotionWanted = true
             let floorFps = userPreferredFps
             stateLock.unlock()
             lastDisplayRateUpdate = afterEnqueue
             setProMotionActive(true, preferredFps: max(liveFps, floorFps))
-            onFirstFrameDisplayed?()
+            onFirstFrameSubmitted?()
         } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75)
             || (currentActiveFps > 0 && liveFps > currentActiveFps + 15)
             || (currentActiveFps == 0 && liveFps > 68) {
@@ -1012,10 +1137,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
     var keyboardPanY: CGFloat = 0
     let pinchZoomEnabled: Bool
     let resetZoomTick: Int
-    let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ viewPt: CGPoint, _ phase: UITouch.Phase) -> Void
+    let onTouch: (_ x: Float, _ y: Float, _ relDx: Float, _ relDy: Float, _ viewPt: CGPoint, _ phase: UITouch.Phase, _ timestamp: TimeInterval) -> Void
     let onTwoFingerScroll: (_ dx: Int32, _ dy: Int32) -> Void
     let onTwoFingerRightClick: () -> Void
     var onThreeFingerMiddleClick: (() -> Void)? = nil
+    var onThreeFingerQuickTap: ((_ cx: Float, _ cy: Float) -> Void)? = nil
+    var onThreeFingerHoldRightClick: ((_ cx: Float, _ cy: Float) -> Void)? = nil
     var onCanvasTouchActiveChanged: ((Bool) -> Void)? = nil
     var isTouchMode: Bool = false
     var isPrecisionPointerMode: Bool = false
@@ -1026,15 +1153,23 @@ struct H264DisplayLayerView: UIViewRepresentable {
     var onTwoFingerScrollAnchor: ((_ x: Float, _ y: Float) -> Void)? = nil
     var canStartOneFingerInertia: (() -> Bool)? = nil
     var onNativeTouchFrame: ((_ pointerIds: [UInt32], _ phases: [UInt8], _ xs: [Float], _ ys: [Float]) -> Void)? = nil
-    var onNativeTouchRightClick: ((_ x: Float, _ y: Float) -> Void)? = nil
+    var onPencil: ((Float, Float, UITouch.Phase) -> Void)? = nil
+
+    var onNativeTap: ((Float, Float) -> Void)? = nil
+    var onStageAttached: ((UIView) -> Void)? = nil
+    var onViewportGesture: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> TouchDisplayView {
         let v = TouchDisplayView(controller: controller)
+        onStageAttached?(v)
+        v.onViewportGesture = onViewportGesture
         v.pinchZoomEnabled = pinchZoomEnabled
         v.onTouch = onTouch
         v.onTwoFingerScroll = onTwoFingerScroll
         v.onTwoFingerRightClick = onTwoFingerRightClick
         v.onThreeFingerMiddleClick = onThreeFingerMiddleClick
+        v.onThreeFingerQuickTap = onThreeFingerQuickTap
+        v.onThreeFingerHoldRightClick = onThreeFingerHoldRightClick
         v.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
         v.isTouchMode = isTouchMode
         v.isPrecisionPointerMode = isPrecisionPointerMode
@@ -1045,28 +1180,26 @@ struct H264DisplayLayerView: UIViewRepresentable {
         v.onTwoFingerScrollAnchor = onTwoFingerScrollAnchor
         v.canStartOneFingerInertia = canStartOneFingerInertia
         v.onNativeTouchFrame = onNativeTouchFrame
-        v.onNativeTouchRightClick = onNativeTouchRightClick
+        v.onNativeTap = onNativeTap
+        v.onPencil = onPencil
         v.onViewportChanged = { scale, pan in
-            DispatchQueue.main.async {
-                if abs(zoomScale - scale) > 0.005 {
-                    zoomScale = scale
-                }
-                if hypot(panOffset.x - pan.x, panOffset.y - pan.y) > 0.25 {
-                    panOffset = pan
-                }
-            }
+            if zoomScale != scale { zoomScale = scale }
+            if panOffset != pan { panOffset = pan }
         }
         v.lastResetTick = resetZoomTick
         return v
     }
 
     func updateUIView(_ uiView: TouchDisplayView, context: Context) {
+        uiView.onViewportGesture = onViewportGesture
         let wasTablet = uiView.isTabletTouchMode
         uiView.pinchZoomEnabled = pinchZoomEnabled
         uiView.onTouch = onTouch
         uiView.onTwoFingerScroll = onTwoFingerScroll
         uiView.onTwoFingerRightClick = onTwoFingerRightClick
         uiView.onThreeFingerMiddleClick = onThreeFingerMiddleClick
+        uiView.onThreeFingerQuickTap = onThreeFingerQuickTap
+        uiView.onThreeFingerHoldRightClick = onThreeFingerHoldRightClick
         uiView.onCanvasTouchActiveChanged = onCanvasTouchActiveChanged
         uiView.isTouchMode = isTouchMode
         uiView.isPrecisionPointerMode = isPrecisionPointerMode
@@ -1077,7 +1210,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.onTwoFingerScrollAnchor = onTwoFingerScrollAnchor
         uiView.canStartOneFingerInertia = canStartOneFingerInertia
         uiView.onNativeTouchFrame = onNativeTouchFrame
-        uiView.onNativeTouchRightClick = onNativeTouchRightClick
+        uiView.onNativeTap = onNativeTap
+        uiView.onPencil = onPencil
         if wasTablet && (!isTabletTouchMode || !isTouchMode) {
             uiView.cancelAllNativeTouches()
         }
@@ -1094,11 +1228,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
     final class TouchDisplayView: UIView, UIGestureRecognizerDelegate {
         let controller: H264DisplayLayerController
         var pinchZoomEnabled: Bool = true
-        var onTouch: ((Float, Float, Float, Float, CGPoint, UITouch.Phase) -> Void)?
+        var onTouch: ((Float, Float, Float, Float, CGPoint, UITouch.Phase, TimeInterval) -> Void)?
         var onTwoFingerScroll: ((Int32, Int32) -> Void)?
         var onTwoFingerRightClick: (() -> Void)?
         var onThreeFingerMiddleClick: (() -> Void)?
+        var onThreeFingerQuickTap: ((Float, Float) -> Void)?
+        var onThreeFingerHoldRightClick: ((Float, Float) -> Void)?
         var onCanvasTouchActiveChanged: ((Bool) -> Void)?
+        var onViewportGesture: (() -> Void)?
         var onViewportChanged: ((CGFloat, CGPoint) -> Void)?
         var isTouchMode: Bool = false
         var isPrecisionPointerMode: Bool = false
@@ -1109,23 +1246,40 @@ struct H264DisplayLayerView: UIViewRepresentable {
         var onTwoFingerScrollAnchor: ((Float, Float) -> Void)?
         var canStartOneFingerInertia: (() -> Bool)?
         var onNativeTouchFrame: (([UInt32], [UInt8], [Float], [Float]) -> Void)?
-        var onNativeTouchRightClick: ((Float, Float) -> Void)?
+        var onPencil: ((Float, Float, UITouch.Phase) -> Void)?
         var lastResetTick: Int = 0
 
         private var ignoredLetterboxTouches: Set<ObjectIdentifier> = []
         private var activeNativeTouches: [ObjectIdentifier: (id: UInt32, x: Float, y: Float, startPt: CGPoint)] = [:]
+        var onNativeTap: ((Float, Float) -> Void)?
+        private var nativeTapCandidate: ObjectIdentifier?
         private var nextNativeTouchId: UInt32 = 1
-        private var tabletLongPressWork: DispatchWorkItem? = nil
+        private var ignoredPalms = Set<ObjectIdentifier>()
+        private var pencil: UITouch?
+        private var pencilPoint: (Float, Float) = (0, 0)
 
         private var scale: CGFloat = 1.0
         private var panOffset: CGPoint = .zero
         private var keyboardPanY: CGFloat = 0
         private var lastLayoutBounds: CGSize = .zero
         private var lastLayoutAspect: CGFloat = 0
-        private var pinchStartScale: CGFloat = 1.0
+        // Layout callbacks may run inside updateUIView. Publish only the latest frame and
+        // never replay a previous SwiftUI snapshot over an unacknowledged UIKit gesture.
+        private var publicationPending = false
+        private var tabletViewportOwned = false
+        private var rawPinchScale: CGFloat = 1
+        private var previousPinchScale: CGFloat = 1
+        private func publishViewport() {
+            guard !publicationPending else { return }
+            publicationPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onViewportChanged?(self.scale, self.panOffset)
+                self.publicationPending = false
+            }
+        }
         private var pinchStartPan: CGPoint = .zero
         private var pinchAnchor: CGPoint = .zero
-        private var panStartOffset: CGPoint = .zero
         private var lastTwoFingerPt: CGPoint = .zero
         private var scrollAccumX: CGFloat = 0
         private var scrollAccumY: CGFloat = 0
@@ -1153,6 +1307,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var multiTouchWaitingZero = false
         private var twoFingerMoved = false
         private var threeFingerMoved = false
+        private var threeFingerChordActive = false
+        private var threeFingerHoldFired = false
+        private var threeFingerQuickTapSlopExceeded = false
+        private var threeFingerChordStartTs: CFTimeInterval = 0
+        private var threeFingerPeakCount: Int = 0
+        private var threeFingerCentroidViewPt: CGPoint = .zero
+        private var threeFingerChordStarts: [ObjectIdentifier: CGPoint] = [:]
+        private var threeFingerHoldWork: DispatchWorkItem? = nil
         private var gestureContaminated = false
         private var trackedTouchStarts: [ObjectIdentifier: CGPoint] = [:]
         private var lastReportedCanvasTouchActive = false
@@ -1169,14 +1331,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             pinch.delegate = self
-            pinch.cancelsTouchesInView = true
+            pinch.cancelsTouchesInView = false
             addGestureRecognizer(pinch)
 
             let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
             twoFingerPan.minimumNumberOfTouches = 2
             twoFingerPan.maximumNumberOfTouches = 2
             twoFingerPan.delegate = self
-            twoFingerPan.cancelsTouchesInView = true
+            twoFingerPan.cancelsTouchesInView = false
             addGestureRecognizer(twoFingerPan)
 
             let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
@@ -1186,19 +1348,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
             twoFingerTap.cancelsTouchesInView = true
             addGestureRecognizer(twoFingerTap)
 
-            let threeFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleThreeFingerTap(_:)))
-            threeFingerTap.numberOfTouchesRequired = 3
-            threeFingerTap.numberOfTapsRequired = 1
-            threeFingerTap.delegate = self
-            threeFingerTap.cancelsTouchesInView = true
-            addGestureRecognizer(threeFingerTap)
-
-            // Strict anti-misfire: 2-finger & 3-finger taps must fail if pinch or 2-finger pan succeeds
-            twoFingerTap.require(toFail: threeFingerTap)
+            // Strict anti-misfire: 2-finger tap must fail if pinch or 2-finger pan succeeds;
+            // 3-finger hold (right-click) & 3-finger quick tap (virtual mouse / middle-click)
+            // are handled directly by our unified touch-chord state machine in `dispatch(...)`.
             twoFingerTap.require(toFail: pinch)
             twoFingerTap.require(toFail: twoFingerPan)
-            threeFingerTap.require(toFail: pinch)
-            threeFingerTap.require(toFail: twoFingerPan)
         }
         required init?(coder: NSCoder) { fatalError() }
 
@@ -1206,13 +1360,13 @@ struct H264DisplayLayerView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldReceive touch: UITouch
         ) -> Bool {
+            if touch.type == .pencil || pencil != nil || ignoredPalms.contains(ObjectIdentifier(touch)) { return false }
             if GCMouse.current != nil && touch.type == .indirectPointer {
                 return false
             }
-            // In native Windows multi-touch mode (Tablet Touch), forward all multi-touch contacts
-            // straight to `InjectTouchInput` without UIKit recognizers stealing or cancelling touches.
             if isTouchMode && isTabletTouchMode {
-                return false
+                if gestureRecognizer is UIPinchGestureRecognizer { return pinchZoomEnabled }
+                return gestureRecognizer is UIPanGestureRecognizer && scale > 1.01
             }
             return true
         }
@@ -1229,15 +1383,61 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return true
         }
 
+        private func cancelThreeFingerChord(markMoved: Bool) {
+            threeFingerHoldWork?.cancel()
+            threeFingerHoldWork = nil
+            threeFingerChordActive = false
+            threeFingerChordStarts.removeAll()
+            if markMoved {
+                threeFingerMoved = true
+                threeFingerQuickTapSlopExceeded = true
+            }
+        }
+
+        /// Discard the old chord before changing input routes. UIKit can deliver the
+        /// remaining up events after a sheet appears or the app becomes inactive.
+        func interruptInput() {
+            stopScrollInertia()
+            cancelPencil()
+            cancelActiveSingleTouch()
+            cancelAllNativeTouches()
+            cancelThreeFingerChord(markMoved: false)
+            threeFingerHoldFired = false
+            threeFingerPeakCount = 0
+            threeFingerQuickTapSlopExceeded = false
+            for recognizer in gestureRecognizers ?? [] where recognizer.isEnabled {
+                recognizer.isEnabled = false
+                recognizer.isEnabled = true
+            }
+            trackedTouchStarts.removeAll()
+            twoFingerChordStarts.removeAll()
+            ignoredLetterboxTouches.removeAll()
+            ignoredPalms.removeAll()
+            isMultiTouchGestureActive = false
+            multiTouchWaitingZero = false
+            tabletViewportOwned = false
+            twoFingerChordValid = false
+            twoFingerMode = .undecided
+            reportCanvasTouchActive(false)
+        }
+
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
             if newWindow == nil {
                 stopScrollInertia()
+                cancelPencil()
+                cancelActiveSingleTouch()
                 cancelAllNativeTouches()
+                cancelThreeFingerChord(markMoved: false)
+                threeFingerHoldFired = false
+                threeFingerPeakCount = 0
             }
         }
 
         deinit {
+            let holdWork = threeFingerHoldWork
+            threeFingerHoldWork = nil
+            holdWork?.cancel()
             let link = scrollInertiaLink
             scrollInertiaLink = nil
             if let link {
@@ -1286,7 +1486,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     let prev = panOffset
                     clampPan()
                     if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
-                        onViewportChanged?(scale, panOffset)
+                        publishViewport()
                     }
                 }
             }
@@ -1306,7 +1506,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 clampPan()
                 applyTransform(animated: false)
                 if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
-                    onViewportChanged?(scale, panOffset)
+                    publishViewport()
                 }
             }
         }
@@ -1315,11 +1515,11 @@ struct H264DisplayLayerView: UIViewRepresentable {
             scale = 1.0
             panOffset = .zero
             applyTransform(animated: animated)
-            onViewportChanged?(1.0, .zero)
+            publishViewport()
         }
 
         func applyExternalPanIfNeeded(_ targetPan: CGPoint) {
-            guard scale > 1.01, !isMultiTouchGestureActive else { return }
+            guard scale > 1.01, !publicationPending, !isMultiTouchGestureActive else { return }
             guard hypot(panOffset.x - targetPan.x, panOffset.y - targetPan.y) > 0.25 else { return }
             panOffset = targetPan
             clampPan()
@@ -1327,9 +1527,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         func setKeyboardPanY(_ targetY: CGFloat) {
-            guard abs(keyboardPanY - targetY) > 0.5 else { return }
+            guard keyboardPanY != targetY else { return }
             keyboardPanY = targetY
-            applyTransform(animated: true)
+            applyTransform(animated: !isMultiTouchGestureActive && activeSingleTouch == nil)
         }
 
         private func cancelActiveSingleTouch() {
@@ -1337,33 +1537,24 @@ struct H264DisplayLayerView: UIViewRepresentable {
             activeSingleTouch = nil
             lastSingleViewPt = nil
             if hadActive {
-                onTouch?(0, 0, 0, 0, .zero, .cancelled)
+                onTouch?(0, 0, 0, 0, .zero, .cancelled, 0)
             }
         }
 
         @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
             guard gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated else { return }
+            let gap = twoFingerChordSecondDownTs - twoFingerChordFirstDownTs
+            guard twoFingerChordValid, twoFingerChordPeakCount == 2, gap >= 0, gap <= 0.160 else { return }
             if isTouchMode {
-                let gap = twoFingerChordSecondDownTs - twoFingerChordFirstDownTs
-                let withinGap = twoFingerChordPeakCount == 2 && gap >= 0 && gap <= 0.160
-                if twoFingerChordValid && withinGap {
-                    cancelActiveSingleTouch()
-                    let cPt = gr.location(in: self)
-                    let (cx, cy) = normalizedDesktopPoint(from: cPt)
-                    onTwoFingerPrecisionToggle?(cx, cy)
-                }
+                cancelActiveSingleTouch()
+                let cPt = gr.location(in: self)
+                let (cx, cy) = normalizedDesktopPoint(from: cPt)
+                onTwoFingerPrecisionToggle?(cx, cy)
                 // Strictly suppress right-click in touch mode
                 return
             }
             cancelActiveSingleTouch()
             onTwoFingerRightClick?()
-        }
-
-        @objc private func handleThreeFingerTap(_ gr: UITapGestureRecognizer) {
-            if gr.state == .ended && !twoFingerMoved && !threeFingerMoved && !gestureContaminated {
-                cancelActiveSingleTouch()
-                onThreeFingerMiddleClick?()
-            }
         }
 
         private func stopScrollInertia() {
@@ -1436,8 +1627,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func finishMultiTouchSafely(remainingTouches: Int = 0) {
-            twoFingerMoved = false
-            twoFingerMode = .undecided
+            // A simultaneous recognizer may still own the pinch. Keep ownership
+            // until the next fresh touch so the remaining finger cannot start a scroll.
             if remainingTouches == 0 && trackedTouchStarts.isEmpty {
                 multiTouchWaitingZero = false
                 isMultiTouchGestureActive = false
@@ -1447,53 +1638,85 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
         }
 
+        // The camera overlay owns hit testing over the game. Use the same viewport
+        // integration and clipping as the canvas, with centers in window coordinates.
+        func transformFromCamera(center: CGPoint, factor: CGFloat?) {
+            guard pencil == nil, !isMultiTouchGestureActive else { return }
+            let sample = convert(center, from: nil)
+            guard let factor else {
+                stopScrollInertia()
+                onViewportGesture?()
+                pinchStartPan = panOffset
+                rawPinchScale = scale
+                pinchAnchor = sample
+                return
+            }
+            guard factor.isFinite, factor > 0 else { return }
+            if pinchZoomEnabled { rawPinchScale = min(5, max(1, rawPinchScale * factor)) }
+            applyPinchSample(sample)
+        }
+
+        private func applyPinchSample(_ sample: CGPoint) {
+            let center = hypot(sample.x - pinchAnchor.x, sample.y - pinchAnchor.y) < 0.6 ? pinchAnchor : sample
+            let next = rawPinchScale
+            let zoomChanged = abs(next - scale) >= scale * 0.003 || next == 1 || next == 5
+            let ratio = zoomChanged ? next / scale : 1
+            guard ratio != 1 || center != pinchAnchor else { return }
+            if zoomChanged { scale = next }
+            let ax = pinchAnchor.x - bounds.midX
+            let ay = pinchAnchor.y - bounds.midY - keyboardPanY
+            panOffset = CGPoint(
+                x: ax * (1 - ratio) + pinchStartPan.x * ratio + center.x - pinchAnchor.x,
+                y: ay * (1 - ratio) + pinchStartPan.y * ratio + center.y - pinchAnchor.y
+            )
+            clampPan()
+            pinchStartPan = panOffset
+            pinchAnchor = center
+            applyTransform(animated: false)
+            publishViewport()
+        }
+
         @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
-            guard pinchZoomEnabled else { return }
+            guard pinchZoomEnabled, pencil == nil else { return }
             switch gr.state {
             case .began:
                 stopScrollInertia()
+                onViewportGesture?()
                 isMultiTouchGestureActive = true
                 multiTouchWaitingZero = false
                 cancelActiveSingleTouch()
-                pinchStartScale = scale
+                rawPinchScale = scale
+                previousPinchScale = 1
                 pinchStartPan = panOffset
                 pinchAnchor = gr.location(in: self)
             case .changed:
-                if twoFingerMode == .scrollOrPan { return }
-                if twoFingerMode == .undecided {
-                    guard abs(gr.scale - 1.0) >= 0.10 else { return }
+                guard gr.numberOfTouches == 2, gr.scale.isFinite, gr.scale > 0 else { return }
+                if twoFingerMode != .pinch {
+                    let takingOverPan = twoFingerMode == .scrollOrPan
+                    guard abs(gr.scale - 1) >= (takingOverPan ? 0.09 : 0.05) else { return }
+                    takeTabletViewport()
+                    if takingOverPan {
+                        pinchStartPan = panOffset
+                        pinchAnchor = gr.location(in: self)
+                    }
                     twoFingerMode = .pinch
                     twoFingerChordValid = false
-                    pinchStartScale = scale
-                    pinchStartPan = panOffset
-                    pinchAnchor = gr.location(in: self)
-                    gr.scale = 1.0
                 }
                 twoFingerMoved = true
                 twoFingerChordValid = false
-                let nextScale = max(1.0, min(5.0, pinchStartScale * gr.scale))
-                let ratio = nextScale / max(1.0, pinchStartScale)
-                scale = nextScale
-                if scale <= 1.01 {
-                    scale = 1.0
-                    panOffset = .zero
-                } else {
-                    let ax = pinchAnchor.x - bounds.midX
-                    let ay = pinchAnchor.y - bounds.midY
-                    panOffset = CGPoint(
-                        x: ax * (1.0 - ratio) + pinchStartPan.x * ratio,
-                        y: ay * (1.0 - ratio) + pinchStartPan.y * ratio
-                    )
-                    clampPan()
-                }
-                applyTransform(animated: false)
-                onViewportChanged?(scale, panOffset)
+                cancelThreeFingerChord(markMoved: true)
+                // Integrate from the last *clamped* frame. Otherwise motion beyond a
+                // boundary must be unwound before the desktop can move again.
+                rawPinchScale = min(5, max(1, rawPinchScale * gr.scale / previousPinchScale))
+                previousPinchScale = gr.scale
+                let sample = gr.location(in: self)
+                applyPinchSample(sample)
             case .ended, .cancelled, .failed:
-                if scale < 1.05 {
+                if twoFingerMode == .pinch && scale <= 1.01 {
                     scale = 1.0
                     panOffset = .zero
                     applyTransform(animated: true)
-                    onViewportChanged?(1.0, .zero)
+                    publishViewport()
                 }
                 finishMultiTouchSafely(remainingTouches: gr.numberOfTouches)
             default: break
@@ -1501,46 +1724,43 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
+            guard pencil == nil else { return }
             switch gr.state {
             case .began:
                 stopScrollInertia()
+                onViewportGesture?()
                 isMultiTouchGestureActive = true
                 multiTouchWaitingZero = false
                 twoFingerMoved = false
                 cancelActiveSingleTouch()
-                panStartOffset = panOffset
                 lastTwoFingerPt = gr.translation(in: self)
                 scrollAccumX = 0
                 scrollAccumY = 0
                 twoFingerScrollAnchored = false
                 twoFingerScrollAnchorPt = gr.location(in: self)
             case .changed:
-                if twoFingerMode == .pinch { return }
+                if twoFingerMode == .pinch || gr.numberOfTouches != 2 { return }
                 let tr = gr.translation(in: self)
-                // 12pt deadzone protects 2-finger tap right-click while engaging trackpad scroll cleanly
-                if !twoFingerMoved && hypot(tr.x, tr.y) >= 12.0 {
+                // Use centroid travel for ownership, independent of individual finger travel.
+                if twoFingerMode == .undecided && hypot(tr.x, tr.y) >= 8.0 {
                     twoFingerMoved = true
                     twoFingerChordValid = false
-                    if twoFingerMode == .undecided {
-                        twoFingerMode = .scrollOrPan
-                    }
-                    panStartOffset = panOffset
+                    cancelThreeFingerChord(markMoved: true)
+                    twoFingerMode = .scrollOrPan
                     lastTwoFingerPt = tr
                 }
-                guard twoFingerMoved else { return }
-                // In Phone Direct Touch mode, 1-finger swipe pans zoomed viewport while 2-finger pan
-                // ALWAYS scrolls remote pages (even when zoomed in!).
-                let directTouchMode = isTouchMode && !isTabletTouchMode && !isPrecisionPointerMode
-                let twoFingerPansViewport = pinchZoomEnabled && scale > 1.02 && !directTouchMode
-                if twoFingerPansViewport {
+                guard twoFingerMode == .scrollOrPan else { return }
+                if scale > 1.01 {
+                    takeTabletViewport()
                     let stepX = tr.x - lastTwoFingerPt.x
                     let stepY = tr.y - lastTwoFingerPt.y
                     lastTwoFingerPt = tr
                     panOffset = CGPoint(x: panOffset.x + stepX, y: panOffset.y + stepY)
                     clampPan()
                     applyTransform(animated: false)
-                    onViewportChanged?(scale, panOffset)
+                    publishViewport()
                 } else {
+                    guard !(isTouchMode && isTabletTouchMode) else { return }
                     var stepX = tr.x - lastTwoFingerPt.x
                     var stepY = tr.y - lastTwoFingerPt.y
                     lastTwoFingerPt = tr
@@ -1566,7 +1786,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                         scrollAccumX -= CGFloat(ticks) * threshold
                     }
                     if wx != 0 || wy != 0 {
-                        if directTouchMode && !twoFingerScrollAnchored {
+                        if isTouchMode && !isPrecisionPointerMode && !twoFingerScrollAnchored {
                             twoFingerScrollAnchored = true
                             let anchorPt = twoFingerScrollAnchorPt ?? gr.location(in: self)
                             if videoContentRect().insetBy(dx: -4, dy: -4).contains(anchorPt) {
@@ -1578,8 +1798,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                 }
             case .ended, .cancelled, .failed:
-                let directTouchMode = isTouchMode && !isTabletTouchMode && !isPrecisionPointerMode
-                let twoFingerDrivesScroll = directTouchMode || (!pinchZoomEnabled || scale <= 1.02)
+                let twoFingerDrivesScroll = scale <= 1.01 && !(isTouchMode && isTabletTouchMode)
                 if gr.state == .ended && twoFingerMoved && twoFingerMode != .pinch && twoFingerDrivesScroll {
                     let v = gr.velocity(in: self)
                     startScrollInertia(vx: v.x, vy: v.y)
@@ -1599,6 +1818,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         private func applyTransform(animated: Bool) {
             CATransaction.begin()
+            if !animated && controller.displayLayer.animation(forKey: "transform") != nil {
+                controller.displayLayer.removeAnimation(forKey: "transform")
+            }
             CATransaction.setDisableActions(!animated)
             CATransaction.setAnimationDuration(0.24)
             var t = CATransform3DIdentity
@@ -1645,7 +1867,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return Float(max(0.0, min(1.0, rel / span)))
         }
 
-        private func normalizedDesktopPoint(from viewPoint: CGPoint) -> (Float, Float) {
+        private func normalizedDesktopPoint(from viewPoint: CGPoint, exact: Bool = false) -> (Float, Float) {
             let bw = max(1, bounds.width)
             let bh = max(1, bounds.height)
             let z = max(1.0, scale)
@@ -1656,6 +1878,10 @@ struct H264DisplayLayerView: UIViewRepresentable {
             let easeBand = 4.0 / z
             let relX = unzoomedX - vx0
             let relY = unzoomedY - vy0
+            if exact {
+                return (Float(min(1, max(0, relX / max(1, vidW)))),
+                        Float(min(1, max(0, relY / max(1, vidH)))))
+            }
             let nx = Self.ergonomicEdgeAxis(relX, span: vidW, hardSnap: hardSnap, easeBand: easeBand)
             let ny = Self.ergonomicEdgeAxis(relY, span: vidH, hardSnap: hardSnap, easeBand: easeBand)
             return (nx, ny)
@@ -1683,9 +1909,15 @@ struct H264DisplayLayerView: UIViewRepresentable {
             return CGRect(x: left, y: top, width: vidW * z, height: vidH * z)
         }
 
+        private func takeTabletViewport() {
+            guard isTouchMode && isTabletTouchMode && !tabletViewportOwned else { return }
+            tabletViewportOwned = true
+            cancelAllNativeTouches()
+            reportCanvasTouchActive(false)
+        }
+
         func cancelAllNativeTouches() {
-            tabletLongPressWork?.cancel()
-            tabletLongPressWork = nil
+            nativeTapCandidate = nil
             guard !activeNativeTouches.isEmpty else { return }
             var ids: [UInt32] = []
             var phases: [UInt8] = []
@@ -1705,6 +1937,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         private func dispatchNativeTabletTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
             var changedIds: [ObjectIdentifier: UInt8] = [:]
+            var completedTap: (Float, Float)?
             var emittedContacts: [(id: UInt32, phase: UInt8, x: Float, y: Float)] = []
 
             for t in touches {
@@ -1716,31 +1949,30 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     guard activeNativeTouches.count < 5 else { continue }
                     let id = nextNativeTouchId
                     nextNativeTouchId = nextNativeTouchId >= 10_000 ? 1 : nextNativeTouchId + 1
+                    nativeTapCandidate = activeNativeTouches.isEmpty && touches.count == 1 ? key : nil
                     activeNativeTouches[key] = (id: id, x: nx, y: ny, startPt: pt)
                     changedIds[key] = 1 // Down
                     emittedContacts.append((id: id, phase: 1, x: nx, y: ny))
                 case .moved:
                     guard var cur = activeNativeTouches[key] else { continue }
-                    if hypot(pt.x - cur.startPt.x, pt.y - cur.startPt.y) > 10.0 {
-                        tabletLongPressWork?.cancel()
-                        tabletLongPressWork = nil
-                    }
+                    if hypot(pt.x - cur.startPt.x, pt.y - cur.startPt.y) > 10 { nativeTapCandidate = nil }
                     cur.x = nx
                     cur.y = ny
                     activeNativeTouches[key] = cur
                     changedIds[key] = 2 // Move
                     emittedContacts.append((id: cur.id, phase: 2, x: nx, y: ny))
                 case .ended:
-                    tabletLongPressWork?.cancel()
-                    tabletLongPressWork = nil
                     if let cur = activeNativeTouches.removeValue(forKey: key) {
+                        if nativeTapCandidate == key && hypot(pt.x - cur.startPt.x, pt.y - cur.startPt.y) <= 10 {
+                            completedTap = (nx, ny)
+                        }
+                        nativeTapCandidate = nil
                         changedIds[key] = 3 // Up
                         emittedContacts.append((id: cur.id, phase: 3, x: nx, y: ny))
                     }
                 case .cancelled:
-                    tabletLongPressWork?.cancel()
-                    tabletLongPressWork = nil
                     if let cur = activeNativeTouches.removeValue(forKey: key) {
+                        nativeTapCandidate = nil
                         changedIds[key] = 4 // Cancel
                         emittedContacts.append((id: cur.id, phase: 4, x: nx, y: ny))
                     }
@@ -1754,25 +1986,6 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 emittedContacts.append((id: cur.id, phase: 2, x: cur.x, y: cur.y))
             }
 
-            // Arm single-finger stationary long-press right-click (cancel immediately if 2nd finger lands!)
-            if phase == .began {
-                if activeNativeTouches.count == 1, let only = activeNativeTouches.values.first {
-                    tabletLongPressWork?.cancel()
-                    let anchorX = only.x
-                    let anchorY = only.y
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.activeNativeTouches.count == 1 else { return }
-                        self.cancelAllNativeTouches()
-                        self.onNativeTouchRightClick?(anchorX, anchorY)
-                    }
-                    tabletLongPressWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
-                } else {
-                    tabletLongPressWork?.cancel()
-                    tabletLongPressWork = nil
-                }
-            }
-
             reportCanvasTouchActive(!activeNativeTouches.isEmpty)
             guard !emittedContacts.isEmpty else { return }
             let ids = emittedContacts.map(\.id)
@@ -1780,10 +1993,75 @@ struct H264DisplayLayerView: UIViewRepresentable {
             let xs = emittedContacts.map(\.x)
             let ys = emittedContacts.map(\.y)
             onNativeTouchFrame?(ids, phases, xs, ys)
+            // Changing the projection between a native down and up makes the host
+            // interpret a tap as a drag. Move only after the up has been sent.
+            if let tap = completedTap { onNativeTap?(tap.0, tap.1) }
+        }
+
+        private func cancelPencil() {
+            guard pencil != nil else { return }
+            pencil = nil
+            onPencil?(pencilPoint.0, pencilPoint.1, .cancelled)
+            reportCanvasTouchActive(false)
+        }
+
+        private func dispatchPencil(_ touch: UITouch, event: UIEvent?, phase: UITouch.Phase) {
+            if phase == .began {
+                guard videoContentRect().contains(touch.location(in: self)) else { return }
+                cancelPencil()
+                stopScrollInertia()
+                cancelActiveSingleTouch()
+                cancelAllNativeTouches()
+                // Contacts that began before the Pencil touched down are palms too.
+                for other in event?.touches(for: self) ?? [] where other.type == .direct {
+                    ignoredPalms.insert(ObjectIdentifier(other))
+                }
+                trackedTouchStarts.removeAll()
+                twoFingerChordValid = false
+                multiTouchWaitingZero = false
+                isMultiTouchGestureActive = false
+                pencil = touch
+                reportCanvasTouchActive(true)
+            }
+            guard pencil === touch else { return }
+            if phase == .cancelled {
+                cancelPencil()
+                return
+            }
+            let samples = phase == .moved ? (event?.coalescedTouches(for: touch) ?? [touch]) : [touch]
+            for sample in samples {
+                pencilPoint = normalizedDesktopPoint(from: sample.preciseLocation(in: self), exact: true)
+                onPencil?(pencilPoint.0, pencilPoint.1, phase)
+            }
+            if phase == .ended {
+                pencil = nil
+                reportCanvasTouchActive(false)
+            }
         }
 
         private func dispatch(_ rawTouches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
-            let filtered = filterIndirectPointerTouches(rawTouches)
+            if let pen = rawTouches.first(where: { $0.type == .pencil }) {
+                dispatchPencil(pen, event: event, phase: phase)
+                return
+            }
+            // Suppress palm contacts until lift, including any still down after the pen lifts.
+            if pencil != nil {
+                for touch in rawTouches {
+                    if phase == .ended || phase == .cancelled {
+                        ignoredPalms.remove(ObjectIdentifier(touch))
+                    } else {
+                        ignoredPalms.insert(ObjectIdentifier(touch))
+                    }
+                }
+                return
+            }
+            let filtered = filterIndirectPointerTouches(rawTouches).filter { touch in
+                let id = ObjectIdentifier(touch)
+                if phase == .began { ignoredPalms.remove(id) }
+                guard ignoredPalms.contains(id) else { return true }
+                if phase == .ended || phase == .cancelled { ignoredPalms.remove(id) }
+                return false
+            }
             guard !filtered.isEmpty else { return }
 
             // Letterbox Black-Bar Guard: in Direct Touch & Tablet Multi-Touch modes, ignore touches
@@ -1824,25 +2102,42 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
             guard !touches.isEmpty else { return }
 
-            // Native Windows multi-touch pass-through (up to 5 contacts) in Tablet Touch Mode
+            let contacts = event?.touches(for: self)?.filter { $0.type == .direct } ?? []
+            if phase == .began && !contacts.isEmpty && contacts.allSatisfy({ $0.phase == .began }) {
+                trackedTouchStarts.removeAll()
+                multiTouchWaitingZero = false
+                isMultiTouchGestureActive = false
+                tabletViewportOwned = false
+                twoFingerMode = .undecided
+            }
+            // A local transform owns the entire chord, including the last finger up.
             if isTouchMode && isTabletTouchMode {
                 cancelActiveSingleTouch()
-                dispatchNativeTabletTouches(touches, event: event, phase: phase)
+                if !tabletViewportOwned {
+                    dispatchNativeTabletTouches(touches, event: event, phase: phase)
+                }
+                if !contacts.isEmpty && contacts.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) {
+                    tabletViewportOwned = false
+                    isMultiTouchGestureActive = false
+                    multiTouchWaitingZero = false
+                }
                 return
             }
 
             let allViewTouches = event?.touches(for: self)?.filter {
+                $0.type != .pencil && !ignoredPalms.contains(ObjectIdentifier($0)) &&
                 (GCMouse.current == nil || $0.type != .indirectPointer)
                     && !ignoredLetterboxTouches.contains(ObjectIdentifier($0))
             } ?? []
-            let selfActiveCount = allViewTouches.filter {
+            let activeViewTouches = allViewTouches.filter {
                 $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
-            }.count
+            }
+            let selfActiveCount = activeViewTouches.count
 
             if phase == .began {
                 // If all touches currently on the view are fresh `.began` touches, any prior
                 // cancelled multi-touch gesture has fully completed.
-                if multiTouchWaitingZero && allViewTouches.allSatisfy({ $0.phase == .began }) {
+                if multiTouchWaitingZero && !allViewTouches.isEmpty && allViewTouches.allSatisfy({ $0.phase == .began }) {
                     multiTouchWaitingZero = false
                     isMultiTouchGestureActive = false
                 }
@@ -1852,30 +2147,87 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 oneFingerScrollLastMoveWallTs = 0
                 oneFingerScrollVelX = 0
                 oneFingerScrollVelY = 0
+                let now = CACurrentMediaTime()
                 if trackedTouchStarts.isEmpty {
+                    twoFingerMode = .undecided
                     gestureContaminated = false
                     twoFingerMoved = false
                     threeFingerMoved = false
-                    twoFingerChordFirstDownTs = CACurrentMediaTime()
-                    twoFingerChordSecondDownTs = touches.count == 2 ? twoFingerChordFirstDownTs : 0
+                    cancelThreeFingerChord(markMoved: false)
+                    threeFingerHoldFired = false
+                    threeFingerQuickTapSlopExceeded = false
+                    threeFingerPeakCount = 0
+                    twoFingerChordFirstDownTs = now
+                    twoFingerChordSecondDownTs = touches.count == 2 ? now : 0
                     twoFingerChordPeakCount = touches.count
                     twoFingerChordValid = touches.count <= 2
                     twoFingerChordStarts.removeAll()
                 } else if selfActiveCount == 2 && twoFingerChordPeakCount < 2 {
-                    let now = CACurrentMediaTime()
                     twoFingerChordPeakCount = 2
                     twoFingerChordSecondDownTs = now
                     if (now - twoFingerChordFirstDownTs) > 0.160 {
                         twoFingerChordValid = false
                     }
                 } else if selfActiveCount >= 3 {
-                    twoFingerChordPeakCount = selfActiveCount
+                    twoFingerChordPeakCount = max(twoFingerChordPeakCount, selfActiveCount)
                     twoFingerChordValid = false
                 }
                 for t in touches {
                     let pt = t.location(in: self)
                     trackedTouchStarts[ObjectIdentifier(t)] = pt
                     twoFingerChordStarts[ObjectIdentifier(t)] = pt
+                }
+
+                // Unified 3-finger chord detection:
+                // - Direct-touch 3-finger press-and-hold (0.40s, per-finger slop <= 18pt) -> Right-click at centroid.
+                // - 3-finger quick tap (<= 0.26s, per-finger slop <= 16pt, suppressed if hold fired)
+                //   -> Summon/toggle virtual mouse in direct-touch mode, or middle-click in pointer mode.
+                if selfActiveCount == 3 && !threeFingerChordActive && !threeFingerHoldFired && !gestureContaminated && !twoFingerMoved && threeFingerPeakCount < 3 {
+                    if (now - twoFingerChordFirstDownTs) <= 0.25 && activeViewTouches.count == 3 {
+                        threeFingerChordActive = true
+                        threeFingerChordStartTs = now
+                        threeFingerPeakCount = 3
+                        threeFingerHoldFired = false
+                        threeFingerQuickTapSlopExceeded = false
+                        threeFingerMoved = false
+                        threeFingerChordStarts.removeAll(keepingCapacity: true)
+                        var sumX: CGFloat = 0
+                        var sumY: CGFloat = 0
+                        for t in activeViewTouches {
+                            let pt = t.location(in: self)
+                            threeFingerChordStarts[ObjectIdentifier(t)] = pt
+                            sumX += pt.x
+                            sumY += pt.y
+                        }
+                        threeFingerCentroidViewPt = CGPoint(x: sumX / 3.0, y: sumY / 3.0)
+                        cancelActiveSingleTouch()
+                        multiTouchWaitingZero = true
+                        isMultiTouchGestureActive = true
+
+                        if isTouchMode && !isTabletTouchMode {
+                            threeFingerHoldWork?.cancel()
+                            let work = DispatchWorkItem { [weak self] in
+                                guard let self,
+                                      self.threeFingerChordActive,
+                                      !self.threeFingerHoldFired,
+                                      !self.threeFingerMoved,
+                                      !self.gestureContaminated,
+                                      self.threeFingerPeakCount == 3,
+                                      self.isTouchMode,
+                                      !self.isTabletTouchMode else { return }
+                                self.threeFingerHoldWork = nil
+                                self.threeFingerHoldFired = true
+                                self.threeFingerChordActive = false
+                                let (cx, cy) = self.normalizedDesktopPoint(from: self.threeFingerCentroidViewPt)
+                                self.onThreeFingerHoldRightClick?(cx, cy)
+                            }
+                            threeFingerHoldWork = work
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.40, execute: work)
+                        }
+                    }
+                } else if selfActiveCount >= 4 {
+                    threeFingerPeakCount = selfActiveCount
+                    cancelThreeFingerChord(markMoved: true)
                 }
             }
 
@@ -1888,13 +2240,21 @@ struct H264DisplayLayerView: UIViewRepresentable {
                             twoFingerChordValid = false
                         }
                     }
+                    if threeFingerChordActive, let start3 = threeFingerChordStarts[key] {
+                        let disp3 = hypot(cur.x - start3.x, cur.y - start3.y)
+                        if disp3 > 16.0 {
+                            threeFingerQuickTapSlopExceeded = true
+                        }
+                        if disp3 > 18.0 {
+                            cancelThreeFingerChord(markMoved: true)
+                        }
+                    }
                     if let start = trackedTouchStarts[key] {
                         let disp = hypot(cur.x - start.x, cur.y - start.y)
                         if selfActiveCount <= 1 && disp >= 10.0 {
                             gestureContaminated = true
                         }
-                        if selfActiveCount >= 2 && disp >= 12.0 {
-                            threeFingerMoved = true
+                        if selfActiveCount == 2 && disp >= 12.0 {
                             twoFingerMoved = true
                         }
                     }
@@ -1902,12 +2262,41 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
 
             if phase == .ended || phase == .cancelled {
+                // Any finger lifting immediately cancels pending 3-finger hold so quick taps never race hold.
+                threeFingerHoldWork?.cancel()
+                threeFingerHoldWork = nil
+                if phase == .cancelled {
+                    cancelThreeFingerChord(markMoved: true)
+                }
                 for t in touches {
                     trackedTouchStarts.removeValue(forKey: ObjectIdentifier(t))
                 }
                 let allEnded = allViewTouches.allSatisfy { $0.phase == .ended || $0.phase == .cancelled }
                 reportCanvasTouchActive(!allEnded)
-                if multiTouchWaitingZero && (allEnded || trackedTouchStarts.isEmpty) {
+                if allEnded || trackedTouchStarts.isEmpty {
+                    if phase == .ended,
+                       threeFingerChordActive,
+                       !threeFingerHoldFired,
+                       !threeFingerQuickTapSlopExceeded,
+                       !threeFingerMoved,
+                       !gestureContaminated,
+                       threeFingerPeakCount == 3 {
+                        let dur = CACurrentMediaTime() - threeFingerChordStartTs
+                        if dur >= 0 && dur <= 0.26 {
+                            cancelActiveSingleTouch()
+                            let (cx, cy) = normalizedDesktopPoint(from: threeFingerCentroidViewPt)
+                            if isTouchMode {
+                                onThreeFingerQuickTap?(cx, cy)
+                            } else {
+                                onThreeFingerMiddleClick?()
+                            }
+                        }
+                    }
+                    threeFingerChordActive = false
+                    threeFingerHoldFired = false
+                    threeFingerQuickTapSlopExceeded = false
+                    threeFingerPeakCount = 0
+                    threeFingerChordStarts.removeAll()
                     multiTouchWaitingZero = false
                     isMultiTouchGestureActive = false
                 }
@@ -1924,6 +2313,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
             if isMultiTouchGestureActive { return }
             if selfActiveCount >= 2 {
+                // Never synthesize a new down from the finger left after a pinch or chord.
+                multiTouchWaitingZero = true
+                isMultiTouchGestureActive = true
                 cancelActiveSingleTouch()
                 return
             }
@@ -1934,9 +2326,6 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 activeSingleTouch = targetTouch
             } else if let cur = activeSingleTouch, touches.contains(cur) {
                 targetTouch = cur
-            } else if activeSingleTouch == nil && phase == .moved {
-                // Only re-anchor an orphaned single touch on active movement; never synthesize an orphan .ended!
-                targetTouch = touches.first
             } else {
                 return
             }
@@ -1988,7 +2377,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 activeSingleTouch = nil
                 lastSingleViewPt = nil
             }
-            onTouch?(nx, ny, relDx, relDy, p, effectivePhase)
+            onTouch?(nx, ny, relDx, relDy, p, effectivePhase, t.timestamp)
             if effectivePhase == .ended {
                 if allowOneFingerInertiaScroll,
                    (canStartOneFingerInertia?() ?? false),

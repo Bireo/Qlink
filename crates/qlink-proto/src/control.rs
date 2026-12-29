@@ -327,6 +327,27 @@ pub struct TelemetryFeedback {
     /// v2.3 C1: Bytes received during this feedback interval.
     #[prost(uint64, tag = "31")]
     pub rx_bytes_delta: u64,
+    // Additive fields. Zero rates without samples are unknown.
+    #[prost(uint32, tag = "32")]
+    pub rx_fps: u32,
+    #[prost(uint32, tag = "33")]
+    pub decoded_fps: u32,
+    #[prost(uint32, tag = "34")]
+    pub submitted_fps: u32,
+    #[prost(uint32, tag = "35")]
+    pub displayed_fps: u32,
+    #[prost(uint32, tag = "36")]
+    pub merged_outputs: u32,
+    #[prost(uint32, tag = "37")]
+    pub display_window_ms: u32,
+    #[prost(float, tag = "38")]
+    pub decode_p95_ms: f32,
+    #[prost(uint64, tag = "39")]
+    pub path_epoch: u64,
+    #[prost(uint32, tag = "40")]
+    pub confirmed_missing_shards: u32,
+    #[prost(uint32, tag = "41")]
+    pub dependency_drops: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -480,6 +501,10 @@ pub struct HostStatus {
     /// True when the Host Windows session is currently on the Lock Screen (`Winlogon` / WTS locked).
     #[prost(bool, tag = "30")]
     pub session_locked: bool,
+    /// Capability negotiation: true when Host handles `SwitchPath(route_kind >= 3)` explicit Relay
+    /// rollback (defaults to `false` for `<= v2.2.9` Hosts where `route_kind >= 3` falls through to Direct IPv4).
+    #[prost(bool, tag = "31")]
+    pub supports_relay_rollback: bool,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).
@@ -621,7 +646,7 @@ pub struct MessagePopupAck {
 pub struct SwitchPath {
     #[prost(uint64, tag = "1")]
     pub epoch: u64,
-    /// 0 = Lan, 1 = Direct, 2 = P2p, 3 = RelayUdp, 4 = RelayWs
+    /// 0 = Lan, 1 = Direct, 2 = P2p, 3 = RelayUdp, 4 = RelayWs, 5 = RelayMasque
     #[prost(uint32, tag = "2")]
     pub route_kind: u32,
     #[prost(string, tag = "3")]
@@ -778,6 +803,9 @@ pub struct CandidateUpdate {
     pub nat_hint: u32,
     #[prost(bool, tag = "3")]
     pub network_changed: bool,
+    /// Monotonic sender network generation (`0` = legacy peer without generation tagging).
+    #[prost(uint64, tag = "4")]
+    pub generation: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

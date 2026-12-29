@@ -91,7 +91,7 @@ impl RetransmitRing {
         }
         let ttl = if is_keyframe {
             let scaled_ms = if rtt_ms.is_finite() && rtt_ms > 0.0 {
-                (rtt_ms * 2.8).clamp(KEYFRAME_RETRANSMIT_TTL.as_millis() as f64, 650.0) as u64
+                (rtt_ms * 2.8).clamp(KEYFRAME_RETRANSMIT_TTL.as_millis() as f64, 950.0) as u64
             } else {
                 KEYFRAME_RETRANSMIT_TTL.as_millis() as u64
             };
@@ -217,6 +217,7 @@ pub struct PacerStats {
 }
 
 struct PacedShard {
+    enqueued_at: Instant,
     frame_id: u32,
     payload: Bytes,
     release_at: Instant,
@@ -276,6 +277,7 @@ pub struct MicroPacer {
     sink: DatagramSink,
     worker: Option<JoinHandle<()>>,
     external_budget_kbps: AtomicU32,
+    smooth_wan: bool,
 }
 
 /// Maximum shards allowed on the zero-sleep LAN direct burst path (`M4`).
@@ -325,6 +327,7 @@ impl MicroPacer {
             sink,
             worker: Some(worker),
             external_budget_kbps: AtomicU32::new(0),
+            smooth_wan: std::env::var("QLINK_SMOOTH_WAN").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -620,18 +623,35 @@ impl MicroPacer {
                         is_keyframe,
                         is_relay,
                     );
-                    let raw = if is_hotspot {
-                        route_spread.max(Self::compute_hotspot_spread_window(
-                            shards.len(),
-                            fps,
-                            is_keyframe,
-                        ))
+                    let hotspot_spread = if is_hotspot {
+                        Self::compute_hotspot_spread_window(shards.len(), fps, is_keyframe)
                     } else {
-                        route_spread
+                        Duration::ZERO
                     };
+                    let raw = route_spread.max(hotspot_spread);
                     if !is_keyframe {
-                        let p_cap = Duration::from_secs_f64(((frame_ms * 0.52).clamp(2.5, 6.0)) / 1000.0);
-                        raw.min(p_cap)
+                        let default_cap_ms = (frame_ms * 0.52).clamp(2.5, 6.0);
+                        let default_spread =
+                            raw.min(Duration::from_secs_f64(default_cap_ms / 1000.0));
+                        if self.smooth_wan && !is_relay {
+                            // Uncap WAN P-frame dispersion past 6ms up to the smooth WAN ceiling.
+                            let target_bps = (eff_wire_kbps.max(1_000) as f64) * 1000.0 * 1.30;
+                            let wire_ms = ((total_bytes as f64 * 8.0) / target_bps * 1000.0)
+                                .clamp(1.0, 12.0);
+                            let smooth_raw = Duration::from_secs_f64(wire_ms / 1000.0)
+                                .max(hotspot_spread);
+                            let smooth_cap_ms = (frame_ms * 0.80).clamp(3.0, 12.0);
+                            let smooth_spread =
+                                smooth_raw.min(Duration::from_secs_f64(smooth_cap_ms / 1000.0));
+                            if smooth_spread > default_spread {
+                                qlink_proto::exp_flags::record_exp_flag_trigger(
+                                    qlink_proto::exp_flags::ExpFlag::SmoothWan,
+                                );
+                            }
+                            smooth_spread
+                        } else {
+                            default_spread
+                        }
                     } else {
                         raw
                     }
@@ -721,6 +741,7 @@ impl MicroPacer {
                     let release_at = base + step.saturating_mul(i as u32);
                     last_ts = release_at;
                     st.paced_queue.push_back(PacedShard {
+                        enqueued_at: now,
                         frame_id,
                         payload,
                         release_at,
@@ -792,6 +813,14 @@ impl MicroPacer {
         count
     }
 
+    /// Sample the application queues without interfering with the sender's deadline.
+    pub fn pending_sample(&self) -> Option<(usize, Duration)> {
+        let st = self.shared.0.try_lock().ok()?;
+        let bytes = st.paced_queue.iter().map(|p| p.payload.len()).sum::<usize>()
+            + st.high_prio_nack.iter().map(Bytes::len).sum::<usize>();
+        let age = st.paced_queue.front().map_or(Duration::ZERO, |p| p.enqueued_at.elapsed());
+        Some((bytes, age))
+    }
     pub fn stats(&self) -> PacerStats {
         let (lock, _) = &*self.shared;
         lock.lock().unwrap_or_else(|e| e.into_inner()).stats
@@ -1205,7 +1234,15 @@ mod tests {
 
     #[test]
     fn pacer_overflow_on_pframe_never_silently_evicts_older_pframe_without_signaling() {
-        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        // Hold the sink so the worker cannot drain a variable number of
+        // shards while this test constructs its large synthetic frames.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(Some(blocked));
+        let pacer = MicroPacer::new(Arc::new(move |_| {
+            if let Some(rx) = gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(3));
+            }
+        }));
         // Fill paced_queue with unsent P-frames near MAX_PACED_QUEUE_SHARDS at slow wire rate.
         let chunk = 512usize;
         for fid in 1..=5u32 {
@@ -1216,6 +1253,7 @@ mod tests {
         // upstream halts dependent P-frames and emits a recovery IDR instead of breaking DPB!
         let overflow_pf: Vec<Bytes> = (0..1024).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1000])).collect();
         let outcome = pacer.enqueue_frame_routed_checked(6, false, overflow_pf, 2_000, 120.0, false, false);
+        drop(release);
         assert_eq!(
             outcome,
             EnqueueOutcome::DroppedOverflow,
@@ -1476,5 +1514,82 @@ mod tests {
             flushed >= 20,
             "flush_stale_non_inflight must immediately discard queued stale frames, dropped={flushed}"
         );
+    }
+
+    struct SmoothWanGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+    impl SmoothWanGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("QLINK_SMOOTH_WAN");
+            match val {
+                Some(v) => std::env::set_var("QLINK_SMOOTH_WAN", v),
+                None => std::env::remove_var("QLINK_SMOOTH_WAN"),
+            }
+            Self { prev }
+        }
+    }
+    impl Drop for SmoothWanGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var("QLINK_SMOOTH_WAN", v),
+                None => std::env::remove_var("QLINK_SMOOTH_WAN"),
+            }
+        }
+    }
+
+    fn exercise_smooth_wan_workload(is_relay: bool) -> u64 {
+        let before = qlink_proto::exp_flags::exp_flag_trigger_count(
+            qlink_proto::exp_flags::ExpFlag::SmoothWan,
+        );
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        // 12 shards * 1200B = 14.4 KiB @ 6 Mbps direct WAN -> wire time ~14.8ms > 6ms default cap.
+        let shards: Vec<Bytes> = (0..12u8).map(|i| Bytes::from(vec![i; 1200])).collect();
+        let outcome = pacer.enqueue_frame_routed_checked_with_hotspot(
+            77,
+            false,
+            shards,
+            6_000,
+            45.0,
+            false,
+            is_relay,
+            false,
+            60,
+        );
+        assert_eq!(outcome, EnqueueOutcome::Queued);
+        let _ = pacer.flush_stale_non_inflight();
+        qlink_proto::exp_flags::exp_flag_trigger_count(qlink_proto::exp_flags::ExpFlag::SmoothWan)
+            .saturating_sub(before)
+    }
+
+    #[test]
+    fn smooth_wan_flag_triggers_only_when_enabled() {
+        let delta_off = {
+            let _g = SmoothWanGuard::set(Some("0"));
+            exercise_smooth_wan_workload(false)
+        };
+        assert_eq!(delta_off, 0, "QLINK_SMOOTH_WAN=0 must not trigger");
+
+        let (delta_direct, delta_relay) = {
+            let _g = SmoothWanGuard::set(Some("1"));
+            (
+                exercise_smooth_wan_workload(false),
+                exercise_smooth_wan_workload(true),
+            )
+        };
+        assert!(delta_direct > 0, "QLINK_SMOOTH_WAN=1 must trigger on direct WAN P-frame");
+        assert_eq!(delta_relay, 0, "QLINK_SMOOTH_WAN=1 must not alter relay P-frame cap");
+    }
+
+    #[test]
+    fn smooth_wan_env_activation_probe() {
+        let enabled = std::env::var("QLINK_SMOOTH_WAN").is_ok_and(|v| v == "1");
+        let delta = exercise_smooth_wan_workload(false);
+        println!("EXP_FLAG_TRIGGER:QLINK_SMOOTH_WAN={delta}");
+        if enabled {
+            assert!(delta > 0, "QLINK_SMOOTH_WAN=1 probe must trigger");
+        } else {
+            assert_eq!(delta, 0, "QLINK_SMOOTH_WAN=0 probe must not trigger");
+        }
     }
 }

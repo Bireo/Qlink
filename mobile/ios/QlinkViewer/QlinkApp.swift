@@ -29,26 +29,46 @@ final class QlinkOrientationManager {
     }
 
     @MainActor
-    static func setLandscape(_ landscape: Bool, completion: ((Bool) -> Void)? = nil) {
+    static func setLandscape(
+        _ landscape: Bool,
+        completion: ((Bool) -> Void)? = nil,
+        onRejected: (() -> Void)? = nil
+    ) {
         let target: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        let beforeLand = isCurrentWindowLandscape()
         // On iPad, always keep `.all` supported so physical rotation & Stage Manager never lock up,
         // while still honoring explicit rotation requests when supported by the scene.
         mask = isPad ? .all : target
+        var reportedRejected = false
+        let notifyRejected: @MainActor () -> Void = {
+            guard !reportedRejected else { return }
+            reportedRejected = true
+            onRejected?()
+        }
         if #available(iOS 16.0, *) {
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if scenes.isEmpty {
+                notifyRejected()
+            }
             for windowScene in scenes {
                 windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                 let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
-                windowScene.requestGeometryUpdate(prefs) { _ in }
+                windowScene.requestGeometryUpdate(prefs) { _ in
+                    Task { @MainActor in
+                        notifyRejected()
+                    }
+                }
             }
         } else if !isPad {
             let val = landscape ? UIInterfaceOrientation.landscapeRight.rawValue : UIInterfaceOrientation.portrait.rawValue
             UIDevice.current.setValue(val, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
         }
-        if let completion {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                completion(isCurrentWindowLandscape())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            let settledLand = isCurrentWindowLandscape()
+            completion?(settledLand)
+            if landscape != beforeLand && settledLand != landscape {
+                notifyRejected()
             }
         }
     }
@@ -85,7 +105,6 @@ struct QlinkApp: App {
     var body: some Scene {
         WindowGroup {
             RemoteDesktopView()
-                .preferredColorScheme(.light)
         }
     }
 }

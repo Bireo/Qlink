@@ -116,6 +116,7 @@ pub enum ViewerShortcutAction {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct ViewerUiState {
     pub view_only: bool,
     pub muted: bool,
@@ -145,7 +146,6 @@ pub struct ViewerUiState {
     pub fps: f64,
     pub mbps: f64,
     pub rtt_ms: f64,
-    #[allow(dead_code)]
     pub frame_delay_ms: f64,
     pub loss_pct: f64,
     pub res_w: u32,
@@ -155,7 +155,6 @@ pub struct ViewerUiState {
     pub host_phys_h: u32,
     pub fec_frames: u64,
     pub bytes_rx_total: u64,
-    #[allow(dead_code)]
     pub elapsed_secs: u64,
     pub host_encoder: String,
     pub host_encoder_hw: bool,
@@ -321,11 +320,16 @@ pub fn remap_modifier_vk(vk: u32, cfg: &ViewerKeymapConfig) -> u32 {
     }
 }
 
+/// Returns true only when the Host reports an installed and operational virtual display driver.
+pub(crate) fn is_vdd_available(status: &str) -> bool {
+    matches!(status, "ready" | "active")
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::{
-        parse_shortcut_chord, remap_modifier_vk, FastMouseCoalescer, ParsedChord,
-        ViewerKeymapConfig, ViewerShortcutAction, ViewerUiState,
+        is_vdd_available, parse_shortcut_chord, remap_modifier_vk, FastMouseCoalescer,
+        ParsedChord, ViewerKeymapConfig, ViewerShortcutAction, ViewerUiState,
     };
     use crate::ui_config::{
         load_viewer_ui_config, save_viewer_ui_config, BarMode, SideEdge, SpringVal, ToolbarItemId,
@@ -410,7 +414,7 @@ mod win_impl {
     const TIMER_ANIM: usize = 1;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum HubTab {
+    pub(super) enum HubTab {
         Quick,
         Quality,
         Screen,
@@ -453,6 +457,57 @@ mod win_impl {
                 HubTab::Network => "网络",
                 HubTab::Layout => "布局",
             }
+        }
+    }
+
+    /// Exact logical content height for Control Hub tabs that share the outer vertical scroller.
+    pub(super) fn control_hub_body_content_height(
+        tab: HubTab,
+        view_only: bool,
+        host_session_locked: bool,
+        auto_unlock_configured: bool,
+        dev_telemetry: bool,
+        s: f32,
+    ) -> f32 {
+        let row_h = 38.0 * s;
+        match tab {
+            HubTab::Quick => {
+                let mut h = (56.0 * 2.0 + 8.0 + 12.0) * s;
+                if !view_only {
+                    h += row_h * 3.0 + 12.0 * s;
+                    h += (18.0 + 44.0) * s;
+                }
+                h += if dev_telemetry {
+                    (44.0 + 36.0) * s
+                } else {
+                    36.0 * s
+                };
+                h + 4.0 * s
+            }
+            HubTab::Quality => {
+                ((18.0 + 34.0 + 12.0)
+                    + (18.0 + 46.0 + 12.0)
+                    + (18.0 + 34.0 + 12.0)
+                    + 12.0
+                    + 36.0
+                    + 4.0)
+                    * s
+                    + row_h * 2.0
+            }
+            HubTab::Screen => {
+                row_h * 2.0
+                    + (12.0 + (18.0 + 34.0 + 12.0) + (18.0 + 47.0) + (18.0 + 43.0 + 34.0) + 4.0)
+                        * s
+            }
+            HubTab::Security => {
+                let mut h = row_h * 6.0 + 10.0 * s + (row_h + 10.0 * s);
+                if host_session_locked && auto_unlock_configured {
+                    h += 44.0 * s;
+                }
+                h + (36.0 + 4.0) * s
+            }
+            HubTab::Network => (9.0 * 31.0 + 12.0 + 4.0) * s + row_h * 2.0,
+            HubTab::Tools | HubTab::Layout => 0.0,
         }
     }
 
@@ -2107,6 +2162,18 @@ mod win_impl {
             }
         }
 
+        pub fn set_mic_active(&self, active: bool) {
+            if let Ok(mut g) = self.state.ui_state.lock() {
+                g.mic_active = active;
+            }
+            let h = self.state.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_APP_UI_SYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+
         pub fn set_cursor(&self, shape: CursorShape) {
             if let Ok(mut id) = self.state.cursor_shape_id.lock() {
                 *id = shape.shape_id;
@@ -2727,18 +2794,27 @@ mod win_impl {
                 send_sc(ViewerShortcutAction::PrevScreen);
             }
             UiHitId::VddCreateExtend => {
+                if !is_vdd_available(&ui_snap.vdd_status) {
+                    return;
+                }
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.trigger_pending_action(UiHitId::VddCreateExtend, &ui_snap);
                 }
                 send_sc(ViewerShortcutAction::CreateVirtualDisplayExtend);
             }
             UiHitId::VddCreateSolo => {
+                if !is_vdd_available(&ui_snap.vdd_status) {
+                    return;
+                }
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.trigger_pending_action(UiHitId::VddCreateSolo, &ui_snap);
                 }
                 send_sc(ViewerShortcutAction::CreateVirtualDisplaySolo);
             }
             UiHitId::VddDestroyAll => {
+                if !is_vdd_available(&ui_snap.vdd_status) {
+                    return;
+                }
                 if let Ok(mut ov) = state.interact.lock() {
                     ov.trigger_pending_action(UiHitId::VddDestroyAll, &ui_snap);
                 }
@@ -3799,8 +3875,10 @@ mod win_impl {
         }
     }
 
-    include!("window_popups.rs");
-
+    include!("window_popups.rs");
+
+
+
     // ==================== Main Direct2D Paint Pass ====================
 
     fn paint_window(hwnd: HWND, state: &SharedState) {
@@ -4241,6 +4319,7 @@ mod win_impl {
                     }
                 };
                 let disp_cnt = ui.display_count.clamp(1, 4);
+                let vdd_available = is_vdd_available(&ui.vdd_status);
                 let vdd_active = ui.vdd_status == "active";
                 let mut topbar_bottom = 12.0 * s;
 
@@ -4466,22 +4545,37 @@ mod win_impl {
                                     ToolbarItemId::VddExtend => {
                                         if cx + vdd_ext_w <= custom_limit {
                                             let vrc = d2d_rect(cx, item_y, cx + vdd_ext_w, item_y + item_h);
-                                            let hov = bar_hovered == UiHitId::VddCreateExtend;
+                                            let hov = vdd_available && bar_hovered == UiHitId::VddCreateExtend;
+                                            let item_a = if vdd_available { bar_a } else { bar_a * 0.42 };
                                             fill_rrect(
                                                 &rt,
                                                 &brush,
                                                 vrc,
                                                 7.5 * s,
-                                                if hov { rgba(10, 132, 255, 0.30 * bar_a) } else { rgba(255, 255, 255, 0.06 * bar_a) },
+                                                if hov { rgba(10, 132, 255, 0.30 * item_a) } else { rgba(255, 255, 255, 0.06 * item_a) },
                                             );
-                                            stroke_rrect(&rt, &brush, vrc, 7.5 * s, rgba(96, 172, 255, if hov { 0.70 } else { 0.30 } * bar_a), 0.8 * s);
-                                            if let Some((pid, el)) = pending_shimmer {
-                                                if pid == UiHitId::VddCreateExtend {
-                                                    draw_action_shimmer(&rt, &brush, vrc, 7.5 * s, el, bar_a);
+                                            stroke_rrect(&rt, &brush, vrc, 7.5 * s, rgba(96, 172, 255, if hov { 0.70 } else { 0.30 } * item_a), 0.8 * s);
+                                            if vdd_available {
+                                                if let Some((pid, el)) = pending_shimmer {
+                                                    if pid == UiHitId::VddCreateExtend {
+                                                        draw_action_shimmer(&rt, &brush, vrc, 7.5 * s, el, bar_a);
+                                                    }
                                                 }
                                             }
-                                            draw_text(&rt, &brush, &fonts.sub, "+ 虚屏", vrc, rgba(154, 206, 255, 0.96 * bar_a), DWRITE_TEXT_ALIGNMENT_CENTER);
-                                            if bar_vis > 0.5 {
+                                            draw_text(
+                                                &rt,
+                                                &brush,
+                                                &fonts.sub,
+                                                "+ 虚屏",
+                                                vrc,
+                                                if vdd_available {
+                                                    rgba(154, 206, 255, 0.96 * bar_a)
+                                                } else {
+                                                    rgba(156, 165, 182, 0.55 * bar_a)
+                                                },
+                                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                                            );
+                                            if vdd_available && bar_vis > 0.5 {
                                                 ov.hit_boxes.push(HitBox { rect: vrc, id: UiHitId::VddCreateExtend });
                                             }
                                             cx += vdd_ext_w + gap;
@@ -4491,8 +4585,9 @@ mod win_impl {
                                     ToolbarItemId::VddSolo => {
                                         if cx + vdd_solo_w <= custom_limit {
                                             let src = d2d_rect(cx, item_y, cx + vdd_solo_w, item_y + item_h);
-                                            let hov = bar_hovered == UiHitId::VddCreateSolo;
-                                            let active = ui.vdd_solo_active;
+                                            let hov = vdd_available && bar_hovered == UiHitId::VddCreateSolo;
+                                            let active = vdd_available && ui.vdd_solo_active;
+                                            let item_a = if vdd_available { bar_a } else { bar_a * 0.42 };
                                             fill_rrect(
                                                 &rt,
                                                 &brush,
@@ -4503,12 +4598,14 @@ mod win_impl {
                                                 } else if hov {
                                                     rgba(255, 255, 255, 0.12 * bar_a)
                                                 } else {
-                                                    rgba(255, 255, 255, 0.05 * bar_a)
+                                                    rgba(255, 255, 255, 0.05 * item_a)
                                                 },
                                             );
-                                            if let Some((pid, el)) = pending_shimmer {
-                                                if pid == UiHitId::VddCreateSolo {
-                                                    draw_action_shimmer(&rt, &brush, src, 7.5 * s, el, bar_a);
+                                            if vdd_available {
+                                                if let Some((pid, el)) = pending_shimmer {
+                                                    if pid == UiHitId::VddCreateSolo {
+                                                        draw_action_shimmer(&rt, &brush, src, 7.5 * s, el, bar_a);
+                                                    }
                                                 }
                                             }
                                             draw_text(
@@ -4517,10 +4614,16 @@ mod win_impl {
                                                 if active { &fonts.body_bold } else { &fonts.sub },
                                                 "独占熄屏",
                                                 src,
-                                                if active { rgba(255, 255, 255, bar_a) } else { rgba(226, 232, 244, 0.90 * bar_a) },
+                                                if active {
+                                                    rgba(255, 255, 255, bar_a)
+                                                } else if vdd_available {
+                                                    rgba(226, 232, 244, 0.90 * bar_a)
+                                                } else {
+                                                    rgba(156, 165, 182, 0.55 * bar_a)
+                                                },
                                                 DWRITE_TEXT_ALIGNMENT_CENTER,
                                             );
-                                            if bar_vis > 0.5 {
+                                            if vdd_available && bar_vis > 0.5 {
                                                 ov.hit_boxes.push(HitBox { rect: src, id: UiHitId::VddCreateSolo });
                                             }
                                             cx += vdd_solo_w + gap;
@@ -4893,22 +4996,28 @@ mod win_impl {
                                     }
                                     ToolbarItemId::VddExtend => {
                                         let id = UiHitId::VddCreateExtend;
-                                        let hov = bar_hovered == id;
-                                        fill_rrect(&rt, &brush, brc, 8.0 * s, if hov { rgba(10, 132, 255, 0.30 * bar_a) } else { rgba(255, 255, 255, 0.06 * bar_a) });
-                                        if let Some((pid, el)) = pending_shimmer { if pid == id { draw_action_shimmer(&rt, &brush, brc, 8.0 * s, el, bar_a); } }
-                                        draw_text(&rt, &brush, &fonts.tile, "+虚", brc, rgba(154, 206, 255, 0.96 * bar_a), DWRITE_TEXT_ALIGNMENT_CENTER);
-                                        if hov && active_popup_now == ActivePopup::None { side_tip = Some(((brc.top + brc.bottom) * 0.5, "扩展虚拟屏")); }
-                                        if bar_vis > 0.5 { ov.hit_boxes.push(HitBox { rect: brc, id }); }
+                                        let hov = vdd_available && bar_hovered == id;
+                                        let item_a = if vdd_available { bar_a } else { bar_a * 0.42 };
+                                        fill_rrect(&rt, &brush, brc, 8.0 * s, if hov { rgba(10, 132, 255, 0.30 * item_a) } else { rgba(255, 255, 255, 0.06 * item_a) });
+                                        if vdd_available {
+                                            if let Some((pid, el)) = pending_shimmer { if pid == id { draw_action_shimmer(&rt, &brush, brc, 8.0 * s, el, bar_a); } }
+                                        }
+                                        draw_text(&rt, &brush, &fonts.tile, "+虚", brc, if vdd_available { rgba(154, 206, 255, 0.96 * bar_a) } else { rgba(156, 165, 182, 0.55 * bar_a) }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                        if vdd_available && hov && active_popup_now == ActivePopup::None { side_tip = Some(((brc.top + brc.bottom) * 0.5, "扩展虚拟屏")); }
+                                        if vdd_available && bar_vis > 0.5 { ov.hit_boxes.push(HitBox { rect: brc, id }); }
                                     }
                                     ToolbarItemId::VddSolo => {
                                         let id = if vdd_active && ui.vdd_solo_active { UiHitId::VddDestroyAll } else { UiHitId::VddCreateSolo };
-                                        let hov = bar_hovered == id;
-                                        let active = ui.vdd_solo_active;
-                                        fill_rrect(&rt, &brush, brc, 8.0 * s, if active { rgba(10, 132, 255, 0.88 * bar_a) } else if hov { rgba(255, 255, 255, 0.12 * bar_a) } else { rgba(255, 255, 255, 0.05 * bar_a) });
-                                        if let Some((pid, el)) = pending_shimmer { if pid == id { draw_action_shimmer(&rt, &brush, brc, 8.0 * s, el, bar_a); } }
-                                        draw_text(&rt, &brush, &fonts.tile, if active { "关虚" } else { "熄屏" }, brc, if active { rgba(255, 255, 255, bar_a) } else { rgba(226, 232, 244, 0.90 * bar_a) }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                                        if hov && active_popup_now == ActivePopup::None { side_tip = Some(((brc.top + brc.bottom) * 0.5, if active { "关闭虚拟屏" } else { "独占熄屏" })); }
-                                        if bar_vis > 0.5 { ov.hit_boxes.push(HitBox { rect: brc, id }); }
+                                        let hov = vdd_available && bar_hovered == id;
+                                        let active = vdd_available && ui.vdd_solo_active;
+                                        let item_a = if vdd_available { bar_a } else { bar_a * 0.42 };
+                                        fill_rrect(&rt, &brush, brc, 8.0 * s, if active { rgba(10, 132, 255, 0.88 * bar_a) } else if hov { rgba(255, 255, 255, 0.12 * bar_a) } else { rgba(255, 255, 255, 0.05 * item_a) });
+                                        if vdd_available {
+                                            if let Some((pid, el)) = pending_shimmer { if pid == id { draw_action_shimmer(&rt, &brush, brc, 8.0 * s, el, bar_a); } }
+                                        }
+                                        draw_text(&rt, &brush, &fonts.tile, if active { "关虚" } else { "熄屏" }, brc, if active { rgba(255, 255, 255, bar_a) } else if vdd_available { rgba(226, 232, 244, 0.90 * bar_a) } else { rgba(156, 165, 182, 0.55 * bar_a) }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                        if vdd_available && hov && active_popup_now == ActivePopup::None { side_tip = Some(((brc.top + brc.bottom) * 0.5, if active { "关闭虚拟屏" } else { "独占熄屏" })); }
+                                        if vdd_available && bar_vis > 0.5 { ov.hit_boxes.push(HitBox { rect: brc, id }); }
                                     }
                                     ToolbarItemId::NetStats => {
                                         let id = UiHitId::OpenNetworkMicro;
@@ -6919,6 +7028,61 @@ mod tests {
                 p50 < 6.8,
                 "2K zero-copy decode+D2D draw p50 should clear 144Hz budget (<6.8ms), got {p50:.2}ms"
             );
+        }
+    }
+
+    #[test]
+    fn vdd_availability_gate_only_allows_ready_and_active() {
+        assert!(is_vdd_available("ready"));
+        assert!(is_vdd_available("active"));
+        assert!(!is_vdd_available(""));
+        assert!(!is_vdd_available("not_installed"));
+        assert!(!is_vdd_available("unavailable"));
+        assert!(!is_vdd_available("error"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn control_hub_tabs_scroll_when_viewport_is_small_or_high_dpi() {
+        // Simulated compact/high-DPI viewport (e.g. 220px body height at 1.0x or 1.5x DPI)
+        for s in [1.0f32, 1.5f32, 2.0f32] {
+            let small_view_h = 200.0 * s;
+            let screen_h = win_impl::control_hub_body_content_height(
+                win_impl::HubTab::Screen,
+                false,
+                false,
+                false,
+                false,
+                s,
+            );
+            let sec_unlock_h = win_impl::control_hub_body_content_height(
+                win_impl::HubTab::Security,
+                false,
+                true,
+                true,
+                false,
+                s,
+            );
+            let sec_plain_h = win_impl::control_hub_body_content_height(
+                win_impl::HubTab::Security,
+                false,
+                false,
+                false,
+                false,
+                s,
+            );
+            assert!(
+                screen_h > small_view_h,
+                "Screen tab with VDD controls must produce positive max_scroll on compact viewports"
+            );
+            assert!(
+                sec_unlock_h > sec_plain_h && sec_unlock_h > small_view_h,
+                "Security tab with Auto-Unlock & Unlock-Now must produce positive max_scroll on compact viewports"
+            );
+            // At standard full 508px popup height (400px body), standard non-dev tabs fit without scrollbar.
+            let std_view_h = 400.0 * s;
+            assert!(screen_h <= std_view_h);
+            assert!(sec_unlock_h <= std_view_h);
         }
     }
 }

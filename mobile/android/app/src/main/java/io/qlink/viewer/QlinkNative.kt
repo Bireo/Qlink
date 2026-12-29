@@ -206,7 +206,11 @@ class QlinkNative(identityPath: String?) {
     }
     fun setVideoPaused(paused: Boolean) { if (isReady()) nativeSetVideoPaused(handle, paused) }
     fun sendKey(vk: Int, scan: Int, pressed: Boolean) { if (isReady()) nativeSendKey(handle, vk, scan, pressed) }
-    fun sendText(text: String) { if (isReady()) nativeSendText(handle, text) }
+    fun sendText(text: String): Int {
+        if (!isReady() || text.isEmpty() || '\u0000' in text) return 0
+        if (text.length > 128 * 1024) return -1
+        return nativeSendText(handle, text.encodeToByteArray())
+    }
     fun sendGamepad(
         slot: Int,
         buttons: Int,
@@ -219,7 +223,9 @@ class QlinkNative(identityPath: String?) {
     ) {
         if (isReady()) nativeSendGamepad(handle, slot, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY)
     }
-    fun sendClipboard(text: String) { if (isReady()) nativeSendClipboard(handle, text) }
+    fun sendClipboard(text: String) {
+        if (isReady() && '\u0000' !in text) nativeSendClipboard(handle, text.encodeToByteArray())
+    }
     fun sendMicPcm(pcm: ShortArray) { if (isReady()) nativeSendMicPcm(handle, pcm) }
     fun requestIdr() { if (isReady()) nativeRequestIdr(handle) }
     fun setVideoCaps(codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {
@@ -356,6 +362,9 @@ class QlinkNative(identityPath: String?) {
         return runCatching { nativeAutoTestStatus(handle) }.getOrDefault("{}")
     }
 
+    fun recordOutput(event: Int, ageNs: Long) {
+        if (isReady()) nativeRecordOutput(handle, event, ageNs)
+    }
     fun recordDecodePresent(decMs: Float, presentMs: Float) {
         if (isReady()) runCatching { nativeRecordDecodePresent(handle, decMs, presentMs) }
     }
@@ -399,9 +408,9 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendTouchFrame(handle: Long, ids: IntArray, phases: ByteArray, xs: FloatArray, ys: FloatArray)
     private external fun nativeSetVideoPaused(handle: Long, paused: Boolean)
     private external fun nativeSendKey(handle: Long, vk: Int, scan: Int, pressed: Boolean)
-    private external fun nativeSendText(handle: Long, text: String)
+    private external fun nativeSendText(handle: Long, text: ByteArray): Int
     private external fun nativeSendGamepad(handle: Long, slot: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int)
-    private external fun nativeSendClipboard(handle: Long, text: String)
+    private external fun nativeSendClipboard(handle: Long, text: ByteArray)
     private external fun nativeSendMicPcm(handle: Long, pcm: ShortArray)
     private external fun nativeRequestIdr(handle: Long)
     private external fun nativeSetVideoCaps(handle: Long, codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int)
@@ -427,6 +436,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeStartAutoTest(handle: Long): Int
     private external fun nativeStopAutoTest(handle: Long)
     private external fun nativeAutoTestStatus(handle: Long): String
+    private external fun nativeRecordOutput(handle: Long, event: Int, ageNs: Long)
     private external fun nativeRecordDecodePresent(handle: Long, decMs: Float, presentMs: Float)
     private external fun nativeSignBindPop(handle: Long, accountId: String): String?
 }

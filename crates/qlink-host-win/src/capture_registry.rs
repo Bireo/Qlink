@@ -7,7 +7,7 @@
 //! - I6: Lock hierarchy `CaptureRegistry -> Rendition -> Subscription`; last subscriber leaving triggers clean teardown.
 
 use qlink_proto::control::{CursorShape, QualityIntentMode, VideoCodec};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
@@ -66,7 +66,11 @@ pub struct VideoProducerControl {
     /// Reversible soft FPS ceiling applied when mobile telemetry reports Serious(2) / Critical(3)
     /// thermal state (`0` = no thermal cap). Never clobbers user's manual quality tier!
     pub thermal_fps_cap: Arc<AtomicU32>,
+    cooling: Mutex<Option<(Instant, Instant)>>,
+    pub delta_frame_bytes: Arc<AtomicUsize>,
     pub link_clean: Arc<AtomicBool>,
+    /// Expiring limit owned by the controlling session. Never change user presets.
+    pub weak_limit: Mutex<Option<(Instant, qlink_media::weak_link::Level)>>,
     pub quality_intent_mode: Arc<AtomicU8>,
     pub target_min_qp: Arc<AtomicU32>,
     pub target_max_qp: Arc<AtomicU32>,
@@ -93,6 +97,58 @@ pub struct VideoProducerControl {
 }
 
 impl VideoProducerControl {
+    // Tighten immediately. Loosen one step per five seconds of continuous
+    // cooler reports. A disconnect or suspend does not qualify as cooling.
+    fn update_thermal_cap(&self, requested: u32, now: Instant) {
+        let mut cooling = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.thermal_fps_cap.load(Ordering::Acquire);
+        let cap = if current != 0 && (requested == 0 || requested > current) {
+            let (since, last) = cooling.get_or_insert((now, now));
+            if now.saturating_duration_since(*last).as_secs() >= 2 { *since = now; }
+            *last = now;
+            if now.saturating_duration_since(*since).as_secs() < 5 { return; }
+            if current == 45 { 60 } else { requested }
+        } else {
+            requested
+        };
+        *cooling = None;
+        self.thermal_fps_cap.store(cap, Ordering::Release);
+    }
+
+    pub fn low_rendition_fps(&self) -> u32 {
+        let requested = self.target_fps.load(Ordering::Relaxed).clamp(10, 60);
+        self.current_weak_limit().fps(super::effective_fps_with_headroom(
+            requested,
+            self.peer_max_fps.load(Ordering::Acquire),
+            self.thermal_fps_cap.load(Ordering::Acquire),
+            self.headroom_fps_cap.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Secondary viewers of the same rendition cannot change the controller's
+    /// encoder settings. A dedicated rendition still follows its sole viewer.
+    pub fn apply_viewer_feedback(&self, controller: bool, subscribers: usize,
+                                 thermal_level: u32, clean: bool) -> bool {
+        if !controller && subscribers > 1 { return false; }
+        let cap = match thermal_level {
+            3.. => 45,
+            2 => 60,
+            _ => 0,
+        };
+        self.update_thermal_cap(cap, Instant::now());
+        self.link_clean.store(clean, Ordering::Relaxed);
+        true
+    }
+
+    pub fn current_weak_limit(&self) -> qlink_media::weak_link::Level {
+        if !self.auto_quality.load(Ordering::Relaxed) {
+            return Default::default();
+        }
+        self.weak_limit.lock().ok().and_then(|g| *g)
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(2))
+            .map(|(_, level)| level).unwrap_or_default()
+    }
+
     pub fn new(
         init_fps: u32,
         init_bitrate_kbps: u32,
@@ -137,7 +193,10 @@ impl VideoProducerControl {
             auto_quality: Arc::new(AtomicBool::new(auto_quality)),
             manual_tier_kbps: Arc::new(AtomicU32::new(if auto_quality { 0 } else { init_bitrate_kbps })),
             thermal_fps_cap: Arc::new(AtomicU32::new(0)),
+            cooling: Mutex::new(None),
+            delta_frame_bytes: Arc::new(AtomicUsize::new(0)),
             link_clean: Arc::new(AtomicBool::new(true)),
+            weak_limit: Mutex::new(None),
             quality_intent_mode: Arc::new(AtomicU8::new(QualityIntentMode::Auto as u8)),
             target_min_qp: Arc::new(AtomicU32::new(10)),
             target_max_qp: Arc::new(AtomicU32::new(34)),
@@ -207,6 +266,7 @@ pub struct SharedEncodedFrame {
 
 #[derive(Clone)]
 pub struct SubscriberSender {
+    pub sub_id: u64,
     pub tx: mpsc::Sender<Arc<SharedEncodedFrame>>,
     pub dropped_frames: Arc<AtomicU64>,
     pub needs_idr: Arc<AtomicBool>,
@@ -214,6 +274,7 @@ pub struct SubscriberSender {
 
 pub struct SubscriptionHandle {
     pub session_id: String,
+    pub sub_id: u64,
     pub display_index: u32,
     pub tier: RenditionTier,
     pub rx: mpsc::Receiver<Arc<SharedEncodedFrame>>,
@@ -224,8 +285,12 @@ pub struct SubscriptionHandle {
 
 impl Drop for SubscriptionHandle {
     fn drop(&mut self) {
-        self.registry
-            .unsubscribe(self.display_index, self.tier, &self.session_id);
+        self.registry.unsubscribe_if_matches(
+            self.display_index,
+            self.tier,
+            &self.session_id,
+            self.sub_id,
+        );
     }
 }
 
@@ -257,7 +322,7 @@ pub struct RegistrySnapshot {
 pub struct CaptureRegistry {
     displays: Mutex<HashMap<u32, DisplayCaptureEntry>>,
     last_encoded_bytes: AtomicUsize,
-    total_encoded_bytes: std::sync::atomic::AtomicU64,
+    next_sub_id: AtomicU64,
 }
 
 impl Default for CaptureRegistry {
@@ -271,16 +336,30 @@ impl CaptureRegistry {
         Self {
             displays: Mutex::new(HashMap::new()),
             last_encoded_bytes: AtomicUsize::new(0),
-            total_encoded_bytes: std::sync::atomic::AtomicU64::new(0),
+            next_sub_id: AtomicU64::new(1),
         }
+    }
+
+    fn count_distinct_viewers_locked(g: &HashMap<u32, DisplayCaptureEntry>) -> usize {
+        let distinct: HashSet<&str> = g
+            .values()
+            .flat_map(|d| d.renditions.values())
+            .flat_map(|r| r.subscribers.keys().map(String::as_str))
+            .collect();
+        distinct.len()
+    }
+
+    fn is_session_subscribed_locked(
+        g: &HashMap<u32, DisplayCaptureEntry>,
+        session_id: &str,
+    ) -> bool {
+        g.values()
+            .flat_map(|d| d.renditions.values())
+            .any(|r| r.subscribers.contains_key(session_id))
     }
 
     pub fn last_encoded_bytes(&self) -> usize {
         self.last_encoded_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn total_encoded_bytes(&self) -> u64 {
-        self.total_encoded_bytes.load(Ordering::Relaxed)
     }
 
     #[cfg(windows)]
@@ -368,12 +447,9 @@ impl CaptureRegistry {
         _is_controller: bool,
     ) -> Result<SubscriptionHandle, String> {
         let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
-        let total_subs: usize = g
-            .values()
-            .flat_map(|d| d.renditions.values())
-            .map(|r| r.subscribers.len())
-            .sum();
-        if total_subs >= MAX_CONCURRENT_VIEWERS {
+        if !Self::is_session_subscribed_locked(&g, &session_id)
+            && Self::count_distinct_viewers_locked(&g) >= MAX_CONCURRENT_VIEWERS
+        {
             return Err(format!(
                 "viewer limit reached (max {MAX_CONCURRENT_VIEWERS} concurrent sessions)"
             ));
@@ -410,11 +486,13 @@ impl CaptureRegistry {
 
         let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CAP);
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let rend = entry.renditions.get_mut(&tier).unwrap();
         rend.last_empty_at = None;
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
+                sub_id,
                 tx,
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
@@ -423,6 +501,7 @@ impl CaptureRegistry {
 
         Ok(SubscriptionHandle {
             session_id,
+            sub_id,
             display_index,
             tier,
             rx,
@@ -447,12 +526,9 @@ impl CaptureRegistry {
         F: FnOnce() -> Arc<VideoProducerControl>,
     {
         let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
-        let total_subs: usize = g
-            .values()
-            .flat_map(|d| d.renditions.values())
-            .map(|r| r.subscribers.len())
-            .sum();
-        if total_subs >= MAX_CONCURRENT_VIEWERS {
+        if !Self::is_session_subscribed_locked(&g, &session_id)
+            && Self::count_distinct_viewers_locked(&g) >= MAX_CONCURRENT_VIEWERS
+        {
             return Err(format!(
                 "viewer limit reached (max {MAX_CONCURRENT_VIEWERS} concurrent sessions)"
             ));
@@ -488,11 +564,13 @@ impl CaptureRegistry {
 
         let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE_CAP);
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let rend = entry.renditions.get_mut(&tier).unwrap();
         rend.last_empty_at = None;
         rend.subscribers.insert(
             session_id.clone(),
             SubscriberSender {
+                sub_id,
                 tx,
                 dropped_frames: dropped_frames.clone(),
                 needs_idr: Arc::new(AtomicBool::new(true)),
@@ -509,6 +587,7 @@ impl CaptureRegistry {
         Ok((
             SubscriptionHandle {
                 session_id,
+                sub_id,
                 display_index,
                 tier,
                 rx,
@@ -527,13 +606,10 @@ impl CaptureRegistry {
             .map_or(0, |r| r.subscribers.len())
     }
 
-    /// Node B3：统计全局所有显示器与码流档位的活跃 Viewer 订阅总数（用于 `<= 1` 单端 LTR vs `> 1` 回退 IDR 判定）。
+    /// Node B3：统计全局所有显示器与码流档位的活跃 Viewer 去重订阅总数（用于 `<= 1` 单端 LTR vs `> 1` 回退 IDR 判定）。
     pub fn total_subscriber_count(&self) -> usize {
         let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
-        g.values()
-            .flat_map(|d| d.renditions.values())
-            .map(|r| r.subscribers.len())
-            .sum()
+        Self::count_distinct_viewers_locked(&g)
     }
 
     pub fn has_subscribers(&self, display_index: u32, tier: RenditionTier) -> bool {
@@ -636,13 +712,15 @@ impl CaptureRegistry {
     ) -> (usize, usize) {
         self.last_encoded_bytes
             .store(frame.data.len(), Ordering::Relaxed);
-        self.total_encoded_bytes
-            .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         let (senders, producer_idr): (Vec<SubscriberSender>, Option<Arc<AtomicBool>>) = {
             let g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rend) = g.get(&display_index).and_then(|d| d.renditions.get(&tier)) else {
                 return (0, 0);
             };
+            // Never let another display, rendition or IDR steer this producer's content probe.
+            if let Some(producer) = &rend.producer {
+                producer.delta_frame_bytes.store(if frame.keyframe { 0 } else { frame.data.len() }, Ordering::Release);
+            }
             (
                 rend.subscribers.values().cloned().collect(),
                 rend.producer.as_ref().map(|p| p.force_idr.clone()),
@@ -679,6 +757,35 @@ impl CaptureRegistry {
             }
         }
         (delivered, dropped)
+    }
+
+    pub fn unsubscribe_if_matches(
+        &self,
+        display_index: u32,
+        tier: RenditionTier,
+        session_id: &str,
+        sub_id: u64,
+    ) {
+        let mut g = self.displays.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = g.get_mut(&display_index) {
+            if let Some(rend) = entry.renditions.get_mut(&tier) {
+                let matches = rend
+                    .subscribers
+                    .get(session_id)
+                    .is_some_and(|s| s.sub_id == sub_id);
+                if matches {
+                    rend.subscribers.remove(session_id);
+                    if rend.subscribers.is_empty() {
+                        rend.last_empty_at = Some(now);
+                    }
+                }
+            }
+            let any_subs = entry.renditions.values().any(|r| !r.subscribers.is_empty());
+            if !any_subs {
+                entry.last_empty_at = Some(now);
+            }
+        }
     }
 
     pub fn unsubscribe(&self, display_index: u32, tier: RenditionTier, session_id: &str) {
@@ -749,6 +856,42 @@ impl CaptureRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thermal_limits_release_in_steps_and_low_stream_honors_peer() {
+        let ctrl = VideoProducerControl::new(120, 12000, 1920, 1080, true, true, VideoCodec::H264);
+        let t = Instant::now();
+        let sample = |sec, cap| ctrl.update_thermal_cap(cap, t + Duration::from_secs(sec));
+        sample(0, 45);
+        sample(1, 0);
+        sample(10, 0);
+        assert_eq!(ctrl.low_rendition_fps(), 45);
+        for i in 11..=15 { sample(i, 0); }
+        assert_eq!(ctrl.thermal_fps_cap.load(Ordering::Acquire), 60);
+        for i in 16..=21 { sample(i, 0); }
+        assert_eq!(ctrl.thermal_fps_cap.load(Ordering::Acquire), 0);
+        assert_eq!(ctrl.low_rendition_fps(), 60);
+        ctrl.peer_max_fps.store(30, Ordering::Release);
+        assert_eq!(ctrl.low_rendition_fps(), 30);
+        ctrl.headroom_fps_cap.store(24, Ordering::Release);
+        assert_eq!(ctrl.low_rendition_fps(), 24);
+        assert_eq!(ctrl.target_fps.load(Ordering::Relaxed), 120);
+    }
+
+    #[test]
+    fn slow_viewer_cannot_change_shared_thermal_or_link_state() {
+        let ctrl = VideoProducerControl::new(120, 12000, 1920, 1080, true, true, VideoCodec::H264);
+        assert!(ctrl.apply_viewer_feedback(true, 2, 0, true));
+        assert!(!ctrl.apply_viewer_feedback(false, 2, 3, false));
+        assert_eq!(ctrl.thermal_fps_cap.load(Ordering::Acquire), 0);
+        assert!(ctrl.link_clean.load(Ordering::Relaxed));
+        assert!(ctrl.apply_viewer_feedback(false, 1, 3, false));
+        assert_eq!(ctrl.thermal_fps_cap.load(Ordering::Acquire), 45);
+        assert!(!ctrl.link_clean.load(Ordering::Relaxed));
+        assert!(ctrl.apply_viewer_feedback(true, 2, 2, true));
+        assert_eq!(ctrl.thermal_fps_cap.load(Ordering::Acquire), 45);
+        assert!(ctrl.link_clean.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn slow_subscriber_never_blocks_controller_and_heterogeneous_h264_routes_to_low() {
@@ -938,5 +1081,101 @@ mod tests {
         });
         assert_eq!(reg.fanout_frame(0, RenditionTier::High, h265_idr), (1, 0));
         assert_eq!(sub.rx.try_recv().unwrap().codec, VideoCodec::H265 as u8);
+    }
+
+    #[test]
+    fn c3_stale_handle_drop_never_erases_newer_sub_after_rapid_tier_switch() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let make_ctrl = || {
+            VideoProducerControl::new(60, 8_000, 1920, 1080, true, true, VideoCodec::H264)
+        };
+        // Rapid High -> Low -> High switch before old High handle drops
+        let (sub_high_old, _c1, _) = reg
+            .subscribe_with_producer(0, RenditionTier::High, VideoCodec::H264, "v1".into(), true, make_ctrl)
+            .unwrap();
+        let (sub_low, _c2, _) = reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v1".into(), false, make_ctrl)
+            .unwrap();
+        let (mut sub_high_new, _c3, _) = reg
+            .subscribe_with_producer(0, RenditionTier::High, VideoCodec::H264, "v1".into(), true, make_ctrl)
+            .unwrap();
+        assert_ne!(sub_high_old.sub_id, sub_high_new.sub_id);
+
+        // Stale High handle drops after new High subscription already replaced it
+        drop(sub_high_old);
+        assert_eq!(
+            reg.subscriber_count(0, RenditionTier::High),
+            1,
+            "stale SubscriptionHandle::Drop must NOT erase newer High subscription"
+        );
+        // Low handle drops cleanly when video_tx_task switches to sub_high_new
+        drop(sub_low);
+        assert_eq!(reg.subscriber_count(0, RenditionTier::Low), 0);
+        assert_eq!(reg.subscriber_count(0, RenditionTier::High), 1);
+
+        let idr = Arc::new(SharedEncodedFrame {
+            frame_id: 1,
+            codec: VideoCodec::H264 as u8,
+            keyframe: true,
+            data: Arc::from(b"idr".as_slice()),
+            encoded_at: Instant::now(),
+            capture_started: Instant::now(),
+            cap_delta_10us: 5,
+            enc_delta_10us: 5,
+            extra_flags: 0,
+            encode_timestamp: 0,
+        });
+        assert_eq!(reg.fanout_frame(0, RenditionTier::High, idr), (1, 0));
+        assert!(sub_high_new.rx.try_recv().is_ok());
+
+        drop(sub_high_new);
+        assert_eq!(reg.subscriber_count(0, RenditionTier::High), 0);
+    }
+
+    #[test]
+    fn c3_switch_tier_succeeds_at_max_concurrent_viewers_while_fifth_viewer_rejected() {
+        let reg = Arc::new(CaptureRegistry::new());
+        let make_ctrl = || {
+            VideoProducerControl::new(60, 8_000, 1920, 1080, true, true, VideoCodec::H264)
+        };
+        let (v1_high, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::High, VideoCodec::H264, "v1".into(), true, make_ctrl)
+            .unwrap();
+        let (v2_low, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v2".into(), false, make_ctrl)
+            .unwrap();
+        let (_v3_low, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v3".into(), false, make_ctrl)
+            .unwrap();
+        let (_v4_low, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v4".into(), false, make_ctrl)
+            .unwrap();
+        assert_eq!(reg.total_subscriber_count(), MAX_CONCURRENT_VIEWERS);
+
+        // Fifth distinct viewer must still be rejected
+        assert!(reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v5".into(), false, make_ctrl)
+            .is_err());
+
+        // Existing viewer v2 promoting Low -> High BEFORE dropping v2_low must succeed!
+        let (v2_high, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::High, VideoCodec::H264, "v2".into(), true, make_ctrl)
+            .expect("existing viewer tier promotion must not deadlock at MAX_CONCURRENT_VIEWERS=4");
+        // Existing viewer v1 demoting High -> Low BEFORE dropping v1_high must also succeed!
+        let (_v1_low, _, _) = reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v1".into(), false, make_ctrl)
+            .expect("existing viewer tier demotion must not deadlock at MAX_CONCURRENT_VIEWERS=4");
+
+        // Fifth distinct viewer is STILL rejected while atomic switches overlap
+        assert!(reg
+            .subscribe_with_producer(0, RenditionTier::Low, VideoCodec::H264, "v5".into(), false, make_ctrl)
+            .is_err());
+
+        drop(v2_low);
+        drop(v1_high);
+        assert_eq!(reg.total_subscriber_count(), MAX_CONCURRENT_VIEWERS);
+        assert_eq!(reg.subscriber_count(0, RenditionTier::High), 1);
+        assert_eq!(reg.subscriber_count(0, RenditionTier::Low), 3);
+        drop(v2_high);
     }
 }

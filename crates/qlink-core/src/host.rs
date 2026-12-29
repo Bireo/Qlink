@@ -50,7 +50,7 @@ use qlink_proto::signaling::{
 use rand::RngCore;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -130,6 +130,9 @@ pub struct HostPeer {
     idr_requested: Arc<std::sync::atomic::AtomicBool>,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
+    last_admitted: Arc<Mutex<Option<Instant>>>,
+    rtt_baseline: Arc<Mutex<EpochRttBaseline>>,
+    media_window: Arc<Mutex<(u64, u64)>>,
     last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
     session_started: Instant,
     /// Phase 2.1: Dedicated persistent OS Micro-Pacer thread + 120ms/320ms RetransmitRing + NACK preemption.
@@ -143,6 +146,9 @@ pub struct HostPeer {
     _probe_responder: Option<tokio::task::AbortHandle>,
     /// Retained Viewer signaled CandidateTrickle observer task.
     _trickle_tee: Option<tokio::task::AbortHandle>,
+    /// Per-session Host OS network-change monitor pushing generation-tagged `CandidateUpdate`s.
+    _netmon_handle: Option<tokio::task::AbortHandle>,
+    host_cand_generation: Arc<AtomicU64>,
     /// P4: Inbound `0x06` BGP Assist decrypt & dispatch task.
     _assist_pump: Option<tokio::task::AbortHandle>,
     /// P4: Outbound `0x06` BGP Assist channel (mirrors Opus audio when Viewer signals cross-ISP/4G degradation).
@@ -183,6 +189,9 @@ impl Drop for HostPeer {
             h.abort();
         }
         if let Some(h) = self._trickle_tee.take() {
+            h.abort();
+        }
+        if let Some(h) = self._netmon_handle.take() {
             h.abort();
         }
         if let Some(h) = self._assist_pump.take() {
@@ -248,6 +257,120 @@ fn compute_keyframe_backlog_limit(route: RouteKind, hotspot_link: bool, limit: u
         _ if hotspot_link => limit.saturating_mul(3).clamp(384 * 1024, 960 * 1024),
         _ => limit.saturating_mul(4).clamp(448 * 1024, 2048 * 1024),
     }
+}
+
+/// Windowed RTT baseline scoped to `MuxHandle::path_epoch()`.
+/// Replaces Quinn's lifetime-sticky `path.min_rtt` so Direct (5ms) -> Relay (45ms)
+/// fallback resets baseline RTT immediately instead of permanently triggering 16ms/frame sleeps.
+#[derive(Debug, Default)]
+struct EpochRttBaseline {
+    epoch: u64,
+    /// Up to 10 one-second buckets `(bucket_start, min_rtt_in_bucket)` covering a 10s sliding window.
+    buckets: std::collections::VecDeque<(Instant, Duration)>,
+}
+
+impl EpochRttBaseline {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const BUCKET_SPAN: Duration = Duration::from_secs(1);
+
+    fn observe_excess(&mut self, path_epoch: u64, rtt: Duration, now: Instant) -> Duration {
+        if self.epoch != path_epoch {
+            self.epoch = path_epoch;
+            self.buckets.clear();
+        }
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > Self::WINDOW)
+        {
+            self.buckets.pop_front();
+        }
+        if !rtt.is_zero() {
+            if let Some((start, min_d)) = self.buckets.back_mut() {
+                if now.saturating_duration_since(*start) < Self::BUCKET_SPAN {
+                    if rtt < *min_d {
+                        *min_d = rtt;
+                    }
+                } else {
+                    self.buckets.push_back((now, rtt));
+                }
+            } else {
+                self.buckets.push_back((now, rtt));
+            }
+        }
+        let baseline = self.buckets.iter().map(|(_, d)| *d).min().unwrap_or(rtt);
+        rtt.saturating_sub(baseline)
+    }
+}
+
+/// Computes per-frame FEC parity ratio without the legacy `>13_000B -> 12%` emergency IDR cliff.
+/// Recovery/keyframe frames in emergency mode scale smoothly across `0.40..=0.75` by frame size,
+/// loss proxy, and queue depth; normal P-frames remain bounded `<= 0.50`.
+#[allow(clippy::too_many_arguments)]
+fn compute_send_fec_ratio(
+    route: RouteKind,
+    frame_len: usize,
+    is_recovery: bool,
+    base_ratio: f32,
+    wire_hint_kbps: u32,
+    rtt_ms: f64,
+    queued_bytes: usize,
+    backlog_limit: usize,
+) -> (f32, bool) {
+    let base_ratio = if base_ratio.is_finite() {
+        base_ratio.clamp(0.0, qlink_media::fec::MAX_NORMAL_PARITY_RATIO)
+    } else {
+        0.0
+    };
+    let wan_cellular_link = route != RouteKind::LanDirect && rtt_ms >= 25.0;
+    let wifi_lan_link = route == RouteKind::LanDirect && rtt_ms >= 4.0;
+    let emergency = route != RouteKind::LanDirect
+        && ((wire_hint_kbps <= 650 && base_ratio >= 0.45) || base_ratio >= 0.50);
+    let queue_ms = if backlog_limit > 0 {
+        (queued_bytes as f64 / backlog_limit as f64) * 50.0
+    } else {
+        0.0
+    };
+    let est_loss_pct = if base_ratio >= 0.50 {
+        28.0
+    } else {
+        (base_ratio / 1.8) * 100.0
+    };
+
+    let ratio = if is_recovery {
+        if emergency {
+            qlink_media::weak_link::Level::Emergency.recovery_parity(
+                frame_len,
+                base_ratio,
+                est_loss_pct,
+                queue_ms,
+            )
+        } else if route == RouteKind::LanDirect && base_ratio < 0.01 {
+            if wifi_lan_link { 0.15 } else { 0.10 }
+        } else if wire_hint_kbps <= 3_000 {
+            if base_ratio >= 0.25 {
+                qlink_media::weak_link::Level::Reduced.recovery_parity(
+                    frame_len,
+                    base_ratio,
+                    est_loss_pct,
+                    queue_ms,
+                )
+            } else {
+                base_ratio.max(0.12).min(0.25)
+            }
+        } else if wan_cellular_link {
+            base_ratio.max(0.22)
+        } else {
+            base_ratio.max(0.16)
+        }
+    } else if wan_cellular_link && wire_hint_kbps >= 6_000 {
+        base_ratio.max(0.14)
+    } else if wifi_lan_link && frame_len >= 4_000 {
+        base_ratio.max(0.08)
+    } else {
+        base_ratio
+    };
+    (ratio, emergency)
 }
 
 #[derive(Clone)]
@@ -319,6 +442,9 @@ pub struct HostVideoSender {
     hotspot_link: bool,
     pacing_bitrate_kbps: Arc<AtomicU32>,
     pacing_fps: Arc<AtomicU32>,
+    last_admitted: Arc<Mutex<Option<Instant>>>,
+    rtt_baseline: Arc<Mutex<EpochRttBaseline>>,
+    media_window: Arc<Mutex<(u64, u64)>>,
     last_idr_state: Arc<Mutex<Option<(Instant, usize)>>>,
     session_started: Instant,
     pacer: Arc<MicroPacer>,
@@ -330,6 +456,12 @@ pub struct HostVideoSender {
 }
 
 impl HostVideoSender {
+    /// Per-session admitted bytes before and after packetization. Excludes
+    /// dropped frames, retransmission, QUIC overhead and other viewers.
+    pub fn take_media_window(&self) -> (u64, u64) {
+        std::mem::take(&mut *self.media_window.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Phase C (Node C2): Configures peer `Hello.supports_sliding_rlnc_v1` capability.
     pub fn set_sliding_rlnc_enabled(&self, enabled: bool) {
         let prev = self
@@ -351,7 +483,7 @@ impl HostVideoSender {
     /// Updates live rate hints so non-LAN pacing & backlog ceiling adapt immediately to bitrate/FPS changes.
     pub fn set_rate_hints(&self, bitrate_kbps: u32, fps: u32) {
         self.pacing_bitrate_kbps
-            .store(bitrate_kbps.clamp(1_200, qlink_proto::quality::MAX_BITRATE_KBPS), AtomicOrdering::Relaxed);
+            .store(bitrate_kbps.clamp(500, qlink_proto::quality::MAX_BITRATE_KBPS), AtomicOrdering::Relaxed);
         let eff_fps = if fps >= qlink_proto::quality::UNLIMITED_FPS { 240 } else { fps.clamp(5, 240) };
         self.pacing_fps
             .store(eff_fps, AtomicOrdering::Relaxed);
@@ -386,6 +518,16 @@ impl HostVideoSender {
     /// Current bytes queued inside `quinn`'s outgoing datagram send buffer.
     pub fn queued_bytes(&self) -> usize {
         QUIC_DGRAM_SEND_BUF_BYTES.saturating_sub(self.conn.datagram_send_buffer_space())
+    }
+
+    pub fn pending_video_bytes(&self) -> Option<usize> {
+        self.pacer.pending_sample().map(|(bytes, _)| bytes.saturating_add(self.queued_bytes()))
+    }
+
+    pub fn frame_age_limit(&self) -> Duration {
+        let kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
+        let fps = self.pacing_fps.load(AtomicOrdering::Relaxed);
+        qlink_media::feedback::frame_age_limit(self.pending_video_bytes().unwrap_or(0), kbps, fps)
     }
 
     /// Current smoothed QUIC path RTT in milliseconds measured directly by the Host endpoint.
@@ -451,8 +593,37 @@ impl HostVideoSender {
         if self.assist_bootstrap_only.load(AtomicOrdering::Acquire) && route.is_relay() {
             return Ok(0);
         }
-        let queued = self.queued_bytes();
+        let mut queued = self.queued_bytes();
         let limit = self.backlog_limit();
+        // QUIC can still have space while the relay path is already queuing.
+        // Throttle only the excess cadence. An idle stream, IDR or normal
+        // high-latency route without queue growth pays no additional delay.
+        if !meta.keyframe && !route.is_lan() && queued < limit * 2 {
+            let excess = self
+                .rtt_baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe_excess(
+                    self.mux_handle.path_epoch(),
+                    self.conn.rtt(),
+                    Instant::now(),
+                );
+            if queued > limit / 2 || (route.is_relay() && excess >= Duration::from_millis(25)) {
+                let fps = self.pacing_fps.load(AtomicOrdering::Relaxed).clamp(15, 240);
+                let interval = Duration::from_micros(1_000_000 / u64::from(fps));
+                let target = if excess >= Duration::from_millis(60) {
+                    interval + interval / 4
+                } else { interval };
+                let last = *self.last_admitted.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = last {
+                    let wait = target.saturating_sub(t.elapsed()).min(Duration::from_millis(16));
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                        queued = self.queued_bytes();
+                    }
+                }
+            }
+        }
         // Gate both delta frames and runaway IDR floods, while keeping keyframe headroom well
         // above 48 KiB (160-384 KiB on P2P) so 1080p/1440p recovery IDRs never permanently deadlock!
         let keyframe_limit = compute_keyframe_backlog_limit(route, self.hotspot_link, limit);
@@ -479,34 +650,17 @@ impl HostVideoSender {
         let rtt_ms = self.conn.rtt().as_secs_f64() * 1000.0;
         let base_ratio = *self.fec_ratio.lock().unwrap_or_else(|e| e.into_inner());
         let wire_hint_kbps = self.pacing_bitrate_kbps.load(AtomicOrdering::Relaxed);
-        let wan_cellular_link = route != RouteKind::LanDirect && rtt_ms >= 25.0;
-        let wifi_lan_link = route == RouteKind::LanDirect && rtt_ms >= 4.0;
         let is_ltr_recovery = (v2.extra_flags & qlink_proto::media::FLAG_LTR_RECOVERY) != 0;
-        let ratio = if meta.keyframe || is_ltr_recovery {
-            if route == RouteKind::LanDirect && base_ratio < 0.01 {
-                // Wi-Fi LAN (RTT >= 4ms) gets 15% 0-RTT IDR RS-FEC so AP tail drops never
-                // trigger IDR storms; wired Gigabit LAN (< 4ms) stays at lightweight 10%.
-                if wifi_lan_link { 0.15 } else { 0.10 }
-            } else if wire_hint_kbps <= 3_000 {
-                // Low-bitrate weak-net guard: cap keyframe FEC at 12% so recovery IDRs don't bloat queues
-                base_ratio.clamp(0.08, 0.12)
-            } else if wan_cellular_link {
-                // 5G/WAN IPv6/P2P: 22% IDR FEC absorbs 2-4% cellular jitter loss without triggering 450ms IDR freezes
-                base_ratio.max(0.22)
-            } else {
-                base_ratio.max(0.16)
-            }
-        } else if wan_cellular_link && wire_hint_kbps >= 6_000 {
-            // Keep >=14% P-frame FEC floor on high-RTT 5G/WAN links so 2-3% wireless drops recover
-            // in-place via RS-FEC instead of breaking the decode chain and causing 400-650ms FPS stalls!
-            base_ratio.max(0.14)
-        } else if wifi_lan_link && frame.len() >= 4_000 {
-            // Lightweight 8% (1-2 parity shard) 0-RTT shield on Wi-Fi LAN multi-shard P-frames:
-            // heals single-packet air-interface loss in 0.0ms with ZERO NACK stall or IDR storm!
-            base_ratio.max(0.08)
-        } else {
-            base_ratio
-        };
+        let (ratio, emergency) = compute_send_fec_ratio(
+            route,
+            frame.len(),
+            meta.keyframe || is_ltr_recovery,
+            base_ratio,
+            wire_hint_kbps,
+            rtt_ms,
+            queued,
+            limit,
+        );
 
         // Hybrid RLNC / RS-FEC (RFC 8681 + 5G burst resilience):
         // - Small/medium frames (<= 24 KiB, fitting within/near W=16) use `0x12` sliding-window RLNC
@@ -514,6 +668,7 @@ impl HostVideoSender {
         // - Large multi-window IDR keyframes & >24 KiB motion frames (and `FLAG_LTR_RECOVERY`) use
         //   full-frame `0x11` RS-FEC so 1440P/4K IDRs survive 15-45 consecutive 5G burst drops!
         let use_rlnc = self.is_sliding_rlnc_enabled()
+            && !emergency
             && !is_ltr_recovery
             && frame.len() <= 24 * 1024;
         let target_mtu = self.max_shard_payload.load(AtomicOrdering::Relaxed);
@@ -544,6 +699,44 @@ impl HostVideoSender {
         };
         let count = shards.len();
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
+
+        // Shadow-only drain comparisons include the complete FEC-encoded frame.
+
+        // In-flight bytes are separate: adding them would count network transit as queueing.
+
+        if (meta.keyframe || meta.frame_id % 30 == 0) && tracing::enabled!(tracing::Level::DEBUG) {
+
+            if let Some((pacer_bytes, head_age)) = self.pacer.pending_sample() {
+
+                let hinted = self.pacer.single_loop_budget_kbps();
+
+                let kbps = if hinted == 0 { wire_hint_kbps } else { hinted.min(wire_hint_kbps) };
+
+                let bytes = queued.saturating_add(pacer_bytes).saturating_add(wire_bytes);
+
+                let drain_ms = bytes as f64 * 8.0 / f64::from(kbps.max(1));
+
+                let flight = self.cc_bridge.as_ref().map(|b| b.last_in_flight_bytes.load(AtomicOrdering::Relaxed));
+
+                let cwnd = self.cc_bridge.as_ref().map(|b| b.last_cwnd_bytes.load(AtomicOrdering::Relaxed));
+
+                tracing::debug!(
+
+                    frame_id = meta.frame_id, keyframe = meta.keyframe,
+
+                    pacer_bytes, pacer_head_us = head_age.as_micros() as u64,
+
+                    quic_queued = queued, wire_bytes, kbps, drain_ms, ?flight, ?cwnd,
+
+                    over_16ms = drain_ms > 16.0, over_32ms = drain_ms > 32.0,
+
+                    over_48ms = drain_ms > 48.0, "video send budget sample"
+
+                );
+
+            }
+
+        }
 
         let elapsed_ms = self.session_started.elapsed().as_millis() as u64;
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
@@ -632,6 +825,12 @@ impl HostVideoSender {
             }
         }
 
+        {
+            *self.last_admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            let mut window = self.media_window.lock().unwrap_or_else(|e| e.into_inner());
+            window.0 = window.0.saturating_add(frame.len() as u64);
+            window.1 = window.1.saturating_add(wire_bytes as u64);
+        }
         if meta.keyframe {
             if let Ok(mut g) = self.last_idr_state.lock() {
                 *g = Some((Instant::now(), wire_bytes));
@@ -681,6 +880,9 @@ impl HostPeer {
             hotspot_link: self.path.hotspot_link,
             pacing_bitrate_kbps: self.pacing_bitrate_kbps.clone(),
             pacing_fps: self.pacing_fps.clone(),
+            last_admitted: self.last_admitted.clone(),
+            rtt_baseline: self.rtt_baseline.clone(),
+            media_window: self.media_window.clone(),
             last_idr_state: self.last_idr_state.clone(),
             session_started: self.session_started,
             pacer: self.pacer.clone(),
@@ -1046,7 +1248,10 @@ impl HostPeer {
             .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
-    pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
+    pub async fn send_control(&self, mut msg: ControlMessage) -> Result<()> {
+        if let Some(ControlPayload::HostStatus(ref mut st)) = msg.payload {
+            st.supports_relay_rollback = true;
+        }
         if self.assist_bootstrap_only.load(AtomicOrdering::Acquire)
             && self.current_route().is_relay()
             && matches!(
@@ -1066,6 +1271,39 @@ impl HostPeer {
             .map_err(|_| anyhow!("host control writer closed"))
     }
 
+    /// Pushes a generation-tagged `CandidateUpdate` over Control Stream 0 to the Viewer so Host
+    /// network changes or candidate refreshes wake Viewer's background promoter immediately.
+    pub async fn send_candidate_update(
+        &self,
+        addrs: Vec<String>,
+        nat_hint: u32,
+        network_changed: bool,
+        generation: u64,
+    ) -> Result<()> {
+        let effective_gen = if generation > 0 {
+            self.host_cand_generation
+                .fetch_max(generation, AtomicOrdering::AcqRel)
+                .max(generation)
+        } else {
+            self.host_cand_generation
+                .fetch_add(1, AtomicOrdering::AcqRel)
+                .saturating_add(1)
+        };
+        self.send_control(ControlMessage {
+            seq: 0,
+            ts_ms: now_ms(),
+            payload: Some(ControlPayload::CandidateUpdate(
+                qlink_proto::control::CandidateUpdate {
+                    addrs,
+                    nat_hint,
+                    network_changed,
+                    generation: effective_gen,
+                },
+            )),
+        })
+        .await
+    }
+
     pub async fn recv_control(&mut self) -> Option<ControlMessage> {
         self.control_rx.recv().await
     }
@@ -1081,7 +1319,7 @@ impl HostPeer {
     }
 
     pub fn set_dynamic_fec_floor(&self, floor: f32) {
-        let clamped = floor.clamp(0.0, 0.35);
+        let clamped = floor.clamp(0.0, 0.50);
         if let Ok(mut g) = self.governor.lock() {
             g.set_fec_floor(clamped);
         }
@@ -2029,10 +2267,18 @@ async fn accept_peer_session(
         if let Some(h) = pre_reg_handle {
             h.abort();
         }
-        if let Some(h) = qad_trickle_abort {
-            h.abort();
-        }
-        local_trickle_abort.abort();
+        // An early relay handshake must not silence candidates still needed by
+        // the viewer to promote this session. Direct/forced routes finish immediately.
+        let relay_bootstrap = match &outcome {
+            RaceOrAccept::EarlyConn(c, _) => unwrap_v4_mapped(c.remote_address()) == RELAY_VIRTUAL_PEER_V4,
+            RaceOrAccept::RaceDone(path) => path.route == RouteKind::RelayBackup,
+        };
+        crate::finish_discovery(relay_bootstrap && !req.force_relay, move || {
+            if let Some(h) = qad_trickle_abort {
+                h.abort();
+            }
+            local_trickle_abort.abort();
+        });
         match outcome {
             RaceOrAccept::EarlyConn(c, early_ack_profile) => {
                 let actual_remote = unwrap_v4_mapped(c.remote_address());
@@ -2714,7 +2960,10 @@ async fn accept_peer_session(
 
     // Control stream writer
     tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        while let Some(mut msg) = out_rx.recv().await {
+            if let Some(ControlPayload::HostStatus(ref mut st)) = msg.payload {
+                st.supports_relay_rollback = true;
+            }
             if write_control(&mut ctrl_send, &msg).await.is_err() {
                 break;
             }
@@ -2751,8 +3000,12 @@ async fn accept_peer_session(
     let ctrl_cellular_link = cellular_link;
     let ctrl_same_lan_possible = same_lan_possible;
     let ctrl_allow_loopback = allow_loopback_cands;
+    let host_cand_generation = Arc::new(AtomicU64::new(0));
+    let ctrl_host_cand_gen = host_cand_generation.clone();
     tokio::spawn(async move {
         let mut active_birthday_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
+        let mut applied_switch_epoch = None;
+        let mut peer_candidate_generation: u64 = 0;
         while let Ok(Some(msg)) = read_control(&mut ctrl_recv).await {
             if let Some(ControlPayload::Hello(ref h)) = msg.payload {
                 let prev = ctrl_rlnc_flag.swap(h.supports_sliding_rlnc_v1, AtomicOrdering::AcqRel);
@@ -2923,10 +3176,52 @@ async fn accept_peer_session(
                 continue;
             }
             if let Some(ControlPayload::CandidateUpdate(ref cu)) = msg.payload {
+                // Reject stale out-of-order CandidateUpdates from a superseded Viewer generation
+                // (including un-tagged generation 0 once peer has proven generation tagging).
+                if cu.generation < peer_candidate_generation {
+                    tracing::debug!(
+                        incoming_gen = cu.generation,
+                        current_gen = peer_candidate_generation,
+                        "Host ignored stale out-of-order CandidateUpdate"
+                    );
+                    continue;
+                }
+                let strictly_newer_gen = cu.generation > peer_candidate_generation;
+                if strictly_newer_gen {
+                    peer_candidate_generation = cu.generation;
+                }
+                let reset_direct = cu.network_changed || strictly_newer_gen;
+                if reset_direct {
+                    if let Some(cancel_tx) = active_birthday_cancel.take() {
+                        let _ = cancel_tx.send(true);
+                    }
+                    // Clear both `seen_viewer_direct` and cached `known_direct_v4/v6` on `ctrl_mux`
+                    // so expired pre-handover Viewer IPs can NEVER hijack the next `SwitchPath`.
+                    ctrl_mux.clear_known_direct();
+                    if let Ok(mut guard) = ctrl_seen_viewer_direct.lock() {
+                        guard.clear();
+                    }
+                }
+                let (host_local_cands, _) =
+                    gather_instant_candidates(ctrl_mux.local_addr().port());
+                let peer_cands_proto: Vec<qlink_proto::signaling::Candidate> = cu
+                    .addrs
+                    .iter()
+                    .map(|a| qlink_proto::signaling::Candidate {
+                        addr: a.clone(),
+                        kind: qlink_proto::signaling::CandidateKind::LanV4 as i32,
+                        priority: 0,
+                    })
+                    .collect();
+                let same_lan_now = ctrl_same_lan_possible
+                    || qlink_net::nic::same_lan_subnet_possible(
+                        &host_local_cands,
+                        &peer_cands_proto,
+                    );
                 if let Ok(mut guard) = ctrl_seen_viewer_direct.lock() {
                     for s in &cu.addrs {
                         if let Ok(sa) = s.parse::<SocketAddr>() {
-                            if is_usable_signaled_direct(sa, ctrl_same_lan_possible, ctrl_allow_loopback)
+                            if is_usable_signaled_direct(sa, same_lan_now, ctrl_allow_loopback)
                                 && !guard.contains(&sa)
                             {
                                 guard.push(sa);
@@ -2937,12 +3232,13 @@ async fn accept_peer_session(
                 let punch_mux = ctrl_mux.clone();
                 let addrs = filter_host_punch_addrs(
                     &cu.addrs,
-                    ctrl_same_lan_possible,
+                    same_lan_now,
                     ctrl_allow_loopback,
                 );
                 tracing::info!(
                     addrs = addrs.len(),
                     network_changed = cu.network_changed,
+                    generation = cu.generation,
                     "Host received mid-session CandidateUpdate; launching immediate re-punch burst"
                 );
                 tokio::spawn(async move {
@@ -2954,8 +3250,138 @@ async fn accept_peer_session(
                     )
                     .await;
                 });
+                if reset_direct {
+                    // Push Host's own fresh candidates back to Viewer for bidirectional symmetry.
+                    let mut host_addrs: Vec<String> = host_local_cands
+                        .into_iter()
+                        .map(|c| c.addr)
+                        .collect();
+                    if let Some(obs) = ctrl_mux.relay_observed_addr() {
+                        let s = obs.to_string();
+                        if !host_addrs.contains(&s) {
+                            host_addrs.push(s);
+                        }
+                    }
+                    let host_gen = ctrl_host_cand_gen.load(AtomicOrdering::Acquire);
+                    let _ = ctrl_out_tx
+                        .send(ControlMessage {
+                            seq: 0,
+                            ts_ms: now_ms(),
+                            payload: Some(ControlPayload::CandidateUpdate(
+                                qlink_proto::control::CandidateUpdate {
+                                    addrs: host_addrs,
+                                    nat_hint: 0,
+                                    network_changed: false,
+                                    generation: host_gen,
+                                },
+                            )),
+                        })
+                        .await;
+                }
+                continue;
             }
             if let Some(ControlPayload::SwitchPath(ref sw)) = msg.payload {
+                // Strictly enforce monotonic SwitchPath epochs so stale rollbacks/promotions never apply.
+                if applied_switch_epoch.is_some_and(|last| sw.epoch <= last) {
+                    continue;
+                }
+                // Explicit Relay rollback (`route_kind >= 3`: 3=RelayUdp, 4=RelayWs, 5=RelayMasque):
+                // eliminates half-duplex blackholes when Viewer rolls back an unconfirmed Direct path.
+                if sw.route_kind >= 3 {
+                    if let Some(cancel_tx) = active_birthday_cancel.take() {
+                        let _ = cancel_tx.send(true);
+                    }
+                    let target = match sw.route_kind {
+                        3 => ctrl_mux
+                            .armed_relay_route()
+                            .or_else(|| ctrl_mux.relay_route())
+                            .map(PhysicalTarget::UdpRelay)
+                            .or_else(|| {
+                                ctrl_mux
+                                    .has_masque_relay()
+                                    .then_some(PhysicalTarget::MasqueRelay)
+                            })
+                            .or_else(|| ctrl_mux.has_ws_relay().then_some(PhysicalTarget::WsRelay)),
+                        4 => ctrl_mux
+                            .has_ws_relay()
+                            .then_some(PhysicalTarget::WsRelay)
+                            .or_else(|| {
+                                ctrl_mux
+                                    .armed_relay_route()
+                                    .or_else(|| ctrl_mux.relay_route())
+                                    .map(PhysicalTarget::UdpRelay)
+                            })
+                            .or_else(|| {
+                                ctrl_mux
+                                    .has_masque_relay()
+                                    .then_some(PhysicalTarget::MasqueRelay)
+                            }),
+                        _ => ctrl_mux
+                            .has_masque_relay()
+                            .then_some(PhysicalTarget::MasqueRelay)
+                            .or_else(|| {
+                                ctrl_mux
+                                    .armed_relay_route()
+                                    .or_else(|| ctrl_mux.relay_route())
+                                    .map(PhysicalTarget::UdpRelay)
+                            })
+                            .or_else(|| ctrl_mux.has_ws_relay().then_some(PhysicalTarget::WsRelay)),
+                    };
+                    if let Some(relay_target) = target {
+                        let overlap = if sw.overlap_ms == 0 {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64)
+                        };
+                        applied_switch_epoch = Some(sw.epoch);
+                        if let PhysicalTarget::UdpRelay(ref r) = relay_target {
+                            let _ = ctrl_mux
+                                .register_with_relay(r.server_addr, r.session_token)
+                                .await;
+                        }
+                        ctrl_mux.switch_alias_with_dual_send(relay_target, overlap);
+                        ctrl_cc_bridge.bump_epoch();
+                        let _ = ctrl_mux.refresh_transmit_segments();
+                        ctrl_pacer.reset_pacing_timeline();
+                        if let Ok(mut enc) = ctrl_rlnc_enc.lock() {
+                            enc.reset();
+                        }
+                        ctrl_live_route
+                            .store(route_to_u8(RouteKind::RelayBackup), AtomicOrdering::Release);
+                        ctrl_max_shard_payload.store(MAX_SHARD_PAYLOAD, AtomicOrdering::Relaxed);
+                        if let Ok(mut g) = ctrl_gov.lock() {
+                            g.on_path_switched(false, false);
+                            g.set_fast_ramp(false);
+                        }
+                        idr_flag.store(true, AtomicOrdering::Release);
+                        let _ = ctrl_out_tx
+                            .send(ControlMessage {
+                                seq: 0,
+                                ts_ms: now_ms(),
+                                payload: Some(ControlPayload::SwitchPath(
+                                    qlink_proto::control::SwitchPath {
+                                        epoch: sw.epoch,
+                                        route_kind: sw.route_kind,
+                                        peer_addr: String::new(),
+                                        overlap_ms: sw.overlap_ms,
+                                    },
+                                )),
+                            })
+                            .await;
+                        tracing::info!(
+                            epoch = sw.epoch,
+                            route_kind = sw.route_kind,
+                            "Host executed explicit SwitchPath rollback to Relay"
+                        );
+                    } else {
+                        tracing::warn!(
+                            epoch = sw.epoch,
+                            route_kind = sw.route_kind,
+                            "Host skipped SwitchPath Relay rollback: no armed relay target available"
+                        );
+                    }
+                    continue;
+                }
                 // Strictly use the live NAT-mapped `known_direct` address matching the requested
                 // IP family (`route_kind == 1` -> IPv6, `0 | 2` -> IPv4). Never ping or use
                 // `sw.peer_addr`, which is Viewer's view of Host's own address (self-loop!).
@@ -3009,7 +3435,8 @@ async fn accept_peer_session(
                         let _ = cancel_tx.send(true);
                     }
                     let overlap = Duration::from_millis(sw.overlap_ms.clamp(50, 500) as u64);
-                    let _ = ctrl_mux
+                    applied_switch_epoch = Some(sw.epoch);
+                    let local_switch = ctrl_mux
                         .switch_alias_with_dual_send(PhysicalTarget::Direct(peer_addr), overlap);
                     ctrl_cc_bridge.bump_epoch();
                     let _ = ctrl_mux.refresh_transmit_segments();
@@ -3035,7 +3462,27 @@ async fn accept_peer_session(
                         let clean_cf = ctrl_cf_slot.clone();
                         let clean_cf_ws_bg = ctrl_cf_ws_bg_slot.clone();
                         tokio::spawn(async move {
+                            let wait_start = Instant::now();
                             tokio::time::sleep(overlap + Duration::from_millis(250)).await;
+                            // Always gate relay teardown on `is_direct_confirmed()` (matching Viewer's
+                            // ~1400ms confirmation window) even when `release_udp_assist` is true so a
+                            // late Relay rollback never fails with "no armed relay target available".
+                            let confirm_deadline =
+                                wait_start + overlap + Duration::from_millis(1400);
+                            while Instant::now() < confirm_deadline {
+                                if !clean_mux.is_current_direct(local_switch, peer_addr) {
+                                    return;
+                                }
+                                if clean_mux.is_direct_confirmed() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            if !clean_mux.is_current_direct(local_switch, peer_addr)
+                                || !clean_mux.is_direct_confirmed()
+                            {
+                                return;
+                            }
                             if release_udp_assist {
                                 clean_mux.set_relay_route(None);
                             }
@@ -3098,6 +3545,7 @@ async fn accept_peer_session(
                             qlink_media::fec::SAFE_FALLBACK_SHARD_PAYLOAD
                         };
                         ctrl_max_shard_payload.store(init_payload, AtomicOrdering::Relaxed);
+                        let mtu_mux = ctrl_mux.clone();
                         let mtu_slot = ctrl_max_shard_payload.clone();
                         tokio::spawn(async move {
                             let timeout = if is_lan_probe {
@@ -3106,7 +3554,7 @@ async fn accept_peer_session(
                                 Duration::from_millis(250)
                             };
                             let res = qlink_net::pmtu::probe_lan_pmtu(peer_addr, timeout).await;
-                            if res.df_verified {
+                            if res.df_verified && mtu_mux.is_current_direct(local_switch, peer_addr) {
                                 let safe_payload = res
                                     .max_shard_payload
                                     .min(route_payload_cap)
@@ -3203,6 +3651,87 @@ async fn accept_peer_session(
         "Host accepted E2EE QUIC peer"
     );
 
+    let host_netmon_handle = if !allow_loopback_cands {
+        let nm_mux = mux_handle.clone();
+        let nm_conn = conn.clone();
+        let nm_ctrl_tx = out_tx.clone();
+        let nm_seen = seen_viewer_direct.clone();
+        let nm_gen = host_cand_generation.clone();
+        let nm_live_route = live_route.clone();
+        Some(
+            tokio::spawn(async move {
+                let mut net_rx = qlink_net::netmon::subscribe_network_changes();
+                loop {
+                    tokio::select! {
+                        _ = nm_conn.closed() => break,
+                        res = net_rx.recv() => {
+                            let Ok(ev) = res else { break; };
+                            let new_gen = nm_gen.fetch_add(1, AtomicOrdering::AcqRel).saturating_add(1);
+                            nm_mux.clear_known_direct();
+                            if let Ok(mut g) = nm_seen.lock() {
+                                g.clear();
+                            }
+                            let _ = nm_mux.rebind_sockets_for_handover();
+                            let _ = nm_mux.enable_tun_bypass();
+                            if let Some(alias) = nm_mux.alias_snapshot() {
+                                if let Some(relay) = alias.armed_relay {
+                                    for _ in 0..2 {
+                                        let _ = nm_mux
+                                            .register_with_relay(relay.server_addr, relay.session_token)
+                                            .await;
+                                    }
+                                    if matches!(alias.active, PhysicalTarget::Direct(_)) {
+                                        nm_mux.switch_alias_with_dual_send(
+                                            PhysicalTarget::UdpRelay(relay),
+                                            Duration::from_millis(250),
+                                        );
+                                        nm_live_route.store(
+                                            route_to_u8(RouteKind::RelayBackup),
+                                            AtomicOrdering::Release,
+                                        );
+                                    }
+                                }
+                            }
+                            let (fresh_cands, _) =
+                                gather_instant_candidates(nm_mux.local_addr().port());
+                            let mut addrs: Vec<String> =
+                                fresh_cands.into_iter().map(|c| c.addr).collect();
+                            if let Some(obs) = nm_mux.relay_observed_addr() {
+                                let s = obs.to_string();
+                                if !addrs.contains(&s) {
+                                    addrs.push(s);
+                                }
+                            }
+                            tracing::info!(
+                                seq = ev.seq,
+                                generation = new_gen,
+                                addrs = addrs.len(),
+                                "Host session netmon detected interface change; pushing generation-tagged CandidateUpdate"
+                            );
+                            let _ = nm_ctrl_tx
+                                .send(ControlMessage {
+                                    seq: 0,
+                                    ts_ms: now_ms(),
+                                    payload: Some(ControlPayload::CandidateUpdate(
+                                        qlink_proto::control::CandidateUpdate {
+                                            addrs,
+                                            nat_hint: 0,
+                                            network_changed: true,
+                                            generation: new_gen,
+                                        },
+                                    )),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            })
+            .abort_handle(),
+        )
+    } else {
+        None
+    };
+
     let (bg_disarmed_opt, bg_abort_opt) = bg_relay_guard.into_peer_parts();
     let peer = HostPeer {
         session_id: req.session_id,
@@ -3233,6 +3762,9 @@ async fn accept_peer_session(
         idr_requested,
         pacing_bitrate_kbps,
         pacing_fps,
+        last_admitted: Default::default(),
+        rtt_baseline: Default::default(),
+        media_window: Default::default(),
         last_idr_state: Arc::new(Mutex::new(None)),
         session_started: Instant::now(),
         pacer,
@@ -3240,6 +3772,8 @@ async fn accept_peer_session(
         capability_mask,
         _probe_responder: probe_responder_handle,
         _trickle_tee: trickle_tee_guard.0.take(),
+        _netmon_handle: host_netmon_handle,
+        host_cand_generation,
         _assist_pump: assist_pump_handle,
         bgp_assist,
         assist_relay_backup: resolved_grant_relay,
@@ -3593,7 +4127,10 @@ async fn accept_direct_lan_connection(
     });
 
     tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        while let Some(mut msg) = out_rx.recv().await {
+            if let Some(ControlPayload::HostStatus(ref mut st)) = msg.payload {
+                st.supports_relay_rollback = true;
+            }
             if write_control(&mut ctrl_send, &msg).await.is_err() {
                 break;
             }
@@ -3679,6 +4216,9 @@ async fn accept_direct_lan_connection(
         idr_requested,
         pacing_bitrate_kbps: Arc::new(AtomicU32::new(32_000)),
         pacing_fps: Arc::new(AtomicU32::new(60)),
+        last_admitted: Default::default(),
+        rtt_baseline: Default::default(),
+        media_window: Default::default(),
         last_idr_state: Arc::new(Mutex::new(None)),
         session_started: Instant::now(),
         pacer,
@@ -3686,6 +4226,8 @@ async fn accept_direct_lan_connection(
         capability_mask,
         _probe_responder: None,
         _trickle_tee: None,
+        _netmon_handle: None,
+        host_cand_generation: Arc::new(AtomicU64::new(0)),
         _assist_pump: None,
         bgp_assist: None,
         assist_relay_backup: None,
@@ -4025,5 +4567,106 @@ mod relay_negotiation_tests {
         drop(viewer);
         drop(host_peer);
         drop(listener);
+    }
+
+    #[test]
+    fn epoch_rtt_baseline_resets_on_path_epoch_change() {
+        let t0 = Instant::now();
+        let mut bl = EpochRttBaseline::default();
+        // Direct path (epoch 0): 5ms baseline RTT -> 0ms excess.
+        assert_eq!(bl.observe_excess(0, Duration::from_millis(5), t0), Duration::ZERO);
+        assert_eq!(
+            bl.observe_excess(0, Duration::from_millis(7), t0 + Duration::from_millis(100)),
+            Duration::from_millis(2)
+        );
+
+        // Fallback Direct (5ms) -> Relay (45ms) bumps path_epoch to 1:
+        // must immediately reset baseline to 45ms so excess is 0ms (NOT 40ms taint!).
+        assert_eq!(
+            bl.observe_excess(1, Duration::from_millis(45), t0 + Duration::from_millis(200)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            bl.observe_excess(1, Duration::from_millis(48), t0 + Duration::from_millis(300)),
+            Duration::from_millis(3)
+        );
+
+        // Genuine Relay queuing spike (45ms -> 85ms) on same epoch 1 reports 40ms excess (>=25ms).
+        assert_eq!(
+            bl.observe_excess(1, Duration::from_millis(85), t0 + Duration::from_millis(400)),
+            Duration::from_millis(40)
+        );
+
+        // Sliding 10s window expires stale low samples on permanent route shift without epoch bump.
+        let shifted = bl.observe_excess(
+            1,
+            Duration::from_millis(60),
+            t0 + Duration::from_secs(12),
+        );
+        assert_eq!(shifted, Duration::ZERO);
+    }
+
+    #[test]
+    fn emergency_recovery_fec_has_no_13kb_cliff_and_scales_dynamically() {
+        // Emergency mode: 13_000B and 15_000B and 25_000B and 35_000B recovery IDRs must NEVER
+        // collapse to 12% FEC!
+        let (r_12k, em_12k) = compute_send_fec_ratio(
+            RouteKind::Ipv4P2p,
+            12_000,
+            true,
+            0.50,
+            500,
+            80.0,
+            4_000,
+            112 * 1024,
+        );
+        let (r_15k, em_15k) = compute_send_fec_ratio(
+            RouteKind::Ipv4P2p,
+            15_000,
+            true,
+            0.50,
+            500,
+            80.0,
+            4_000,
+            112 * 1024,
+        );
+        let (r_25k, _) = compute_send_fec_ratio(
+            RouteKind::Ipv4P2p,
+            25_000,
+            true,
+            0.50,
+            500,
+            80.0,
+            4_000,
+            112 * 1024,
+        );
+        let (r_35k, _) = compute_send_fec_ratio(
+            RouteKind::Ipv4P2p,
+            35_000,
+            true,
+            0.50,
+            500,
+            80.0,
+            4_000,
+            112 * 1024,
+        );
+        assert!(em_12k && em_15k);
+        assert!(r_12k >= 0.70, "12KB emergency IDR expected >=0.70 FEC, got {r_12k}");
+        assert!(r_15k >= 0.70, "15KB emergency IDR must not hit 13KB 12% cliff, got {r_15k}");
+        assert!(r_25k >= 0.60, "25KB emergency IDR must stay >=0.60 FEC, got {r_25k}");
+        assert!(r_35k >= 0.50, "35KB emergency IDR must stay >=0.50 FEC, got {r_35k}");
+
+        // Normal P-frames remain bounded <= 0.50 even in emergency mode.
+        let (r_pframe, _) = compute_send_fec_ratio(
+            RouteKind::Ipv4P2p,
+            3_200,
+            false,
+            0.50,
+            500,
+            80.0,
+            4_000,
+            112 * 1024,
+        );
+        assert!(r_pframe <= 0.50 + 1e-6);
     }
 }

@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -68,6 +70,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import io.qlink.viewer.remote.AppleCapsuleButton
+import io.qlink.viewer.remote.AppleModalSheetDialog
 import io.qlink.viewer.remote.AppleTextField
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -100,15 +103,16 @@ private fun playQrSuccessFeedback(context: Context) {
 fun QrScannerScreen(
     onVerify: suspend (String) -> Result<Unit>,
     onClose: () -> Unit,
+    permissionController: AndroidPermissionController? = null,
 ) {
     val context = LocalContext.current
+    val activity = remember(context) { AndroidPermissionController.findActivity(context) }
+    val permController = permissionController ?: remember(context) { AndroidPermissionController(context) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
-    }
+    val cameraPermState = permController.snapshot.camera
+    val hasPermission = cameraPermState == PermissionState.GRANTED
+    var showCameraSettingsDialog by remember { mutableStateOf(false) }
     var manualInput by remember { mutableStateOf("") }
     var showManual by remember { mutableStateOf(false) }
     var torchOn by remember { mutableStateOf(false) }
@@ -146,11 +150,37 @@ fun QrScannerScreen(
         }
     }
 
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        hasPermission = granted
+    DisposableEffect(lifecycleOwner, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permController.refresh(activity)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val nextState = permController.onPermissionResult(activity, Manifest.permission.CAMERA, granted)
+        if (!granted && nextState == PermissionState.PERMANENTLY_DENIED) {
+            showCameraSettingsDialog = true
+        }
+    }
+
+    fun requestCameraOrOpenSettings() {
+        val state = permController.getCameraState(activity)
+        if (state == PermissionState.PERMANENTLY_DENIED) {
+            showCameraSettingsDialog = true
+        } else {
+            permController.preparePermissionRequest(Manifest.permission.CAMERA)
+            launcher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     LaunchedEffect(Unit) {
-        if (!hasPermission) launcher.launch(Manifest.permission.CAMERA)
+        if (!hasPermission) {
+            requestCameraOrOpenSettings()
+        }
     }
 
     val laserTransition = rememberInfiniteTransition(label = "qr_laser_beam")
@@ -417,8 +447,8 @@ fun QrScannerScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     if (!hasPermission) {
                         AppleCapsuleButton(
-                            text = "授权相机",
-                            onClick = { launcher.launch(Manifest.permission.CAMERA) },
+                            text = if (cameraPermState == PermissionState.PERMANENTLY_DENIED) "前往系统设置" else "授权相机",
+                            onClick = { requestCameraOrOpenSettings() },
                             containerColor = Color(0xFF2D374B),
                             height = 44.dp,
                             modifier = Modifier.weight(1f),
@@ -511,6 +541,22 @@ fun QrScannerScreen(
                 Text(if (showManual) "扫码" else "手动", color = Color(0xFF8BB8FF))
             }
         }
+    }
+
+    if (showCameraSettingsDialog) {
+        AppleModalSheetDialog(
+            onDismiss = { showCameraSettingsDialog = false },
+            title = "需要相机权限",
+            subtitle = "相机权限已被拒绝，请前往系统设置手动开启相机权限以扫描登录二维码。",
+            darkTheme = true,
+            primaryLabel = "前往系统设置",
+            onPrimary = {
+                showCameraSettingsDialog = false
+                permController.openAppDetailsSettings(context)
+            },
+            secondaryLabel = "取消",
+            onSecondary = { showCameraSettingsDialog = false },
+        )
     }
 }
 

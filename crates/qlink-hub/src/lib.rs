@@ -469,52 +469,194 @@ pub fn sign_cf_relay_url(base_url: &str, secret: &str, session_id: &str, expires
     format!("{base}{sep}sid={session_id}&exp={expires_unix}&sig={sig}")
 }
 
-const TELEMETRY_RING_CAP: usize = 2000;
+const TELEMETRY_RING_CAP: usize = 2_000;
+const TELEMETRY_RECEIPT_CAP: usize = 16_000;
+
+#[derive(Default)]
+struct ConnectTelemetryWindow {
+    v2_events: std::collections::VecDeque<qlink_net::diag::ConnectTelemetryReport>,
+    legacy_events: std::collections::VecDeque<qlink_net::diag::ConnectTelemetryReport>,
+    receipts: HashMap<String, u32>,
+    receipt_order: std::collections::VecDeque<(String, u32)>,
+}
+
+impl ConnectTelemetryWindow {
+    fn contains(&self, event: &qlink_net::diag::ConnectTelemetryReport) -> bool {
+        !event.attempt_id.is_empty()
+            && self.receipts.get(&event.attempt_id).is_some_and(|seq| *seq >= event.event_seq)
+    }
+
+    fn update(&mut self, event: qlink_net::diag::ConnectTelemetryReport) {
+        if self.contains(&event) {
+            return;
+        }
+        if event.attempt_id.is_empty() {
+            if self.legacy_events.len() >= TELEMETRY_RING_CAP {
+                self.legacy_events.pop_front();
+            }
+            self.legacy_events.push_back(event);
+            return;
+        }
+        let receipt = (event.attempt_id.clone(), event.event_seq);
+        self.receipts.insert(receipt.0.clone(), receipt.1);
+        self.receipt_order.push_back(receipt);
+        if self.receipt_order.len() > TELEMETRY_RECEIPT_CAP {
+            if let Some((id, seq)) = self.receipt_order.pop_front() {
+                if self.receipts.get(&id) == Some(&seq) {
+                    self.receipts.remove(&id);
+                }
+            }
+        }
+        if let Some(index) = self.v2_events.iter().position(|old| old.attempt_id == event.attempt_id) {
+            self.v2_events.remove(index);
+        }
+        if self.v2_events.len() >= TELEMETRY_RING_CAP {
+            self.v2_events.pop_front();
+        }
+        self.v2_events.push_back(event);
+    }
+}
 
 struct ConnectTelemetryStore {
-    events: std::sync::Mutex<std::collections::VecDeque<qlink_net::diag::ConnectTelemetryReport>>,
+    window: std::sync::Mutex<ConnectTelemetryWindow>,
     log_dir: Option<PathBuf>,
+    writer_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>>,
+    writer_join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ConnectTelemetryStore {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.writer_tx.lock() {
+            let _ = tx.take();
+        }
+        if let Ok(mut handle) = self.writer_join.lock() {
+            if let Some(jh) = handle.take() {
+                let _ = jh.join();
+            }
+        }
+    }
 }
 
 impl ConnectTelemetryStore {
     fn new(data_file: Option<&PathBuf>) -> Self {
         let log_dir = data_file.and_then(|p| p.parent().map(PathBuf::from));
+        let mut window = ConnectTelemetryWindow::default();
+        if let Some(dir) = &log_dir {
+            // Cover the client replay window across a Hub restart, while bounding startup I/O.
+            let today = now_unix_ms() / 86_400_000;
+            for day in [today.saturating_sub(1), today] {
+                Self::restore_day(dir, day, &mut window);
+            }
+        }
+        let (writer_tx, writer_join) = if let Some(dir) = log_dir.clone() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(8_192);
+            let handle = std::thread::Builder::new()
+                .name("qlink-hub-telemetry-io".into())
+                .spawn(move || {
+                    use std::io::Write;
+                    let mut cached: Option<(u64, std::fs::File)> = None;
+                    while let Ok((day, line)) = rx.recv() {
+                        let reopen = cached.as_ref().is_none_or(|(d, _)| *d != day);
+                        if reopen {
+                            cached = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(Self::log_path(&dir, day))
+                                .ok()
+                                .map(|f| (day, f));
+                        }
+                        if let Some((_, ref mut file)) = cached {
+                            if file.write_all(&line).is_err() {
+                                cached = None;
+                            }
+                        }
+                    }
+                })
+                .ok();
+            (handle.as_ref().map(|_| tx), handle)
+        } else {
+            (None, None)
+        };
         Self {
-            events: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)),
+            window: std::sync::Mutex::new(window),
             log_dir,
+            writer_tx: std::sync::Mutex::new(writer_tx),
+            writer_join: std::sync::Mutex::new(writer_join),
         }
     }
 
-    fn record(&self, mut ev: qlink_net::diag::ConnectTelemetryReport) {
-        ev.platform.truncate(24);
-        ev.local_nat.truncate(40);
-        ev.remote_nat.truncate(40);
-        ev.mode.truncate(24);
-        ev.initial_route.truncate(24);
-        ev.final_route.truncate(24);
-        if let Some(ref mut r) = ev.fail_reason {
-            r.truncate(96);
+    fn restore_day(
+        dir: &std::path::Path,
+        day: u64,
+        window: &mut ConnectTelemetryWindow,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+        const MAX_RESTORE_BYTES: u64 = 8 * 1024 * 1024;
+        let Ok(mut file) = std::fs::File::open(Self::log_path(dir, day)) else { return; };
+        let Ok(metadata) = file.metadata() else { return; };
+        let offset = metadata.len().saturating_sub(MAX_RESTORE_BYTES);
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return;
         }
-        if let Some(ref dir) = self.log_dir {
-            let day = now_unix_ms() / 86_400_000;
-            let path = dir.join(format!("telemetry-day-{day}.jsonl"));
-            if let Ok(line) = serde_json::to_string(&ev) {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{line}");
+        let reader = BufReader::new(file.take(MAX_RESTORE_BYTES));
+        for line in reader.split(b'\n').skip(usize::from(offset != 0)).map_while(Result::ok) {
+            if let Ok(mut event) = serde_json::from_slice::<qlink_net::diag::ConnectTelemetryReport>(&line) {
+                if event.sanitize() {
+                    window.update(event);
                 }
             }
         }
-        let mut ring = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if ring.len() >= TELEMETRY_RING_CAP {
-            ring.pop_front();
+    }
+
+    fn log_path(dir: &std::path::Path, day: u64) -> PathBuf {
+        dir.join(format!("telemetry-day-{day}.jsonl"))
+    }
+
+    fn record(&self, mut event: qlink_net::diag::ConnectTelemetryReport) -> std::io::Result<()> {
+        if !event.sanitize() {
+            return Ok(());
         }
-        ring.push_back(ev);
+        let line_opt = {
+            let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+            if window.contains(&event) {
+                return Ok(());
+            }
+            let line = if self.log_dir.is_some() {
+                let mut buf = serde_json::to_vec(&event)?;
+                buf.push(b'\n');
+                Some(buf)
+            } else {
+                None
+            };
+            window.update(event);
+            line
+        };
+        if let Some(line) = line_opt {
+            let day = now_unix_ms() / 86_400_000;
+            if let Ok(guard) = self.writer_tx.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send((day, line)) {
+                        tracing::warn!("connect telemetry disk writer queue full; dropping persisted line");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn summarize(&self) -> serde_json::Value {
-        let ring = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        let legacy_events = window.legacy_events.len();
+        // Preserve the old dashboard when no upgraded clients are present; keep v2 & legacy rings isolated.
+        let use_legacy = window.v2_events.is_empty() && legacy_events > 0;
+        let ring = if use_legacy { &window.legacy_events } else { &window.v2_events };
         let total = ring.len();
+        let mut observed = 0usize;
+        let mut stable = 0usize;
+        let mut cellular_observed = 0usize;
+        let mut cellular_stable = 0usize;
+        let mut short = 0usize;
         let mut ok_count = 0usize;
         let mut p2p_final = 0usize;
         let mut promoted = 0usize;
@@ -526,13 +668,27 @@ impl ConnectTelemetryStore {
         let mut fails: HashMap<String, usize> = HashMap::new();
         let mut total_ms_list: Vec<u32> = Vec::with_capacity(total);
         for e in ring.iter() {
-            if e.success {
+            // Legacy event-only senders had no authorization field.
+            let success = e.success && (use_legacy || e.authorized);
+            if !use_legacy && e.authorized && e.mode != "force_relay" {
+                if let Some(direct) = e.stable_direct_30s {
+                    observed += 1;
+                    stable += usize::from(direct);
+                    if e.cellular {
+                        cellular_observed += 1;
+                        cellular_stable += usize::from(direct);
+                    }
+                } else if e.is_final.unwrap_or(e.event_seq >= 3) {
+                    short += 1;
+                }
+            }
+            if success {
                 ok_count += 1;
                 total_ms_list.push(e.total_ms);
-            } else if let Some(ref r) = e.fail_reason {
-                *fails.entry(r.clone()).or_default() += 1;
+            } else if let Some(reason) = e.fail_reason.as_deref().or((!use_legacy).then_some("auth_incomplete")) {
+                *fails.entry(reason.to_owned()).or_default() += 1;
             }
-            if matches!(e.final_route.as_str(), "lan" | "ipv6" | "ipv4_p2p") {
+            if success && matches!(e.final_route.as_str(), "lan" | "ipv6" | "ipv4_p2p") {
                 p2p_final += 1;
             }
             if e.promoted_to_p2p {
@@ -566,6 +722,13 @@ impl ConnectTelemetryStore {
             }
         };
         serde_json::json!({
+            "legacy_event_samples": legacy_events,
+            "unique_attempts": if use_legacy { 0 } else { total },
+            "authorized_observed_30s": observed,
+            "stable_direct_30s": stable,
+            "cellular_observed_30s": cellular_observed,
+            "cellular_stable_direct_30s": cellular_stable,
+            "short_authorized_sessions": short,
             "window_samples": total,
             "success_rate_pct": ratio(ok_count),
             "p2p_final_ratio_pct": ratio(p2p_final),
@@ -3233,7 +3396,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.2.9";
+pub const LATEST_CLIENT_VERSION: &str = "2.3.0";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
 const GITHUB_ICON_URL: &str =
@@ -3659,8 +3822,10 @@ async fn ingest_connect_telemetry_handler(
     State(state): State<Arc<HubState>>,
     Json(report): Json<qlink_net::diag::ConnectTelemetryReport>,
 ) -> StatusCode {
-    state.telemetry.record(report);
-    StatusCode::NO_CONTENT
+    match state.telemetry.record(report) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 async fn admin_p2p_stats_handler(
@@ -4613,6 +4778,63 @@ mod update_tests {
     }
 
     #[test]
+    fn telemetry_replay_does_not_multiply_attempts_or_overwrite_a_newer_path() {
+        let store = ConnectTelemetryStore::new(None);
+        let mut ev = qlink_net::diag::ConnectTelemetryReport {
+            attempt_id: "a".repeat(32), event_seq: 1, authorized: true, cellular: true,
+            initial_route: "cf_ws".into(), final_route: "cf_ws".into(), success: true,
+            ..Default::default()
+        };
+        store.record(ev.clone()).unwrap();
+        let initial = ev.clone();
+        ev.promoted_to_p2p = true;
+        ev.final_route = "ipv6".into();
+        ev.event_seq = 3;
+        ev.stable_direct_30s = Some(true);
+        for _ in 0..3 { store.record(ev.clone()).unwrap(); }
+        store.record(initial).unwrap();
+        store.record(Default::default()).unwrap();
+        store.record(qlink_net::diag::ConnectTelemetryReport {
+            attempt_id: "b".repeat(32), fail_reason: Some("timeout".into()), ..Default::default()
+        }).unwrap();
+        let summary = store.summarize();
+        assert_eq!(summary["unique_attempts"], 2);
+        assert_eq!(summary["legacy_event_samples"], 1);
+        assert_eq!(summary["promoted_to_p2p_count"], 1);
+        assert_eq!(summary["cellular_stable_direct_30s"], 1);
+        assert_eq!(summary["success_rate_pct"], 50.0);
+    }
+    #[test]
+    fn telemetry_restarts_and_ignores_replays_outside_visible_window() {
+        let dir = std::env::temp_dir().join(format!("qlink-hub-telemetry-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let data_file = dir.join("users.json");
+        let sample = qlink_net::diag::ConnectTelemetryReport {
+            attempt_id: "a".repeat(32), event_seq: 3, success: true, ..Default::default()
+        };
+        let store = ConnectTelemetryStore::new(Some(&data_file));
+        store.record(sample.clone()).unwrap();
+        let summary = store.summarize();
+        assert_eq!(summary["unique_attempts"], 1);
+        assert_eq!(summary["success_rate_pct"], 0.0);
+        assert_eq!(summary["fail_reasons"]["auth_incomplete"], 1);
+
+        for number in 0..TELEMETRY_RING_CAP {
+            store.record(qlink_net::diag::ConnectTelemetryReport {
+                attempt_id: format!("{number:032x}"), event_seq: 3, ..Default::default()
+            }).unwrap();
+        }
+        drop(store);
+        let store = ConnectTelemetryStore::new(Some(&data_file));
+        let log = ConnectTelemetryStore::log_path(&dir, now_unix_ms() / 86_400_000);
+        let len = std::fs::metadata(&log).unwrap().len();
+        store.record(sample).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), len);
+        assert_eq!(store.summarize()["unique_attempts"], TELEMETRY_RING_CAP);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn telemetry_store_aggregates_p2p_cf_aliyun_ratios_and_percentiles() {
         let store = ConnectTelemetryStore::new(None);
         store.record(qlink_net::diag::ConnectTelemetryReport {
@@ -4625,7 +4847,7 @@ mod update_tests {
             total_ms: 210,
             success: true,
             ..Default::default()
-        });
+        }).unwrap();
         store.record(qlink_net::diag::ConnectTelemetryReport {
             platform: "android".into(),
             local_nat: "Symmetric".into(),
@@ -4637,7 +4859,7 @@ mod update_tests {
             total_ms: 680,
             success: true,
             ..Default::default()
-        });
+        }).unwrap();
         store.record(qlink_net::diag::ConnectTelemetryReport {
             platform: "windows".into(),
             local_nat: "Symmetric".into(),
@@ -4649,7 +4871,7 @@ mod update_tests {
             total_ms: 1450,
             success: true,
             ..Default::default()
-        });
+        }).unwrap();
         let s = store.summarize();
         assert_eq!(s["window_samples"], 3);
         assert_eq!(s["success_rate_pct"], 100.0);
@@ -4658,6 +4880,36 @@ mod update_tests {
         assert_eq!(s["connect_ms_p50"], 680);
         assert_eq!(s["by_final_route"]["ipv4_p2p"], 2);
         assert_eq!(s["by_final_route"]["aliyun_udp"], 1);
+    }
+
+    #[test]
+    fn telemetry_legacy_flood_does_not_evict_v2_attempts_and_inflight_promotion_is_not_short() {
+        let store = ConnectTelemetryStore::new(None);
+        store.record(qlink_net::diag::ConnectTelemetryReport {
+            attempt_id: "c".repeat(32),
+            event_seq: 3,
+            is_final: Some(false),
+            authorized: true,
+            success: true,
+            mode: "fast".into(),
+            initial_route: "cf_ws".into(),
+            final_route: "ipv4_p2p".into(),
+            promoted_to_p2p: true,
+            ..Default::default()
+        }).unwrap();
+        for _ in 0..(TELEMETRY_RING_CAP + 50) {
+            store.record(qlink_net::diag::ConnectTelemetryReport {
+                platform: "windows".into(),
+                final_route: "ipv4_p2p".into(),
+                success: true,
+                ..Default::default()
+            }).unwrap();
+        }
+        let s = store.summarize();
+        assert_eq!(s["unique_attempts"], 1);
+        assert_eq!(s["legacy_event_samples"], TELEMETRY_RING_CAP);
+        assert_eq!(s["short_authorized_sessions"], 0);
+        assert_eq!(s["promoted_to_p2p_count"], 1);
     }
 
     #[test]

@@ -88,6 +88,87 @@ pub fn is_optin_4strip_enabled() -> bool {
         })
 }
 
+/// P2.1: Opt-in NVENC-only ROI `qpDeltaMap` experiment (`QLINK_NVENC_ROI=1`, default OFF).
+#[inline]
+pub fn is_nvenc_roi_enabled() -> bool {
+    std::env::var_os("QLINK_NVENC_ROI")
+        .and_then(|v| v.into_string().ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
+// NVENC SDK 11.1 QP map constants (kept local to nvenc.rs to avoid modifying nvenc_ffi.rs).
+const NV_ENC_CAPS_SUPPORT_EMPHASIS_LEVEL_MAP: u32 = 44;
+const NV_ENC_QP_MAP_DISABLED: u32 = 0x0;
+const NV_ENC_QP_MAP_DELTA: u32 = 0x2;
+
+/// Default negative QP delta applied to dirty/active ROI blocks (sharper text/UI edges).
+pub const NVENC_ROI_DIRTY_QP_DELTA: i8 = -4;
+/// Default positive QP delta applied to untouched static background blocks.
+pub const NVENC_ROI_STATIC_QP_DELTA: i8 = 2;
+/// Skip per-frame ROI biasing when more than 70% of MB/CTU blocks are dirty (full-screen motion).
+pub const NVENC_ROI_MAX_DIRTY_FRACTION: f32 = 0.70;
+
+/// Builds an NVENC `NV_ENC_QP_MAP_DELTA` buffer (16x16 MBs for H.264, 32x32 CTUs for HEVC)
+/// inside `out`. Returns `true` if a valid ROI map was written, or `false` if ROI should be
+/// skipped (empty rects, degenerate dimensions, or >70% blocks dirty).
+pub fn build_nvenc_qp_delta_map(
+    width: u32,
+    height: u32,
+    block_size: u32,
+    dirty_rects: &[crate::vram_ring::DirtyRect],
+    dirty_delta: i8,
+    static_delta: i8,
+    out: &mut Vec<i8>,
+) -> bool {
+    out.clear();
+    if width == 0 || height == 0 || block_size == 0 || dirty_rects.is_empty() {
+        return false;
+    }
+    let cols = width.div_ceil(block_size) as usize;
+    let rows = height.div_ceil(block_size) as usize;
+    let Some(total_blocks) = cols.checked_mul(rows) else {
+        return false;
+    };
+    if total_blocks == 0 {
+        return false;
+    }
+    let d_dirty = dirty_delta.clamp(-12, 0);
+    let d_static = static_delta.clamp(0, 12);
+    if d_dirty >= d_static {
+        return false;
+    }
+
+    out.resize(total_blocks, d_static);
+    let mut dirty_blocks = 0usize;
+    for &rect in dirty_rects {
+        let Some(clamped) = rect.clamp_to_bounds(width, height) else {
+            continue;
+        };
+        let bx0 = (clamped.left / block_size) as usize;
+        let by0 = (clamped.top / block_size) as usize;
+        let bx1 = (clamped.right.div_ceil(block_size) as usize).min(cols);
+        let by1 = (clamped.bottom.div_ceil(block_size) as usize).min(rows);
+        for by in by0..by1 {
+            let row_off = by * cols;
+            for bx in bx0..bx1 {
+                let idx = row_off + bx;
+                if out[idx] != d_dirty {
+                    out[idx] = d_dirty;
+                    dirty_blocks += 1;
+                }
+            }
+        }
+    }
+
+    if dirty_blocks == 0
+        || (dirty_blocks as f32 / total_blocks as f32) > NVENC_ROI_MAX_DIRTY_FRACTION
+    {
+        out.clear();
+        return false;
+    }
+    true
+}
+
 /// Node D3-Strip：水平 4-Strip 几何条带描述（偶数像素对齐，`sum(strip_height) == height`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptInStripRegion {
@@ -413,6 +494,7 @@ struct AsyncEncodeSlot {
     frame_idx: u32,
     encode_ts: u64,
     in_flight: bool,
+    qp_delta_map: Vec<i8>,
 }
 
 struct NvencSessionState {
@@ -432,6 +514,10 @@ struct NvencSessionState {
     ltr_has_initial_anchor: bool,
     ltr_holdoff_frames: u32,
     last_ltr_marked_slot: Option<(u32, u32)>,
+    pending_dirty_rects: [crate::vram_ring::DirtyRect; crate::vram_ring::MAX_SLOT_DIRTY_RECTS],
+    pending_dirty_count: u8,
+    pending_dirty_src_w: u32,
+    pending_dirty_src_h: u32,
     width: u32,
     height: u32,
     frame_idx: u32,
@@ -470,6 +556,7 @@ pub struct NvencEncoder {
     external_async_reaper: AtomicBool,
     async_initialized: bool,
     ltr_active: bool,
+    roi_qp_map_active: bool,
     codec: VideoCodecKind,
     chroma: NvencChromaMode,
     intra_refresh_active: bool,
@@ -484,7 +571,7 @@ unsafe impl Send for NvencEncoder {}
 /// Shared NVENC rate-control & VBV sizing helper so initial open, live `set_rate_and_qp`,
 /// and `reconfigure_resolution` always apply identical burst ceiling & VBV headroom.
 fn compute_nvenc_rc_params(bitrate_kbps: u32, fps: u32, tight_vbv: bool) -> (u32, u32, u32) {
-    let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+    let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
     let clamped_fps = fps.clamp(5, 240);
     let avg_bps = clamped_kbps.saturating_mul(1000);
     // Keep VBR peak strictly bounded (+12% on tight wireless/WAN, +18% on clean LAN) so
@@ -684,6 +771,13 @@ impl NvencEncoder {
         let want_async = try_async && hw_async_supported && !is_nvenc_async_disabled();
         let hw_ltr_supported = query_cap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
         let mut ltr_active = hw_ltr_supported && !is_ltr_disabled();
+        let want_roi = is_nvenc_roi_enabled();
+        // Note: `NV_ENC_CAPS_SUPPORT_EMPHASIS_LEVEL_MAP` (44) only gates `NV_ENC_QP_MAP_EMPHASIS`
+        // (H.264-only on Ampere/RTX 3060); `NV_ENC_QP_MAP_DELTA` (0x2) is supported on BOTH H.264
+        // and HEVC and validated directly by `nvEncInitializeEncoder` with automatic fallback below.
+        let _hw_emphasis_map_supported =
+            want_roi && query_cap(NV_ENC_CAPS_SUPPORT_EMPHASIS_LEVEL_MAP) != 0;
+        let mut roi_qp_map_active = want_roi;
 
         // 3. Adaptive FPS-aware ULL preset
         let preset_guid = if opts.fps >= 90 {
@@ -749,6 +843,9 @@ impl NvencEncoder {
         enc_config.rcParams.set_zero_reorder_delay(true);
         enc_config.rcParams.set_spatial_aq(opts.enable_spatial_aq, 3);
         enc_config.rcParams.set_qp_bounds(init_min_qp, init_max_qp);
+        if roi_qp_map_active {
+            enc_config.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
+        }
 
         let ir_period = (fps * 2).clamp(30, 240);
         let ir_cnt = 10u32;
@@ -846,6 +943,22 @@ impl NvencEncoder {
             init_params.enableEncodeAsync = 0;
             st = unsafe { init_fn(encoder, &mut init_params) };
         }
+        if st != NV_ENC_SUCCESS && roi_qp_map_active {
+            tracing::warn!(
+                status = status_name(st),
+                code = st,
+                detail = %Self::last_error_string_raw(guard.fns, encoder),
+                "nvEncInitializeEncoder(qpMapMode=DELTA) rejected by driver; falling back to qpMapMode=DISABLED"
+            );
+            enc_config.rcParams.qpMapMode = NV_ENC_QP_MAP_DISABLED;
+            roi_qp_map_active = false;
+            init_params.enableEncodeAsync = u32::from(want_async);
+            st = unsafe { init_fn(encoder, &mut init_params) };
+            if st != NV_ENC_SUCCESS && init_params.enableEncodeAsync == 1 {
+                init_params.enableEncodeAsync = 0;
+                st = unsafe { init_fn(encoder, &mut init_params) };
+            }
+        }
         if st != NV_ENC_SUCCESS && ltr_active {
             tracing::warn!(
                 status = status_name(st),
@@ -910,6 +1023,7 @@ impl NvencEncoder {
                 frame_idx: 0,
                 encode_ts: 0,
                 in_flight: false,
+                qp_delta_map: Vec::new(),
             };
             if async_initialized {
                 let reg_fn = reg_ev.ok_or_else(|| anyhow!("nvEncRegisterAsyncEvent missing"))?;
@@ -959,6 +1073,7 @@ impl NvencEncoder {
             spatial_aq = opts.enable_spatial_aq,
             async_encode = async_initialized,
             ltr_active,
+            roi_qp_map_active,
             slice_mode,
             slice_mode_data,
             "Phase 3B isolated Native NVENC ULL encoder initialized"
@@ -984,6 +1099,10 @@ impl NvencEncoder {
                 ltr_has_initial_anchor: false,
                 ltr_holdoff_frames: 0,
                 last_ltr_marked_slot: None,
+                pending_dirty_rects: [crate::vram_ring::DirtyRect::default(); crate::vram_ring::MAX_SLOT_DIRTY_RECTS],
+                pending_dirty_count: 0,
+                pending_dirty_src_w: 0,
+                pending_dirty_src_h: 0,
                 width: opts.width,
                 height: opts.height,
                 frame_idx: 0,
@@ -1008,6 +1127,7 @@ impl NvencEncoder {
             external_async_reaper: AtomicBool::new(false),
             async_initialized,
             ltr_active,
+            roi_qp_map_active,
             codec: opts.codec,
             chroma: opts.chroma,
             intra_refresh_active,
@@ -1113,6 +1233,62 @@ impl NvencEncoder {
                 },
                 VideoCodecKind::Av1 => {}
             }
+        }
+    }
+
+    fn prepare_roi_qp_map_locked(
+        codec: VideoCodecKind,
+        roi_active: bool,
+        sess: &mut NvencSessionState,
+        slot_idx: usize,
+        is_idr: bool,
+        pic: &mut NV_ENC_PIC_PARAMS,
+    ) {
+        let count = (sess.pending_dirty_count as usize).min(crate::vram_ring::MAX_SLOT_DIRTY_RECTS);
+        sess.pending_dirty_count = 0;
+        if !roi_active || is_idr || count == 0 {
+            return;
+        }
+        let block_size = match codec {
+            VideoCodecKind::H264 => 16u32,
+            VideoCodecKind::Hevc => 32u32,
+            VideoCodecKind::Av1 => return,
+        };
+        let src_w = if sess.pending_dirty_src_w > 0 {
+            sess.pending_dirty_src_w
+        } else {
+            sess.width
+        };
+        let src_h = if sess.pending_dirty_src_h > 0 {
+            sess.pending_dirty_src_h
+        } else {
+            sess.height
+        };
+        let mut scaled = [crate::vram_ring::DirtyRect::default(); crate::vram_ring::MAX_SLOT_DIRTY_RECTS];
+        let mut scaled_n = 0usize;
+        for i in 0..count {
+            if let Some(r) = sess.pending_dirty_rects[i].scale(src_w, src_h, sess.width, sess.height) {
+                scaled[scaled_n] = r;
+                scaled_n += 1;
+            }
+        }
+        if scaled_n == 0 {
+            return;
+        }
+        let width = sess.width;
+        let height = sess.height;
+        let buf = &mut sess.slots[slot_idx].qp_delta_map;
+        if build_nvenc_qp_delta_map(
+            width,
+            height,
+            block_size,
+            &scaled[..scaled_n],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            buf,
+        ) {
+            pic.qpDeltaMap = buf.as_mut_ptr();
+            pic.qpDeltaMapSize = buf.len() as u32;
         }
     }
 
@@ -1554,6 +1730,14 @@ impl NvencEncoder {
                 ..Default::default()
             };
             Self::prepare_ltr_pic_params(self.codec, self.ltr_active, &mut sess, is_idr, &mut pic);
+            Self::prepare_roi_qp_map_locked(
+                self.codec,
+                self.roi_qp_map_active,
+                &mut sess,
+                slot_idx,
+                is_idr,
+                &mut pic,
+            );
 
             let st = unsafe { enc_fn(self.encoder, &mut pic) };
             if st == NV_ENC_ERR_NEED_MORE_INPUT {
@@ -1833,6 +2017,14 @@ impl VideoEncoder for NvencEncoder {
             ..Default::default()
         };
         Self::prepare_ltr_pic_params(self.codec, self.ltr_active, &mut sess, is_idr, &mut pic);
+        Self::prepare_roi_qp_map_locked(
+            self.codec,
+            self.roi_qp_map_active,
+            &mut sess,
+            slot_idx,
+            is_idr,
+            &mut pic,
+        );
 
         let st = unsafe { enc_fn(self.encoder, &mut pic) };
         if st == NV_ENC_ERR_NEED_MORE_INPUT {
@@ -2056,7 +2248,7 @@ impl VideoEncoder for NvencEncoder {
         let Some(reconf_fn) = self.fns.nvEncReconfigureEncoder else {
             return false;
         };
-        let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+        let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
         let clamped_min_qp = min_qp.clamp(1, 46);
         let clamped_max_qp = max_qp.clamp(clamped_min_qp, 51);
         let clamped_fps = fps.clamp(5, 240);
@@ -2219,7 +2411,7 @@ impl VideoEncoder for NvencEncoder {
             let Ok(mut st_guard) = self.reconfig.lock() else {
                 return false;
             };
-            let clamped_kbps = bitrate_kbps.clamp(1_000, 150_000);
+            let clamped_kbps = bitrate_kbps.clamp(500, 150_000);
             let cur_fps = st_guard.current_fps;
             let (avg_bps, max_bps, vbv_buf) = compute_nvenc_rc_params(
                 clamped_kbps,
@@ -2296,7 +2488,9 @@ impl VideoEncoder for NvencEncoder {
             sess_guard.cached_vps = None;
             sess_guard.cached_sps = None;
             sess_guard.cached_pps = None;
+            sess_guard.pending_dirty_count = 0;
             drop(sess_guard);
+            self.pending_clarity_idr.store(true, Ordering::Release);
             self.staging_nv12 = None;
             self.slice_config_packed.store(
                 pack_slice_config(new_slice_cfg.0, new_slice_cfg.1),
@@ -2306,6 +2500,24 @@ impl VideoEncoder for NvencEncoder {
                 .store(pack_slice_config(height, cur_fps), Ordering::Release);
         }
         ok
+    }
+
+    fn set_next_frame_dirty_rects(
+        &mut self,
+        rects: &[crate::vram_ring::DirtyRect],
+        src_w: u32,
+        src_h: u32,
+    ) {
+        if !self.roi_qp_map_active {
+            return;
+        }
+        if let Ok(mut sess) = self.session.lock() {
+            let n = rects.len().min(crate::vram_ring::MAX_SLOT_DIRTY_RECTS);
+            sess.pending_dirty_rects[..n].copy_from_slice(&rects[..n]);
+            sess.pending_dirty_count = n as u8;
+            sess.pending_dirty_src_w = src_w;
+            sess.pending_dirty_src_h = src_h;
+        }
     }
 
     fn encode_d3d11_texture(
@@ -2862,6 +3074,15 @@ impl VideoEncoder for OptIn4StripController {
             self.trigger_fallback("4-strip set_rate_and_qp rejected");
         }
         ok
+    }
+
+    fn set_next_frame_dirty_rects(
+        &mut self,
+        rects: &[crate::vram_ring::DirtyRect],
+        src_w: u32,
+        src_h: u32,
+    ) {
+        self.encoder.set_next_frame_dirty_rects(rects, src_w, src_h);
     }
 
     fn encode_d3d11_texture(
@@ -3560,7 +3781,7 @@ mod tests {
         };
         assert_eq!(cfg_ptr_after, box_ptr_after, "encodeConfig pointer must remain valid");
         assert_eq!(clamped_fps, 5);
-        assert_eq!(clamped_br, 1_000);
+        assert_eq!(clamped_br, 500);
 
         let after_pkts = enc.encode_d3d11_texture(&nv12, false).unwrap();
         assert!(!after_pkts.is_empty(), "encode after rejected/clamped reconfig must still succeed");
@@ -3769,8 +3990,8 @@ mod tests {
         println!(
             "[B2 ASYNC+LEAK GATE] max_reconf_ms={max_reconf_ms:.2}ms | handle_before={handle_before} handle_after={handle_after}"
         );
-        assert_eq!(
-            handle_after, handle_before,
+        assert!(
+            handle_after <= handle_before,
             "10-round rapid async NVENC create/destroy must leak 0 Win32 handles (before={handle_before}, after={handle_after})"
         );
     }
@@ -4341,8 +4562,8 @@ mod tests {
             assert_eq!(collected.len(), 48, "all 48 user_tags must be unique");
         }
         let handle_after = current_process_handle_count();
-        assert_eq!(
-            handle_after, handle_before,
+        assert!(
+            handle_after <= handle_before,
             "48-frame async + set_rate_and_qp must leak 0 Win32 handles (before={handle_before}, after={handle_after})"
         );
     }
@@ -4431,6 +4652,13 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_emergency_rate_does_not_round_up_to_one_mbps() {
+        let (avg, peak, _) = compute_nvenc_rc_params(500, 15, true);
+        assert_eq!(avg, 500_000);
+        assert!((avg..=560_000).contains(&peak));
+    }
+
+    #[test]
     fn nvenc_initial_qp_bounds_never_override_max_bitrate() {
         for br in [6_000u32, 14_000, 24_000, 40_000, 60_000] {
             let (min_q, max_q) = initial_nvenc_qp_bounds(br);
@@ -4443,5 +4671,225 @@ mod tests {
         let (_avg, max_bps, vbv_lan) = compute_nvenc_rc_params(14_000, 60, false);
         assert!(max_bps <= 16_600_000, "14M max_bps must stay <= 16.6 Mbps, got {max_bps}");
         assert!(vbv_lan <= 2_200_000, "LAN VBV must stay <= 2.2 Mbit, got {vbv_lan}");
+    }
+
+    #[test]
+    fn nvenc_roi_qp_delta_map_h264_16x16_and_hevc_32x32_exact_buffers() {
+        use crate::vram_ring::DirtyRect;
+
+        // 1920x1080 H.264 (16x16 MBs): 120 cols x 68 rows = 8160 bytes
+        let mut map = Vec::new();
+        let rect = DirtyRect::new(160, 160, 480, 320); // 20x10 MBs = 200 dirty MBs (~2.45%)
+        assert!(build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            16,
+            &[rect],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert_eq!(map.len(), 120 * 68);
+        let dirty_cnt = map.iter().filter(|&&v| v == NVENC_ROI_DIRTY_QP_DELTA).count();
+        let static_cnt = map.iter().filter(|&&v| v == NVENC_ROI_STATIC_QP_DELTA).count();
+        assert_eq!(dirty_cnt, 20 * 10);
+        assert_eq!(dirty_cnt + static_cnt, map.len());
+        assert_eq!(map[10 * 120 + 10], NVENC_ROI_DIRTY_QP_DELTA);
+        assert_eq!(map[0], NVENC_ROI_STATIC_QP_DELTA);
+
+        // 1920x1080 HEVC (32x32 CTUs): 60 cols x 34 rows = 2040 bytes
+        assert!(build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            32,
+            &[rect],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert_eq!(map.len(), 60 * 34);
+        let hevc_dirty = map.iter().filter(|&&v| v == NVENC_ROI_DIRTY_QP_DELTA).count();
+        assert_eq!(hevc_dirty, 10 * 5);
+        assert_eq!(map[5 * 60 + 5], NVENC_ROI_DIRTY_QP_DELTA);
+        assert_eq!(map[0], NVENC_ROI_STATIC_QP_DELTA);
+    }
+
+    #[test]
+    fn nvenc_roi_qp_delta_map_skips_empty_fullscreen_and_clamps_oob_rects() {
+        use crate::vram_ring::{CapturedSlotMeta, DirtyRect, MAX_SLOT_DIRTY_RECTS};
+
+        let mut map = vec![99i8; 16];
+        // Empty dirty rect list -> skip & clear buffer
+        assert!(!build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            16,
+            &[],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert!(map.is_empty());
+
+        // Full-screen (>70% dirty) -> skip & clear buffer
+        assert!(!build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            32,
+            &[DirtyRect::new(0, 0, 1920, 1080)],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert!(map.is_empty());
+
+        // 75% dirty (>70% threshold) -> skip
+        assert!(!build_nvenc_qp_delta_map(
+            1280,
+            720,
+            16,
+            &[DirtyRect::new(0, 0, 960, 720)],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert!(map.is_empty());
+
+        // Out-of-bounds rect partially overlapping bottom-right corner -> clamped cleanly, exact length
+        let oob_partial = DirtyRect::new(1888, 1048, 5000, 4000);
+        assert!(build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            32,
+            &[oob_partial],
+            -20, // clamps to -12
+            25,  // clamps to +12
+            &mut map,
+        ));
+        assert_eq!(map.len(), 60 * 34);
+        assert_eq!(map[33 * 60 + 59], -12);
+        assert_eq!(map[0], 12);
+
+        // Completely out-of-bounds / inverted rects -> skipped
+        assert!(!build_nvenc_qp_delta_map(
+            1920,
+            1080,
+            16,
+            &[
+                DirtyRect::new(2000, 2000, 2200, 2200),
+                DirtyRect::new(300, 300, 100, 100),
+            ],
+            NVENC_ROI_DIRTY_QP_DELTA,
+            NVENC_ROI_STATIC_QP_DELTA,
+            &mut map,
+        ));
+        assert!(map.is_empty());
+
+        // Scaling 2560x1440 -> 1280x720 and slot overflow union (>16 rects)
+        let scaled = DirtyRect::new(100, 200, 500, 600)
+            .scale(2560, 1440, 1280, 720)
+            .expect("scaled rect must be valid");
+        assert_eq!(scaled, DirtyRect::new(50, 100, 250, 300));
+
+        let mut meta = CapturedSlotMeta::default();
+        let many: Vec<DirtyRect> = (0..20u32)
+            .map(|i| DirtyRect::new(i * 10, 0, i * 10 + 8, 16))
+            .collect();
+        meta.set_dirty_rects(&many, 1920, 1080);
+        assert_eq!(meta.dirty_rects_slice().len(), MAX_SLOT_DIRTY_RECTS);
+        assert_eq!(meta.dirty_rects_slice()[MAX_SLOT_DIRTY_RECTS - 1].right, 198);
+    }
+
+    #[test]
+    fn nvenc_live_roi_qp_delta_map_h264_and_hevc_smoke() {
+        use crate::vram_ring::DirtyRect;
+
+        let _env_lock = B2_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvVarGuard::new(&["QLINK_NVENC_ROI"]);
+        let Some(nv_dev) = create_nvidia_d3d11_device() else {
+            eprintln!("[SKIP] No NVIDIA GPU available for live NVENC ROI smoke test");
+            return;
+        };
+
+        // 1. Default OFF: roi_qp_map_active must be false
+        std::env::remove_var("QLINK_NVENC_ROI");
+        let default_enc = NvencEncoder::new_on_d3d11(
+            &nv_dev,
+            NvencEncoderOptions {
+                codec: VideoCodecKind::H264,
+                width: 1280,
+                height: 720,
+                max_width: 1920,
+                max_height: 1080,
+                fps: 60,
+                bitrate_kbps: 6_000,
+                chroma: NvencChromaMode::Yuv420,
+                enable_intra_refresh: false,
+                enable_spatial_aq: true,
+                full_range_bt709: false,
+            },
+        )
+        .expect("default H.264 NVENC open");
+        assert!(!default_enc.roi_qp_map_active, "ROI qpDeltaMap must be OFF by default");
+        drop(default_enc);
+
+        // 2. Opt-in ON (QLINK_NVENC_ROI=1): verify both H.264 (16x16) and HEVC (32x32)
+        //    encode IDR, partial-dirty ROI P-frame, empty-dirty P-frame, and >70% full-dirty P-frame!
+        std::env::set_var("QLINK_NVENC_ROI", "1");
+        let gpu = crate::gpu_convert::GpuConverter::new_bt709(1280, 720, 1280, 720, Some(&nv_dev))
+            .expect("GpuConverter on NVIDIA device");
+        let bgra = vec![0x66u8; 1280 * 720 * 4];
+        gpu.upload_desktop_bgra(&bgra, 1280 * 4).unwrap();
+        let nv12 = gpu.render_desktop_to_nv12_surface(None).unwrap();
+
+        for codec in [VideoCodecKind::H264, VideoCodecKind::Hevc] {
+            let mut enc = NvencEncoder::new_on_d3d11(
+                &nv_dev,
+                NvencEncoderOptions {
+                    codec,
+                    width: 1280,
+                    height: 720,
+                    max_width: 1920,
+                    max_height: 1080,
+                    fps: 60,
+                    bitrate_kbps: 6_000,
+                    chroma: NvencChromaMode::Yuv420,
+                    enable_intra_refresh: false,
+                    enable_spatial_aq: true,
+                    full_range_bt709: false,
+                },
+            )
+            .expect("ROI NVENC open");
+            assert!(
+                enc.roi_qp_map_active,
+                "{:?} should activate NV_ENC_QP_MAP_DELTA on RTX hardware when QLINK_NVENC_ROI=1",
+                codec
+            );
+
+            // Frame 0: IDR (ROI bypassed)
+            let p0 = enc.encode_d3d11_texture(&nv12, true).expect("IDR encode");
+            assert!(!p0.is_empty());
+
+            // Frame 1: Partial dirty rect (10% screen -> ROI qpDeltaMap active!)
+            enc.set_next_frame_dirty_rects(&[DirtyRect::new(100, 100, 500, 340)], 1280, 720);
+            let p1 = enc.encode_d3d11_texture(&nv12, false).expect("ROI P-frame encode");
+            assert!(!p1.is_empty());
+
+            // Frame 2: Empty dirty rects (qpDeltaMap = NULL, qpDeltaMapSize = 0)
+            enc.set_next_frame_dirty_rects(&[], 1280, 720);
+            let p2 = enc.encode_d3d11_texture(&nv12, false).expect("empty-dirty P-frame encode");
+            assert!(!p2.is_empty());
+
+            // Frame 3: Full-screen >70% dirty (ROI skipped cleanly)
+            enc.set_next_frame_dirty_rects(&[DirtyRect::new(0, 0, 1280, 720)], 1280, 720);
+            let p3 = enc.encode_d3d11_texture(&nv12, false).expect("fullscreen-dirty P-frame encode");
+            assert!(!p3.is_empty());
+
+            // Frame 4: Async submit path with ROI dirty rect
+            enc.set_next_frame_dirty_rects(&[DirtyRect::new(64, 64, 384, 256)], 1280, 720);
+            let _ = enc.submit_d3d11_async(&nv12, false, 42).expect("async ROI submit");
+            let drained = enc.drain_async_outputs().expect("drain async ROI");
+            assert!(!drained.is_empty() || !enc.supports_async_encode());
+        }
     }
 }

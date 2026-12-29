@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import QlinkCore
 import SwiftUI
@@ -30,7 +31,9 @@ struct MacRemoteWindowView: View {
     @State private var windowObservers: [NSObjectProtocol] = []
     @State private var localShortcutMonitor: Any? = nil
     @State private var appliedInitialRemoteActions: Bool = false
+    @State private var autoUnlockSentForCurrentLock: Bool = false
     @State private var didCleanupSession: Bool = false
+    @State private var activeForceRelay: Bool = false
     @State private var gamepadBridge = MacGamepadBridge()
 
     private var isAuditCapsuleMode: Bool {
@@ -104,6 +107,14 @@ struct MacRemoteWindowView: View {
                             },
                             onCompleteAnnotationStroke: { pts in
                                 session.appendCompletedStroke(pts, bridge: bridge)
+                            },
+                            onDisplayPropertiesChanged: { scale, maxHz in
+                                if abs(session.localBackingScaleFactor - scale) > 0.001 {
+                                    session.localBackingScaleFactor = scale
+                                }
+                                if session.localScreenRefreshHz != maxHz {
+                                    session.localScreenRefreshHz = maxHz
+                                }
                             }
                         )
                         .opacity((!bridge.hasFirstVideoFrame && isAuditCapsuleMode) ? 0.01 : 1.0)
@@ -185,6 +196,7 @@ struct MacRemoteWindowView: View {
             }
         }
         .background(MacWindowAccessor { win in
+            guard !didCleanupSession else { return }
             if hostWindow !== win {
                 hostWindow = win
                 installWindowObservers(for: win)
@@ -218,10 +230,16 @@ struct MacRemoteWindowView: View {
         .onChange(of: bridge.isConnected) { connected in
             if connected {
                 applyInitialRemoteActionsIfConnected()
-            } else if session.hostUpdateActive && session.hostUpdateAwaitingReconnect {
-                session.hostUpdateSawDisconnect = true
-                session.hostUpdateStageIndex = 4
-                session.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+                if bridge.hostSessionLocked {
+                    triggerAutoUnlockIfNeeded(force: false)
+                }
+            } else {
+                autoUnlockSentForCurrentLock = false
+                if session.hostUpdateActive && session.hostUpdateAwaitingReconnect {
+                    session.hostUpdateSawDisconnect = true
+                    session.hostUpdateStageIndex = 4
+                    session.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+                }
             }
         }
         .onChange(of: bridge.hostStatusMessageSeq) { _ in
@@ -253,7 +271,7 @@ struct MacRemoteWindowView: View {
                     bridge.connect(
                         hubUrl: HubAccountClient.httpToWs(account.hubHttp),
                         targetId: targetDeviceId,
-                        forceRelay: forceRelay,
+                        forceRelay: activeForceRelay,
                         relayAssist: session.relayAssist,
                         allowPureRelay: account.allowPureRelayFromHub
                     )
@@ -261,12 +279,11 @@ struct MacRemoteWindowView: View {
             }
         }
         .onChange(of: bridge.hostSessionLocked) { locked in
-            if locked && session.autoUnlockEnabled && !session.viewOnly && !isAuditCapsuleMode {
-                if let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: targetDeviceId),
-                   !cred.password.isEmpty {
-                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_UNLOCK_SESSION, enabled: true, arg: cred.password)
-                    session.showFeedback("检测到远端锁屏，已自动发送解锁凭据")
-                }
+            if locked {
+                triggerAutoUnlockIfNeeded(force: false)
+            } else {
+                autoUnlockSentForCurrentLock = false
+                session.unlockFailureBanner = nil
             }
         }
         .onDisappear {
@@ -363,8 +380,76 @@ struct MacRemoteWindowView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color.black.opacity(0.75), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .macGlassSurface(in: Capsule(), interactive: false, tint: Color.black.opacity(0.36), borderColor: Color.white.opacity(0.16), borderWidth: 0.8)
+                }
+
+                if let micErr = session.micFailureBanner {
+                    HStack(spacing: 10) {
+                        Image(systemName: "mic.slash.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color(hex: 0xFF9F0A))
+                        Text(micErr)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if micErr.contains("权限") || MacSystemServices.shared.microphoneAuthorizationStatus() != .authorized {
+                            Button("前往麦克风设置") {
+                                MacSystemServices.shared.openSystemPrivacyPane(.microphone)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        }
+                        Button {
+                            session.micFailureBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: 560)
+                    .background(Color(red: 0.14, green: 0.11, blue: 0.08).opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(hex: 0xFF9F0A).opacity(0.45), lineWidth: 0.9))
+                    .shadow(color: Color.black.opacity(0.32), radius: 12, y: 4)
+                }
+
+                if let unlockErr = session.unlockFailureBanner {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color(hex: 0xFF6961))
+                        Text(unlockErr)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if bridge.hostSessionLocked && session.autoUnlockConfigured && !session.viewOnly {
+                            Button("重试解锁") {
+                                session.unlockFailureBanner = nil
+                                triggerAutoUnlockIfNeeded(force: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Button {
+                            session.unlockFailureBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.7))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: 580)
+                    .background(Color(red: 0.16, green: 0.09, blue: 0.10).opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color(hex: 0xFF6961).opacity(0.45), lineWidth: 0.9))
+                    .shadow(color: Color.black.opacity(0.32), radius: 12, y: 4)
                 }
 
                 if let msg = session.feedbackBanner {
@@ -373,8 +458,7 @@ struct MacRemoteWindowView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(Color(red: 0.10, green: 0.12, blue: 0.18).opacity(0.88), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.8))
+                        .macGlassSurface(in: Capsule(), interactive: false, tint: Color.black.opacity(0.34), borderColor: Color.white.opacity(0.15), borderWidth: 0.8)
                         .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
                 }
 
@@ -490,14 +574,31 @@ struct MacRemoteWindowView: View {
     private func setupSessionOnAppear() {
         didCleanupSession = false
         appliedInitialRemoteActions = false
+        autoUnlockSentForCurrentLock = false
+        activeForceRelay = forceRelay
+        if let win = hostWindow {
+            MacRemoteWindowView.applyWindowDisplayProperties(from: win, to: session)
+        }
+        session.micFailureBanner = nil
+        session.unlockFailureBanner = nil
         session.mapCommandToCtrl = account.mapCommandToCtrlDefault
         session.viewOnly = initialViewOnly
         session.qualityTier = MacQualityTier.fromPresetName(account.defaultQualityPreset)
         session.privacyActive = initialPrivacyScreen || account.defaultPrivacyScreen
         session.hostMuted = initialMuteHost || account.muteHostOnControl
         session.micEnabled = initialMic || account.remoteMicDefault
-        session.autoUnlockConfigured = MacSystemServices.shared.hasUnlockCredential(deviceId: targetDeviceId)
+        let hasUnlockCred = MacSystemServices.shared.hasUnlockCredential(deviceId: targetDeviceId)
+        session.autoUnlockConfigured = hasUnlockCred
+        session.autoUnlockEnabled = hasUnlockCred && MacSystemServices.shared.isAutoUnlockEnabled(deviceId: targetDeviceId)
         session.clipboardMode = MacClipboardSyncMode(rawValue: account.clipboardDirection) ?? .bidirectional
+
+        // Bind mic capture callback BEFORE any initial setMicCaptureEnabled(true) so denied/failed
+        // starts immediately revert micEnabled and present the Settings deep-link banner, while
+        // clean stops (errorMessage == nil/empty) never pop a false failure banner.
+        let sessionRef = session
+        bridge.onMicCaptureStateChanged = { [weak sessionRef] active, errorMessage in
+            sessionRef?.handleMicCaptureStateChanged(active: active, errorMessage: errorMessage)
+        }
 
         if isAuditCapsuleMode {
             session.showNetHud = true
@@ -547,11 +648,44 @@ struct MacRemoteWindowView: View {
             bridge.sendHostCommand(action: QLINK_HOST_ACTION_MUTE_HOST, enabled: true)
         }
         if session.micEnabled && !session.viewOnly {
-            bridge.setMicCaptureEnabled(true)
+            let micAuth = MacSystemServices.shared.microphoneAuthorizationStatus()
+            if micAuth == .denied || micAuth == .restricted {
+                session.micEnabled = false
+                session.micFailureBanner = "未授予麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Qlink 访问"
+            } else {
+                bridge.setMicCaptureEnabled(true)
+            }
+        }
+        if bridge.hostSessionLocked {
+            triggerAutoUnlockIfNeeded(force: false)
         }
         if (initialGamepad || account.gamepadEnabled) && !session.viewOnly {
             session.showFeedback("已启用游戏手柄映射（支持 Xbox / PS / Switch 手柄）")
         }
+    }
+
+    private func triggerAutoUnlockIfNeeded(force: Bool) {
+        guard !isAuditCapsuleMode,
+              !session.viewOnly,
+              bridge.isConnected,
+              bridge.hostSessionLocked,
+              session.autoUnlockEnabled else {
+            return
+        }
+        if !force && autoUnlockSentForCurrentLock {
+            return
+        }
+        guard let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: targetDeviceId),
+              !cred.password.isEmpty else {
+            session.autoUnlockConfigured = false
+            session.autoUnlockEnabled = false
+            MacSystemServices.shared.setAutoUnlockEnabled(false, deviceId: targetDeviceId)
+            return
+        }
+        autoUnlockSentForCurrentLock = true
+        session.unlockFailureBanner = nil
+        bridge.sendHostCommand(action: QLINK_HOST_ACTION_UNLOCK_SESSION, enabled: true, arg: cred.password)
+        session.showFeedback("检测到远端锁屏，已自动发送解锁凭据")
     }
 
     private func applyDefaultQualityPresetIfNeeded() {
@@ -578,6 +712,8 @@ struct MacRemoteWindowView: View {
     }
 
     private func cleanupSessionOnDisappear() {
+        bridge.onMicCaptureStateChanged = nil
+        bridge.setMicCaptureEnabled(false)
         gamepadBridge.stop()
         clipboardTimer?.invalidate()
         clipboardTimer = nil
@@ -590,6 +726,7 @@ struct MacRemoteWindowView: View {
             NotificationCenter.default.removeObserver(obs)
         }
         windowObservers.removeAll()
+        hostWindow = nil
 
         if session.mouseLocked {
             session.mouseLocked = false
@@ -661,27 +798,78 @@ struct MacRemoteWindowView: View {
         }
         windowObservers.removeAll()
 
-        session.isFullscreen = win.styleMask.contains(.fullScreen)
+        let sessionRef = session
+        sessionRef.isFullscreen = win.styleMask.contains(.fullScreen)
+        MacRemoteWindowView.applyWindowDisplayProperties(from: win, to: sessionRef)
 
         let enterObs = NotificationCenter.default.addObserver(
             forName: NSWindow.didEnterFullScreenNotification,
             object: win,
             queue: .main
-        ) { _ in
-            Task { @MainActor in
-                session.isFullscreen = true
+        ) { [weak sessionRef] _ in
+            Task { @MainActor [weak sessionRef] in
+                sessionRef?.isFullscreen = true
             }
         }
         let exitObs = NotificationCenter.default.addObserver(
             forName: NSWindow.didExitFullScreenNotification,
             object: win,
             queue: .main
-        ) { _ in
-            Task { @MainActor in
-                session.isFullscreen = false
+        ) { [weak sessionRef] _ in
+            Task { @MainActor [weak sessionRef] in
+                sessionRef?.isFullscreen = false
             }
         }
-        windowObservers = [enterObs, exitObs]
+        let screenObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeScreenNotification,
+            object: win,
+            queue: .main
+        ) { [weak win, weak sessionRef] _ in
+            Task { @MainActor [weak win, weak sessionRef] in
+                guard let win, let sessionRef else { return }
+                MacRemoteWindowView.applyWindowDisplayProperties(from: win, to: sessionRef)
+            }
+        }
+        let backingObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeBackingPropertiesNotification,
+            object: win,
+            queue: .main
+        ) { [weak win, weak sessionRef] _ in
+            Task { @MainActor [weak win, weak sessionRef] in
+                guard let win, let sessionRef else { return }
+                MacRemoteWindowView.applyWindowDisplayProperties(from: win, to: sessionRef)
+            }
+        }
+        let screenParamsObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak win, weak sessionRef] _ in
+            Task { @MainActor [weak win, weak sessionRef] in
+                guard let win, let sessionRef else { return }
+                MacRemoteWindowView.applyWindowDisplayProperties(from: win, to: sessionRef)
+            }
+        }
+        windowObservers = [enterObs, exitObs, screenObs, backingObs, screenParamsObs]
+    }
+
+    @MainActor
+    private static func applyWindowDisplayProperties(from win: NSWindow, to session: MacRemoteSessionState) {
+        let scale = win.backingScaleFactor > 0
+            ? win.backingScaleFactor
+            : (win.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0)
+        let maxHz: Int
+        if #available(macOS 12.0, *) {
+            maxHz = max(30, win.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60)
+        } else {
+            maxHz = 60
+        }
+        if abs(session.localBackingScaleFactor - scale) > 0.001 {
+            session.localBackingScaleFactor = scale
+        }
+        if session.localScreenRefreshHz != maxHz {
+            session.localScreenRefreshHz = maxHz
+        }
     }
 
     private func installLocalShortcutMonitor() {
@@ -742,9 +930,27 @@ struct MacRemoteWindowView: View {
                 bridge.audioOutputMuted = session.audioMuted
             },
             onToggleMic: {
-                session.micEnabled.toggle()
-                bridge.setMicCaptureEnabled(session.micEnabled)
-                session.showFeedback(session.micEnabled ? "已开启麦克风语音透传" : "已关闭麦克风")
+                if session.micEnabled {
+                    session.micEnabled = false
+                    session.micFailureBanner = nil
+                    bridge.setMicCaptureEnabled(false)
+                    session.showFeedback("已关闭麦克风")
+                } else {
+                    let auth = MacSystemServices.shared.microphoneAuthorizationStatus()
+                    if auth == .denied || auth == .restricted {
+                        session.micEnabled = false
+                        session.micFailureBanner = "未授予麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Qlink 访问"
+                    } else {
+                        session.micFailureBanner = nil
+                        session.micEnabled = true
+                        bridge.setMicCaptureEnabled(true)
+                        // Note: if startMicEngineInternal fails synchronously, onMicCaptureStateChanged
+                        // already reverted session.micEnabled to false and set micFailureBanner.
+                        if session.micEnabled {
+                            session.showFeedback(auth == .authorized ? "已开启麦克风语音透传" : "正在请求麦克风权限...")
+                        }
+                    }
+                }
             },
             onToggleViewOnly: {
                 session.viewOnly.toggle()
@@ -768,18 +974,26 @@ struct MacRemoteWindowView: View {
                 bridge.sendHostCommand(action: QLINK_HOST_ACTION_LOCK_ON_EXIT, enabled: session.lockOnDisconnect)
             },
             onToggleAutoUnlock: {
-                if !session.autoUnlockConfigured {
+                let hasCred = MacSystemServices.shared.hasUnlockCredential(deviceId: targetDeviceId)
+                session.autoUnlockConfigured = hasCred
+                if !hasCred {
                     session.autoUnlockEnabled = false
+                    MacSystemServices.shared.setAutoUnlockEnabled(false, deviceId: targetDeviceId)
                     session.showFeedback("请先在主窗口设备详情中配置 Windows 自动解锁凭据")
                 } else {
                     session.autoUnlockEnabled.toggle()
+                    MacSystemServices.shared.setAutoUnlockEnabled(session.autoUnlockEnabled, deviceId: targetDeviceId)
                     session.showFeedback(session.autoUnlockEnabled ? "已开启自动解锁" : "已关闭自动解锁")
+                    if session.autoUnlockEnabled && bridge.isConnected && bridge.hostSessionLocked {
+                        triggerAutoUnlockIfNeeded(force: true)
+                    }
                 }
             },
             onUnlockHostNow: {
                 guard !session.viewOnly else { return }
                 if let cred = MacSystemServices.shared.loadUnlockCredential(deviceId: targetDeviceId),
                    !cred.password.isEmpty {
+                    session.unlockFailureBanner = nil
                     bridge.sendHostCommand(action: QLINK_HOST_ACTION_UNLOCK_SESSION, enabled: true, arg: cred.password)
                     session.showFeedback("已发送远程锁屏解锁指令")
                 } else {
@@ -841,9 +1055,6 @@ struct MacRemoteWindowView: View {
             },
             onSetFpsTier: { fps in
                 session.targetFps = fps
-                if fps.rawValue > 60 {
-                    session.vsyncEnabled = false
-                }
                 pushQualityIntent()
                 session.showFeedback("目标帧率：\(fps.label)")
             },
@@ -852,40 +1063,62 @@ struct MacRemoteWindowView: View {
                 pushQualityIntent()
                 session.showFeedback(enable444 ? "已开启真彩 4:4:4" : "已切换为常规 4:2:0")
             },
-            onToggleVsync: {
-                session.vsyncEnabled.toggle()
-            },
             onToggleRelayAssist: {
                 session.relayAssist.toggle()
-                session.showFeedback(session.relayAssist ? "已启用中转辅助打洞" : "已切换回直连优先")
-                if !isAuditCapsuleMode {
+                if isAuditCapsuleMode {
+                    session.showFeedback(session.relayAssist ? "已实时开启中转辅助（无断连切换）" : "已实时关闭中转辅助（直连优先）")
+                    return
+                }
+                if activeForceRelay || !bridge.isConnected {
+                    activeForceRelay = false
+                    session.showFeedback(session.relayAssist ? "正在重连并启用中转辅助..." : "正在退出强制中转并切回直连优先...")
                     bridge.disconnect()
                     bridge.connect(
                         hubUrl: HubAccountClient.httpToWs(account.hubHttp),
                         targetId: targetDeviceId,
-                        forceRelay: forceRelay,
+                        forceRelay: false,
                         relayAssist: session.relayAssist,
                         allowPureRelay: account.allowPureRelayFromHub
                     )
+                } else {
+                    // 0ms hot-switch over control stream: zero disconnect, zero black screen.
+                    bridge.setRelayAssistHotToggle(session.relayAssist)
+                    session.showFeedback(session.relayAssist ? "已实时开启中转辅助（无断连切换）" : "已实时关闭中转辅助（直连优先）")
                 }
             },
             onRequestIdr: {
                 bridge.requestIdr()
                 session.showFeedback("已刷新画面关键帧")
             },
-            onSwitchDisplay: { idx in
-                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
-                session.showFeedback("正在切换至显示器 \(idx + 1)")
+            onSwitchDisplay: { displayId in
+                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(displayId)")
+                let label: String
+                if let disp = MacDisplaySelectionHelper.activeDisplay(in: bridge.displays, activeIndex: displayId),
+                   !disp.friendly_name.isEmpty {
+                    label = disp.friendly_name
+                } else {
+                    let ord = MacDisplaySelectionHelper.activeOrdinal(in: bridge.displays, activeIndex: displayId)
+                    label = "显示器 \(ord)"
+                }
+                session.showFeedback("正在切换至 \(label)")
             },
             onPrevDisplay: {
-                let count = max(1, UInt32(bridge.displays.count))
-                let next = (bridge.activeDisplayIndex + count - 1) % count
-                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+                if let next = MacDisplaySelectionHelper.cycledDisplayIndex(
+                    in: bridge.displays,
+                    activeIndex: bridge.activeDisplayIndex,
+                    step: -1
+                ) {
+                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+                }
             },
             onNextDisplay: {
-                let count = max(1, UInt32(bridge.displays.count))
-                let next = (bridge.activeDisplayIndex + 1) % count
-                bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+                if let next = MacDisplaySelectionHelper.cycledDisplayIndex(
+                    in: bridge.displays,
+                    activeIndex: bridge.activeDisplayIndex,
+                    step: 1
+                ) {
+                    bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(next)")
+                }
             },
             onSetResolution: { mode in
                 let arg = mode.hasPrefix("sr:") ? mode : "\(bridge.activeDisplayIndex):\(mode)"
@@ -928,7 +1161,7 @@ struct MacRemoteWindowView: View {
                         targetDeviceId: targetDeviceId,
                         displayName: targetDisplayName,
                         sessionId: QlinkBridge.defaultPtySessionId,
-                        forceRelay: forceRelay
+                        forceRelay: activeForceRelay
                     )
                 )
             },
@@ -1031,11 +1264,22 @@ struct MacRemoteWindowView: View {
             session.showFeedback("macOS 被控端暂不支持虚拟显示器扩展（受系统 DriverKit 限制）")
             return
         }
-        let screenSize = hostWindow?.screen?.frame.size ?? NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
-        let scale = hostWindow?.screen?.backingScaleFactor ?? 1.0
-        let reqW = (max(1280, Int(screenSize.width * scale)) & ~1)
-        let reqH = (max(720, Int(screenSize.height * scale)) & ~1)
-        let reqFps = session.targetFps == .unlimited ? 144 : min(240, max(30, Int(session.targetFps.rawValue)))
+        let activeScreen = hostWindow?.screen ?? NSScreen.main
+        let screenSize = activeScreen?.frame.size ?? CGSize(width: 1920, height: 1080)
+        let scale = hostWindow?.backingScaleFactor
+            ?? activeScreen?.backingScaleFactor
+            ?? session.localBackingScaleFactor
+        let screenMaxHz: Int
+        if #available(macOS 12.0, *) {
+            screenMaxHz = max(30, activeScreen?.maximumFramesPerSecond ?? session.localScreenRefreshHz)
+        } else {
+            screenMaxHz = max(30, session.localScreenRefreshHz)
+        }
+        let reqW = (max(1280, Int((screenSize.width * scale).rounded())) & ~1)
+        let reqH = (max(720, Int((screenSize.height * scale).rounded())) & ~1)
+        let reqFps = session.targetFps == .unlimited
+            ? min(240, max(60, screenMaxHz))
+            : min(240, max(30, Int(session.targetFps.rawValue)))
         let payload: [String: Any] = [
             "width": reqW,
             "height": reqH,

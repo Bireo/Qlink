@@ -746,25 +746,166 @@ pub fn launch_quick_app(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Triggers the Windows Secure Attention Sequence (Ctrl+Alt+Del) via `sas.dll!SendSAS(FALSE)`.
-/// Note: Windows kernel requires either running as a Windows Service (SYSTEM) or UIAccess +
-/// `SoftwareSASGeneration` group policy; returns `Ok(true)` if `SendSAS` was invoked.
+#[cfg(windows)]
+fn read_policies_system_dword(name: &str) -> Option<u32> {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            val_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut val: u32 = 0;
+        let mut val_type: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            &mut val as *mut u32 as *mut u8,
+            &mut len,
+        );
+        let _ = RegCloseKey(hkey);
+        if rc == 0 && val_type == REG_DWORD {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Reads `HKLM\...\Policies\System\SoftwareSASGeneration` (0=disabled, 1=services, 2=ease-of-access, 3=both).
+pub fn query_software_sas_policy() -> u32 {
+    #[cfg(windows)]
+    {
+        read_policies_system_dword("SoftwareSASGeneration").unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Returns `true` when Windows requires `Ctrl+Alt+Del` before displaying the credential box (`DisableCAD == 0`).
+pub fn is_cad_required_for_logon() -> bool {
+    #[cfg(windows)]
+    {
+        read_policies_system_dword("DisableCAD") == Some(0)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_token_ui_access_enabled() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenUIAccess, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut ui_access: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some(&mut ui_access as *mut u32 as *mut std::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && (ret_len as usize) >= std::mem::size_of::<u32>() && ui_access != 0
+    }
+}
+
+/// Triggers the Windows Secure Attention Sequence (Ctrl+Alt+Del) via `sas.dll!SendSAS`.
+/// Verifies `SoftwareSASGeneration` policy and caller privilege (`SYSTEM` or `TokenUIAccess`)
+/// before reporting `true` so callers never mistake a kernel-ignored call for success.
 pub fn send_ctrl_alt_del() -> bool {
     #[cfg(windows)]
     unsafe {
+        use std::sync::OnceLock;
         use windows::core::{s, w};
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let Ok(hmod) = LoadLibraryW(w!("sas.dll")) else {
+        use windows::Win32::Foundation::{FreeLibrary, BOOL};
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+
+        let sas_policy = query_software_sas_policy();
+        let as_system = crate::service_win::is_running_as_system();
+        let ui_access = is_token_ui_access_enabled();
+        let can_service_sas = as_system && (sas_policy & 1) != 0;
+        let can_user_sas = ui_access && (sas_policy & 2) != 0;
+        if !can_service_sas && !can_user_sas {
+            tracing::warn!(
+                sas_policy,
+                as_system,
+                ui_access,
+                "SendSAS skipped: SoftwareSASGeneration policy or SYSTEM/UIAccess privilege is not enabled"
+            );
+            return false;
+        }
+
+        static SEND_SAS_FN: OnceLock<Option<unsafe extern "system" fn(BOOL)>> = OnceLock::new();
+        let Some(&send_sas) = SEND_SAS_FN
+            .get_or_init(|| {
+                let Ok(hmod) =
+                    LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                else {
+                    return None;
+                };
+                if let Some(proc) = GetProcAddress(hmod, s!("SendSAS")) {
+                    Some(std::mem::transmute::<_, unsafe extern "system" fn(BOOL)>(proc))
+                } else {
+                    let _ = FreeLibrary(hmod);
+                    None
+                }
+            })
+            .as_ref()
+        else {
             return false;
         };
-        if let Some(proc) = GetProcAddress(hmod, s!("SendSAS")) {
-            let send_sas: unsafe extern "system" fn(windows::Win32::Foundation::BOOL) =
-                std::mem::transmute(proc);
-            send_sas(windows::Win32::Foundation::BOOL(0)); // AsUser = FALSE (service/elevated)
-            send_sas(windows::Win32::Foundation::BOOL(1)); // AsUser = TRUE (interactive UIAccess)
-            return true;
+
+        if can_service_sas {
+            send_sas(BOOL(0)); // AsUser = FALSE (SYSTEM service)
+        } else {
+            send_sas(BOOL(1)); // AsUser = TRUE (TokenUIAccess)
         }
-        false
+        true
     }
     #[cfg(not(windows))]
     {
@@ -801,14 +942,17 @@ fn zeroize_u16_vec(buf: &mut Vec<u16>) {
     buf.clear();
 }
 
-/// Detects whether the current Windows interactive session is on the Lock Screen (`Winlogon`
-/// secure desktop or `WTS_SESSIONSTATE_LOCK`).
+/// Detects whether the current Windows interactive session is on the Lock Screen
+/// (`WTS_SESSIONSTATE_LOCK`, falling back to `Winlogon` desktop check ONLY when
+/// `WTSSessionInfoEx` is unavailable/unknown so UAC prompts on an unlocked session
+/// are never mistaken for a locked workstation).
 #[cfg(windows)]
 pub fn is_workstation_locked() -> bool {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE};
     use windows::Win32::System::RemoteDesktop::{
         WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
         WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTS_SESSIONSTATE_UNLOCK,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
@@ -816,7 +960,44 @@ pub fn is_workstation_locked() -> bool {
     };
 
     unsafe {
-        // 1. Check active input desktop name ("Winlogon") or Access Denied on Secure Desktop.
+        // 1. Authoritative WTS SessionInfoEx lock state (Win8/10/11):
+        //    - WTS_SESSIONSTATE_LOCK (0)   -> locked
+        //    - WTS_SESSIONSTATE_UNLOCK (1) -> explicitly unlocked (e.g. UAC prompt on Winlogon)
+        let mut buf_ptr = windows::core::PWSTR::null();
+        let mut bytes_returned = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf_ptr,
+            &mut bytes_returned,
+        )
+        .is_ok()
+        {
+            let wts_state = if !buf_ptr.0.is_null()
+                && (bytes_returned as usize) >= std::mem::size_of::<WTSINFOEXW>()
+            {
+                let info = &*(buf_ptr.0 as *const WTSINFOEXW);
+                if info.Level == 1 {
+                    Some(info.Data.WTSInfoExLevel1.SessionFlags)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !buf_ptr.0.is_null() {
+                WTSFreeMemory(buf_ptr.0 as *mut std::ffi::c_void);
+            }
+            if wts_state == Some(WTS_SESSIONSTATE_LOCK as i32) {
+                return true;
+            }
+            if wts_state == Some(WTS_SESSIONSTATE_UNLOCK as i32) {
+                return false;
+            }
+        }
+
+        // 2. Fallback only when WTSSessionInfoEx is unavailable or reports UNKNOWN.
         match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
             Ok(hdesk) => {
                 let mut name_buf = [0u16; 128];
@@ -843,34 +1024,6 @@ pub fn is_workstation_locked() -> bool {
                 }
             }
         }
-
-        // 2. Check WTS SessionInfoEx lock flag (`WTS_SESSIONSTATE_LOCK == 0` on Win8/10/11).
-        let mut buf_ptr = windows::core::PWSTR::null();
-        let mut bytes_returned = 0u32;
-        if WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &mut buf_ptr,
-            &mut bytes_returned,
-        )
-        .is_ok()
-        {
-            let locked = if !buf_ptr.0.is_null()
-                && (bytes_returned as usize) >= std::mem::size_of::<WTSINFOEXW>()
-            {
-                let info = &*(buf_ptr.0 as *const WTSINFOEXW);
-                info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
-            } else {
-                false
-            };
-            if !buf_ptr.0.is_null() {
-                WTSFreeMemory(buf_ptr.0 as *mut std::ffi::c_void);
-            }
-            if locked {
-                return true;
-            }
-        }
     }
     false
 }
@@ -880,27 +1033,58 @@ pub fn is_workstation_locked() -> bool {
     false
 }
 
-/// Wakes the Windows display, attaches to the active input desktop (`Winlogon` when running as
-/// SYSTEM service, falling back to current desktop with diagnostic warning otherwise), dismisses
-/// the lock-screen curtain, types the UTF-16 credential, and presses Enter.
+/// Attaches this clean OS thread to the active input desktop (`Winlogon` when running as SYSTEM
+/// service) using the progressive access mask (`MAXIMUM_ALLOWED -> 0x01FF -> READ|WRITE|CREATEWINDOW`),
+/// wakes the display, dismisses any lock-screen curtain without blindly typing `VK_SPACE` into a
+/// focused PIN box, clears stray text, injects the UTF-16 credential + Enter, and verifies unlock.
 /// Always zeroizes the password buffer before returning.
 #[cfg(windows)]
 pub fn unlock_workstation_session(mut password: String) -> Result<()> {
-    use std::time::Duration;
-    use windows::Win32::Foundation::GENERIC_ALL;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
-        DESKTOP_CONTROL_FLAGS, HDESK,
+        DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+        HDESK,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_RETURN,
-        VK_SPACE,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
+        VK_CONTROL, VK_RETURN, VK_SHIFT,
     };
+
+    const ACCESS_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
+    const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(0x41);
+    const MAX_UNLOCK_PASSWORD_UTF16_LEN: usize = 256;
+
+    struct DesktopRestoreGuard {
+        original: Option<HDESK>,
+        attached: Option<HDESK>,
+    }
+
+    impl DesktopRestoreGuard {
+        fn restore_now(&mut self) {
+            unsafe {
+                if let Some(hdesk) = self.attached.take() {
+                    if let Some(orig) = self.original {
+                        let _ = SetThreadDesktop(orig);
+                    }
+                    let _ = CloseDesktop(hdesk);
+                }
+            }
+        }
+    }
+
+    impl Drop for DesktopRestoreGuard {
+        fn drop(&mut self) {
+            self.restore_now();
+        }
+    }
 
     let mut wide: Vec<u16> = password.encode_utf16().collect();
     zeroize_string(&mut password);
@@ -909,11 +1093,145 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         if wide.is_empty() {
             return Err(anyhow!("empty unlock credential"));
         }
+        if wide.len() > MAX_UNLOCK_PASSWORD_UTF16_LEN {
+            return Err(anyhow!(
+                "unlock credential exceeds maximum length ({MAX_UNLOCK_PASSWORD_UTF16_LEN} UTF-16 code units)"
+            ));
+        }
         if !is_workstation_locked() {
             return Err(anyhow!("workstation is not locked; refusing to type credential"));
         }
 
-        // 1. Wake display & keep system awake, plus tiny mouse jiggle.
+        // 1. Attach this clean OS thread to the active input desktop BEFORE waking or sending input
+        //    so no hidden GUI/COM state can trigger `ERROR_BUSY (170)` on `SetThreadDesktop`.
+        let mut desktop_guard = unsafe {
+            let orig = GetThreadDesktop(GetCurrentThreadId()).ok();
+            let open_with = |mask: u32| {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(mask),
+                )
+            };
+            let hdesk = open_with(ACCESS_MAXIMUM_ALLOWED)
+                .or_else(|_| open_with(DESKTOP_FULL_ACCESS))
+                .or_else(|_| {
+                    open_with(
+                        DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0,
+                    )
+                })
+                .map_err(|e| {
+                    if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                        anyhow!(
+                            "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Windows denied OpenInputDesktop on Winlogon (requires running QlinkHostService as LOCAL SYSTEM)"
+                        )
+                    } else {
+                        anyhow!("UNLOCK_OPEN_DESKTOP_FAILED(0x{:08x}): {e}", e.code().0 as u32)
+                    }
+                })?;
+
+            if let Err(e) = SetThreadDesktop(hdesk) {
+                let _ = CloseDesktop(hdesk);
+                return Err(anyhow!(
+                    "UNLOCK_DESKTOP_ATTACH_FAILED(0x{:08x}): SetThreadDesktop failed ({e})",
+                    e.code().0 as u32
+                ));
+            }
+            DesktopRestoreGuard {
+                original: orig,
+                attached: Some(hdesk),
+            }
+        };
+
+        let send_vk = |vk: VIRTUAL_KEY| -> u32 {
+            unsafe {
+                let pair = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                wScan: 0,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                ];
+                SendInput(&pair, std::mem::size_of::<INPUT>() as i32)
+            }
+        };
+
+        let send_ctrl_a = || -> u32 {
+            unsafe {
+                let seq = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_CONTROL,
+                                wScan: 0,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_A,
+                                wScan: 0,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_A,
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_CONTROL,
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                ];
+                SendInput(&seq, std::mem::size_of::<INPUT>() as i32)
+            }
+        };
+
+        // 2. Wake display & keep system awake, plus tiny mouse jiggle.
         unsafe {
             let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
@@ -950,77 +1268,28 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
             let _ = SendInput(&jiggle, std::mem::size_of::<INPUT>() as i32);
         }
 
-        // 2. Attach thread to Winlogon / active input desktop when permitted (SYSTEM service).
-        let mut original_desk: Option<HDESK> = None;
-        let mut attached_desk: Option<HDESK> = None;
-        let mut open_input_denied = false;
-        unsafe {
-            let orig = GetThreadDesktop(GetCurrentThreadId()).ok();
-            match OpenInputDesktop(
-                DESKTOP_CONTROL_FLAGS(0),
-                false,
-                DESKTOP_ACCESS_FLAGS(GENERIC_ALL.0),
-            ) {
-                Ok(hdesk) => {
-                    if let Err(e) = SetThreadDesktop(hdesk) {
-                        tracing::warn!(
-                            error = %e,
-                            "UnlockSession SetThreadDesktop failed; attempting SendInput fallback on current desktop"
-                        );
-                        open_input_denied = true;
-                        let _ = CloseDesktop(hdesk);
-                    } else {
-                        original_desk = orig;
-                        attached_desk = Some(hdesk);
-                    }
-                }
-                Err(e) => {
-                    open_input_denied = true;
-                    tracing::warn!(
-                        error = %e,
-                        "UnlockSession OpenInputDesktop(GENERIC_ALL) denied (non-SYSTEM host cannot inject into Winlogon Secure Desktop)"
-                    );
-                }
+        // 3. Dismiss Lock Screen curtain safely WITHOUT blind `VK_SPACE` (which corrupts already-focused PIN boxes).
+        let mut total_sent = 0u32;
+        if is_cad_required_for_logon() {
+            if send_ctrl_alt_del() {
+                std::thread::sleep(Duration::from_millis(500));
+            } else {
+                total_sent = total_sent.saturating_add(send_vk(VK_SHIFT));
+                std::thread::sleep(Duration::from_millis(500));
             }
+        } else {
+            // Non-character modifier tap lifts the lock-screen spotlight curtain without inserting a character.
+            total_sent = total_sent.saturating_add(send_vk(VK_SHIFT));
+            std::thread::sleep(Duration::from_millis(500));
         }
 
-        let send_vk = |vk: VIRTUAL_KEY| -> u32 {
-            unsafe {
-                let pair = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                wScan: 0,
-                                dwFlags: KEYBD_EVENT_FLAGS(0),
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                wScan: 0,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-                SendInput(&pair, std::mem::size_of::<INPUT>() as i32)
-            }
-        };
+        // 4. Clear any stray characters in the focused PIN/password box before typing credential.
+        total_sent = total_sent.saturating_add(send_ctrl_a());
+        std::thread::sleep(Duration::from_millis(30));
+        total_sent = total_sent.saturating_add(send_vk(VK_BACK));
+        std::thread::sleep(Duration::from_millis(60));
 
-        // 3. Dismiss Windows Lock Screen curtain and wait for password/PIN field focus.
-        let mut total_sent = send_vk(VK_SPACE);
-        std::thread::sleep(Duration::from_millis(550));
-
-        // 4. Type each UTF-16 code unit via KEYEVENTF_UNICODE with 12ms spacing, then Enter.
+        // 5. Type each UTF-16 code unit via KEYEVENTF_UNICODE with 15ms spacing, then press Enter.
         for &unit in &wide {
             unsafe {
                 let pair = [
@@ -1054,32 +1323,35 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                     std::mem::size_of::<INPUT>() as i32,
                 ));
             }
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(15));
         }
 
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(100));
         total_sent = total_sent.saturating_add(send_vk(VK_RETURN));
 
-        // 5. Restore original thread desktop & close handle cleanly.
-        unsafe {
-            if let Some(hdesk) = attached_desk.take() {
-                if let Some(orig) = original_desk {
-                    let _ = SetThreadDesktop(orig);
-                }
-                let _ = CloseDesktop(hdesk);
+        // 6. Restore original thread desktop & close handle cleanly BEFORE polling unlock result.
+        desktop_guard.restore_now();
+
+        if total_sent == 0 {
+            return Err(anyhow!(
+                "SECURE_DESKTOP_PRIVILEGE_REQUIRED: SendInput delivered 0 events to Winlogon (requires QlinkHostService as LOCAL SYSTEM)"
+            ));
+        }
+
+        // 7. Closed-loop verification: wait up to 4.0s for Windows 10/11 to leave lock state (polling every 150ms).
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        while Instant::now() < deadline {
+            if !is_workstation_locked() {
+                return Ok(());
             }
+            std::thread::sleep(Duration::from_millis(150));
         }
-        if open_input_denied && total_sent == 0 {
-            return Err(anyhow!(
-                "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Windows denied input injection to Winlogon lock screen (requires SYSTEM service mode)"
-            ));
+        if !is_workstation_locked() {
+            return Ok(());
         }
-        if open_input_denied {
-            return Err(anyhow!(
-                "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Host is running without SYSTEM desktop access; lock-screen unlock keystrokes were not delivered to Winlogon"
-            ));
-        }
-        Ok(())
+        Err(anyhow!(
+            "UNLOCK_STILL_LOCKED: 已投递解锁凭据但系统仍处于锁屏界面，请确认解锁密码/PIN是否正确或输入框处于焦点"
+        ))
     })();
 
     zeroize_u16_vec(&mut wide);

@@ -351,7 +351,7 @@ struct MacDevMonitorView: View {
                     title: "本机作为控制端快照（macOS Viewer）",
                     snap: viewerSnap,
                     fallbackStatus: bridge.isConnected
-                        ? String(format: "%@ · %.0f FPS · %.1f ms · %.1f Mbps", telemetryStore.telemetry.routeName, telemetryStore.telemetry.fps, telemetryStore.telemetry.rttMs, telemetryStore.telemetry.kbps / 1000.0)
+                        ? String(format: "%@ · %.0f fps · 帧延迟 %.1f ms · RTT %.1f ms · %.1f Mbps", telemetryStore.telemetry.routeName, telemetryStore.telemetry.displayFps, telemetryStore.telemetry.displayFrameDelayMs, telemetryStore.telemetry.rttMs, telemetryStore.telemetry.kbps / 1000.0)
                         : "未连接 / 无实时视频流"
                 )
 
@@ -477,7 +477,7 @@ struct MacDevMonitorView: View {
                 statCell("真丢包 (下/原)", "\(num("host_dl_loss_pct", digits: 2))% / \(num("raw_dl_loss_pct", digits: 2))%")
                 statCell("码率 (kbps)", "\(num("bitrate_target_kbps", digits: 0)) / \(num("bitrate_video_kbps", digits: 0))")
                 statCell("五段 p50 (采/编)", "\(num("cap_p50_ms")) / \(num("enc_p50_ms")) ms")
-                statCell("网+FEC / 解 / 显", "\(num("net_fec_p50_ms")) / \(num("dec_p50_ms")) / \(num("present_p50_ms")) ms")
+                statCell("网+FEC / 解码提交 / 显", "\(num("net_fec_p50_ms")) / \(num("dec_p50_ms")) / \(num("present_p50_ms")) ms")
                 statCell("本地掉帧 / FEC败", "\(d["local_drop_frames"] ?? "-") / \(d["fec_unrec_frames"] ?? "-")")
                 statCell("编码格式", "\(d["codec"] ?? telemetryStore.telemetry.codecName)")
             }

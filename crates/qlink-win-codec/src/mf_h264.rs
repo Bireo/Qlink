@@ -941,7 +941,7 @@ impl MfH264Encoder {
     /// Returns `true` if the MFT accepted the live mean-bitrate update, or `false` if the driver
     /// rejected/ignored runtime `ICodecAPI` updates (caller may smoothly rebuild the encoder).
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
-        let bps = bitrate_kbps.clamp(1_000, 100_000) * 1000;
+        let bps = bitrate_kbps.clamp(400, 100_000) * 1000;
         let max_bps = ((bps as u64) * 5 / 4).min(110_000_000) as u32;
         let vbv_bytes = (bps / 4).clamp(160_000, 8_000_000);
         let accepted = try_set_codec_u32(&self.mft, &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, bps);

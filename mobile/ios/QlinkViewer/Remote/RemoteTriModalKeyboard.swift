@@ -71,12 +71,50 @@ private func iosOrderedChordVks(_ vks: [UInt32]) -> [UInt32] {
     return mods + normals
 }
 
-/// Compact Flat Tri-Modal Keyboard Panel (Zero Liquid Glass):
-/// - Enforces `viewOnly` guard
-/// - One-shot sticky modifiers (`Ctrl/Shift/Alt/Win`) by default + optional lock mode (`锁定修饰`)
-/// - Shifted keycap labels (`!@#$%^&*()` & `_+{}|:"<>?~`)
-/// - Clipboard paste + custom shortcut presets
+private struct IOSHandwritingSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var errorMessage: String?
+    let send: (String) -> Int32
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("请在 iPad 设置中开启 Apple Pencil「随手写」。在下方书写并核对文字，点发送后输入到远程电脑。")
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $draft)
+                    .font(.title3)
+                    .padding(8)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.4)))
+                    .accessibilityLabel("手写文字")
+                if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            }
+            .padding()
+            .navigationTitle("手写输入")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送") {
+                        switch send(draft) {
+                        case 1: dismiss()
+                        case -1: errorMessage = "文字超过 128 KB，请分段发送"
+                        default: errorMessage = "发送失败，请检查连接后重试"
+                        }
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// Compact tri-modal keyboard with one-shot modifiers, clipboard and custom shortcuts.
 struct IOSTriModalKeyboardPanel: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject var store: RemoteSessionStore
     var isLandscape: Bool = false
@@ -87,6 +125,8 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var imeFocusTrigger: Int = 0
     @State private var dockCollapsed = false
     @State private var showClipboardHistory = false
+    @State private var showHandwriting = false
+    @State private var hasClipboardString = UIPasteboard.general.hasStrings
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
     @State private var shortcuts = loadIOSPersistedShortcuts()
@@ -107,7 +147,7 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var winHeld = false
 
     private func ensureControllable() -> Bool {
-        !store.viewOnly
+        !store.viewOnly && store.showKeyboard && !store.isPipMode && bridge.isConnected
     }
 
     private func releaseSticky() {
@@ -188,15 +228,12 @@ struct IOSTriModalKeyboardPanel: View {
         }
         let ordered = iosOrderedChordVks(tile.vks)
         guard !ordered.isEmpty else { return }
-        for vk in ordered {
-            bridge.sendKey(vk: vk, pressed: true)
+        // Do not release a modifier owned by the sticky-key row.
+        let transient = ordered.filter { vk in
+            !(vk == 0x11 && ctrlHeld || vk == 0x10 && shiftHeld ||
+              vk == 0x12 && altHeld || vk == 0x5B && winHeld)
         }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            for vk in ordered.reversed() {
-                bridge.sendKey(vk: vk, pressed: false)
-            }
-        }
+        bridge.sendMultiChord(transient)
     }
 
     private func handlePcKeyAction(label: String, vk: UInt32) {
@@ -233,84 +270,93 @@ struct IOSTriModalKeyboardPanel: View {
         }
     }
 
-    private func commitPastedText(_ raw: String) {
-        guard ensureControllable() else { return }
-        let normalized = IOSClipboardHistoryStore.normalize(raw)
-        guard !normalized.isEmpty else {
-            store.triggerHapticClick()
-            bridge.sendMultiChord([0x11, 0x56])
+    private func commitPastedText(_ raw: String, fromNativePasteButton: Bool = false) {
+        guard ensureControllable(), bridge.isConnected else { return }
+        let text = IOSClipboardHistoryStore.normalize(raw)
+        guard !text.isEmpty else {
+            store.showTransientToast(fromNativePasteButton ? "剪贴板暂无可用文字" : "剪贴板没有可用文字，请检查粘贴权限")
             return
         }
-        store.clipboardHistory.record(normalized)
-        guard store.clipboardHistory.canCommitPaste(normalized) else { return }
-        store.triggerHapticClick()
-        bridge.sendClipboard(normalized)
-        bridge.sendText(normalized)
-        store.showTransientToast("已粘贴到电脑")
-    }
-
-    private func pasteClipboardOnce() {
-        guard ensureControllable() else { return }
-        if let clip = UIPasteboard.general.string, !clip.isEmpty {
-            commitPastedText(clip)
-        } else {
+        releaseSticky()
+        switch bridge.sendText(text) {
+        case 1:
             store.triggerHapticClick()
-            bridge.sendMultiChord([0x11, 0x56])
+            store.clipboardHistory.record(text)
+            showClipboardHistory = false
+            store.showTransientToast("已发送剪贴板文字")
+        case -1:
+            store.showTransientToast("文字超过 128 KB，请分段粘贴")
+        default:
+            store.showTransientToast("文字未发送，请检查连接后重试")
         }
     }
 
     @ViewBuilder
-    private func nativePasteControlView(iconOnly: Bool, height: CGFloat) -> some View {
-        if #available(iOS 16.0, *) {
-            IOSNativePasteControlRepresentable(
-                iconOnly: iconOnly,
-                bgColor: UIColor(white: 1.0, alpha: iconOnly ? 0.12 : 0.16),
-                fgColor: .white,
-                onPasteText: { text in
-                    commitPastedText(text)
-                },
-                onEmptyPaste: {
-                    guard ensureControllable() else { return }
-                    store.triggerHapticClick()
-                    bridge.sendMultiChord([0x11, 0x56])
+    private func pasteButton(iconOnly: Bool, height: CGFloat) -> some View {
+        if hasClipboardString {
+            if iconOnly {
+                PasteButton(payloadType: String.self) { strings in
+                    Task { @MainActor in
+                        guard ensureControllable(), bridge.isConnected else { return }
+                        commitPastedText(strings.joined(separator: "\n"), fromNativePasteButton: true)
+                    }
                 }
-            )
-            .frame(width: iconOnly ? height : 66, height: height)
+                .labelStyle(.iconOnly)
+                .buttonBorderShape(.capsule)
+                .controlSize(.mini)
+                .tint(Color.white.opacity(0.20))
+                .foregroundStyle(.white)
+                .environment(\.colorScheme, .dark)
+                .frame(height: height)
+                .fixedSize()
+                .accessibilityLabel("粘贴本机剪贴板文字")
+            } else {
+                PasteButton(payloadType: String.self) { strings in
+                    Task { @MainActor in
+                        guard ensureControllable(), bridge.isConnected else { return }
+                        commitPastedText(strings.joined(separator: "\n"), fromNativePasteButton: true)
+                    }
+                }
+                .labelStyle(.titleAndIcon)
+                .buttonBorderShape(.capsule)
+                .controlSize(.mini)
+                .tint(Color.white.opacity(0.20))
+                .foregroundStyle(.white)
+                .environment(\.colorScheme, .dark)
+                .frame(height: height)
+                .fixedSize()
+                .accessibilityLabel("粘贴本机剪贴板文字")
+            }
         } else {
             Button {
-                pasteClipboardOnce()
-            } label: {
-                if iconOnly {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white)
-                        .frame(width: height, height: height)
-                        .background(Color.white.opacity(0.10), in: Circle())
+                guard ensureControllable(), bridge.isConnected else { return }
+                let nowHasText = UIPasteboard.general.hasStrings
+                hasClipboardString = nowHasText
+                if nowHasText {
+                    store.showTransientToast("已检测到剪贴板文字，请再次轻点粘贴")
                 } else {
-                    Text("粘贴")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .frame(height: height)
-                        .background(RemotePalette.cardSurfaceAlt, in: Capsule())
+                    store.showTransientToast("剪贴板暂无可用文字")
                 }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: iconOnly ? 14 : 11.5, weight: .medium))
+                        .symbolRenderingMode(.monochrome)
+                    if !iconOnly { Text("粘贴").font(.system(size: 11, weight: .medium)) }
+                }
+                .foregroundStyle(Color.white.opacity(0.60))
+                .fixedSize()
+                .frame(width: iconOnly ? height : 56, height: height)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("剪贴板暂无可用文字")
         }
     }
 
     private func pasteHistoryItem(_ item: IOSClipboardHistoryItem) {
-        guard ensureControllable() else { return }
-        let normalized = IOSClipboardHistoryStore.normalize(item.text)
-        guard !normalized.isEmpty else { return }
-        store.clipboardHistory.record(normalized)
-        guard store.clipboardHistory.canCommitPaste(normalized) else { return }
-        store.triggerHapticClick()
-        bridge.sendText(normalized)
-        withAnimation(.easeOut(duration: 0.16)) {
-            showClipboardHistory = false
-        }
-        store.showTransientToast("已粘贴")
+        commitPastedText(item.text)
     }
 
     var body: some View {
@@ -337,12 +383,15 @@ struct IOSTriModalKeyboardPanel: View {
                     ZStack(alignment: .trailing) {
                         IOSLiveImeProxyView(
                             placeholder: "",
-                            shouldFocus: imeShouldFocus,
+                            shouldFocus: imeShouldFocus && !showHandwriting,
                             focusTrigger: imeFocusTrigger,
                             fontSize: 12,
                             onCommitText: { text in
                                 guard ensureControllable(), !text.isEmpty else { return }
-                                bridge.sendText(text)
+                                let result = bridge.sendText(text)
+                                if result != 1 {
+                                    store.showTransientToast(result == -1 ? "文字超过 128 KB，请分段发送" : "文字未发送，请检查连接")
+                                }
                             },
                             onBackspace: {
                                 tapKeySilent(0x08)
@@ -353,7 +402,7 @@ struct IOSTriModalKeyboardPanel: View {
                             onSystemDismiss: {
                                 // User tapped the system keyboard's own dismiss button (`v`): sync state
                                 // immediately so SwiftUI never forces the keyboard back open!
-                                if activeTab == 0 && imeShouldFocus {
+                                if activeTab == 0 && imeShouldFocus && !showHandwriting {
                                     imeShouldFocus = false
                                     showClipboardHistory = false
                                     releaseSticky()
@@ -381,7 +430,24 @@ struct IOSTriModalKeyboardPanel: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                nativePasteControlView(iconOnly: true, height: pillH)
+                                if QlinkOrientationManager.isPad {
+                                    Button {
+                                        guard ensureControllable(), bridge.isConnected else { return }
+                                        imeShouldFocus = false
+                                        showClipboardHistory = false
+                                        releaseSticky()
+                                        showHandwriting = true
+                                    } label: {
+                                        Image(systemName: "pencil.tip")
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(.white)
+                                            .frame(width: pillH, height: pillH)
+                                            .background(Color.white.opacity(0.10), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("手写输入")
+                                }
+                                pasteButton(iconOnly: true, height: pillH)
 
                                 Button {
                                     store.triggerHapticClick()
@@ -462,16 +528,14 @@ struct IOSTriModalKeyboardPanel: View {
                         )
                         .contentShape(Capsule())
                         .onTapGesture {
+                            guard !showHandwriting else { return }
                             imeShouldFocus = true
                             imeFocusTrigger &+= 1
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .onAppear {
-                    imeShouldFocus = true
-                    imeFocusTrigger &+= 1
-                }
+
             } else {
                 let isPad = QlinkOrientationManager.isPad
                 let fixedHeaderH: CGFloat = isPad ? 42 : (isLandscape ? 34 : 38)
@@ -559,14 +623,8 @@ struct IOSTriModalKeyboardPanel: View {
                                         customPickMode = false
                                         activeTab = idx
                                     }
-                                    if idx == 0 {
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                            imeShouldFocus = true
-                                            imeFocusTrigger &+= 1
-                                        }
-                                    } else {
-                                        imeShouldFocus = false
-                                    }
+                                    imeShouldFocus = idx == 0
+                                    if idx == 0 { imeFocusTrigger &+= 1 }
                                 } label: {
                                     VStack(spacing: 4) {
                                         Text(title)
@@ -587,7 +645,7 @@ struct IOSTriModalKeyboardPanel: View {
                                 .buttonStyle(.plain)
                             }
 
-                            nativePasteControlView(iconOnly: false, height: 24)
+                            pasteButton(iconOnly: false, height: 24)
                                 .padding(.trailing, 4)
 
                             Button {
@@ -678,6 +736,35 @@ struct IOSTriModalKeyboardPanel: View {
                         savePickedCustomShortcut()
                     }
                 }
+            }
+        }
+        .sheet(isPresented: $showHandwriting, onDismiss: {
+            if activeTab == 0 && ensureControllable() && bridge.isConnected {
+                imeShouldFocus = true
+                imeFocusTrigger &+= 1
+            }
+        }) {
+            IOSHandwritingSheet { text in
+                guard ensureControllable(), bridge.isConnected else { return 0 }
+                return bridge.sendText(text)
+            }
+        }
+        .onAppear {
+            hasClipboardString = UIPasteboard.general.hasStrings
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            hasClipboardString = UIPasteboard.general.hasStrings
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            hasClipboardString = UIPasteboard.general.hasStrings
+        }
+        .onChange(of: store.viewOnly) { if $0 { showHandwriting = false } }
+        .onChange(of: bridge.isConnected) { if !$0 { showHandwriting = false } }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                hasClipboardString = UIPasteboard.general.hasStrings
+            } else {
+                releaseSticky()
             }
         }
         .onDisappear { releaseSticky() }
@@ -1259,6 +1346,9 @@ private final class SentinelImeTextView: UITextView {
         backgroundColor = .clear
         textColor = .white
         tintColor = UIColor.systemBlue
+        keyboardAppearance = .dark
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
         autocorrectionType = .no
         autocapitalizationType = .none
         spellCheckingType = .no
@@ -1385,28 +1475,33 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         coord.onBackspace = onBackspace
         coord.onEnter = onEnter
         coord.onSystemDismiss = onSystemDismiss
-        tv.font = .systemFont(ofSize: fontSize)
-        tv.placeholderLabel.font = .systemFont(ofSize: fontSize)
-        tv.placeholderLabel.text = placeholder
+        // Reassigning text attributes during composition can invalidate marked text.
+        if tv.markedTextRange == nil && tv.font?.pointSize != fontSize {
+            tv.font = .systemFont(ofSize: fontSize)
+            tv.placeholderLabel.font = tv.font
+        }
+        if tv.placeholderLabel.text != placeholder { tv.placeholderLabel.text = placeholder }
         // Only auto-focus on rising edge, focusTrigger bump, or window attachment—never fight UIKit after user
         // taps the system keyboard's own dismiss button!
         let risingEdge = shouldFocus && !coord.lastShouldFocus
         let triggerBumped = shouldFocus && (coord.lastFocusTrigger != focusTrigger)
         coord.lastShouldFocus = shouldFocus
         coord.lastFocusTrigger = focusTrigger
-        if (risingEdge || triggerBumped) && !tv.isFirstResponder {
-            coord.suppressEndEditingCallback = false
-            DispatchQueue.main.async {
-                if tv.window != nil && coord.lastShouldFocus && !tv.isFirstResponder {
-                    tv.becomeFirstResponder()
-                }
-            }
+        if risingEdge || triggerBumped {
+            coord.retryFocusIfNeeded(tv)
         } else if !shouldFocus && tv.isFirstResponder {
             coord.suppressEndEditingCallback = true
-            DispatchQueue.main.async {
-                tv.resignFirstResponder()
+            DispatchQueue.main.async { [weak tv, weak coord] in
+                guard coord?.lastShouldFocus == false else { return }
+                tv?.resignFirstResponder()
             }
         }
+    }
+
+    static func dismantleUIView(_ tv: SentinelImeTextView, coordinator: Coordinator) {
+        coordinator.lastShouldFocus = false
+        tv.delegate = nil
+        tv.resignFirstResponder()
     }
 
     @MainActor
@@ -1442,7 +1537,13 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
             suppressEndEditingCallback = false
             DispatchQueue.main.async { [weak self, weak tv] in
                 guard let self, let tv, tv.window != nil, self.lastShouldFocus, !tv.isFirstResponder else { return }
-                tv.becomeFirstResponder()
+                if !tv.becomeFirstResponder() {
+                    // One retry after a presentation transition, never after user dismissal.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak tv] in
+                        guard let self, let tv, self.lastShouldFocus, tv.window != nil, !tv.isFirstResponder else { return }
+                        tv.becomeFirstResponder()
+                    }
+                }
             }
         }
 
@@ -1465,6 +1566,7 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
         }
 
         private func scheduleIdleCompaction(_ tv: SentinelImeTextView) {
+            guard lastSyncedText.count >= 64 || idleCompactTask != nil else { return }
             idleCompactTask?.cancel()
             idleCompactTask = Task { @MainActor [weak self, weak tv] in
                 try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -1493,21 +1595,24 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
 
         private func syncDeltaText(_ target: String) {
             if target == lastSyncedText { return }
-            let oldScalars = Array(lastSyncedText.unicodeScalars)
-            let newScalars = Array(target.unicodeScalars)
+            // Diff by Swift Extended Grapheme Clusters (`Character`) so deleting a multi-scalar
+            // Emoji (e.g. ZWJ family, flag, keycap) sends exactly ONE Backspace instead of eating
+            // adjacent characters to the left.
+            let oldChars = Array(lastSyncedText)
+            let newChars = Array(target)
             var common = 0
-            let minLen = min(oldScalars.count, newScalars.count)
-            while common < minLen && oldScalars[common] == newScalars[common] {
+            let minLen = min(oldChars.count, newChars.count)
+            while common < minLen && oldChars[common] == newChars[common] {
                 common += 1
             }
-            let deleteCount = min(oldScalars.count - common, 64)
+            let deleteCount = min(oldChars.count - common, 64)
             if deleteCount > 0 {
                 for _ in 0..<deleteCount {
                     onBackspace()
                 }
             }
-            if common < newScalars.count {
-                let inserted = String(String.UnicodeScalarView(newScalars[common...]))
+            if common < newChars.count {
+                let inserted = String(newChars[common...])
                 emitTextWithNewlines(inserted)
             }
             lastSyncedText = target
@@ -1601,77 +1706,5 @@ private struct IOSLiveImeProxyView: UIViewRepresentable {
                 scheduleIdleCompaction(tv)
             }
         }
-    }
-}
-
-@available(iOS 16.0, *)
-private final class QlinkPasteControlContainerView: UIView {
-    var onPasteText: ((String) -> Void)?
-    var onEmptyPaste: (() -> Void)?
-    private let pasteControl: UIPasteControl
-
-    init(iconOnly: Bool, bgColor: UIColor, fgColor: UIColor) {
-        let cfg = UIPasteControl.Configuration()
-        cfg.displayMode = iconOnly ? .iconOnly : .iconAndLabel
-        cfg.cornerStyle = .capsule
-        cfg.baseBackgroundColor = bgColor
-        cfg.baseForegroundColor = fgColor
-        self.pasteControl = UIPasteControl(configuration: cfg)
-        super.init(frame: .zero)
-        backgroundColor = .clear
-        pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
-        pasteControl.target = self
-        pasteControl.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(pasteControl)
-        NSLayoutConstraint.activate([
-            pasteControl.leadingAnchor.constraint(equalTo: leadingAnchor),
-            pasteControl.trailingAnchor.constraint(equalTo: trailingAnchor),
-            pasteControl.topAnchor.constraint(equalTo: topAnchor),
-            pasteControl.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
-        itemProviders.contains { $0.canLoadObject(ofClass: NSString.self) }
-    }
-
-    override func paste(itemProviders: [NSItemProvider]) {
-        guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
-            DispatchQueue.main.async { [weak self] in self?.onEmptyPaste?() }
-            return
-        }
-        _ = provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
-            let text = (object as? String) ?? ""
-            DispatchQueue.main.async {
-                if !text.isEmpty {
-                    self?.onPasteText?(text)
-                } else {
-                    self?.onEmptyPaste?()
-                }
-            }
-        }
-    }
-}
-
-@available(iOS 16.0, *)
-private struct IOSNativePasteControlRepresentable: UIViewRepresentable {
-    let iconOnly: Bool
-    let bgColor: UIColor
-    let fgColor: UIColor
-    let onPasteText: (String) -> Void
-    let onEmptyPaste: () -> Void
-
-    func makeUIView(context: Context) -> QlinkPasteControlContainerView {
-        let v = QlinkPasteControlContainerView(iconOnly: iconOnly, bgColor: bgColor, fgColor: fgColor)
-        v.onPasteText = onPasteText
-        v.onEmptyPaste = onEmptyPaste
-        return v
-    }
-
-    func updateUIView(_ uiView: QlinkPasteControlContainerView, context: Context) {
-        uiView.onPasteText = onPasteText
-        uiView.onEmptyPaste = onEmptyPaste
     }
 }

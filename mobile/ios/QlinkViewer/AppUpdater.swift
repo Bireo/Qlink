@@ -2,14 +2,14 @@ import CryptoKit
 import Foundation
 import UIKit
 
-struct UpdatePlatformAsset: Codable, Equatable {
+struct UpdatePlatformAsset: Codable, Equatable, Sendable {
     let url: String?
     let sha256: String?
     let size: Int64?
     let altstore_source_url: String?
 }
 
-struct UpdateManifest: Codable, Equatable, Identifiable {
+struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
     let version: String
     let notes: String?
     let mandatory: Bool?
@@ -97,26 +97,172 @@ enum IPADownloadPhase: Equatable {
     }
 }
 
-private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate {
-    private let onProgress: (Int64, Int64) -> Void
-    private let onComplete: (Result<URL, Error>) -> Void
-    private var finished = false
+private enum IPADownloadFailure: LocalizedError {
+    case invalidStatus(Int)
+    case invalidMimeType(String)
+    case slowOrStalled
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidStatus(let code):
+            return "下载 IPA 失败 (HTTP \(code))"
+        case .invalidMimeType(let mime):
+            return "下载响应类型异常 (\(mime))"
+        case .slowOrStalled:
+            return "下载线路过慢，已切换备用线路"
+        }
+    }
+}
+
+private struct RouteProbeHit: Sendable {
+    let url: URL
+    let isDirect: Bool
+    let elapsed: CFAbsoluteTime
+}
+
+private enum RouteProbeEvent: Sendable {
+    case probeFinished(isDirect: Bool, hit: RouteProbeHit?)
+    case directGraceElapsed
+}
+
+private struct RouteProbeOutcome: Sendable {
+    let rankedURLs: [URL]
+    let fastestMirrorPrefix: String?
+}
+
+private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let hasFallback: Bool
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private let onComplete: @Sendable (Result<URL, Error>) -> Void
     private let lock = NSLock()
+    private let startedAt: CFAbsoluteTime
+    private var lastProgressAt: CFAbsoluteTime
+    private var latestBytesWritten: Int64 = 0
+    private var samples: [(time: CFAbsoluteTime, bytes: Int64)]
+    private var finished = false
+    private weak var downloadTask: URLSessionDownloadTask?
+    private var watchdogTimer: DispatchSourceTimer?
+
+    private static let minElapsedForSpeedCheck: CFAbsoluteTime = 6.0
+    private static let speedWindowSeconds: CFAbsoluteTime = 5.0
+    private static let minRecentSpeedBytesPerSec: Double = Double(150 * 1024)
+    private static let maxStallSeconds: CFAbsoluteTime = 12.0
 
     init(
-        onProgress: @escaping (Int64, Int64) -> Void,
-        onComplete: @escaping (Result<URL, Error>) -> Void
+        hasFallback: Bool,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        self.hasFallback = hasFallback
         self.onProgress = onProgress
         self.onComplete = onComplete
+        self.startedAt = now
+        self.lastProgressAt = now
+        self.samples = [(time: now, bytes: 0)]
+        super.init()
+    }
+
+    deinit {
+        stopWatchdog()
+    }
+
+    func attach(task: URLSessionDownloadTask) {
+        lock.lock()
+        defer { lock.unlock() }
+        downloadTask = task
+        guard hasFallback, !finished, watchdogTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            self?.evaluateHealth()
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopWatchdog() {
+        lock.lock()
+        let timer = watchdogTimer
+        watchdogTimer = nil
+        lock.unlock()
+        timer?.cancel()
+    }
+
+    private func isAlreadyFinished() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
     }
 
     private func finishOnce(_ result: Result<URL, Error>) {
         lock.lock()
-        defer { lock.unlock() }
-        guard !finished else { return }
+        guard !finished else {
+            lock.unlock()
+            return
+        }
         finished = true
+        let timer = watchdogTimer
+        watchdogTimer = nil
+        lock.unlock()
+
+        timer?.cancel()
         onComplete(result)
+    }
+
+    private func evaluateHealth() {
+        let now = CFAbsoluteTimeGetCurrent()
+        var shouldAbort = false
+        var taskToCancel: URLSessionDownloadTask? = nil
+
+        lock.lock()
+        if !finished && hasFallback {
+            let elapsed = now - startedAt
+            let stalledFor = now - lastProgressAt
+            if stalledFor >= Self.maxStallSeconds {
+                shouldAbort = true
+            } else if elapsed >= Self.minElapsedForSpeedCheck {
+                let windowStart = now - Self.speedWindowSeconds
+                var anchor: (time: CFAbsoluteTime, bytes: Int64) = samples.first ?? (time: startedAt, bytes: 0)
+                for sample in samples {
+                    if sample.time <= windowStart {
+                        anchor = sample
+                    } else {
+                        break
+                    }
+                }
+                let dt = now - anchor.time
+                if dt >= 4.0 {
+                    let deltaBytes = max(0, latestBytesWritten - anchor.bytes)
+                    let recentSpeed = Double(deltaBytes) / dt
+                    if recentSpeed < Self.minRecentSpeedBytesPerSec {
+                        shouldAbort = true
+                    }
+                }
+            }
+            if shouldAbort {
+                taskToCancel = downloadTask
+            }
+        }
+        lock.unlock()
+
+        if shouldAbort {
+            finishOnce(.failure(IPADownloadFailure.slowOrStalled))
+            taskToCancel?.cancel()
+        }
+    }
+
+    private func validateHTTPResponse(_ response: URLResponse?) -> Error? {
+        guard let http = response as? HTTPURLResponse else { return nil }
+        if !(200...299).contains(http.statusCode) {
+            return IPADownloadFailure.invalidStatus(http.statusCode)
+        }
+        let mime = (http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if AppUpdateManager.isRejectedDownloadMime(mime) {
+            return IPADownloadFailure.invalidMimeType(mime)
+        }
+        return nil
     }
 
     func urlSession(
@@ -126,7 +272,37 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate {
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+        if let responseError = validateHTTPResponse(downloadTask.response) {
+            finishOnce(.failure(responseError))
+            downloadTask.cancel()
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let active = !finished
+        if active {
+            latestBytesWritten = totalBytesWritten
+            if bytesWritten > 0 {
+                lastProgressAt = now
+            }
+            if let last = samples.last {
+                if now - last.time >= 0.25 {
+                    samples.append((time: now, bytes: totalBytesWritten))
+                }
+            } else {
+                samples.append((time: now, bytes: totalBytesWritten))
+            }
+            let cutoff = now - Self.speedWindowSeconds
+            if let anchorIdx = samples.lastIndex(where: { $0.time <= cutoff }), anchorIdx > 0 {
+                samples.removeFirst(anchorIdx)
+            }
+        }
+        lock.unlock()
+
+        if active {
+            onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+        }
     }
 
     func urlSession(
@@ -134,12 +310,9 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finishOnce(.failure(NSError(
-                domain: "QlinkUpdater",
-                code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "下载 IPA 失败 (HTTP \(http.statusCode))"]
-            )))
+        guard !isAlreadyFinished() else { return }
+        if let responseError = validateHTTPResponse(downloadTask.response) {
+            finishOnce(.failure(responseError))
             return
         }
         // Move immediately out of URLSession's ephemeral temp location before this callback returns.
@@ -159,12 +332,26 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
             finishOnce(.failure(error))
+        } else if !isAlreadyFinished() {
+            finishOnce(.failure(NSError(
+                domain: "QlinkUpdater",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "下载意外中止，请重试"]
+            )))
         }
     }
 }
 
 @MainActor
 final class AppUpdateManager: ObservableObject {
+    nonisolated static let githubMirrorPrefixes: [String] = [
+        "https://edgeone.gh-proxy.org/",
+        "https://gh-proxy.org/",
+        "https://gh-proxy.com/",
+        "https://hk.gh-proxy.org/",
+        "https://ghproxy.net/",
+    ]
+
     @Published var checking = false
     @Published var pendingManifest: UpdateManifest? = nil
     @Published var showUpdateSheet = false
@@ -172,11 +359,90 @@ final class AppUpdateManager: ObservableObject {
     @Published var shareFileURL: URL? = nil
 
     private var activeHubHttp: String = HubAccountClient.defaultHubHttp
+    private var activeProbeTask: Task<Void, Never>? = nil
     private var activeDownloadTask: URLSessionDownloadTask? = nil
     private var activeSession: URLSession? = nil
+    private var downloadGeneration: UInt64 = 0
+    private var cachedFastMirrorPrefix: String? = nil
     private var dismissedVersionInSession: String = ""
 
     private let skippedVersionKey = "qlink_v2_skipped_update_version"
+
+    nonisolated static func isCanonicalGitHubURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/downloads/"),
+              !trimmed.contains("8.156.41.13"),
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "github.com"
+            || host == "raw.githubusercontent.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+    }
+
+    nonisolated static func buildCandidateURLs(forCanonicalGitHubURL raw: String) -> [URL] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/downloads/"),
+              !trimmed.contains("8.156.41.13"),
+              let direct = URL(string: trimmed) else {
+            return []
+        }
+        guard isCanonicalGitHubURL(trimmed) else {
+            return (trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")) ? [direct] : []
+        }
+        var seen = Set<String>()
+        var result: [URL] = []
+        if seen.insert(direct.absoluteString).inserted {
+            result.append(direct)
+        }
+        for prefix in githubMirrorPrefixes {
+            if let mirrored = URL(string: "\(prefix)\(trimmed)"),
+               seen.insert(mirrored.absoluteString).inserted {
+                result.append(mirrored)
+            }
+        }
+        return result
+    }
+
+    nonisolated static func mirrorPrefix(for url: URL) -> String? {
+        let raw = url.absoluteString
+        return githubMirrorPrefixes.first { raw.hasPrefix($0) }
+    }
+
+    nonisolated static func isRejectedDownloadMime(_ rawMime: String) -> Bool {
+        let lower = rawMime.lowercased()
+        return lower.contains("text/html")
+            || lower.contains("application/xhtml")
+            || lower.contains("application/json")
+    }
+
+    nonisolated private static func looksLikeHtmlPayload(_ prefix: [UInt8]) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        var idx = 0
+        if prefix.count >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF {
+            idx = 3
+        }
+        while idx < prefix.count {
+            let b = prefix[idx]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                idx += 1
+            } else {
+                break
+            }
+        }
+        guard idx < prefix.count else { return false }
+        let ascii = String(bytes: prefix[idx...], encoding: .utf8)?.lowercased() ?? ""
+        return ascii.hasPrefix("<!doc")
+            || ascii.hasPrefix("<html")
+            || ascii.hasPrefix("<head")
+            || ascii.hasPrefix("<body")
+            || ascii.hasPrefix("<script")
+    }
 
     var currentVersion: String {
         if let full = (Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?
@@ -195,7 +461,9 @@ final class AppUpdateManager: ObservableObject {
         let fallback = "https://github.com/Bireo/Qlink/releases/download/v\(ver)/Qlink-iOS-\(ver).ipa"
         let raw = (m?.ios?.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         // Hard rule: installers download strictly from GitHub Releases (never Aliyun /downloads/).
-        if (raw.hasPrefix("http://") || raw.hasPrefix("https://")), !raw.contains("/downloads/") {
+        if (raw.hasPrefix("http://") || raw.hasPrefix("https://")),
+           !raw.contains("/downloads/"),
+           !raw.contains("8.156.41.13") {
             return URL(string: raw)
         }
         if raw.hasPrefix("/downloads/") {
@@ -265,6 +533,9 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func cancelDownload() {
+        downloadGeneration &+= 1
+        activeProbeTask?.cancel()
+        activeProbeTask = nil
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
         activeSession?.invalidateAndCancel()
@@ -331,14 +602,65 @@ final class AppUpdateManager: ObservableObject {
         safeVer: String
     ) {
         cancelDownload()
+        let generation = downloadGeneration
         Self.cleanOldCachedIpas(keepingPrefix: "Qlink-iOS-\(safeVer)")
         downloadPhase = .downloading(downloaded: 0, total: declaredSize)
 
+        if !DevTelemetry.isDevChannel && Self.isCanonicalGitHubURL(url.absoluteString) {
+            activeProbeTask = Task { [weak self] in
+                let outcome = await Self.probeAndRankRoutes(forCanonicalURL: url)
+                guard !Task.isCancelled else { return }
+                guard let self, self.downloadGeneration == generation else { return }
+                self.activeProbeTask = nil
+                self.cachedFastMirrorPrefix = outcome.fastestMirrorPrefix
+                let candidates = outcome.rankedURLs.isEmpty ? [url] : outcome.rankedURLs
+                self.attemptDownloadCandidate(
+                    candidates: candidates,
+                    index: 0,
+                    generation: generation,
+                    finalFile: finalFile,
+                    expectedSha: expectedSha,
+                    declaredSize: declaredSize
+                )
+            }
+            return
+        }
+
+        attemptDownloadCandidate(
+            candidates: [url],
+            index: 0,
+            generation: generation,
+            finalFile: finalFile,
+            expectedSha: expectedSha,
+            declaredSize: declaredSize
+        )
+    }
+
+    private func attemptDownloadCandidate(
+        candidates: [URL],
+        index: Int,
+        generation: UInt64,
+        finalFile: URL,
+        expectedSha: String,
+        declaredSize: Int64
+    ) {
+        guard generation == downloadGeneration, index < candidates.count else { return }
+        let url = candidates[index]
+        let hasFallback = (index + 1) < candidates.count
+
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        activeSession?.invalidateAndCancel()
+        activeSession = nil
+
+        downloadPhase = .downloading(downloaded: 0, total: declaredSize)
+
         let delegate = IPADownloadDelegate(
+            hasFallback: hasFallback,
             onProgress: { [weak self] downloaded, expected in
                 let total = expected > 0 ? expected : declaredSize
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.downloadGeneration == generation else { return }
                     if case .downloading = self.downloadPhase {
                         self.downloadPhase = .downloading(downloaded: downloaded, total: total)
                     }
@@ -346,13 +668,25 @@ final class AppUpdateManager: ObservableObject {
             },
             onComplete: { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.downloadGeneration == generation else { return }
                     self.activeDownloadTask = nil
-                    self.activeSession?.finishTasksAndInvalidate()
+                    let session = self.activeSession
                     self.activeSession = nil
 
                     switch result {
                     case .failure(let err):
+                        session?.invalidateAndCancel()
+                        if hasFallback {
+                            self.attemptDownloadCandidate(
+                                candidates: candidates,
+                                index: index + 1,
+                                generation: generation,
+                                finalFile: finalFile,
+                                expectedSha: expectedSha,
+                                declaredSize: declaredSize
+                            )
+                            return
+                        }
                         let nsErr = err as NSError
                         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                             self.downloadPhase = .idle
@@ -360,7 +694,16 @@ final class AppUpdateManager: ObservableObject {
                             self.downloadPhase = .failed(err.localizedDescription)
                         }
                     case .success(let partFile):
-                        self.verifyAndFinalize(partFile: partFile, finalFile: finalFile, expectedSha: expectedSha)
+                        session?.finishTasksAndInvalidate()
+                        self.verifyAndFinalize(
+                            partFile: partFile,
+                            finalFile: finalFile,
+                            expectedSha: expectedSha,
+                            candidates: candidates,
+                            index: index,
+                            generation: generation,
+                            declaredSize: declaredSize
+                        )
                     }
                 }
             }
@@ -371,15 +714,29 @@ final class AppUpdateManager: ObservableObject {
         config.timeoutIntervalForResource = 600
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
         let task = session.downloadTask(with: req)
+        delegate.attach(task: task)
         activeSession = session
         activeDownloadTask = task
         task.resume()
     }
 
-    private func verifyAndFinalize(partFile: URL, finalFile: URL, expectedSha: String) {
+    private func verifyAndFinalize(
+        partFile: URL,
+        finalFile: URL,
+        expectedSha: String,
+        candidates: [URL],
+        index: Int,
+        generation: UInt64,
+        declaredSize: Int64
+    ) {
         downloadPhase = .verifying
+        let hasFallback = (index + 1) < candidates.count
+        let currentURL = candidates[index]
+        let isMirroredCandidate = Self.mirrorPrefix(for: currentURL) != nil
+
         Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default
             defer {
@@ -391,7 +748,19 @@ final class AppUpdateManager: ObservableObject {
             let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
             guard fileSize > 0 else {
                 await MainActor.run {
-                    self?.downloadPhase = .failed("下载的 IPA 文件为空，请重试")
+                    guard let self, self.downloadGeneration == generation else { return }
+                    if hasFallback {
+                        self.attemptDownloadCandidate(
+                            candidates: candidates,
+                            index: index + 1,
+                            generation: generation,
+                            finalFile: finalFile,
+                            expectedSha: expectedSha,
+                            declaredSize: declaredSize
+                        )
+                    } else {
+                        self.downloadPhase = .failed("下载的 IPA 文件为空，请重试")
+                    }
                 }
                 return
             }
@@ -399,7 +768,19 @@ final class AppUpdateManager: ObservableObject {
                 guard let actualSha = Self.computeSha256Hex(fileURL: partFile),
                       actualSha.caseInsensitiveCompare(expectedSha) == .orderedSame else {
                     await MainActor.run {
-                        self?.downloadPhase = .failed("IPA 完整性校验失败（SHA-256 不匹配），请重试下载")
+                        guard let self, self.downloadGeneration == generation else { return }
+                        if isMirroredCandidate && hasFallback {
+                            self.attemptDownloadCandidate(
+                                candidates: candidates,
+                                index: index + 1,
+                                generation: generation,
+                                finalFile: finalFile,
+                                expectedSha: expectedSha,
+                                declaredSize: declaredSize
+                            )
+                        } else {
+                            self.downloadPhase = .failed("IPA 完整性校验失败（SHA-256 不匹配），请重试下载")
+                        }
                     }
                     return
                 }
@@ -410,16 +791,167 @@ final class AppUpdateManager: ObservableObject {
                 }
                 try fm.moveItem(at: partFile, to: finalFile)
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.downloadGeneration == generation else { return }
+                    self.cachedFastMirrorPrefix = Self.mirrorPrefix(for: currentURL)
                     self.downloadPhase = .ready(finalFile)
                     self.shareFileURL = finalFile
                 }
             } catch {
                 await MainActor.run {
-                    self?.downloadPhase = .failed("保存 IPA 文件失败：\(error.localizedDescription)")
+                    guard let self, self.downloadGeneration == generation else { return }
+                    self.downloadPhase = .failed("保存 IPA 文件失败：\(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    nonisolated private static func probeAndRankRoutes(forCanonicalURL canonicalURL: URL) async -> RouteProbeOutcome {
+        let canonicalString = canonicalURL.absoluteString
+        let allMirrorURLs = githubMirrorPrefixes.compactMap { URL(string: "\($0)\(canonicalString)") }
+        let probedMirrors = Array(allMirrorURLs.prefix(3))
+
+        var probeTargets: [(url: URL, isDirect: Bool)] = [(canonicalURL, true)]
+        for mirrorURL in probedMirrors {
+            probeTargets.append((mirrorURL, false))
+        }
+
+        let probeConfig = URLSessionConfiguration.ephemeral
+        probeConfig.timeoutIntervalForRequest = 2.5
+        probeConfig.timeoutIntervalForResource = 2.5
+        probeConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let probeSession = URLSession(configuration: probeConfig)
+        defer { probeSession.invalidateAndCancel() }
+
+        let hits: [RouteProbeHit] = await withTaskGroup(of: RouteProbeEvent.self) { group in
+            for target in probeTargets {
+                group.addTask {
+                    let start = CFAbsoluteTimeGetCurrent()
+                    var req = URLRequest(url: target.url, timeoutInterval: 2.5)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+                    req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
+                    do {
+                        let (bytes, resp) = try await probeSession.bytes(for: req)
+                        guard let http = resp as? HTTPURLResponse,
+                              http.statusCode == 200 || http.statusCode == 206 else {
+                            return .probeFinished(isDirect: target.isDirect, hit: nil)
+                        }
+                        let mime = (http.mimeType ?? http.value(forHTTPHeaderField: "Content-Type") ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !isRejectedDownloadMime(mime) else {
+                            return .probeFinished(isDirect: target.isDirect, hit: nil)
+                        }
+                        var received = 0
+                        var prefix: [UInt8] = []
+                        prefix.reserveCapacity(16)
+                        var iterator = bytes.makeAsyncIterator()
+                        while received < 65_536 {
+                            guard let byte = try await iterator.next() else { break }
+                            if prefix.count < 16 {
+                                prefix.append(byte)
+                            }
+                            received += 1
+                        }
+                        guard received > 0, !looksLikeHtmlPayload(prefix) else {
+                            return .probeFinished(isDirect: target.isDirect, hit: nil)
+                        }
+                        let elapsed = CFAbsoluteTimeGetCurrent() - start
+                        return .probeFinished(
+                            isDirect: target.isDirect,
+                            hit: RouteProbeHit(url: target.url, isDirect: target.isDirect, elapsed: elapsed)
+                        )
+                    } catch {
+                        return .probeFinished(isDirect: target.isDirect, hit: nil)
+                    }
+                }
+            }
+
+            // Allow Direct GitHub its 0.45s priority window (+50ms slack), then pick the fastest mirror immediately.
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                return .directGraceElapsed
+            }
+
+            var collected: [RouteProbeHit] = []
+            var graceElapsed = false
+            var directFailed = false
+            var remainingProbes = probeTargets.count
+
+            for await event in group {
+                switch event {
+                case .directGraceElapsed:
+                    graceElapsed = true
+                    if collected.contains(where: { !$0.isDirect }) {
+                        group.cancelAll()
+                        return collected
+                    }
+                case .probeFinished(let isDirect, let maybeHit):
+                    remainingProbes -= 1
+                    if let hit = maybeHit {
+                        collected.append(hit)
+                        if hit.isDirect && hit.elapsed <= 0.45 {
+                            group.cancelAll()
+                            return collected
+                        }
+                        if !hit.isDirect && (directFailed || graceElapsed) {
+                            group.cancelAll()
+                            return collected
+                        }
+                        if hit.isDirect && graceElapsed {
+                            group.cancelAll()
+                            return collected
+                        }
+                    } else if isDirect {
+                        directFailed = true
+                        if collected.contains(where: { !$0.isDirect }) {
+                            group.cancelAll()
+                            return collected
+                        }
+                    }
+                    if remainingProbes <= 0 {
+                        group.cancelAll()
+                        return collected
+                    }
+                }
+            }
+            return collected
+        }
+
+        var seen = Set<String>()
+        var ranked: [URL] = []
+        func appendUnique(_ u: URL) {
+            if seen.insert(u.absoluteString).inserted {
+                ranked.append(u)
+            }
+        }
+
+        let directHit = hits.first(where: { $0.isDirect })
+        let mirrorHits = hits.filter { !$0.isDirect }.sorted { $0.elapsed < $1.elapsed }
+
+        let fastestMirrorPrefix: String?
+        if let directHit, directHit.elapsed <= 0.45 {
+            appendUnique(canonicalURL)
+            for hit in mirrorHits { appendUnique(hit.url) }
+            for mirror in allMirrorURLs { appendUnique(mirror) }
+            fastestMirrorPrefix = nil
+        } else if let fastestMirror = mirrorHits.first,
+                  (directHit == nil || fastestMirror.elapsed <= directHit!.elapsed) {
+            for hit in mirrorHits { appendUnique(hit.url) }
+            for mirror in allMirrorURLs { appendUnique(mirror) }
+            appendUnique(canonicalURL)
+            fastestMirrorPrefix = mirrorPrefix(for: fastestMirror.url)
+        } else if directHit != nil {
+            appendUnique(canonicalURL)
+            for hit in mirrorHits { appendUnique(hit.url) }
+            for mirror in allMirrorURLs { appendUnique(mirror) }
+            fastestMirrorPrefix = nil
+        } else {
+            for mirror in allMirrorURLs { appendUnique(mirror) }
+            appendUnique(canonicalURL)
+            fastestMirrorPrefix = nil
+        }
+
+        return RouteProbeOutcome(rankedURLs: ranked, fastestMirrorPrefix: fastestMirrorPrefix)
     }
 
     func openInSignerStore(scheme: String, hubHttp: String? = nil, onToast: @escaping (String) -> Void) {
@@ -442,25 +974,26 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func openIpaInSafari(hubHttp: String? = nil, onToast: @escaping (String) -> Void) {
-        guard let url = resolvedIpaURL(hubHttp: hubHttp) else {
+        guard let canonicalURL = resolvedIpaURL(hubHttp: hubHttp) else {
             onToast("未配置有效的 IPA 下载链接")
             return
         }
-        UIApplication.shared.open(url)
+        let targetURL: URL
+        if !DevTelemetry.isDevChannel,
+           let prefix = cachedFastMirrorPrefix,
+           Self.isCanonicalGitHubURL(canonicalURL.absoluteString),
+           let mirrored = URL(string: "\(prefix)\(canonicalURL.absoluteString)") {
+            targetURL = mirrored
+        } else {
+            targetURL = canonicalURL
+        }
+        UIApplication.shared.open(targetURL)
     }
 
     private func fetchLatestManifest(hubHttp: String) async throws -> UpdateManifest {
         let base = HubAccountClient.normalizeHttp(hubHttp)
-        let endpoint = DevTelemetry.isDevChannel ? "/api/update/dev" : "/api/update/latest"
-        // Hard rule: production OTA pulls strictly from GitHub Releases (zero Aliyun traffic).
-        let candidates: [String] = DevTelemetry.isDevChannel
-            ? ["\(base)\(endpoint)"]
-            : [
-                "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
-                "https://typeflow.l.cd/api/qlink/update/latest",
-            ]
-        for candidate in candidates {
-            if let url = URL(string: candidate) {
+        if DevTelemetry.isDevChannel {
+            if let url = URL(string: "\(base)/api/update/dev") {
                 var req = URLRequest(url: url, timeoutInterval: 12)
                 req.cachePolicy = .reloadIgnoringLocalCacheData
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -472,9 +1005,45 @@ final class AppUpdateManager: ObservableObject {
                     return decoded
                 }
             }
-        }
-        if DevTelemetry.isDevChannel {
             return UpdateManifest(version: "", notes: "当前无 Dev 通道新版本", mandatory: false, ios: nil)
+        }
+
+        // Hard rule: production OTA pulls strictly from GitHub Releases + verified public HTTPS mirrors (zero Aliyun traffic).
+        let canonicalManifestURL = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
+        let candidateURLs = Self.buildCandidateURLs(forCanonicalGitHubURL: canonicalManifestURL)
+
+        let winner: UpdateManifest? = await withTaskGroup(of: UpdateManifest?.self) { group in
+            for url in candidateURLs {
+                group.addTask {
+                    var req = URLRequest(url: url, timeoutInterval: 10)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
+                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                          let http = resp as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode),
+                          let decoded = try? JSONDecoder().decode(UpdateManifest.self, from: data),
+                          !decoded.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return nil
+                    }
+                    let iosURL = (decoded.ios?.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard iosURL.isEmpty || Self.isCanonicalGitHubURL(iosURL) else {
+                        return nil
+                    }
+                    return decoded
+                }
+            }
+            for await result in group {
+                if let manifest = result {
+                    group.cancelAll()
+                    return manifest
+                }
+            }
+            return nil
+        }
+
+        if let winner {
+            return winner
         }
         throw NSError(domain: "QlinkUpdater", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法连接 GitHub 更新源，请检查网络后重试"])
     }

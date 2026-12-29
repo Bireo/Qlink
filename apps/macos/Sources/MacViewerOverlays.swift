@@ -191,7 +191,27 @@ struct MacRemoteNetHudOverlay: View {
     }
 
     private var effectiveFps: Float {
-        isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : telemetryStore.telemetry.fps
+        let live = telemetryStore.telemetry.displayFps
+        return isAuditMode && live == 0 ? 60 : live
+    }
+
+    private var effectiveFrameDelayMs: Float {
+        let live = telemetryStore.telemetry.displayFrameDelayMs
+        return isAuditMode && live <= 0.5 ? 18.4 : live
+    }
+
+    private var hasSegmentedLatency: Bool {
+        isAuditMode || telemetryStore.telemetry.segmentedSumMs > 0.1
+    }
+
+    private var segmentedLatencyText: String {
+        let t = telemetryStore.telemetry
+        let cap = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(2.4) : t.capP50Ms
+        let enc = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(4.2) : t.encP50Ms
+        let net = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(8.6) : t.netFecP50Ms
+        let sub = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.4) : t.decP50Ms
+        let pres = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(1.8) : t.presentP50Ms
+        return String(format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms", cap, enc, net, sub, pres)
     }
 
     private var effectiveKbps: Float {
@@ -229,33 +249,42 @@ struct MacRemoteNetHudOverlay: View {
         }()
 
         Button(action: onTap) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6.8, height: 6.8)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6.8, height: 6.8)
 
-                Text("\(routeTag) · \(Int(effectiveRtt))ms · \(Int(effectiveFps))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.78))
+                    Text("\(routeTag) · RTT \(Int(effectiveRtt.rounded()))ms · 延迟 \(String(format: "%.1f", effectiveFrameDelayMs))ms · \(Int(effectiveFps.rounded()))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
+                        .lineLimit(1)
+                }
+
+                if hasSegmentedLatency {
+                    Text(segmentedLatencyText)
+                        .font(.system(size: 9.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.66))
+                        .lineLimit(1)
+                        .padding(.leading, 13.8)
                 }
             }
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(hubOpen ? Color(hex: 0x0A84FF).opacity(0.8) : Color.white.opacity(0.14), lineWidth: hubOpen ? 1.1 : 0.85)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .macGlassSurface(
+                cornerRadius: 10,
+                interactive: true,
+                tint: Color.black.opacity(0.30),
+                borderColor: Color.white.opacity(0.14),
+                borderWidth: hubOpen ? 1.1 : 0.85,
+                activeBorderColor: hubOpen ? Color(hex: 0x0A84FF).opacity(0.85) : nil,
+                fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.76)
             )
             .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
         .environment(\.colorScheme, .dark)
-        .help("点击打开网络详情面板")
+        .help("点击打开网络详情面板（sub 为解码提交耗时，非解码完成）")
     }
 }
 
@@ -420,15 +449,13 @@ struct MacFloatingControlBar: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 38)
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.78))
-                }
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.9)
+            .macGlassSurface(
+                cornerRadius: 13,
+                interactive: false,
+                tint: Color.black.opacity(0.28),
+                borderColor: Color.white.opacity(0.15),
+                borderWidth: 0.9,
+                fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.74)
             )
             .shadow(color: Color.black.opacity(0.32), radius: 14, y: 5)
             .fixedSize()
@@ -475,24 +502,57 @@ struct MacFloatingControlBar: View {
     private func topBarItemView(_ item: MacToolbarItemId) -> some View {
         switch item {
         case .displays:
-            let count = max(1, min(4, bridge.displays.count))
-            HStack(spacing: 3) {
-                ForEach(0..<count, id: \.self) { idx in
-                    let active = (Int(bridge.activeDisplayIndex) == idx)
-                    Button {
-                        actions.onSwitchDisplay(UInt32(idx))
-                    } label: {
-                        Text("屏\(idx + 1)")
-                            .font(.system(size: 11, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? .white : Color.white.opacity(0.88))
-                            .frame(width: 40, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                                    .fill(active ? Color(hex: 0x0A84FF).opacity(0.92) : Color.white.opacity(0.06))
-                            )
-                    }
-                    .buttonStyle(.plain)
+            if bridge.displays.isEmpty {
+                Button {
+                    actions.onNextDisplay()
+                } label: {
+                    Text("屏1")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(Color(hex: 0x0A84FF).opacity(0.92))
+                        )
                 }
+                .buttonStyle(.plain)
+            } else if bridge.displays.count <= 4 {
+                HStack(spacing: 3) {
+                    ForEach(Array(bridge.displays.enumerated()), id: \.element.index) { pos, disp in
+                        let active = (bridge.activeDisplayIndex == disp.index)
+                        Button {
+                            actions.onSwitchDisplay(disp.index)
+                        } label: {
+                            Text("屏\(pos + 1)")
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .white : Color.white.opacity(0.88))
+                                .frame(width: 40, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                        .fill(active ? Color(hex: 0x0A84FF).opacity(0.92) : Color.white.opacity(0.06))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(disp.friendly_name.isEmpty ? "显示器 \(pos + 1)" : disp.friendly_name)
+                    }
+                }
+            } else {
+                let ord = MacDisplaySelectionHelper.activeOrdinal(in: bridge.displays, activeIndex: bridge.activeDisplayIndex)
+                Button {
+                    actions.onNextDisplay()
+                } label: {
+                    Text("屏\(ord)/\(bridge.displays.count)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                .fill(Color(hex: 0x0A84FF).opacity(0.92))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("点击切换下一个远端显示器")
             }
         case .vddExtend:
             Button {
@@ -523,8 +583,9 @@ struct MacFloatingControlBar: View {
             .buttonStyle(.plain)
             .help("虚拟屏独占并熄灭远端物理屏幕")
         case .netStats:
-            let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs)
-            let fps = isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : Int(telemetryStore.telemetry.fps)
+            let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs.rounded())
+            let liveFps = telemetryStore.telemetry.displayFps
+            let fps = isAuditMode && liveFps == 0 ? 60 : Int(liveFps.rounded())
             let mbps = isAuditMode && telemetryStore.telemetry.kbps == 0 ? 12.4 : Double(telemetryStore.telemetry.kbps / 1000.0)
             let netOpen: Bool = {
                 if case .controlHub(.network) = session.activePopup { return true }
@@ -650,13 +711,14 @@ struct MacFloatingControlBar: View {
             }
             .padding(.vertical, 7)
             .frame(width: 44)
-            .background {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 13, style: .continuous).fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.78))
-                }
-            }
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 0.9))
+            .macGlassSurface(
+                cornerRadius: 13,
+                interactive: false,
+                tint: Color.black.opacity(0.28),
+                borderColor: Color.white.opacity(0.15),
+                borderWidth: 0.9,
+                fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.74)
+            )
             .shadow(color: Color.black.opacity(0.32), radius: 14, y: 5)
             .contextMenu { layoutContextMenuItems }
             .onHover { hovering in
@@ -704,16 +766,6 @@ struct MacFloatingControlBar: View {
                 }
             } label: {
                 ZStack {
-                    Circle()
-                        .fill(Color(red: 0.07, green: 0.08, blue: 0.12).opacity(popupActive || isHoveringBar ? 0.92 : 0.85))
-                        .overlay(
-                            Circle().strokeBorder(
-                                popupActive ? Color(hex: 0x0A84FF) : (isHoveringBar ? Color(hex: 0x64B6FF).opacity(0.65) : Color.white.opacity(0.18)),
-                                lineWidth: popupActive ? 1.5 : 1.0
-                            )
-                        )
-                        .frame(width: r * 2, height: r * 2)
-
                     Image(systemName: popupActive ? "xmark" : "slider.horizontal.3")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(popupActive ? Color(hex: 0x6EBEFF) : Color.white.opacity(0.95))
@@ -723,6 +775,16 @@ struct MacFloatingControlBar: View {
                         .frame(width: 6.5, height: 6.5)
                         .offset(x: isLeft ? 11 : -11, y: -11)
                 }
+                .frame(width: r * 2, height: r * 2)
+                .macGlassSurface(
+                    in: Circle(),
+                    interactive: true,
+                    tint: Color.black.opacity(popupActive || isHoveringBar ? 0.34 : 0.28),
+                    borderColor: isHoveringBar ? Color(hex: 0x64B6FF).opacity(0.65) : Color.white.opacity(0.18),
+                    borderWidth: popupActive ? 1.5 : 1.0,
+                    activeBorderColor: popupActive ? Color(hex: 0x0A84FF) : nil,
+                    fallbackTint: Color(red: 0.07, green: 0.08, blue: 0.12).opacity(popupActive || isHoveringBar ? 0.86 : 0.78)
+                )
                 .shadow(color: Color.black.opacity(0.35), radius: 12, y: 4)
             }
             .buttonStyle(.plain)
@@ -765,8 +827,9 @@ struct MacFloatingControlBar: View {
 
     private var quickCapsuleView: some View {
         let shown = Array(session.visibleToolbarItems.prefix(16))
-        let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs)
-        let fps = isAuditMode && telemetryStore.telemetry.fps == 0 ? 60 : Int(telemetryStore.telemetry.fps)
+        let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs.rounded())
+        let liveFps = telemetryStore.telemetry.displayFps
+        let fps = isAuditMode && liveFps == 0 ? 60 : Int(liveFps.rounded())
 
         return VStack(spacing: 10) {
             HStack(spacing: 6) {
@@ -805,13 +868,20 @@ struct MacFloatingControlBar: View {
                                 .lineLimit(1)
                         }
                         .frame(width: 64, height: 48)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(meta.active ? Color(hex: 0x0A84FF).opacity(0.24) : Color.white.opacity(0.065))
-                        )
+                        .background {
+                            if meta.active {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color(hex: 0x0A84FF).opacity(0.24))
+                            } else {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.ultraThinMaterial)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.045))
+                                }
+                            }
+                        }
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(meta.active ? Color(hex: 0x0A84FF).opacity(0.65) : Color.white.opacity(0.11), lineWidth: 0.9)
+                                .strokeBorder(meta.active ? Color(hex: 0x0A84FF).opacity(0.65) : Color.white.opacity(0.12), lineWidth: 0.9)
                         )
                     }
                     .buttonStyle(.plain)
@@ -839,13 +909,14 @@ struct MacFloatingControlBar: View {
         }
         .padding(12)
         .frame(width: 301)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 15, style: .continuous).fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.80))
-            }
-        }
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 0.9))
+        .macGlassSurface(
+            cornerRadius: 15,
+            interactive: false,
+            tint: Color.black.opacity(0.28),
+            borderColor: Color.white.opacity(0.15),
+            borderWidth: 0.9,
+            fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.76)
+        )
         .shadow(color: Color.black.opacity(0.42), radius: 22, y: 10)
     }
 
@@ -856,8 +927,13 @@ struct MacFloatingControlBar: View {
                 .foregroundStyle(.white.opacity(0.92))
                 .frame(maxWidth: .infinity)
                 .frame(height: 30)
-                .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(Color.white.opacity(0.11), lineWidth: 0.85))
+                .background {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8.5, style: .continuous).fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: 8.5, style: .continuous).fill(Color.white.opacity(0.045))
+                    }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.85))
         }
         .buttonStyle(.plain)
     }
@@ -970,8 +1046,6 @@ struct MacFloatingControlBar: View {
             return (item.sfSymbol, session.showNetHud, "左上角浮窗")
         case .scaleFill:
             return (item.sfSymbol, session.scaleFill, "拉伸铺满")
-        case .vsync:
-            return (item.sfSymbol, session.vsyncEnabled, "垂直同步")
         case .relayAssist:
             return (item.sfSymbol, session.relayAssist, "中转辅助")
         case .lockOnDisconnect:
@@ -1008,7 +1082,6 @@ struct MacFloatingControlBar: View {
         case .refreshIdr: actions.onRequestIdr()
         case .netHud: actions.onToggleNetHud()
         case .scaleFill: actions.onToggleScaleFill()
-        case .vsync: actions.onToggleVsync()
         case .relayAssist: actions.onToggleRelayAssist()
         case .lockOnDisconnect: actions.onToggleLockOnDisconnect()
         case .autoUnlock: actions.onToggleAutoUnlock()
@@ -1106,13 +1179,14 @@ struct MacAnnotationToolbar: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background {
-            ZStack {
-                Capsule().fill(.ultraThinMaterial)
-                Capsule().fill(Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.84))
-            }
-        }
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9))
+        .macGlassSurface(
+            in: Capsule(),
+            interactive: false,
+            tint: Color.black.opacity(0.32),
+            borderColor: Color.white.opacity(0.16),
+            borderWidth: 0.9,
+            fallbackTint: Color(red: 0.08, green: 0.10, blue: 0.14).opacity(0.80)
+        )
         .shadow(color: Color.black.opacity(0.35), radius: 14, y: 5)
         .environment(\.colorScheme, .dark)
     }
@@ -1149,8 +1223,14 @@ struct MacAssistCodeModal: View {
             }
             .padding(24)
             .frame(width: 340)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+            .macGlassSurface(
+                cornerRadius: 16,
+                interactive: false,
+                tint: nil,
+                borderColor: Color.white.opacity(0.15),
+                borderWidth: 1,
+                fallbackTint: nil
+            )
         }
     }
 }
@@ -1193,14 +1273,33 @@ struct MacSessionInfoModal: View {
             Divider()
 
             ScrollView {
+                let t = telemetryStore.telemetry
+                let activeDisp = MacDisplaySelectionHelper.activeDisplay(in: bridge.displays, activeIndex: bridge.activeDisplayIndex)
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(spacing: 6) {
                         infoRow("目标设备", targetDisplayName.isEmpty ? targetDeviceId : targetDisplayName)
                         infoRow("设备编号", targetDeviceId)
-                        infoRow("连接路径", telemetryStore.telemetry.routeName)
-                        infoRow("视频编解码", telemetryStore.telemetry.codecName.uppercased())
-                        infoRow("远端采集模式", telemetryStore.telemetry.captureMode)
-                        infoRow("实时分辨率", "\(telemetryStore.telemetry.activeWidth)×\(telemetryStore.telemetry.activeHeight) @ \(Int(telemetryStore.telemetry.fps))Hz")
+                        infoRow("连接路径", t.routeName)
+                        infoRow("视频编解码", t.codecName.uppercased())
+                        infoRow("远端采集模式", t.captureMode)
+                        infoRow("实时画面", "\(t.activeWidth)×\(t.activeHeight) · \(Int(t.displayFps.rounded())) fps")
+                        if let activeDisp, activeDisp.refresh_hz > 0 {
+                            infoRow("远端显示器刷新率", "\(activeDisp.refresh_hz) Hz")
+                        }
+                        infoRow("端到端帧延迟", String(format: "%.1f ms (RTT %.1f ms)", t.displayFrameDelayMs, t.rttMs))
+                        if t.segmentedSumMs > 0.1 {
+                            infoRow(
+                                "分项耗时 (p50)",
+                                String(
+                                    format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms",
+                                    t.capP50Ms, t.encP50Ms, t.netFecP50Ms, t.decP50Ms, t.presentP50Ms
+                                )
+                            )
+                            Text("注：sub 为解码提交耗时（非 GPU 解码完成耗时）")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
                     }
                     .padding(12)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1234,8 +1333,15 @@ struct MacSessionInfoModal: View {
                 .padding(16)
             }
         }
-        .frame(width: 440, height: 460)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(width: 440, height: 480)
+        .macGlassSurface(
+            cornerRadius: 16,
+            interactive: false,
+            tint: nil,
+            borderColor: Color.white.opacity(0.14),
+            borderWidth: 0.9,
+            fallbackTint: nil
+        )
     }
 
     private func infoRow(_ k: String, _ v: String) -> some View {

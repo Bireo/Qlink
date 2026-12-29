@@ -1,8 +1,69 @@
 import Foundation
 import LocalAuthentication
 import QlinkCore
+import Security
 import SwiftUI
 import UIKit
+
+/// Minimal iOS Keychain wrapper (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) for local
+/// host auto-unlock credentials. Replaces plaintext `UserDefaults` storage.
+enum QlinkKeychainStore {
+    private static var service: String {
+        "\(Bundle.main.bundleIdentifier ?? "io.qlink.ios").autounlock"
+    }
+
+    static func readString(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    static func saveString(_ value: String, account: String) -> Bool {
+        if value.isEmpty {
+            delete(account: account)
+            return true
+        }
+        guard let data = value.data(using: .utf8) else { return false }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus != errSecItemNotFound {
+            SecItemDelete(baseQuery as CFDictionary)
+        }
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func delete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
 
 /// Authenticates the device owner via Face ID / Touch ID with automatic system passcode fallback.
 /// Allows graceful completion when the device has no passcode set so dev devices are never deadlocked.
@@ -38,6 +99,18 @@ func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool, St
 }
 
 enum IOSControlInputMode: String { case touch, mousePointer }
+
+enum IOSDirectTouchLongPressAction: String, CaseIterable {
+    case leftDrag = "drag"
+    case rightClick = "rightClick"
+
+    var label: String {
+        switch self {
+        case .leftDrag: return "左键拖动"
+        case .rightClick: return "右键菜单"
+        }
+    }
+}
 
 enum IOSMouseControlId: String, CaseIterable {
     case left, right, middle, scroll
@@ -293,6 +366,7 @@ final class RemoteSessionStore: ObservableObject {
     @Published var tabletTouchMode: Bool
     @Published var virtualMouseInTouch: Bool
     @Published var precisionPointerMode: Bool = false
+    @Published var directTouchLongPressAction: IOSDirectTouchLongPressAction
 
     let clipboardHistory = IOSClipboardHistoryStore.shared
 
@@ -378,8 +452,9 @@ final class RemoteSessionStore: ObservableObject {
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
         let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
         mouseButtonsOpacity = min(1.0, max(0.15, mop))
-        tabletTouchMode = defaults.bool(forKey: "qlink.tablet.touch")
+        tabletTouchMode = (inputMode == .touch) && defaults.bool(forKey: "qlink.tablet.touch")
         virtualMouseInTouch = defaults.bool(forKey: "qlink.virtual.mouse")
+        directTouchLongPressAction = IOSDirectTouchLongPressAction(rawValue: defaults.string(forKey: "qlink.touch.longpress") ?? "") ?? .leftDrag
 
         let savedFps = defaults.integer(forKey: "qlink.fps")
         targetFps = savedFps > 0 ? savedFps : 60
@@ -393,7 +468,7 @@ final class RemoteSessionStore: ObservableObject {
         micQuickBarVisible = defaults.bool(forKey: "qlink.mic.bar")
 
         autoUnlockEnabled = defaults.bool(forKey: "qlink.sec.autounlock")
-        autoUnlockPassword = defaults.string(forKey: "qlink.sec.autounlock.pwd") ?? ""
+        autoUnlockPassword = ""
         lockOnDisconnect = defaults.bool(forKey: "qlink.sec.lockexit")
         hostMuted = defaults.bool(forKey: "qlink.sec.mutehost")
         restoreHostSoundOnExit = defaults.object(forKey: "qlink.sec.restoremute") as? Bool ?? true
@@ -430,6 +505,8 @@ final class RemoteSessionStore: ObservableObject {
         if let savedOrder = defaults.stringArray(forKey: "qlink.toolorder"), savedOrder.count >= 6 {
             toolOrder = savedOrder
         }
+        migrateAllLegacyUnlockPasswordsFromUserDefaults()
+        autoUnlockPassword = loadAndMigrateUnlockPassword(deviceId: nil) ?? ""
     }
 
     /// Re-reads user-configured defaults (e.g. modified in the "我的" tab before launching a session).
@@ -447,20 +524,81 @@ final class RemoteSessionStore: ObservableObject {
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
         let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
         mouseButtonsOpacity = min(1.0, max(0.15, mop))
+        if inputMode != .touch {
+            tabletTouchMode = false
+            precisionPointerMode = false
+        }
+        directTouchLongPressAction = IOSDirectTouchLongPressAction(rawValue: defaults.string(forKey: "qlink.touch.longpress") ?? "") ?? .leftDrag
+    }
+
+    private static let legacyUnlockPwdPrefix = "qlink.sec.autounlock.pwd."
+    private static let legacyUnlockPwdDefaultKey = "qlink.sec.autounlock.pwd"
+
+    private static func keychainAccount(for deviceId: String?) -> String {
+        if let deviceId, !deviceId.isEmpty {
+            return "autounlock.pwd.\(deviceId)"
+        }
+        return "autounlock.pwd.default"
+    }
+
+    /// Sweeps any legacy plaintext auto-unlock passwords from `UserDefaults` into iOS Keychain
+    /// and immediately removes the plaintext keys.
+    private func migrateAllLegacyUnlockPasswordsFromUserDefaults() {
+        let snapshot = defaults.dictionaryRepresentation()
+        for key in snapshot.keys {
+            if key == Self.legacyUnlockPwdDefaultKey {
+                _ = loadAndMigrateUnlockPassword(deviceId: nil)
+            } else if key.hasPrefix(Self.legacyUnlockPwdPrefix) {
+                let devId = String(key.dropFirst(Self.legacyUnlockPwdPrefix.count))
+                _ = loadAndMigrateUnlockPassword(deviceId: devId.isEmpty ? nil : devId)
+            }
+        }
+    }
+
+    private func loadAndMigrateUnlockPassword(deviceId: String?) -> String? {
+        let account = Self.keychainAccount(for: deviceId)
+        let legacyKey = (deviceId?.isEmpty == false)
+            ? "\(Self.legacyUnlockPwdPrefix)\(deviceId!)"
+            : Self.legacyUnlockPwdDefaultKey
+
+        if let legacyPlaintext = defaults.string(forKey: legacyKey) {
+            if !legacyPlaintext.isEmpty {
+                let existing = QlinkKeychainStore.readString(account: account)
+                if existing == nil || existing?.isEmpty == true {
+                    if QlinkKeychainStore.saveString(legacyPlaintext, account: account) {
+                        defaults.removeObject(forKey: legacyKey)
+                    }
+                } else {
+                    defaults.removeObject(forKey: legacyKey)
+                }
+            } else {
+                defaults.removeObject(forKey: legacyKey)
+            }
+        }
+        return QlinkKeychainStore.readString(account: account)
+    }
+
+    private func saveUnlockPasswordToKeychain(_ password: String, deviceId: String?) {
+        let account = Self.keychainAccount(for: deviceId)
+        let legacyKey = (deviceId?.isEmpty == false)
+            ? "\(Self.legacyUnlockPwdPrefix)\(deviceId!)"
+            : Self.legacyUnlockPwdDefaultKey
+        _ = QlinkKeychainStore.saveString(password, account: account)
+        defaults.removeObject(forKey: legacyKey)
     }
 
     private func loadAutoUnlockMemory(for cleanId: String) {
         if !cleanId.isEmpty {
             let enabledKey = "qlink.sec.autounlock.\(cleanId)"
-            let pwdKey = "qlink.sec.autounlock.pwd.\(cleanId)"
-            if defaults.object(forKey: enabledKey) != nil || defaults.object(forKey: pwdKey) != nil {
+            let perDevicePwd = loadAndMigrateUnlockPassword(deviceId: cleanId)
+            if defaults.object(forKey: enabledKey) != nil || perDevicePwd != nil {
                 autoUnlockEnabled = defaults.bool(forKey: enabledKey)
-                autoUnlockPassword = defaults.string(forKey: pwdKey) ?? ""
+                autoUnlockPassword = perDevicePwd ?? ""
                 return
             }
         }
         autoUnlockEnabled = defaults.bool(forKey: "qlink.sec.autounlock")
-        autoUnlockPassword = defaults.string(forKey: "qlink.sec.autounlock.pwd") ?? ""
+        autoUnlockPassword = loadAndMigrateUnlockPassword(deviceId: nil) ?? ""
     }
 
     /// Loads silently remembered quality & per-device auto-unlock settings for a specific target device.
@@ -564,6 +702,7 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(min(1.0, max(0.15, mouseButtonsOpacity)), forKey: "qlink.mouse.opacity")
         defaults.set(tabletTouchMode, forKey: "qlink.tablet.touch")
         defaults.set(virtualMouseInTouch, forKey: "qlink.virtual.mouse")
+        defaults.set(directTouchLongPressAction.rawValue, forKey: "qlink.touch.longpress")
         defaults.set(targetFps, forKey: "qlink.fps")
         defaults.set(customBitrateMode, forKey: "qlink.custom.br.mode")
         defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
@@ -573,10 +712,10 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
         if !activeTargetDeviceId.isEmpty {
             defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock.\(activeTargetDeviceId)")
-            defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd.\(activeTargetDeviceId)")
+            saveUnlockPasswordToKeychain(autoUnlockPassword, deviceId: activeTargetDeviceId)
         } else {
             defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock")
-            defaults.set(autoUnlockPassword, forKey: "qlink.sec.autounlock.pwd")
+            saveUnlockPasswordToKeychain(autoUnlockPassword, deviceId: nil)
         }
         defaults.set(lockOnDisconnect, forKey: "qlink.sec.lockexit")
         defaults.set(hostMuted, forKey: "qlink.sec.mutehost")
@@ -774,6 +913,16 @@ final class RemoteSessionStore: ObservableObject {
                     "自动解锁失败：被控端需开启「系统服务权限 (QlinkHostService)」才能操作 Windows 锁屏界面，请重新安装或开启服务模式",
                     duration: 5.5
                 )
+            } else if detail.contains("UNLOCK_STILL_LOCKED") {
+                showTransientToast(
+                    "自动解锁未通过：被控电脑仍处于锁屏状态，请核对已保存的 Windows 锁屏密码 / PIN 是否正确",
+                    duration: 5.0
+                )
+            } else if detail.contains("UNLOCK_DESKTOP_ATTACH_FAILED") {
+                showTransientToast(
+                    "自动解锁失败：被控端无法接入 Windows 锁屏安全桌面，请确认系统服务运行正常或先手动解锁一次",
+                    duration: 5.5
+                )
             } else if detail.isEmpty {
                 showTransientToast("自动解锁失败，请检查被控端锁屏密码或服务权限", duration: 4.0)
             } else {
@@ -959,14 +1108,17 @@ final class RemoteSessionStore: ObservableObject {
 
     func defaultMouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool) -> CGPoint {
         switch (isLandscape, id) {
-        case (false, .left): return CGPoint(x: 0.36, y: 0.84)
-        case (false, .right): return CGPoint(x: 0.60, y: 0.84)
-        case (false, .middle): return CGPoint(x: 0.74, y: 0.68)
-        case (false, .scroll): return CGPoint(x: 0.88, y: 0.68)
-        case (true, .left): return CGPoint(x: 0.55, y: 0.86)
-        case (true, .right): return CGPoint(x: 0.69, y: 0.86)
-        case (true, .middle): return CGPoint(x: 0.84, y: 0.56)
-        case (true, .scroll): return CGPoint(x: 0.93, y: 0.56)
+        // Portrait: symmetrically aligned inside the bottom black bar below the 16:9 remote desktop
+        // and cleanly above the bottom action bar (never overlaps bottom-right desktop taskbar icons).
+        case (false, .left): return CGPoint(x: 0.20, y: 0.82)
+        case (false, .middle): return CGPoint(x: 0.40, y: 0.82)
+        case (false, .right): return CGPoint(x: 0.60, y: 0.82)
+        case (false, .scroll): return CGPoint(x: 0.80, y: 0.82)
+        // Landscape: right-thumb ergonomic cluster clear of the right action rail and trailing safe area.
+        case (true, .left): return CGPoint(x: 0.50, y: 0.82)
+        case (true, .right): return CGPoint(x: 0.62, y: 0.82)
+        case (true, .middle): return CGPoint(x: 0.72, y: 0.56)
+        case (true, .scroll): return CGPoint(x: 0.82, y: 0.56)
         }
     }
 

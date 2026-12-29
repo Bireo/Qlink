@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
-struct MacUpdateInfo: Equatable {
+struct MacUpdateInfo: Equatable, Sendable {
     let version: String
     let notes: String
     let downloadURL: URL
@@ -40,20 +40,187 @@ enum MacUpdateDownloadPhase: Equatable {
     }
 }
 
-private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate {
-    private let onProgress: (Int64, Int64, Double) -> Void
-    private let onComplete: (Result<URL, Error>) -> Void
-    private var lastSampleTime = Date()
+private enum MacUpdaterRouteError {
+    static let domain = "QlinkMacUpdater"
+    static let invalidContentTypeCode = -1001
+    static let slowRouteCode = -1002
+    static let stalledRouteCode = -1003
+}
+
+private struct ParsedMacManifest: Sendable {
+    let targetVersion: String
+    let rawMacURL: String
+    let notes: String
+    let sha256: String
+    let size: Int64
+    let mandatory: Bool
+}
+
+private enum ManifestRaceOutcome: Sendable {
+    case success(ParsedMacManifest)
+    case failure(String)
+}
+
+private enum RouteProbeEvent: Sendable {
+    case result(url: URL, latency: TimeInterval?)
+    case fastGraceElapsed
+    case hardTimeout
+}
+
+private enum DmgVerificationOutcome: Sendable {
+    case ready(URL)
+    case retryableFailure(String)
+    case fatalFailure(String)
+}
+
+private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private static let slowCheckMinElapsed: TimeInterval = 6.0
+    private static let slowWindowSeconds: TimeInterval = 5.0
+    private static let slowMinWindowSpan: TimeInterval = 4.5
+    private static let slowThresholdBytesPerSec: Double = 150.0 * 1024.0
+    private static let stallTimeoutSeconds: TimeInterval = 12.0
+
+    let delegateQueue: OperationQueue
+    private let workQueue: DispatchQueue
+    private let hasFallback: Bool
+    private let onProgress: @Sendable (Int64, Int64, Double) -> Void
+    private let onComplete: @Sendable (Result<URL, Error>) -> Void
+
+    private var startTime: TimeInterval = 0
+    private var lastSampleTime: TimeInterval = 0
     private var lastSampleBytes: Int64 = 0
+    private var lastBytesTime: TimeInterval = 0
+    private var totalBytesReceived: Int64 = 0
     private var smoothedSpeed: Double = 0
-    private var finished = false
+    private var slidingSamples: [(time: TimeInterval, totalBytes: Int64)] = []
+    private var validatedResponse: Bool = false
+    private var finished: Bool = false
+    private var watchdogTimer: DispatchSourceTimer?
+    private weak var observedTask: URLSessionDownloadTask?
 
     init(
-        onProgress: @escaping (Int64, Int64, Double) -> Void,
-        onComplete: @escaping (Result<URL, Error>) -> Void
+        hasFallback: Bool,
+        onProgress: @escaping @Sendable (Int64, Int64, Double) -> Void,
+        onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
+        self.hasFallback = hasFallback
         self.onProgress = onProgress
         self.onComplete = onComplete
+        let queue = DispatchQueue(label: "io.qlink.macos.updater.dl")
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 1
+        opQueue.underlyingQueue = queue
+        self.workQueue = queue
+        self.delegateQueue = opQueue
+        super.init()
+    }
+
+    deinit {
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+    }
+
+    func attachAndStartWatchdog(task: URLSessionDownloadTask) {
+        workQueue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            self.observedTask = task
+            self.startTime = now
+            self.lastSampleTime = now
+            self.lastBytesTime = now
+            self.lastSampleBytes = 0
+            self.totalBytesReceived = 0
+            self.smoothedSpeed = 0
+            self.slidingSamples = [(now, 0)]
+            self.validatedResponse = false
+            self.finished = false
+
+            guard self.hasFallback else { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.workQueue)
+            timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+            timer.setEventHandler { [weak self] in
+                self?.checkHealthOnQueue(now: ProcessInfo.processInfo.systemUptime)
+            }
+            self.watchdogTimer = timer
+            timer.resume()
+        }
+    }
+
+    func stop() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.finished = true
+            self.watchdogTimer?.cancel()
+            self.watchdogTimer = nil
+            self.observedTask = nil
+        }
+    }
+
+    private func failOnQueue(_ error: Error, cancelTask: URLSessionDownloadTask?) {
+        guard !finished else { return }
+        finished = true
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        observedTask = nil
+        cancelTask?.cancel()
+        onComplete(.failure(error))
+    }
+
+    private func finishSuccessOnQueue(_ stagingURL: URL) {
+        guard !finished else { return }
+        finished = true
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        observedTask = nil
+        onComplete(.success(stagingURL))
+    }
+
+    private func recordSlidingSampleOnQueue(now: TimeInterval, totalBytes: Int64) {
+        if let last = slidingSamples.last {
+            if now - last.time >= 0.5 {
+                slidingSamples.append((now, totalBytes))
+            }
+        } else {
+            slidingSamples.append((now, totalBytes))
+        }
+        while slidingSamples.count > 2 && slidingSamples[1].time <= now - Self.slowWindowSeconds {
+            slidingSamples.removeFirst()
+        }
+    }
+
+    private func checkHealthOnQueue(now: TimeInterval) {
+        guard !finished, hasFallback else { return }
+        recordSlidingSampleOnQueue(now: now, totalBytes: totalBytesReceived)
+
+        if now - lastBytesTime >= Self.stallTimeoutSeconds {
+            failOnQueue(
+                NSError(
+                    domain: MacUpdaterRouteError.domain,
+                    code: MacUpdaterRouteError.stalledRouteCode,
+                    userInfo: [NSLocalizedDescriptionKey: "下载线路长时间无响应，正在切换线路"]
+                ),
+                cancelTask: observedTask
+            )
+            return
+        }
+
+        let elapsed = now - startTime
+        if elapsed >= Self.slowCheckMinElapsed, let anchor = slidingSamples.first {
+            let windowDt = now - anchor.time
+            if windowDt >= Self.slowMinWindowSpan {
+                let windowBytes = max(0, totalBytesReceived - anchor.totalBytes)
+                let slidingSpeed = Double(windowBytes) / windowDt
+                if slidingSpeed < Self.slowThresholdBytesPerSec {
+                    failOnQueue(
+                        NSError(
+                            domain: MacUpdaterRouteError.domain,
+                            code: MacUpdaterRouteError.slowRouteCode,
+                            userInfo: [NSLocalizedDescriptionKey: "当前线路下载过慢，正在切换线路"]
+                        ),
+                        cancelTask: observedTask
+                    )
+                }
+            }
+        }
     }
 
     func urlSession(
@@ -63,8 +230,42 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        let now = Date()
-        let dt = now.timeIntervalSince(lastSampleTime)
+        guard !finished else { return }
+
+        if !validatedResponse {
+            if let http = downloadTask.response as? HTTPURLResponse {
+                if !(200...299).contains(http.statusCode) {
+                    failOnQueue(
+                        NSError(
+                            domain: MacUpdaterRouteError.domain,
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(http.statusCode)）"]
+                        ),
+                        cancelTask: downloadTask
+                    )
+                    return
+                }
+                if MacAppUpdater.isRejectedBinaryContentType(http) {
+                    failOnQueue(
+                        NSError(
+                            domain: MacUpdaterRouteError.domain,
+                            code: MacUpdaterRouteError.invalidContentTypeCode,
+                            userInfo: [NSLocalizedDescriptionKey: "下载源返回了无效内容类型，正在切换线路"]
+                        ),
+                        cancelTask: downloadTask
+                    )
+                    return
+                }
+                validatedResponse = true
+            }
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if bytesWritten > 0 {
+            lastBytesTime = now
+            totalBytesReceived = totalBytesWritten
+        }
+        let dt = now - lastSampleTime
         if dt >= 0.25 {
             let instant = Double(max(0, totalBytesWritten - lastSampleBytes)) / dt
             smoothedSpeed = smoothedSpeed == 0 ? instant : (smoothedSpeed * 0.65 + instant * 0.35)
@@ -72,6 +273,10 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
             lastSampleBytes = totalBytesWritten
         }
         onProgress(totalBytesWritten, totalBytesExpectedToWrite, smoothedSpeed)
+
+        if hasFallback {
+            checkHealthOnQueue(now: now)
+        }
     }
 
     func urlSession(
@@ -79,13 +284,27 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        guard !finished else { return }
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            finished = true
-            onComplete(.failure(NSError(
-                domain: "QlinkMacUpdater",
-                code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(http.statusCode)）"]
-            )))
+            failOnQueue(
+                NSError(
+                    domain: MacUpdaterRouteError.domain,
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(http.statusCode)）"]
+                ),
+                cancelTask: nil
+            )
+            return
+        }
+        if MacAppUpdater.isRejectedBinaryContentType(downloadTask.response) {
+            failOnQueue(
+                NSError(
+                    domain: MacUpdaterRouteError.domain,
+                    code: MacUpdaterRouteError.invalidContentTypeCode,
+                    userInfo: [NSLocalizedDescriptionKey: "下载源返回了无效内容类型"]
+                ),
+                cancelTask: nil
+            )
             return
         }
         let staging = FileManager.default.temporaryDirectory
@@ -95,24 +314,35 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
                 try FileManager.default.removeItem(at: staging)
             }
             try FileManager.default.moveItem(at: location, to: staging)
-            finished = true
-            onComplete(.success(staging))
+            finishSuccessOnQueue(staging)
         } catch {
-            finished = true
-            onComplete(.failure(error))
+            failOnQueue(error, cancelTask: nil)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard !finished, let error else { return }
-        finished = true
-        onComplete(.failure(error))
+        failOnQueue(error, cancelTask: nil)
     }
 }
 
 @MainActor
 final class MacAppUpdater: ObservableObject {
     static let shared = MacAppUpdater()
+
+    static let canonicalManifestURL = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
+
+    static let githubMirrorPrefixes: [String] = [
+        "https://edgeone.gh-proxy.org/",
+        "https://gh-proxy.org/",
+        "https://gh-proxy.com/",
+        "https://hk.gh-proxy.org/",
+        "https://ghproxy.net/",
+    ]
+
+    private static let directFastThresholdSeconds: TimeInterval = 0.45
+    private static let probeFastGraceSeconds: UInt64 = 750_000_000
+    private static let probeHardTimeoutSeconds: TimeInterval = 2.5
 
     @Published var checking: Bool = false
     @Published var availableUpdate: MacUpdateInfo? = nil
@@ -122,13 +352,93 @@ final class MacAppUpdater: ObservableObject {
 
     private var activeSession: URLSession? = nil
     private var activeTask: URLSessionDownloadTask? = nil
+    private var activeDelegate: MacDmgDownloadDelegate? = nil
+    private var activeProbeTask: Task<Void, Never>? = nil
+    private var downloadGeneration: UInt64 = 0
     private var hasRunStartupCheck: Bool = false
     private let skippedVersionKey = "qlink.mac.skippedUpdateVersion"
 
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "2.2.9"
+            .nilIfEmpty ?? "2.3.0"
+    }
+
+    nonisolated static func isOfficialGitHubReleaseURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("https://github.com/Bireo/Qlink/"),
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com",
+              !trimmed.contains("/downloads/") else {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func buildCandidateURLs(forCanonicalGitHubURL raw: String) -> [URL] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let canonical = URL(string: trimmed) else { return [] }
+        guard isOfficialGitHubReleaseURL(trimmed) else {
+            return [canonical]
+        }
+        var urls: [URL] = [canonical]
+        for prefix in githubMirrorPrefixes {
+            if let mirrored = URL(string: prefix + trimmed) {
+                urls.append(mirrored)
+            }
+        }
+        return urls
+    }
+
+    nonisolated static func isRejectedBinaryContentType(_ response: URLResponse?) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        let mime = (http.mimeType ?? "").lowercased()
+        let rawHeader = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let combined = mime + ";" + rawHeader
+        return combined.contains("text/html")
+            || combined.contains("application/json")
+            || combined.contains("application/xhtml+xml")
+    }
+
+    nonisolated static func rankDownloadCandidates(
+        canonicalURL: URL,
+        allCandidates: [URL],
+        probeLatencies: [URL: TimeInterval]
+    ) -> [URL] {
+        guard allCandidates.count > 1 else { return allCandidates }
+        var ranked: [URL] = []
+        var seen: Set<URL> = []
+
+        func appendUnique(_ url: URL) {
+            if seen.insert(url).inserted {
+                ranked.append(url)
+            }
+        }
+
+        if let directLatency = probeLatencies[canonicalURL], directLatency <= directFastThresholdSeconds {
+            appendUnique(canonicalURL)
+        }
+
+        let sortedSucceeded = probeLatencies
+            .sorted { lhs, rhs in
+                if lhs.value == rhs.value {
+                    return lhs.key.absoluteString < rhs.key.absoluteString
+                }
+                return lhs.value < rhs.value
+            }
+            .map(\.key)
+        for url in sortedSucceeded {
+            appendUnique(url)
+        }
+
+        for url in allCandidates where url != canonicalURL {
+            appendUnique(url)
+        }
+
+        // Direct official GitHub Releases is always guaranteed as fallback
+        appendUnique(canonicalURL)
+        return ranked
     }
 
     func checkOnStartupIfNeeded(account: MacAccountStore) {
@@ -141,43 +451,105 @@ final class MacAppUpdater: ObservableObject {
         }
     }
 
+    private nonisolated static func parseManifest(_ data: Data, requireNonEmptyVersion: Bool) -> ParsedMacManifest? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let macObj = obj["macos"] as? [String: Any]
+        let macVer = (macObj?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let topVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetVer = macVer.isEmpty ? topVer : macVer
+        if requireNonEmptyVersion && targetVer.isEmpty {
+            return nil
+        }
+        let rawMacURL = (macObj?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notes = (obj["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty ?? "性能优化与稳定性提升"
+        let sha256 = (macObj?["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let size = (macObj?["size"] as? NSNumber)?.int64Value ?? 0
+        let mandatory = (obj["mandatory"] as? Bool) ?? false
+
+        return ParsedMacManifest(
+            targetVersion: targetVer,
+            rawMacURL: rawMacURL,
+            notes: notes,
+            sha256: sha256,
+            size: size,
+            mandatory: mandatory
+        )
+    }
+
+    private nonisolated static func fetchManifest(
+        url: URL,
+        session: URLSession,
+        userAgent: String,
+        requireNonEmptyVersion: Bool
+    ) async -> ManifestRaceOutcome {
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            guard (200...299).contains(code) else {
+                return .failure("HTTP \(code)")
+            }
+            guard let parsed = parseManifest(data, requireNonEmptyVersion: requireNonEmptyVersion) else {
+                return .failure("更新清单解析失败")
+            }
+            return .success(parsed)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
     func checkForUpdate(account: MacAccountStore, manual: Bool) async {
         guard !checking else { return }
         checking = true
         defer { checking = false }
 
-        // Hard rule: production updates pull strictly from GitHub Releases (zero Aliyun traffic).
-        let candidates: [String] = DevTelemetry.isDevChannel
-            ? [HubAccountClient.normalizeHttp(account.hubHttp) + "/api/update/dev"]
-            : [
-                "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json",
-                "https://typeflow.l.cd/api/qlink/update/latest",
-            ]
-
-        var matchedObj: [String: Any]? = nil
-        var lastError: String? = nil
-
-        for candidate in candidates {
-            guard let url = URL(string: candidate) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 15)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("Qlink-macOS-Updater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-            do {
-                let (data, resp) = try await account.configuredHttpSession.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
-                if (200...299).contains(code),
-                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    matchedObj = obj
-                    break
-                }
-                lastError = "HTTP \(code)"
-            } catch {
-                lastError = error.localizedDescription
-            }
+        // Hard rule: production updates pull strictly from GitHub Releases + verified public HTTPS mirrors (zero Aliyun traffic).
+        let isDev = DevTelemetry.isDevChannel
+        let candidateURLs: [URL]
+        if isDev {
+            let devUrlStr = HubAccountClient.normalizeHttp(account.hubHttp) + "/api/update/dev"
+            candidateURLs = URL(string: devUrlStr).map { [$0] } ?? []
+        } else {
+            candidateURLs = Self.buildCandidateURLs(forCanonicalGitHubURL: Self.canonicalManifestURL)
         }
 
-        guard let obj = matchedObj else {
+        let session = account.configuredHttpSession
+        let userAgent = "Qlink-macOS-Updater/\(currentVersion)"
+        let requireNonEmptyVersion = !isDev
+
+        let (matchedManifest, lastError): (ParsedMacManifest?, String?) = await withTaskGroup(of: ManifestRaceOutcome.self) { group in
+            for url in candidateURLs {
+                group.addTask {
+                    await Self.fetchManifest(
+                        url: url,
+                        session: session,
+                        userAgent: userAgent,
+                        requireNonEmptyVersion: requireNonEmptyVersion
+                    )
+                }
+            }
+            var firstError: String? = nil
+            while let outcome = await group.next() {
+                switch outcome {
+                case .success(let manifest):
+                    group.cancelAll()
+                    return (manifest, nil)
+                case .failure(let err):
+                    if firstError == nil {
+                        firstError = err
+                    }
+                }
+            }
+            return (nil, firstError)
+        }
+
+        guard let manifest = matchedManifest else {
             if manual {
                 let msg = "检查更新失败：\(lastError ?? "无法连接 GitHub 更新源")"
                 statusText = msg
@@ -186,10 +558,7 @@ final class MacAppUpdater: ObservableObject {
             return
         }
 
-        let macObj = obj["macos"] as? [String: Any]
-        let macVer = (macObj?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let topVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let targetVer = macVer.isEmpty ? topVer : macVer
+        let targetVer = manifest.targetVersion
 
         guard !targetVer.isEmpty else {
             if manual {
@@ -200,26 +569,26 @@ final class MacAppUpdater: ObservableObject {
         }
 
         if Self.isVersionNewer(targetVer, than: currentVersion) {
-            let rawUrl = (macObj?["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawUrl = manifest.rawMacURL
             let fallbackUrl = "https://github.com/Bireo/Qlink/releases/download/v\(targetVer)/Qlink-macOS-\(targetVer).dmg"
-            let finalUrlStr = (!rawUrl.isEmpty && !rawUrl.contains("/downloads/")) ? rawUrl : fallbackUrl
+            let finalUrlStr: String
+            if isDev {
+                finalUrlStr = (!rawUrl.isEmpty && !rawUrl.contains("/downloads/")) ? rawUrl : fallbackUrl
+            } else {
+                finalUrlStr = Self.isOfficialGitHubReleaseURL(rawUrl) ? rawUrl : fallbackUrl
+            }
             guard let dlUrl = URL(string: finalUrlStr),
                   let pageUrl = URL(string: "https://github.com/Bireo/Qlink/releases/tag/v\(targetVer)") else {
                 return
             }
-            let notes = (obj["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                .nilIfEmpty ?? "性能优化与稳定性提升"
-            let sha256 = (macObj?["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let size = (macObj?["size"] as? NSNumber)?.int64Value ?? 0
-            let mandatory = (obj["mandatory"] as? Bool) ?? false
 
             let info = MacUpdateInfo(
                 version: targetVer,
-                notes: notes,
+                notes: manifest.notes,
                 downloadURL: dlUrl,
-                sha256: sha256,
-                size: size,
-                mandatory: mandatory,
+                sha256: manifest.sha256,
+                size: manifest.size,
+                mandatory: manifest.mandatory,
                 releasePageURL: pageUrl
             )
             if availableUpdate?.version != info.version {
@@ -229,7 +598,7 @@ final class MacAppUpdater: ObservableObject {
             statusText = "发现新版本 v\(targetVer)（当前 v\(currentVersion)）"
 
             let skipped = UserDefaults.standard.string(forKey: skippedVersionKey) ?? ""
-            if manual || mandatory || skipped != targetVer {
+            if manual || manifest.mandatory || skipped != targetVer {
                 showUpdateSheet = true
             }
             if manual {
@@ -272,6 +641,11 @@ final class MacAppUpdater: ObservableObject {
     }
 
     func cancelDownload() {
+        downloadGeneration &+= 1
+        activeProbeTask?.cancel()
+        activeProbeTask = nil
+        activeDelegate?.stop()
+        activeDelegate = nil
         activeTask?.cancel()
         activeTask = nil
         activeSession?.invalidateAndCancel()
@@ -312,15 +686,175 @@ final class MacAppUpdater: ObservableObject {
         beginNetworkDownload(info: info, finalFile: finalFile, account: account)
     }
 
+    private nonisolated static func probeSingleRoute(
+        url: URL,
+        session: URLSession,
+        userAgent: String
+    ) async -> TimeInterval? {
+        var req = URLRequest(url: url, timeoutInterval: probeHardTimeoutSeconds)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse,
+                  (http.statusCode == 200 || http.statusCode == 206),
+                  !isRejectedBinaryContentType(http),
+                  !data.isEmpty else {
+                return nil
+            }
+            return max(0.001, ProcessInfo.processInfo.systemUptime - started)
+        } catch {
+            return nil
+        }
+    }
+
+    private nonisolated static func probeDownloadRoutes(
+        canonicalURL: URL,
+        probeURLs: [URL],
+        probeSession: URLSession,
+        userAgent: String
+    ) async -> [URL: TimeInterval] {
+        defer { probeSession.invalidateAndCancel() }
+        guard !probeURLs.isEmpty else { return [:] }
+
+        return await withTaskGroup(of: RouteProbeEvent.self) { group in
+            for url in probeURLs {
+                group.addTask {
+                    let latency = await probeSingleRoute(url: url, session: probeSession, userAgent: userAgent)
+                    return .result(url: url, latency: latency)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: probeFastGraceSeconds)
+                return .fastGraceElapsed
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(probeHardTimeoutSeconds * 1_000_000_000))
+                return .hardTimeout
+            }
+
+            var latencies: [URL: TimeInterval] = [:]
+            var completedProbes = 0
+            var graceElapsed = false
+
+            while let event = await group.next() {
+                switch event {
+                case .result(let url, let latency):
+                    completedProbes += 1
+                    if let latency {
+                        latencies[url] = latency
+                        if url == canonicalURL && latency <= directFastThresholdSeconds {
+                            group.cancelAll()
+                            return latencies
+                        }
+                    }
+                    if graceElapsed && !latencies.isEmpty {
+                        group.cancelAll()
+                        return latencies
+                    }
+                    if completedProbes >= probeURLs.count {
+                        group.cancelAll()
+                        return latencies
+                    }
+                case .fastGraceElapsed:
+                    graceElapsed = true
+                    if !latencies.isEmpty {
+                        group.cancelAll()
+                        return latencies
+                    }
+                case .hardTimeout:
+                    group.cancelAll()
+                    return latencies
+                }
+            }
+            return latencies
+        }
+    }
+
     private func beginNetworkDownload(info: MacUpdateInfo, finalFile: URL, account: MacAccountStore) {
         cancelDownload()
+        let gen = downloadGeneration
+        downloadPhase = .downloading(downloaded: 0, total: info.size, bytesPerSec: 0)
+
+        let allCandidates = Self.buildCandidateURLs(forCanonicalGitHubURL: info.downloadURL.absoluteString)
+        guard allCandidates.count > 1 else {
+            let directCandidates = allCandidates.isEmpty ? [info.downloadURL] : allCandidates
+            startCandidateDownload(
+                index: 0,
+                candidates: directCandidates,
+                info: info,
+                finalFile: finalFile,
+                account: account,
+                generation: gen
+            )
+            return
+        }
+
+        // Probe Direct GitHub + top 3 verified mirrors (64 KiB Range, 2.5s cap)
+        let probeURLs = Array(allCandidates.prefix(4))
+        let probeCfg = account.configuredHttpSession.configuration.copy() as? URLSessionConfiguration
+            ?? URLSessionConfiguration.ephemeral
+        probeCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        probeCfg.timeoutIntervalForRequest = Self.probeHardTimeoutSeconds
+        probeCfg.timeoutIntervalForResource = Self.probeHardTimeoutSeconds
+        let probeSession = URLSession(configuration: probeCfg)
+        let userAgent = "Qlink-macOS-Updater/\(currentVersion)"
+
+        activeProbeTask = Task { [weak self] in
+            let latencies = await Self.probeDownloadRoutes(
+                canonicalURL: info.downloadURL,
+                probeURLs: probeURLs,
+                probeSession: probeSession,
+                userAgent: userAgent
+            )
+            guard let self, self.downloadGeneration == gen else { return }
+            self.activeProbeTask = nil
+            let ranked = Self.rankDownloadCandidates(
+                canonicalURL: info.downloadURL,
+                allCandidates: allCandidates,
+                probeLatencies: latencies
+            )
+            self.startCandidateDownload(
+                index: 0,
+                candidates: ranked,
+                info: info,
+                finalFile: finalFile,
+                account: account,
+                generation: gen
+            )
+        }
+    }
+
+    private func startCandidateDownload(
+        index: Int,
+        candidates: [URL],
+        info: MacUpdateInfo,
+        finalFile: URL,
+        account: MacAccountStore,
+        generation gen: UInt64
+    ) {
+        guard downloadGeneration == gen, index < candidates.count else { return }
+
+        activeDelegate?.stop()
+        activeDelegate = nil
+        activeTask?.cancel()
+        activeTask = nil
+        activeSession?.invalidateAndCancel()
+        activeSession = nil
+
+        let candidateURL = candidates[index]
+        let hasFallback = (index + 1) < candidates.count
         downloadPhase = .downloading(downloaded: 0, total: info.size, bytesPerSec: 0)
 
         let delegate = MacDmgDownloadDelegate(
+            hasFallback: hasFallback,
             onProgress: { [weak self] downloaded, expected, speed in
                 let total = expected > 0 ? expected : info.size
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.downloadGeneration == gen else { return }
                     if case .downloading = self.downloadPhase {
                         self.downloadPhase = .downloading(downloaded: downloaded, total: total, bytesPerSec: speed)
                     }
@@ -328,7 +862,8 @@ final class MacAppUpdater: ObservableObject {
             },
             onComplete: { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.downloadGeneration == gen else { return }
+                    self.activeDelegate = nil
                     self.activeTask = nil
                     self.activeSession?.finishTasksAndInvalidate()
                     self.activeSession = nil
@@ -338,11 +873,28 @@ final class MacAppUpdater: ObservableObject {
                         let nsErr = err as NSError
                         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                             self.downloadPhase = .idle
+                        } else if hasFallback {
+                            self.startCandidateDownload(
+                                index: index + 1,
+                                candidates: candidates,
+                                info: info,
+                                finalFile: finalFile,
+                                account: account,
+                                generation: gen
+                            )
                         } else {
                             self.downloadPhase = .failed(err.localizedDescription)
                         }
                     case .success(let stagingFile):
-                        self.verifyAndOpenDmg(stagingFile: stagingFile, finalFile: finalFile, expectedSha: info.sha256)
+                        self.verifyAndOpenDmg(
+                            stagingFile: stagingFile,
+                            finalFile: finalFile,
+                            info: info,
+                            candidates: candidates,
+                            candidateIndex: index,
+                            account: account,
+                            generation: gen
+                        )
                     }
                 }
             }
@@ -350,19 +902,31 @@ final class MacAppUpdater: ObservableObject {
 
         let cfg = account.configuredHttpSession.configuration.copy() as? URLSessionConfiguration
             ?? URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 600
-        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-        var req = URLRequest(url: info.downloadURL)
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: delegate.delegateQueue)
+        var req = URLRequest(url: candidateURL)
         req.setValue("Qlink-macOS-Updater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let task = session.downloadTask(with: req)
+        delegate.attachAndStartWatchdog(task: task)
+        activeDelegate = delegate
         activeSession = session
         activeTask = task
         task.resume()
     }
 
-    private func verifyAndOpenDmg(stagingFile: URL, finalFile: URL, expectedSha: String) {
+    private func verifyAndOpenDmg(
+        stagingFile: URL,
+        finalFile: URL,
+        info: MacUpdateInfo,
+        candidates: [URL],
+        candidateIndex: Int,
+        account: MacAccountStore,
+        generation gen: UInt64
+    ) {
         downloadPhase = .verifying
+        let expectedSha = info.sha256
         Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default
             defer {
@@ -370,34 +934,46 @@ final class MacAppUpdater: ObservableObject {
                     try? fm.removeItem(at: stagingFile)
                 }
             }
+            let outcome: DmgVerificationOutcome
             let size = (try? fm.attributesOfItem(atPath: stagingFile.path)[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0 else {
-                await MainActor.run {
-                    self?.downloadPhase = .failed("下载的安装包为空，请重试或改用浏览器下载")
-                }
-                return
-            }
-            if !expectedSha.isEmpty {
-                guard let actual = Self.computeSha256Hex(fileURL: stagingFile),
-                      actual.caseInsensitiveCompare(expectedSha) == .orderedSame else {
-                    await MainActor.run {
-                        self?.downloadPhase = .failed("SHA-256 完整性校验失败，请重试下载")
+            if size <= 0 {
+                outcome = .retryableFailure("下载的安装包为空，请重试或改用浏览器下载")
+            } else if !expectedSha.isEmpty,
+                      Self.computeSha256Hex(fileURL: stagingFile)?.lowercased() != expectedSha.lowercased() {
+                outcome = .retryableFailure("SHA-256 完整性校验失败，请重试下载")
+            } else {
+                do {
+                    if fm.fileExists(atPath: finalFile.path) {
+                        try fm.removeItem(at: finalFile)
                     }
-                    return
+                    try fm.moveItem(at: stagingFile, to: finalFile)
+                    outcome = .ready(finalFile)
+                } catch {
+                    outcome = .fatalFailure("保存安装包失败：\(error.localizedDescription)")
                 }
             }
-            do {
-                if fm.fileExists(atPath: finalFile.path) {
-                    try fm.removeItem(at: finalFile)
-                }
-                try fm.moveItem(at: stagingFile, to: finalFile)
-                await MainActor.run {
-                    self?.downloadPhase = .ready(finalFile)
-                    NSWorkspace.shared.open(finalFile)
-                }
-            } catch {
-                await MainActor.run {
-                    self?.downloadPhase = .failed("保存安装包失败：\(error.localizedDescription)")
+
+            await MainActor.run {
+                guard let self, self.downloadGeneration == gen else { return }
+                switch outcome {
+                case .ready(let fileURL):
+                    self.downloadPhase = .ready(fileURL)
+                    NSWorkspace.shared.open(fileURL)
+                case .retryableFailure(let message):
+                    if candidateIndex + 1 < candidates.count {
+                        self.startCandidateDownload(
+                            index: candidateIndex + 1,
+                            candidates: candidates,
+                            info: info,
+                            finalFile: finalFile,
+                            account: account,
+                            generation: gen
+                        )
+                    } else {
+                        self.downloadPhase = .failed(message)
+                    }
+                case .fatalFailure(let message):
+                    self.downloadPhase = .failed(message)
                 }
             }
         }
@@ -416,14 +992,14 @@ final class MacAppUpdater: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func isVersionNewer(_ lhs: String, than rhs: String) -> Bool {
+    nonisolated static func isVersionNewer(_ lhs: String, than rhs: String) -> Bool {
         let a = lhs.trimmingCharacters(in: CharacterSet(charactersIn: " vV\t\n"))
         let b = rhs.trimmingCharacters(in: CharacterSet(charactersIn: " vV\t\n"))
         guard !a.isEmpty else { return false }
         return a.compare(b, options: .numeric) == .orderedDescending
     }
 
-    static func formatBytes(_ bytes: Int64) -> String {
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "-- MB" }
         let mb = Double(bytes) / (1024.0 * 1024.0)
         if mb >= 1.0 {

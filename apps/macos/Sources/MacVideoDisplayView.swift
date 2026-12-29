@@ -28,6 +28,7 @@ struct MacVideoDisplayView: NSViewRepresentable {
     var completedStrokes: [MacAnnotationStroke] = []
     var onExitMouseLock: (() -> Void)? = nil
     var onCompleteAnnotationStroke: (([CGPoint]) -> Void)? = nil
+    var onDisplayPropertiesChanged: ((_ backingScaleFactor: CGFloat, _ maxRefreshHz: Int) -> Void)? = nil
 
     func makeNSView(context: Context) -> RemoteCanvasNSView {
         let view = RemoteCanvasNSView(controller: controller)
@@ -51,6 +52,7 @@ struct MacVideoDisplayView: NSViewRepresentable {
         nsView.completedStrokes = completedStrokes
         nsView.onExitMouseLock = onExitMouseLock
         nsView.onCompleteAnnotationStroke = onCompleteAnnotationStroke
+        nsView.onDisplayPropertiesChanged = onDisplayPropertiesChanged
         nsView.updateCursorState(shapeId: cursorShapeId, visible: remoteCursorVisible)
         nsView.setMouseLocked(mouseLocked)
     }
@@ -91,17 +93,21 @@ struct MacVideoDisplayView: NSViewRepresentable {
         }
         var onExitMouseLock: (() -> Void)?
         var onCompleteAnnotationStroke: (([CGPoint]) -> Void)?
+        var onDisplayPropertiesChanged: ((_ backingScaleFactor: CGFloat, _ maxRefreshHz: Int) -> Void)?
 
         private var trackingArea: NSTrackingArea?
         private var lastModifierFlags: NSEvent.ModifierFlags = []
         private var isMouseLocked: Bool = false
-        private var cursorHiddenByLock: Bool = false
+        nonisolated(unsafe) private var cursorHiddenByLock: Bool = false
         private var remoteShapeId: Int = 0
         private var remoteCursorVisible: Bool = true
         nonisolated(unsafe) private var pendingHideCursorTask: Task<Void, Never>?
         private let transientHideDebounceNs: UInt64 = 250_000_000
         private var activeStrokePoints: [CGPoint] = []
         private let annotationHostLayer = CALayer()
+        private var currentBackingScaleFactor: CGFloat = 1.0
+        private var lastReportedBackingScaleFactor: CGFloat = 0
+        private var lastReportedScreenRefreshHz: Int = 0
 
         // NSTextInputClient IME state
         private var markedTextStorage = NSMutableAttributedString()
@@ -111,8 +117,11 @@ struct MacVideoDisplayView: NSViewRepresentable {
         private var imeWasComposing = false
         private var suppressedKeyUpCodes: Set<UInt16> = []
 
-        private var resignKeyObserver: NSObjectProtocol?
-        private var resignActiveObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var screenChangeObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var backingChangeObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
 
         init(controller: H264DisplayLayerController) {
             self.controller = controller
@@ -148,14 +157,30 @@ struct MacVideoDisplayView: NSViewRepresentable {
             pendingHideCursorTask = nil
             if let obs = resignKeyObserver {
                 NotificationCenter.default.removeObserver(obs)
+                resignKeyObserver = nil
             }
             if let obs = resignActiveObserver {
                 NotificationCenter.default.removeObserver(obs)
+                resignActiveObserver = nil
+            }
+            if let obs = screenChangeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                screenChangeObserver = nil
+            }
+            if let obs = backingChangeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                backingChangeObserver = nil
+            }
+            if let obs = screenParametersObserver {
+                NotificationCenter.default.removeObserver(obs)
+                screenParametersObserver = nil
             }
             if cursorHiddenByLock {
                 CGAssociateMouseAndMouseCursorPosition(1)
-                NSCursor.unhide()
                 cursorHiddenByLock = false
+                DispatchQueue.main.async {
+                    NSCursor.unhide()
+                }
             }
         }
 
@@ -172,6 +197,18 @@ struct MacVideoDisplayView: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(obs)
                 resignActiveObserver = nil
             }
+            if let obs = screenChangeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                screenChangeObserver = nil
+            }
+            if let obs = backingChangeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                backingChangeObserver = nil
+            }
+            if let obs = screenParametersObserver {
+                NotificationCenter.default.removeObserver(obs)
+                screenParametersObserver = nil
+            }
 
             guard let win = window else {
                 forceUnlockMouseIfNeeded(notifyOwner: true)
@@ -185,27 +222,101 @@ struct MacVideoDisplayView: NSViewRepresentable {
                 object: win,
                 queue: .main
             ) { [weak self] _ in
-                self?.forceUnlockMouseIfNeeded(notifyOwner: true)
+                Task { @MainActor [weak self] in
+                    self?.forceUnlockMouseIfNeeded(notifyOwner: true)
+                }
             }
             resignActiveObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.didResignActiveNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.forceUnlockMouseIfNeeded(notifyOwner: true)
+                Task { @MainActor [weak self] in
+                    self?.forceUnlockMouseIfNeeded(notifyOwner: true)
+                }
+            }
+            screenChangeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncWindowDisplayProperties()
+                }
+            }
+            backingChangeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeBackingPropertiesNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncWindowDisplayProperties()
+                }
+            }
+            screenParametersObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncWindowDisplayProperties()
+                }
+            }
+            syncWindowDisplayProperties()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            syncWindowDisplayProperties()
+        }
+
+        private func syncWindowDisplayProperties() {
+            let rawScale = window?.backingScaleFactor ?? 0
+            let scale = rawScale > 0
+                ? rawScale
+                : (window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0)
+            let maxHz: Int
+            if #available(macOS 12.0, *) {
+                maxHz = max(30, window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60)
+            } else {
+                maxHz = 60
+            }
+
+            currentBackingScaleFactor = scale
+            let scaleChanged = abs(scale - lastReportedBackingScaleFactor) > 0.001
+            let hzChanged = maxHz != lastReportedScreenRefreshHz
+            if scaleChanged || hzChanged {
+                lastReportedBackingScaleFactor = scale
+                lastReportedScreenRefreshHz = maxHz
+            }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            controller.displayLayer.contentsScale = scale
+            annotationHostLayer.contentsScale = scale
+            CATransaction.commit()
+            refreshAnnotationLayer()
+
+            if scaleChanged || hzChanged {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDisplayPropertiesChanged?(scale, maxHz)
+                }
             }
         }
 
         override func layout() {
             super.layout()
+            let rawScale = window?.backingScaleFactor ?? 0
+            let scale = rawScale > 0
+                ? rawScale
+                : (window?.screen?.backingScaleFactor ?? currentBackingScaleFactor)
+            currentBackingScaleFactor = scale
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             controller.displayLayer.frame = bounds
             annotationHostLayer.frame = bounds
-            if let scale = window?.backingScaleFactor {
-                controller.displayLayer.contentsScale = scale
-                annotationHostLayer.contentsScale = scale
-            }
+            controller.displayLayer.contentsScale = scale
+            annotationHostLayer.contentsScale = scale
             CATransaction.commit()
             refreshAnnotationLayer()
         }
@@ -546,6 +657,7 @@ struct MacVideoDisplayView: NSViewRepresentable {
             let nsColor = nsColorFromArgb(colorArgb)
             let shape = CAShapeLayer()
             shape.frame = bounds
+            shape.contentsScale = currentBackingScaleFactor
             shape.fillColor = points.count == 1 ? nsColor.cgColor : nil
             shape.strokeColor = nsColor.cgColor
             shape.lineWidth = CGFloat(max(1.5, min(20.0, thickness)))

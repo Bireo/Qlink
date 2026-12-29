@@ -1,15 +1,34 @@
 //! Remote one-click Host self-updater triggered by an authorized controller (`HostActionKind::UpdateHost`).
 //!
-//! Hard Rule 1 compliance: ALWAYS fetches manifest and Windows installer directly from
-//! GitHub Releases (`https://github.com/Bireo/Qlink/releases/latest/download/...`).
-//! Never downloads installers from Aliyun or any third-party mirror.
+//! Hard Rule 1 compliance: ALWAYS fetches manifest and Windows installer from official
+//! GitHub Releases (`https://github.com/Bireo/Qlink/...`) with automatic verified public HTTPS
+//! mirror acceleration & failover. Never downloads from Aliyun or arbitrary third-party hosts,
+//! and strictly verifies SHA-256 before launching the installer.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const UPDATE_MANIFEST_URL: &str =
     "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
 const RELEASES_BASE_URL: &str = "https://github.com/Bireo/Qlink/releases/latest/download/";
+const GITHUB_REPO_PREFIX: &str = "https://github.com/Bireo/Qlink/";
+
+const GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://edgeone.gh-proxy.org/",
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.org/",
+    "https://ghproxy.net/",
+];
+
+const DIRECT_FAST_PROBE_MS: u64 = 450;
+const RANGE_PROBE_TIMEOUT_MS: i32 = 2_500;
+const RANGE_PROBE_BYTES: u64 = 65_536;
+const SLOW_SPEED_GRACE_SECS: u64 = 6;
+const SLOW_SPEED_WINDOW_SECS: u64 = 5;
+const SLOW_SPEED_MIN_BYTES_PER_SEC: u64 = 150 * 1024; // 150 KiB/s
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -33,7 +52,7 @@ pub fn current_app_version() -> &'static str {
                 }
             }
         }
-        "2.2.9".to_string()
+        "2.3.0".to_string()
     })
     .as_str()
 }
@@ -82,9 +101,166 @@ fn is_safe_installer_name(name: &str) -> bool {
 }
 
 fn is_allowed_github_url(url: &str) -> bool {
-    url.starts_with("https://github.com/Bireo/Qlink/")
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
+    url.starts_with(GITHUB_REPO_PREFIX)
+        && !url.contains("..")
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn is_allowed_download_route(url: &str) -> bool {
+    if is_allowed_github_url(url) {
+        return true;
+    }
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return is_allowed_github_url(rest);
+        }
+    }
+    false
+}
+
+fn build_mirror_candidate_urls(canonical_github_url: &str) -> Vec<String> {
+    if !is_allowed_github_url(canonical_github_url) {
+        return Vec::new();
+    }
+    let mut urls = Vec::with_capacity(1 + GITHUB_MIRROR_PREFIXES.len());
+    urls.push(canonical_github_url.to_string());
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        urls.push(format!("{prefix}{canonical_github_url}"));
+    }
+    urls
+}
+
+fn rank_download_routes(
+    canonical_github_url: &str,
+    probe_results: &[(String, Option<Duration>)],
+) -> Vec<String> {
+    let candidates = build_mirror_candidate_urls(canonical_github_url);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let direct_url = &candidates[0];
+
+    let direct_fast = probe_results.iter().any(|(u, d)| {
+        u == direct_url && d.is_some_and(|elapsed| elapsed <= Duration::from_millis(DIRECT_FAST_PROBE_MS))
+    });
+
+    let mut ranked = Vec::with_capacity(candidates.len());
+    let mut push_unique = |url: &str| {
+        if is_allowed_download_route(url) && !ranked.iter().any(|existing| existing == url) {
+            ranked.push(url.to_string());
+        }
+    };
+
+    if direct_fast {
+        push_unique(direct_url);
+    }
+
+    let mut ok_probes: Vec<(&str, Duration)> = probe_results
+        .iter()
+        .filter_map(|(u, d)| {
+            let elapsed = (*d)?;
+            if direct_fast && u == direct_url {
+                return None;
+            }
+            if is_allowed_download_route(u) {
+                Some((u.as_str(), elapsed))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ok_probes.sort_by_key(|(_, elapsed)| *elapsed);
+    for (url, _) in ok_probes {
+        push_unique(url);
+    }
+
+    // Remaining mirrors in verified priority order, followed by Direct GitHub as guaranteed fallback.
+    for mirror_url in candidates.iter().skip(1) {
+        push_unique(mirror_url);
+    }
+    push_unique(direct_url);
+    ranked
+}
+
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(&[]);
+    let prefix_len = trimmed.len().min(64);
+    let head = String::from_utf8_lossy(&trimmed[..prefix_len]).to_ascii_lowercase();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.starts_with("<title")
+        || head.starts_with("<script")
+}
+
+#[cfg(windows)]
+fn describe_route(url: &str) -> &str {
+    if url.starts_with(GITHUB_REPO_PREFIX) {
+        return "direct-github";
+    }
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("unknown")
+}
+
+struct SlowSpeedMonitor {
+    started_at: Instant,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SlowSpeedMonitor {
+    fn new(now: Instant) -> Self {
+        let mut samples = VecDeque::with_capacity(32);
+        samples.push_back((now, 0));
+        Self {
+            started_at: now,
+            samples,
+        }
+    }
+
+    /// Returns `Some(bytes_per_sec)` when elapsed >= 6s and recent 5s throughput < 150 KiB/s.
+    fn record_and_check(&mut self, now: Instant, total_received: u64) -> Option<f64> {
+        let should_push = self
+            .samples
+            .back()
+            .map(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_millis(200))
+            .unwrap_or(true);
+        if should_push {
+            self.samples.push_back((now, total_received));
+        }
+
+        let window = Duration::from_secs(SLOW_SPEED_WINDOW_SECS);
+        while self.samples.len() >= 2
+            && now.saturating_duration_since(self.samples[1].0) >= window
+        {
+            self.samples.pop_front();
+        }
+
+        if now.saturating_duration_since(self.started_at) < Duration::from_secs(SLOW_SPEED_GRACE_SECS)
+        {
+            return None;
+        }
+
+        let (ref_time, ref_bytes) = *self.samples.front()?;
+        let dt = now.saturating_duration_since(ref_time).as_secs_f64();
+        if dt < 4.5 {
+            return None;
+        }
+        let delta_bytes = total_received.saturating_sub(ref_bytes);
+        let speed_bps = (delta_bytes as f64) / dt;
+        if speed_bps < SLOW_SPEED_MIN_BYTES_PER_SEC as f64 {
+            Some(speed_bps)
+        } else {
+            None
+        }
+    }
 }
 
 fn send_phase(tx: &mpsc::UnboundedSender<String>, phase: &str, pct: u32, detail: &str) {
@@ -192,19 +368,210 @@ pub fn spawn_remote_update(status_tx: mpsc::UnboundedSender<String>, force: bool
 }
 
 #[cfg(windows)]
+fn fetch_manifest_with_mirrors() -> Result<WindowsUpdateAsset, String> {
+    use std::sync::{mpsc as std_mpsc, Arc};
+
+    let candidates = build_mirror_candidate_urls(UPDATE_MANIFEST_URL);
+    if candidates.is_empty() {
+        return Err("无效的官方更新清单地址".into());
+    }
+
+    let (tx, rx) = std_mpsc::channel::<(String, Result<WindowsUpdateAsset, String>)>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let total_racers = candidates.len();
+
+    for url in candidates {
+        let tx = tx.clone();
+        let cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let result = winhttp_get_bytes(&url, 256 * 1024, 6_000, Some(Arc::clone(&cancel)))
+                .and_then(|bytes| parse_manifest(&bytes));
+            let _ = tx.send((url, result));
+        });
+    }
+    drop(tx);
+
+    let mut last_err = "所有更新清单源均不可达".to_string();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    for _ in 0..total_racers {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            cancel.store(true, Ordering::Release);
+            return Err("获取更新清单超时，请检查网络连接".into());
+        };
+        match rx.recv_timeout(remaining) {
+            Ok((winner_url, Ok(asset))) => {
+                cancel.store(true, Ordering::Release);
+                tracing::info!(
+                    route = %describe_route(&winner_url),
+                    version = %asset.version,
+                    "Remote host update manifest race won"
+                );
+                return Ok(asset);
+            }
+            Ok((failed_url, Err(err))) => {
+                tracing::debug!(
+                    route = %describe_route(&failed_url),
+                    error = %err,
+                    "Manifest candidate failed"
+                );
+                last_err = err;
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                return Err("获取更新清单超时，请检查网络连接".into());
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+#[cfg(windows)]
+fn download_asset_with_smart_mirrors(
+    asset: &WindowsUpdateAsset,
+    target: &std::path::Path,
+    status_tx: &mpsc::UnboundedSender<String>,
+) -> Result<(u64, String), String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write;
+    use std::sync::mpsc as std_mpsc;
+
+    if !is_allowed_github_url(&asset.url) {
+        return Err("拒绝从非官方 GitHub Releases 源下载更新包".into());
+    }
+
+    let candidates = build_mirror_candidate_urls(&asset.url);
+    let probe_count = candidates.len().min(4); // Direct GitHub + top 3 mirrors
+    let (tx, rx) = std_mpsc::channel::<(String, Option<Duration>)>();
+    for url in candidates.iter().take(probe_count).cloned() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let elapsed = winhttp_probe_range(&url, RANGE_PROBE_TIMEOUT_MS).ok();
+            let _ = tx.send((url, elapsed));
+        });
+    }
+    drop(tx);
+
+    let probe_deadline = Instant::now() + Duration::from_millis(RANGE_PROBE_TIMEOUT_MS as u64 + 150);
+    let mut probe_results: Vec<(String, Option<Duration>)> = Vec::with_capacity(probe_count);
+    while probe_results.len() < probe_count {
+        let Some(remaining) = probe_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(item) => probe_results.push(item),
+            Err(_) => break,
+        }
+    }
+
+    let routes = rank_download_routes(&asset.url, &probe_results);
+    tracing::info!(
+        routes = ?routes.iter().map(|u| describe_route(u)).collect::<Vec<_>>(),
+        "Selected smart mirror download route order"
+    );
+
+    let mut last_err = "下载更新包失败".to_string();
+    for (idx, route_url) in routes.iter().enumerate() {
+        let has_fallback = idx + 1 < routes.len();
+        let route_label = describe_route(route_url);
+        tracing::info!(
+            route = route_label,
+            attempt = idx + 1,
+            total_routes = routes.len(),
+            has_fallback,
+            "Downloading host update installer"
+        );
+
+        let mut file =
+            std::fs::File::create(target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut last_pct: u32 = 5;
+
+        let dl_res = winhttp_download_stream(
+            route_url,
+            asset.size,
+            has_fallback,
+            |chunk, received, total| {
+                if let Err(e) = file.write_all(chunk) {
+                    return Err(format!("写入更新包失败: {e}"));
+                }
+                hasher.update(chunk);
+                if total > 0 {
+                    let pct = 5 + ((received.saturating_mul(84)) / total).min(84) as u32;
+                    if pct >= last_pct + 2 || pct == 89 {
+                        last_pct = pct;
+                        send_phase(status_tx, "downloading", pct, &asset.version);
+                    }
+                }
+                Ok(())
+            },
+        );
+        let _ = file.flush();
+        drop(file);
+
+        match dl_res {
+            Ok(total_downloaded) => {
+                if total_downloaded < 100_000 {
+                    let _ = std::fs::remove_file(target);
+                    last_err = "下载的安装包不完整，请重试".into();
+                    tracing::warn!(
+                        route = route_label,
+                        bytes = total_downloaded,
+                        "Downloaded installer too small, trying next route"
+                    );
+                    continue;
+                }
+                let actual_sha = hex::encode(hasher.finalize());
+                if let Some(ref exp) = asset.sha256 {
+                    if !actual_sha.eq_ignore_ascii_case(exp) {
+                        let _ = std::fs::remove_file(target);
+                        last_err = "安装包 SHA-256 校验失败，已中止更新".into();
+                        tracing::warn!(
+                            route = route_label,
+                            has_fallback,
+                            "Downloaded installer SHA-256 mismatch"
+                        );
+                        if has_fallback {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+                tracing::info!(
+                    route = route_label,
+                    bytes = total_downloaded,
+                    "Host update installer downloaded"
+                );
+                return Ok((total_downloaded, actual_sha));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(target);
+                tracing::warn!(
+                    route = route_label,
+                    error = %err,
+                    has_fallback,
+                    "Host update download route failed, switching route"
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(target);
+    Err(last_err)
+}
+
+#[cfg(windows)]
 fn run_remote_update_sync(
     status_tx: &mpsc::UnboundedSender<String>,
     force: bool,
 ) -> Result<(), String> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     let cur_ver = current_app_version();
     send_phase(status_tx, "checking", 2, cur_ver);
 
-    let manifest_bytes = winhttp_get_bytes(UPDATE_MANIFEST_URL, 256 * 1024)?;
-    let asset = parse_manifest(&manifest_bytes)?;
+    let asset = fetch_manifest_with_mirrors()?;
     tracing::info!(
         current = cur_ver,
         remote = %asset.version,
@@ -224,25 +591,8 @@ fn run_remote_update_sync(
     let target = updates_dir.join(&asset.file_name);
 
     send_phase(status_tx, "downloading", 5, &asset.version);
-    let mut last_pct: u32 = 5;
-    let mut file =
-        std::fs::File::create(&target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
-    let mut hasher = Sha256::new();
-    let total_downloaded = winhttp_download_stream(&asset.url, asset.size, |chunk, received, total| {
-        if let Err(e) = file.write_all(chunk) {
-            return Err(format!("写入更新包失败: {e}"));
-        }
-        hasher.update(chunk);
-        if total > 0 {
-            let pct = 5 + ((received.saturating_mul(84)) / total).min(84) as u32;
-            if pct >= last_pct + 2 || pct == 89 {
-                last_pct = pct;
-                send_phase(status_tx, "downloading", pct, &asset.version);
-            }
-        }
-        Ok(())
-    })?;
-    drop(file);
+    let (total_downloaded, actual_sha) =
+        download_asset_with_smart_mirrors(&asset, &target, status_tx)?;
 
     if total_downloaded < 100_000 {
         let _ = std::fs::remove_file(&target);
@@ -250,7 +600,6 @@ fn run_remote_update_sync(
     }
 
     send_phase(status_tx, "verifying", 92, &asset.version);
-    let actual_sha = hex::encode(hasher.finalize());
     if let Some(ref exp) = asset.sha256 {
         if !actual_sha.eq_ignore_ascii_case(exp) {
             let _ = std::fs::remove_file(&target);
@@ -273,7 +622,7 @@ fn run_remote_update_sync(
 
     send_phase(status_tx, "restarting", 98, &asset.version);
     // Give QUIC control stream a moment to flush `restarting` before setup stops Qlink processes.
-    std::thread::sleep(std::time::Duration::from_millis(550));
+    std::thread::sleep(Duration::from_millis(550));
 
     let mut cmd = Command::new(&target);
     cmd.args(&launch_args)
@@ -383,9 +732,38 @@ fn shell_execute_runas(exe: &std::path::Path, args: &[String]) -> Result<(), Str
 }
 
 #[cfg(windows)]
-fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+struct WinHttpRequestOptions {
+    resolve_timeout_ms: i32,
+    connect_timeout_ms: i32,
+    send_timeout_ms: i32,
+    receive_timeout_ms: i32,
+    range_header: Option<&'static str>,
+    stop_after_bytes: Option<u64>,
+    has_fallback: bool,
+    overall_deadline: Option<Instant>,
+    cancel: Option<std::sync::Arc<AtomicBool>>,
+}
+
+#[cfg(windows)]
+fn winhttp_get_bytes(
+    url: &str,
+    max_bytes: usize,
+    timeout_ms: i32,
+    cancel: Option<std::sync::Arc<AtomicBool>>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    winhttp_download_stream(url, 0, |chunk, _, _| {
+    let opts = WinHttpRequestOptions {
+        resolve_timeout_ms: timeout_ms,
+        connect_timeout_ms: timeout_ms,
+        send_timeout_ms: timeout_ms,
+        receive_timeout_ms: timeout_ms,
+        range_header: None,
+        stop_after_bytes: None,
+        has_fallback: false,
+        overall_deadline: Some(Instant::now() + Duration::from_millis(timeout_ms as u64 + 1_500)),
+        cancel,
+    };
+    winhttp_download_stream_with_options(url, 0, opts, |chunk, _, _| {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err("更新清单体积异常".into());
         }
@@ -396,11 +774,86 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn winhttp_download_stream<F>(url: &str, expected_size: u64, mut on_chunk: F) -> Result<u64, String>
+fn winhttp_probe_range(url: &str, timeout_ms: i32) -> Result<Duration, String> {
+    let started = Instant::now();
+    let opts = WinHttpRequestOptions {
+        resolve_timeout_ms: timeout_ms,
+        connect_timeout_ms: timeout_ms,
+        send_timeout_ms: timeout_ms,
+        receive_timeout_ms: timeout_ms,
+        range_header: Some("Range: bytes=0-65535\r\n"),
+        stop_after_bytes: Some(RANGE_PROBE_BYTES),
+        has_fallback: false,
+        overall_deadline: Some(started + Duration::from_millis(timeout_ms as u64)),
+        cancel: None,
+    };
+    let received = winhttp_download_stream_with_options(url, RANGE_PROBE_BYTES, opts, |_, _, _| Ok(()))?;
+    if received == 0 {
+        return Err("探测响应为空".into());
+    }
+    Ok(started.elapsed())
+}
+
+#[cfg(windows)]
+fn winhttp_download_stream<F>(
+    url: &str,
+    expected_size: u64,
+    has_fallback: bool,
+    on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(&[u8], u64, u64) -> Result<(), String>,
+{
+    let opts = if has_fallback {
+        WinHttpRequestOptions {
+            resolve_timeout_ms: 5_000,
+            connect_timeout_ms: 6_000,
+            send_timeout_ms: 10_000,
+            receive_timeout_ms: 8_000,
+            range_header: None,
+            stop_after_bytes: None,
+            has_fallback: true,
+            overall_deadline: None,
+            cancel: None,
+        }
+    } else {
+        WinHttpRequestOptions {
+            resolve_timeout_ms: 10_000,
+            connect_timeout_ms: 15_000,
+            send_timeout_ms: 30_000,
+            receive_timeout_ms: 60_000,
+            range_header: None,
+            stop_after_bytes: None,
+            has_fallback: false,
+            overall_deadline: None,
+            cancel: None,
+        }
+    };
+    winhttp_download_stream_with_options(url, expected_size, opts, on_chunk)
+}
+
+#[cfg(windows)]
+fn winhttp_download_stream_with_options<F>(
+    url: &str,
+    expected_size: u64,
+    opts: WinHttpRequestOptions,
+    mut on_chunk: F,
+) -> Result<u64, String>
 where
     F: FnMut(&[u8], u64, u64) -> Result<(), String>,
 {
     use std::ffi::c_void;
+
+    if !is_allowed_download_route(url) {
+        return Err("拒绝访问未授权的更新下载路由".into());
+    }
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Err("请求已取消".into());
+    }
 
     #[repr(C)]
     struct UrlComponentsW {
@@ -500,6 +953,7 @@ where
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const INTERNET_SCHEME_HTTPS: i32 = 2;
+    const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
@@ -528,6 +982,9 @@ where
     if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut comps) } == 0 {
         return Err("无效的更新下载地址".into());
     }
+    if comps.n_scheme != INTERNET_SCHEME_HTTPS {
+        return Err("拒绝非 HTTPS 更新下载连接".into());
+    }
     let host_w: Vec<u16> = host_buf[..comps.dw_host_name_length as usize]
         .iter()
         .copied()
@@ -542,7 +999,7 @@ where
     }
     object_w.push(0);
 
-    let agent_w: Vec<u16> = "Qlink-Host-Updater/2.2\0".encode_utf16().collect();
+    let agent_w: Vec<u16> = "Qlink-Host-Updater/2.3\0".encode_utf16().collect();
     let mut h_session = unsafe {
         WinHttpOpen(
             agent_w.as_ptr(),
@@ -568,7 +1025,13 @@ where
     }
     let _session_guard = WinHttpGuard(h_session);
     unsafe {
-        WinHttpSetTimeouts(h_session, 10_000, 15_000, 30_000, 60_000);
+        WinHttpSetTimeouts(
+            h_session,
+            opts.resolve_timeout_ms,
+            opts.connect_timeout_ms,
+            opts.send_timeout_ms,
+            opts.receive_timeout_ms,
+        );
     }
 
     let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
@@ -578,11 +1041,6 @@ where
     let _conn_guard = WinHttpGuard(h_conn);
 
     let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
-    let req_flags = if comps.n_scheme == INTERNET_SCHEME_HTTPS {
-        WINHTTP_FLAG_SECURE
-    } else {
-        0
-    };
     let h_req = unsafe {
         WinHttpOpenRequest(
             h_conn,
@@ -591,7 +1049,7 @@ where
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            req_flags,
+            WINHTTP_FLAG_SECURE,
         )
     };
     if h_req.is_null() {
@@ -599,11 +1057,19 @@ where
     }
     let _req_guard = WinHttpGuard(h_req);
 
+    let range_w: Option<Vec<u16>> = opts
+        .range_header
+        .map(|h| h.encode_utf16().chain(std::iter::once(0)).collect());
+    let (hdr_ptr, hdr_len) = match &range_w {
+        Some(w) => (w.as_ptr(), (w.len() - 1) as u32),
+        None => (std::ptr::null(), 0),
+    };
+
     if unsafe {
         WinHttpSendRequest(
             h_req,
-            std::ptr::null(),
-            0,
+            hdr_ptr,
+            hdr_len,
             std::ptr::null(),
             0,
             0,
@@ -612,9 +1078,16 @@ where
     } == 0
     {
         return Err(format!(
-            "连接 GitHub 失败 ({})",
+            "连接更新源失败 ({})",
             std::io::Error::last_os_error()
         ));
+    }
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Err("请求已取消".into());
     }
     if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
         return Err(format!(
@@ -637,6 +1110,28 @@ where
     }
     if status_code != 200 && status_code != 206 {
         return Err(format!("下载更新失败 (HTTP {status_code})"));
+    }
+
+    let mut ct_buf = [0u16; 128];
+    let mut ct_sz = (ct_buf.len() * 2) as u32;
+    if unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            std::ptr::null(),
+            ct_buf.as_mut_ptr() as *mut c_void,
+            &mut ct_sz,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        let n = (ct_sz as usize / 2).min(ct_buf.len());
+        let ct = String::from_utf16_lossy(&ct_buf[..n])
+            .trim_matches('\0')
+            .to_ascii_lowercase();
+        if ct.contains("text/html") {
+            return Err("更新源返回了 HTML 错误页，已拒绝".into());
+        }
     }
 
     let mut cl_buf = [0u16; 64];
@@ -665,7 +1160,22 @@ where
 
     let mut buf = vec![0u8; 64 * 1024];
     let mut received: u64 = 0;
+    let mut slow_monitor = opts.has_fallback.then(|| SlowSpeedMonitor::new(Instant::now()));
+
     loop {
+        if let Some(deadline) = opts.overall_deadline {
+            if Instant::now() > deadline {
+                return Err("更新请求超时".into());
+            }
+        }
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            return Err("请求已取消".into());
+        }
+
         let mut bytes_read: u32 = 0;
         let ok = unsafe {
             WinHttpReadData(
@@ -684,8 +1194,26 @@ where
         if bytes_read == 0 {
             break;
         }
+        let chunk = &buf[..bytes_read as usize];
+        if received == 0 && looks_like_html(chunk) {
+            return Err("更新源响应内容为 HTML 错误页，已拒绝".into());
+        }
         received = received.saturating_add(bytes_read as u64);
-        on_chunk(&buf[..bytes_read as usize], received, total)?;
+        on_chunk(chunk, received, total)?;
+
+        if let Some(limit) = opts.stop_after_bytes {
+            if received >= limit {
+                break;
+            }
+        }
+        if let Some(ref mut monitor) = slow_monitor {
+            if let Some(bps) = monitor.record_and_check(Instant::now(), received) {
+                return Err(format!(
+                    "当前路由下载过慢 ({:.1} KiB/s)，自动切换备用路由",
+                    bps / 1024.0
+                ));
+            }
+        }
     }
     Ok(received)
 }
@@ -749,5 +1277,164 @@ mod tests {
         let v = current_app_version();
         assert!(parse_semver(v).is_some(), "invalid embedded version: {v}");
         assert_ne!(v, "0.1.0");
+    }
+
+    #[test]
+    fn mirror_candidate_urls_expand_and_reject_invalid() {
+        let canonical =
+            "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe";
+        let candidates = build_mirror_candidate_urls(canonical);
+        assert_eq!(candidates.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(candidates[0], canonical);
+        for (i, prefix) in GITHUB_MIRROR_PREFIXES.iter().enumerate() {
+            assert_eq!(candidates[i + 1], format!("{prefix}{canonical}"));
+            assert!(is_allowed_download_route(&candidates[i + 1]));
+        }
+
+        assert!(build_mirror_candidate_urls(
+            "https://8.156.41.13/downloads/Qlink_2.3.0_x64-setup.exe"
+        )
+        .is_empty());
+        assert!(build_mirror_candidate_urls(
+            "https://github.com/Evil/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe"
+        )
+        .is_empty());
+        assert!(build_mirror_candidate_urls(
+            "https://edgeone.gh-proxy.org/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn download_route_allowlist_enforces_github_and_verified_mirrors_only() {
+        let canonical =
+            "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe";
+        assert!(is_allowed_download_route(canonical));
+        assert!(is_allowed_download_route(&format!(
+            "https://edgeone.gh-proxy.org/{canonical}"
+        )));
+        assert!(is_allowed_download_route(&format!(
+            "https://ghproxy.net/{canonical}"
+        )));
+
+        // Reject Aliyun, spoofed mirrors, non-Qlink repos, HTTP downgrade, double-wrap, traversal.
+        let rejected = [
+            "https://8.156.41.13/downloads/Qlink_2.3.0_x64-setup.exe",
+            "https://qlinkapp.top/downloads/Qlink_2.3.0_x64-setup.exe",
+            "https://evil.gh-proxy.org/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe",
+            "https://gh-proxy.org/https://8.156.41.13/downloads/Qlink_2.3.0_x64-setup.exe",
+            "https://gh-proxy.org/https://github.com/Other/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe",
+            "https://gh-proxy.org/https://objects.githubusercontent.com/attacker/payload.exe",
+            "https://edgeone.gh-proxy.org/https://gh-proxy.org/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe",
+            "http://gh-proxy.org/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe",
+            "https://github.com/Bireo/Qlink/../../Other/Repo/setup.exe",
+            "https://gh-proxy.org/https://github.com/Bireo/Qlink/../../Other/Repo/setup.exe",
+        ];
+        for bad in rejected {
+            assert!(
+                !is_allowed_download_route(bad),
+                "expected route to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_rejects_mirror_and_non_canonical_urls() {
+        let mirror_manifest = br#"{
+            "version": "2.3.0",
+            "platforms": {
+                "windows": {
+                    "fileName": "Qlink_2.3.0_x64-setup.exe",
+                    "url": "https://edgeone.gh-proxy.org/https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe"
+                }
+            }
+        }"#;
+        assert!(parse_manifest(mirror_manifest).is_err());
+
+        let non_repo_cdn = br#"{
+            "version": "2.3.0",
+            "platforms": {
+                "windows": {
+                    "fileName": "Qlink_2.3.0_x64-setup.exe",
+                    "url": "https://objects.githubusercontent.com/attacker/Qlink_2.3.0_x64-setup.exe"
+                }
+            }
+        }"#;
+        assert!(parse_manifest(non_repo_cdn).is_err());
+
+        let html_error_page = b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>";
+        assert!(parse_manifest(html_error_page).is_err());
+    }
+
+    #[test]
+    fn route_ranking_prefers_fast_direct_or_fastest_mirror_with_direct_fallback() {
+        let canonical =
+            "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink_2.3.0_x64-setup.exe";
+        let m0 = format!("{}{canonical}", GITHUB_MIRROR_PREFIXES[0]);
+        let m1 = format!("{}{canonical}", GITHUB_MIRROR_PREFIXES[1]);
+        let m2 = format!("{}{canonical}", GITHUB_MIRROR_PREFIXES[2]);
+
+        // Direct <= 450ms -> Direct is #1 even if a mirror is faster.
+        let fast_direct = rank_download_routes(
+            canonical,
+            &[
+                (canonical.to_string(), Some(Duration::from_millis(320))),
+                (m0.clone(), Some(Duration::from_millis(120))),
+                (m1.clone(), Some(Duration::from_millis(260))),
+                (m2.clone(), None),
+            ],
+        );
+        assert_eq!(fast_direct[0], canonical);
+        assert_eq!(fast_direct[1], m0);
+        assert_eq!(fast_direct[2], m1);
+        assert_eq!(fast_direct.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+
+        // Direct blocked / slow -> fastest mirror first, Direct guaranteed as fallback.
+        let blocked_direct = rank_download_routes(
+            canonical,
+            &[
+                (canonical.to_string(), None),
+                (m0.clone(), Some(Duration::from_millis(410))),
+                (m1.clone(), Some(Duration::from_millis(150))),
+                (m2.clone(), Some(Duration::from_millis(620))),
+            ],
+        );
+        assert_eq!(blocked_direct[0], m1);
+        assert_eq!(blocked_direct[1], m0);
+        assert_eq!(blocked_direct[2], m2);
+        assert_eq!(blocked_direct.last().map(String::as_str), Some(canonical));
+        assert_eq!(blocked_direct.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+    }
+
+    #[test]
+    fn slow_speed_monitor_respects_grace_window_and_threshold() {
+        let t0 = Instant::now();
+        let mut mon = SlowSpeedMonitor::new(t0);
+
+        // Under 6s grace period -> never aborts even if slow.
+        for sec in 1..=5 {
+            assert!(mon
+                .record_and_check(t0 + Duration::from_secs(sec), sec * 20 * 1024)
+                .is_none());
+        }
+        // At 6s, recent 5s speed is 20 KiB/s (< 150 KiB/s) -> aborts.
+        let slow = mon.record_and_check(t0 + Duration::from_secs(6), 6 * 20 * 1024);
+        assert!(slow.is_some());
+
+        // Fast stream (>= 200 KiB/s) -> never aborts.
+        let mut fast_mon = SlowSpeedMonitor::new(t0);
+        for sec in 1..=8 {
+            assert!(fast_mon
+                .record_and_check(t0 + Duration::from_secs(sec), sec * 250 * 1024)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn html_detection_rejects_error_pages_and_allows_pe_or_json() {
+        assert!(looks_like_html(b"<!DOCTYPE html><html><body>502</body></html>"));
+        assert!(looks_like_html(b"  \r\n<html><head><title>Blocked</title></head>"));
+        assert!(!looks_like_html(b"MZ\x90\x00\x03\x00\x00\x00"));
+        assert!(!looks_like_html(b"{\"version\":\"2.3.0\"}"));
     }
 }

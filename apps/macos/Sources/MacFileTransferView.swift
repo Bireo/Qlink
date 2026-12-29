@@ -12,6 +12,7 @@ struct MacFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
     var account: MacAccountStore?
+    var hostManager: MacHostManager? = nil
     let palette: QPalette
     let hubWsUrlOverride: String?
     let initialDeviceId: String
@@ -26,6 +27,7 @@ struct MacFileTransferView: View {
     @State private var localEntries: [RemoteDirEntry] = []
     @State private var localSelectedNames: Set<String> = []
     @State private var localLoading: Bool = false
+    @State private var localFileAccessWarning: String? = nil
     @State private var dropTargeted: Bool = false
 
     // Remote Pane state
@@ -49,6 +51,7 @@ struct MacFileTransferView: View {
     init(
         bridge: QlinkBridge,
         account: MacAccountStore,
+        hostManager: MacHostManager? = nil,
         palette: QPalette,
         initialDeviceId: String? = nil,
         isCompactDrawer: Bool = false
@@ -56,6 +59,7 @@ struct MacFileTransferView: View {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
         self.account = account
+        self.hostManager = hostManager
         self.palette = palette
         self.hubWsUrlOverride = nil
         self.initialDeviceId = initialDeviceId ?? ""
@@ -73,6 +77,7 @@ struct MacFileTransferView: View {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
         self.account = nil
+        self.hostManager = nil
         self.palette = QPalette(isDark: false)
         self.hubWsUrlOverride = hubWsUrl
         self.initialDeviceId = targetDeviceId
@@ -156,11 +161,8 @@ struct MacFileTransferView: View {
                 selectedDeviceId = initialDeviceId.isEmpty ? (activeDevice?.device_id ?? "") : initialDeviceId
             }
             if localDir.isEmpty {
-                let downloadsPath = localPathFor(.downloadsDirectory)
-                let fallbackDir = account?.defaultDownloadDir ?? downloadsPath
-                let fm = FileManager.default
-                let dlHasFiles = ((try? fm.contentsOfDirectory(atPath: downloadsPath))?.isEmpty == false)
-                loadLocalDir(dlHasFiles ? downloadsPath : fallbackDir)
+                let startDir = account?.defaultDownloadDir ?? localPathFor(.downloadsDirectory)
+                loadLocalDir(startDir)
             }
             if !effectiveTargetId.isEmpty && isTargetOnline && remoteEntries.isEmpty {
                 let startRemote = activeIsMobile ? "" : "DESKTOP"
@@ -363,6 +365,37 @@ struct MacFileTransferView: View {
             .padding(.bottom, 8)
 
             localBreadcrumbBar
+
+            if let warn = localFileAccessWarning ?? hostManager?.fileAccessWarning, !warn.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.orange)
+                        .padding(.top, 1)
+                    Text(warn)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("前往授权") {
+                        MacSystemServices.shared.openSystemPrivacyPane(.filesAndFolders)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button {
+                        localFileAccessWarning = nil
+                        hostManager?.clearFileAccessWarning()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(palette.orangeSoft.opacity(0.65))
+            }
 
             Divider().overlay(palette.borderHairline)
 
@@ -904,13 +937,25 @@ struct MacFileTransferView: View {
         localSelectedNames.removeAll()
         let fm = FileManager.default
         if !fm.fileExists(atPath: resolved) {
-            try? fm.createDirectory(atPath: resolved, withIntermediateDirectories: true)
+            do {
+                try fm.createDirectory(atPath: resolved, withIntermediateDirectories: true)
+            } catch {
+                recordLocalFilePermissionWarningIfNeeded(error, path: resolved)
+            }
         }
-        let urls = (try? fm.contentsOfDirectory(
-            at: URL(fileURLWithPath: resolved),
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
+        let urls: [URL]
+        do {
+            urls = try fm.contentsOfDirectory(
+                at: URL(fileURLWithPath: resolved),
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )
+            localFileAccessWarning = nil
+            hostManager?.clearFileAccessWarning()
+        } catch {
+            urls = []
+            recordLocalFilePermissionWarningIfNeeded(error, path: resolved)
+        }
         let parsed: [RemoteDirEntry] = urls.compactMap { u in
             let vals = try? u.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
             let isDir = vals?.isDirectory ?? false
@@ -925,6 +970,13 @@ struct MacFileTransferView: View {
         localInput = resolved
         localEntries = parsed
         localLoading = false
+    }
+
+    private func recordLocalFilePermissionWarningIfNeeded(_ error: Error, path: String) {
+        if let warn = MacSystemServices.filePermissionWarning(for: error, path: path) {
+            localFileAccessWarning = warn
+            hostManager?.reportFileAccessError(error, path: path)
+        }
     }
 
     private func navigateLocalUp() {
@@ -1193,6 +1245,7 @@ struct MacFileTransferView: View {
             } catch {
                 await MainActor.run {
                     busyTransferKey = nil
+                    recordLocalFilePermissionWarningIfNeeded(error, path: destUrl.path)
                     updateRecord(id: recId, status: "error", detail: error.localizedDescription)
                     remoteError = "下载失败：\(error.localizedDescription)"
                 }
@@ -1275,6 +1328,7 @@ struct MacFileTransferView: View {
                     }
                 } catch {
                     await MainActor.run {
+                        recordLocalFilePermissionWarningIfNeeded(error, path: srcUrl.path)
                         updateRecord(id: recId, status: "error", detail: error.localizedDescription)
                         remoteError = "上传失败：\(error.localizedDescription)"
                     }

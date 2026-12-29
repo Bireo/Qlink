@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional Multicast Networking Entitlement Template (Opt-In Only)
+  ================================================================
+  Apple requires explicit App ID approval for `com.apple.developer.networking.multicast`
+  (request via https://developer.apple.com/contact/request/networking-multicast).
+
+  Do NOT hard-enable this file in active `CODE_SIGN_ENTITLEMENTS` for automatic signing
+  or AltStore/SideStore sideload builds, or provisioning/signing will fail.
+
+  Once Apple approves multicast for your App ID (`io.qlink.ios` / `io.qlink.ios.dev`):
+    1. Copy this file to `QlinkViewer/Qlink.entitlements`.
+    2. Reference it in `project.yml` under target `entitlements.path`.
+    3. Regenerate provisioning profiles with the Multicast Networking capability enabled.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+</dict>
+</plist>

@@ -298,13 +298,29 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetVideoPaused(JNI
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendKey(JNIEnv *e, jobject t, jlong h, jint vk, jint sc, jboolean p) {
     (void)e; (void)t; if (h) qlink_client_send_key((QlinkClient *)(uintptr_t)h, (uint32_t)vk, (uint32_t)sc, p == JNI_TRUE);
 }
-JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendText(JNIEnv *env, jobject t, jlong h, jstring text) {
+// Kotlin supplies standard UTF-8. JNI modified UTF-8 splits supplementary
+// characters into surrogate pairs, which the Rust UTF-8 reader rejects.
+static char *copy_text_bytes(JNIEnv *env, jbyteArray bytes) {
+    jsize len = (*env)->GetArrayLength(env, bytes);
+    char *text = malloc((size_t)len + 1);
+    if (!text) return NULL;
+    (*env)->GetByteArrayRegion(env, bytes, 0, len, (jbyte *)text);
+    if ((*env)->ExceptionCheck(env)) {
+        free(text);
+        return NULL;
+    }
+    text[len] = '\0';
+    return text;
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendText(JNIEnv *env, jobject t, jlong h, jbyteArray bytes) {
     (void)t;
-    if (!h || !text) return;
-    const char *utf = (*env)->GetStringUTFChars(env, text, NULL);
-    if (!utf) return;
-    qlink_client_send_text((QlinkClient *)(uintptr_t)h, utf);
-    (*env)->ReleaseStringUTFChars(env, text, utf);
+    if (!h || !bytes) return 0;
+    char *utf = copy_text_bytes(env, bytes);
+    if (!utf) return 0;
+    jint status = qlink_client_try_send_text((QlinkClient *)(uintptr_t)h, utf);
+    free(utf);
+    return status;
 }
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRequestIdr(JNIEnv *e, jobject t, jlong h) {
     (void)e; (void)t; if (h) qlink_client_request_idr((QlinkClient *)(uintptr_t)h);
@@ -381,13 +397,13 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendGamepad(
     if (h) qlink_client_send_gamepad((QlinkClient *)(uintptr_t)h, (uint32_t)slot, (uint32_t)buttons, (uint32_t)lt, (uint32_t)rt, lx, ly, rx, ry);
 }
 
-JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendClipboard(JNIEnv *env, jobject t, jlong h, jstring jText) {
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendClipboard(JNIEnv *env, jobject t, jlong h, jbyteArray bytes) {
     (void)t;
-    if (!h || !jText) return;
-    const char *utf = (*env)->GetStringUTFChars(env, jText, NULL);
+    if (!h || !bytes) return;
+    char *utf = copy_text_bytes(env, bytes);
     if (!utf) return;
     qlink_client_send_clipboard((QlinkClient *)(uintptr_t)h, utf);
-    (*env)->ReleaseStringUTFChars(env, jText, utf);
+    free(utf);
 }
 
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMicPcm(JNIEnv *env, jobject t, jlong h, jshortArray jPcm) {
@@ -790,6 +806,14 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeAutoTestStatus(
     return res;
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRecordOutput(
+    JNIEnv *env, jobject t, jlong h, jint event, jlong ageNs
+) {
+    (void)env; (void)t;
+    if (!h) return;
+    if (event == 4) qlink_client_record_local_drop((QlinkClient *)(uintptr_t)h, 1);
+    else if (ageNs >= 0) qlink_client_record_output((QlinkClient *)(uintptr_t)h, (uint32_t)event, (uint64_t)ageNs);
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeRecordDecodePresent(
     JNIEnv *env, jobject t, jlong h, jfloat decMs, jfloat presentMs
 ) {

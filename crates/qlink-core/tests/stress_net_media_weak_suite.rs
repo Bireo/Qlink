@@ -39,12 +39,10 @@ fn write_evidence(
     notes: &str,
 ) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let results_dir = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or(&manifest_dir)
-        .join("results")
-        .join(case_id);
+    let root = std::env::var_os("QLINK_EVIDENCE_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir).join("results")
+    });
+    let results_dir = root.join(case_id);
     let _ = std::fs::create_dir_all(&results_dir);
     let payload = serde_json::json!({
         "case_id": case_id,
@@ -376,6 +374,11 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
         dec.set_rtt_ms(20.0);
         let mut recovered = 0u32;
         let mut frames_dropped = 0u32;
+        let mut gap = 0u32;
+        let mut longest_gap = 0u32;
+        let mut freezes = 0u32;
+        let mut encoded_bytes = 0usize;
+        let mut wire_bytes = 0usize;
         let mut now = Instant::now();
 
         for fid in 1..=250u32 {
@@ -407,6 +410,8 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
             )
             .unwrap();
 
+            encoded_bytes += frame_data.len();
+            wire_bytes += shards.iter().map(Bytes::len).sum::<usize>();
             let mut delivered: Vec<Bytes> = shards
                 .into_iter()
                 .filter(|_| (next_rand() % 100) as u32 >= loss_pct)
@@ -427,7 +432,13 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
                     }
                 }
             }
-            if !got_this {
+            if got_this {
+                gap = 0;
+            } else {
+                gap += 1;
+                longest_gap = longest_gap.max(gap);
+                // Synthetic frame cadence is 16 ms; count a continuous outage once.
+                if gap == 7 { freezes += 1; }
                 frames_dropped += 1;
                 let _ = dec.expire(now + Duration::from_millis(60));
             }
@@ -438,6 +449,12 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
             "frames_sent": 250,
             "recovered_bit_exact": recovered,
             "dropped_or_gated": frames_dropped,
+            "longest_missing_run_ms": 16 * longest_gap,
+            "missing_runs_over_100ms": freezes,
+            "unrecovered_tail_ms": 16 * gap,
+            "source_bytes": encoded_bytes,
+            "fec_datagram_bytes": wire_bytes,
+            "parity_ratio": parity_ratio,
         }));
     }
     for cid in ["WEAK-01", "WEAK-02", "WEAK-03"] {
@@ -445,7 +462,7 @@ fn stress_weak_01_through_11_fec_nack_governor_pacer_torture() {
             cid,
             "WEAK",
             t0.elapsed().as_millis() as u64,
-            serde_json::json!({ "matrix": matrix_report }),
+            serde_json::json!({ "matrix": matrix_report, "seed_hex": "cafebabe12345678", "cadence_ms": 16 }),
             "1000-frame RS-FEC loss/reorder matrix with bit-exact reconstruction & broken_chain protection",
         );
     }
@@ -815,4 +832,89 @@ async fn stress_inp_01_02_03_04_08_11_14_high_freq_mouse_ordered_keys_and_unicod
             "1000Hz fast mouse coalescing, 200-key strict ordering, click, and 100k-char UTF-8/emoji roundtrip",
         );
     }
+}
+
+/// Same deterministic erasures per (frame, shard) in both runs. The periodic
+/// reference is a no-feedback control, not a simulation of a previous release.
+#[test]
+fn stress_weak_feedback_recovery() {
+    use qlink_media::feedback::{BurstProtection, ReferenceRecovery};
+    let start = Instant::now();
+    let mut rows = Vec::new();
+    for loss in [0u32, 5, 10, 20, 30] {
+        let mut control = 0;
+        for feedback in [false, true] {
+            let mut dec = FecDecoder::new();
+            dec.set_ltr_enabled(false);
+            dec.set_rtt_ms(80.0);
+            let mut recovery = ReferenceRecovery::default();
+            let mut protection = BurstProtection::default();
+            let mut response = None;
+            let mut requests = 0;
+            let mut delivered = 0;
+            let mut longest = 0;
+            let mut gap = 0;
+            let mut bytes = 0usize;
+            let mut recent = std::collections::VecDeque::new();
+            let mut ratio = 0.18;
+            for id in 1..=500u32 {
+                let now = start + Duration::from_millis(id as u64 * 16);
+                let keyframe = id % 25 == 1 || response == Some(id);
+                let payload = vec![id as u8; if keyframe { 16000 } else { 4000 }];
+                let shards = encode_frame_v2(&payload, FrameMeta {
+                    codec: 2, display_index: 0, frame_id: id, rtp_ts_90k: id * 1440,
+                    keyframe, new_frame: true,
+                }, FrameTelemetryV2 {
+                    protocol_v2: true, extra_flags: 0, cap_delta_10us: 120,
+                    enc_delta_10us: 250, send_ts_ms_low: (id * 16) as u16,
+                    session_clock_us: id * 16000,
+                }, ratio).unwrap();
+                let mut missed = 0u32;
+                let mut outputs = vec![dec.expire(now)];
+                let mut seed = u64::from(id).wrapping_mul(0x9e3779b97f4a7c15);
+                for shard in shards {
+                    bytes += shard.len();
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if (seed >> 32) % 100 < loss as u64 || matches!(id % 100, 10..=12) {
+                        continue;
+                    }
+                    outputs.push(dec.push_datagram(shard, now));
+                }
+                let mut visible = false;
+                for out in outputs {
+                    if out.need_idr { recovery.lost(); }
+                    missed += out.dropped_frames.saturating_sub(out.dependency_drops);
+                    for frame in out.completed {
+                        assert!(frame.data.iter().all(|&b| b == frame.frame_id as u8));
+                        assert_eq!(frame.data.len(), if frame.keyframe { 16000 } else { 4000 });
+                        if frame.keyframe { recovery.restored(); }
+                        visible = true;
+                        delivered += 1;
+                    }
+                }
+                if visible { gap = 0; } else { gap += 16; }
+                longest = longest.max(gap);
+                recent.push_back(missed);
+                if recent.len() > 62 { recent.pop_front(); }
+                if feedback {
+                    ratio = protection.floor(now, 0.18, false, loss as f32,
+                        recent.iter().sum(), missed > 0, 10.0);
+                    if recovery.due(now, Duration::from_millis(80), delivered == 0, gap >= 850) {
+                        recovery.sent(now);
+                        requests += 1;
+                        response = Some(id + 5);
+                    }
+                }
+            }
+            if !feedback { control = longest; }
+            if feedback && loss == 0 {
+                assert!(requests > 0 && requests <= 10);
+                assert!(longest < control, "burst recovery must beat periodic-only IDR");
+            }
+            rows.push(serde_json::json!({"loss":loss,"feedback":feedback,"frames":delivered,
+                "longest_gap_ms":longest,"requests":requests,"bytes":bytes,"tail_ms":gap}));
+        }
+    }
+    write_evidence("WEAK-FEEDBACK", "WEAK", start.elapsed().as_millis() as u64,
+        serde_json::json!({"rows": rows}), "80ms RTT, 3-frame burst every 100 frames");
 }

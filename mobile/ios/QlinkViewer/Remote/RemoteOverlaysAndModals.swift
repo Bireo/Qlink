@@ -32,24 +32,28 @@ struct IOSRemoteNetworkHudView: View {
             // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
             let inFpsTransition = store.superResPendingAction != nil
                 || now.timeIntervalSince(store.lastFpsSwitchAt) < 2.5
-            let lastFrameAt = bridge.lastPresentedFrameAt ?? bridge.lastVideoFrameAt
-            let frameAge = now.timeIntervalSince(lastFrameAt)
+            let shownFps = t.displayFps
+            let frameAge = bridge.lastSubmittedFrameAt.map { now.timeIntervalSince($0) } ?? .infinity
             let telemetryAge = now.timeIntervalSince(bridge.lastTelemetryAt)
             let isDeadSocket = bridge.hasFirstVideoFrame && telemetryAge >= 2.5
-            let isCleanStatic = !isDeadSocket
-                && t.fps >= 0.5
-                && t.fps < 15.0
+            // Treat a connected, live-telemetry, clean link as healthy static idle even when
+            // Windows DXGI pauses output (`frameAge >= 3.5` or `shownFps < 0.5`), keeping live RTT visible.
+            let isCleanStatic = bridge.isConnected
+                && !isDeadSocket
+                && telemetryAge < 2.5
+                && shownFps < 15.0
                 && t.kbps < 650.0
                 && t.lossPct < 1.5
-                && targetFpsVal >= 30
-                && frameAge < 3.5
+                && t.fecUnrecFrames == 0
+                && (frameAge >= 1.5 || shownFps < 0.5 || targetFpsVal >= 30)
             let isStalledRecovering = bridge.hasFirstVideoFrame
-                && (isDeadSocket
+                && (!bridge.isConnected
+                    || isDeadSocket
                     || (frameAge >= 1.5 && !isCleanStatic)
-                    || (t.fps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
+                    || (shownFps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
             let steadyFpsActive = !inFpsTransition
                 && !isStalledRecovering
-                && t.fps >= 1.0
+                && shownFps >= 1.0
                 && t.activeFps >= 15
                 && Int(t.activeFps) + 2 < expectedMaxFps
             let isStaticIdle = !isStalledRecovering && isCleanStatic
@@ -92,7 +96,7 @@ struct IOSRemoteNetworkHudView: View {
                         }
                         Text(isStalledRecovering
                             ? "-- ms · 恢复中"
-                            : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(t.fps))fps"))
+                            : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(shownFps.rounded()))fps"))
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(
@@ -123,11 +127,11 @@ struct IOSRemoteNetworkHudView: View {
                         if isStalledRecovering {
                             return "0 fps (恢复中)"
                         } else if steadyFpsActive {
-                            return "\(Int(t.fps)) fps (稳帧\(t.activeFps))"
+                            return "\(Int(shownFps.rounded())) fps (稳帧\(t.activeFps))"
                         } else if isStaticIdle {
-                            return "\(Int(t.fps)) fps (静止·\(String(targetFpsVal)))"
+                            return "\(Int(shownFps.rounded())) fps (静止·\(String(targetFpsVal)))"
                         } else {
-                            return "\(Int(t.fps)) fps"
+                            return "\(Int(shownFps.rounded())) fps"
                         }
                     }()
                     let lines: [String] = {
@@ -137,12 +141,17 @@ struct IOSRemoteNetworkHudView: View {
                             fpsLine,
                             kbpsStr,
                             isStalledRecovering ? "-- ms" : "\(Int(t.rttMs)) ms",
-                            isStalledRecovering ? "-- ms frm." : "\(Int(t.frameDelayMs)) ms frm.",
+                            isStalledRecovering ? "-- ms frm." : String(format: "%.1f ms frm.", t.displayFrameDelayMs),
                             isStalledRecovering ? "-- loss" : String(format: "%.1f%% loss", t.lossPct),
                             resText,
                         ]
-                        if !isStalledRecovering && (t.encP50Ms > 0.05 || t.netFecP50Ms > 0.05) {
-                            arr.append("e\(Int(t.encP50Ms.rounded()))·n\(Int(t.netFecP50Ms.rounded()))·d\(Int(t.decP50Ms.rounded())) ms")
+                        if !isStalledRecovering && t.segmentedSumMs > 0.1 {
+                            arr.append(
+                                String(
+                                    format: "cap %.1f+enc %.1f+net %.1f+sub %.1f+pres %.1f ms",
+                                    t.capP50Ms, t.encP50Ms, t.netFecP50Ms, t.decP50Ms, t.presentP50Ms
+                                )
+                            )
                         }
                         return arr
                     }()
@@ -222,6 +231,7 @@ struct IOSRemoteNetworkHudView: View {
 struct IOSPortraitBottomActionBar: View {
     let drawerOpen: Bool
     let keyboardOpen: Bool
+    var safeBottom: CGFloat = 0
     let onExit: () -> Void
     let onExpandWindows: () -> Void
     let onShowDesktop: () -> Void
@@ -239,7 +249,7 @@ struct IOSPortraitBottomActionBar: View {
         .frame(maxWidth: isPad ? 520 : .infinity)
         .padding(.horizontal, isPad ? 16 : 6)
         .padding(.top, isPad ? 6 : 4)
-        .padding(.bottom, isPad ? 4 : 2)
+        .padding(.bottom, max(isPad ? 4 : 2, safeBottom))
         .frame(maxWidth: .infinity)
         .background(Color.black.ignoresSafeArea(edges: .bottom))
         .ignoresSafeArea(.keyboard)
@@ -318,15 +328,25 @@ struct IOSLandscapeRightActionRail: View {
 /// - Disambiguated gestures: Short tap opens toolbar immediately; Long-press (0.25s) unlocks drag-to-move!
 struct IOSFloatingControlOrb: View {
     var canvasSize: CGSize = UIScreen.main.bounds.size
+    var safeInsets: EdgeInsets = EdgeInsets()
     var isLandscape: Bool = false
     var avoidKeyboardBottom: Bool = false
     let onExpandToolbar: () -> Void
 
+    private enum OrbDragPhase: Equatable {
+        case idle
+        case armed
+        case dragging(CGSize)
+    }
+
     @State private var posNorm: CGPoint = CGPoint(x: 0.92, y: 0.14)
-    @State private var dragStartPos: CGPoint? = nil
-    @State private var isDragArmed = false
-    @State private var didDrag = false
-    @State private var holdTask: Task<Void, Never>? = nil
+    @State private var kbTempPosNorm: CGPoint? = nil
+    @GestureState private var dragPhase: OrbDragPhase = .idle
+    private var isDragArmed: Bool { dragPhase != .idle }
+    private var dragOffset: CGSize {
+        if case .dragging(let t) = dragPhase { return t }
+        return .zero
+    }
 
     private var storageKeyX: String { isLandscape ? "qlink_orb_land_x_v2" : "qlink_orb_port_x_v2" }
     private var storageKeyY: String { isLandscape ? "qlink_orb_land_y_v2" : "qlink_orb_port_y_v2" }
@@ -364,11 +384,19 @@ struct IOSFloatingControlOrb: View {
     var body: some View {
         let w = max(1, canvasSize.width)
         let h = max(1, canvasSize.height)
-        let effectiveYNorm: CGFloat = avoidKeyboardBottom
-            ? min(posNorm.y, isLandscape ? 0.20 : 0.26)
-            : posNorm.y
-        let px = min(w - 28, max(28, posNorm.x * w))
-        let py = min(h - 32, max(32, effectiveYNorm * h))
+        let minX = safeInsets.leading + 28
+        let maxX = max(minX, w - safeInsets.trailing - 28)
+        let minY = safeInsets.top + 30
+        let maxY = max(minY, h - safeInsets.bottom - 30)
+        let displayedNorm: CGPoint = {
+            if avoidKeyboardBottom {
+                if let temp = kbTempPosNorm { return temp }
+                return CGPoint(x: posNorm.x, y: min(posNorm.y, isLandscape ? 0.20 : 0.26))
+            }
+            return posNorm
+        }()
+        let px = min(maxX, max(minX, displayedNorm.x * w))
+        let py = min(maxY, max(minY, displayedNorm.y * h))
 
         let isPad = QlinkOrientationManager.isPad
         let visualD: CGFloat = isPad ? 46 : 38
@@ -390,70 +418,90 @@ struct IOSFloatingControlOrb: View {
         .frame(width: hitD, height: hitD)
         .contentShape(Circle())
         .opacity(isDragArmed ? 1.0 : (idleDimmed ? 0.45 : 0.94))
-        .scaleEffect(isDragArmed ? 1.08 : 1.0)
-        .shadow(color: .black.opacity(0.32), radius: 4, y: 1.5)
-        .position(x: px, y: py)
-        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: avoidKeyboardBottom)
+        .scaleEffect(isDragArmed ? 1.10 : 1.0)
+        .shadow(color: isDragArmed ? RemotePalette.primaryBlue.opacity(0.36) : .black.opacity(0.32), radius: isDragArmed ? 7 : 4, y: 1.5)
+        .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isDragArmed)
         .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                .onChanged { val in
-                    bumpIdleTimer()
-                    if dragStartPos == nil {
-                        dragStartPos = CGPoint(x: px, y: py)
-                        didDrag = false
-                        isDragArmed = false
-                    }
-                    let dist = hypot(val.translation.width, val.translation.height)
-                    if dist > 8 {
-                        if !isDragArmed {
-                            isDragArmed = true
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        }
-                        didDrag = true
-                        let start = dragStartPos ?? CGPoint(x: px, y: py)
-                        let nx = min(w - 28, max(28, start.x + val.translation.width)) / w
-                        let ny = min(h - 32, max(32, start.y + val.translation.height)) / h
-                        posNorm = CGPoint(x: nx, y: ny)
+            LongPressGesture(minimumDuration: 0.32, maximumDistance: 12)
+                .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+                .exclusively(before: TapGesture())
+                .updating($dragPhase) { value, state, _ in
+                    switch value {
+                    case .first(.second(true, nil)):
+                        state = .armed
+                    case .first(.second(true, let drag?)):
+                        state = .dragging(drag.translation)
+                    default:
+                        state = .idle
                     }
                 }
-                .onEnded { val in
-                    let dist = hypot(val.translation.width, val.translation.height)
-                    if didDrag || isDragArmed {
-                        let start = dragStartPos ?? CGPoint(x: px, y: py)
-                        let predX = start.x + val.predictedEndTranslation.width
-                        let snapX = (predX < w * 0.5) ? (28 / w) : ((w - 28) / w)
-                        let snapped = CGPoint(x: snapX, y: posNorm.y)
-                        withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                            posNorm = snapped
-                        }
-                        savePosition(snapped)
-                    } else if dist <= 10 {
-                        onExpandToolbar()
-                    }
-                    dragStartPos = nil
-                    isDragArmed = false
-                    didDrag = false
+                .onEnded { value in
                     bumpIdleTimer()
+                    switch value {
+                    case .second:
+                        onExpandToolbar()
+                    case .first(.second(true, let drag?)):
+                        let endX = px + drag.translation.width
+                        let endY = min(maxY, max(minY, py + drag.translation.height))
+                        let snappedX = (endX < (minX + maxX) * 0.5 ? minX : maxX) / w
+                        let snapped = CGPoint(x: snappedX, y: endY / h)
+                        if avoidKeyboardBottom {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                kbTempPosNorm = snapped
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                posNorm = snapped
+                            }
+                            savePosition(snapped)
+                        }
+                    default:
+                        break
+                    }
                 }
         )
+        .onChange(of: isDragArmed) { armed in
+            if armed {
+                bumpIdleTimer()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+        .onChange(of: avoidKeyboardBottom) { avoiding in
+            if !avoiding {
+                kbTempPosNorm = nil
+            }
+        }
+        .accessibilityLabel("展开工具栏")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { onExpandToolbar() }
+        .position(x: min(maxX, max(minX, px + dragOffset.width)),
+                  y: min(maxY, max(minY, py + dragOffset.height)))
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: avoidKeyboardBottom)
         .onAppear {
             loadSavedPosition()
             bumpIdleTimer()
         }
         .onDisappear { idleTask?.cancel() }
-        .onChange(of: isLandscape) { _ in loadSavedPosition() }
+        .onChange(of: isLandscape) { _ in
+            kbTempPosNorm = nil
+            loadSavedPosition()
+        }
         .ignoresSafeArea(.keyboard)
     }
 }
 
 /// Floating Mouse Controls (Left, Right, Middle, Scroll Track):
 /// - Supports configurable opacity (15%..100%)
-/// - Zero-conflict smart reposition: stationary single-finger long-press (>=0.55s, <6pt, no 2nd canvas finger) lifts & drags freely, persisted per orientation
-/// - Short tap (<0.45s) = click; 2nd finger active on canvas = immediate 0ms mouse_down drag-select
-/// - Scroll track vertical drag >=6pt = smooth scroll + haptic detents; stationary 0.55s = reposition
+/// - Zero-conflict smart reposition: stationary single-finger long-press (>=0.45s, <14pt, no 2nd canvas finger) lifts & drags freely (including Left button), persisted per orientation
+/// - Short tap (<0.42s) = click; 2nd finger active on canvas = immediate 0ms mouse_down drag-select
+/// - Scroll track vertical drag >=14pt = smooth scroll + haptic detents; stationary 0.42s = reposition
 struct IOSFloatingMouseOrbsView: View {
     @ObservedObject var store: RemoteSessionStore
     var isLandscape: Bool = false
+    var safeInsets: EdgeInsets = EdgeInsets()
+    var rightReserve: CGFloat = 0
+    var bottomReserve: CGFloat = 0
+    var mappedControls: Set<UInt32> = []
     let onButton: (_ button: UInt32, _ pressed: Bool) -> Void
     var onScroll: (_ dy: Int32) -> Void = { _ in }
 
@@ -462,54 +510,71 @@ struct IOSFloatingMouseOrbsView: View {
         let _ = store.mouseControlPosVersion
         let orbBtnSize: CGFloat = QlinkOrientationManager.isPad ? 48 : 40
         GeometryReader { geo in
+            let effectiveSafe = (safeInsets == EdgeInsets()) ? geo.safeAreaInsets : safeInsets
             ZStack {
-                IOSFloatingMouseOrbButton(
-                    controlId: .middle,
-                    zone: .middle,
-                    btn: 3,
-                    size: orbBtnSize,
-                    opacity: opacity,
-                    store: store,
-                    isLandscape: isLandscape,
-                    stageSize: geo.size,
-                    safeInsets: geo.safeAreaInsets,
-                    onButton: onButton
-                )
+                if !mappedControls.contains(3) {
+                    IOSFloatingMouseOrbButton(
+                        controlId: .middle,
+                        zone: .middle,
+                        btn: 3,
+                        size: orbBtnSize,
+                        opacity: opacity,
+                        store: store,
+                        isLandscape: isLandscape,
+                        stageSize: geo.size,
+                        safeInsets: effectiveSafe,
+                        rightReserve: rightReserve,
+                        bottomReserve: bottomReserve,
+                        onButton: onButton
+                    )
+                }
 
-                IOSFloatingMouseScrollTrack(
-                    opacity: opacity,
-                    store: store,
-                    isLandscape: isLandscape,
-                    stageSize: geo.size,
-                    safeInsets: geo.safeAreaInsets,
-                    onScroll: onScroll
-                )
+                if !mappedControls.contains(0) {
+                    IOSFloatingMouseScrollTrack(
+                        opacity: opacity,
+                        store: store,
+                        isLandscape: isLandscape,
+                        stageSize: geo.size,
+                        safeInsets: effectiveSafe,
+                        rightReserve: rightReserve,
+                        bottomReserve: bottomReserve,
+                        onScroll: onScroll
+                    )
+                }
 
-                IOSFloatingMouseOrbButton(
-                    controlId: .left,
-                    zone: .left,
-                    btn: 1,
-                    size: orbBtnSize,
-                    opacity: opacity,
-                    store: store,
-                    isLandscape: isLandscape,
-                    stageSize: geo.size,
-                    safeInsets: geo.safeAreaInsets,
-                    onButton: onButton
-                )
+                if !mappedControls.contains(1) {
+                    IOSFloatingMouseOrbButton(
+                        controlId: .left,
+                        zone: .left,
+                        btn: 1,
+                        size: orbBtnSize,
+                        opacity: opacity,
+                        store: store,
+                        isLandscape: isLandscape,
+                        stageSize: geo.size,
+                        safeInsets: effectiveSafe,
+                        rightReserve: rightReserve,
+                        bottomReserve: bottomReserve,
+                        onButton: onButton
+                    )
+                }
 
-                IOSFloatingMouseOrbButton(
-                    controlId: .right,
-                    zone: .right,
-                    btn: 2,
-                    size: orbBtnSize,
-                    opacity: opacity,
-                    store: store,
-                    isLandscape: isLandscape,
-                    stageSize: geo.size,
-                    safeInsets: geo.safeAreaInsets,
-                    onButton: onButton
-                )
+                if !mappedControls.contains(2) {
+                    IOSFloatingMouseOrbButton(
+                        controlId: .right,
+                        zone: .right,
+                        btn: 2,
+                        size: orbBtnSize,
+                        opacity: opacity,
+                        store: store,
+                        isLandscape: isLandscape,
+                        stageSize: geo.size,
+                        safeInsets: effectiveSafe,
+                        rightReserve: rightReserve,
+                        bottomReserve: bottomReserve,
+                        onButton: onButton
+                    )
+                }
             }
         }
         .coordinateSpace(name: "mouseOrbsStage")
@@ -527,13 +592,14 @@ private struct IOSFloatingMouseOrbButton: View {
     let isLandscape: Bool
     let stageSize: CGSize
     let safeInsets: EdgeInsets
+    let rightReserve: CGFloat
+    let bottomReserve: CGFloat
     let onButton: (_ button: UInt32, _ pressed: Bool) -> Void
 
     @GestureState private var gestureActive = false
     @State private var isTouching = false
     @State private var buttonSentDown = false
     @State private var repositionMode = false
-    @State private var touchDownTs: CFTimeInterval = 0
     @State private var maxMovePt: CGFloat = 0
     @State private var startCenter: CGPoint = .zero
     @State private var dragCenter: CGPoint = .zero
@@ -547,9 +613,9 @@ private struct IOSFloatingMouseOrbButton: View {
     private func clampCenter(_ raw: CGPoint) -> CGPoint {
         let half = max(24, size * 0.5 + 4)
         let minX = safeInsets.leading + half
-        let maxX = max(minX, stageSize.width - safeInsets.trailing - half)
+        let maxX = max(minX, stageSize.width - safeInsets.trailing - rightReserve - half)
         let minY = safeInsets.top + half
-        let maxY = max(minY, stageSize.height - safeInsets.bottom - half)
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - bottomReserve - half)
         return CGPoint(
             x: min(maxX, max(minX, raw.x)),
             y: min(maxY, max(minY, raw.y))
@@ -619,7 +685,6 @@ private struct IOSFloatingMouseOrbButton: View {
                 .onChanged { val in
                     if !isTouching {
                         isTouching = true
-                        touchDownTs = CACurrentMediaTime()
                         maxMovePt = 0
                         startCenter = clampedRestingCenter
                         dragCenter = startCenter
@@ -629,21 +694,11 @@ private struct IOSFloatingMouseOrbButton: View {
 
                         if store.canvasExtraTouchActive {
                             engageImmediateDown()
-                        } else if btn == 1 {
-                            // Left mouse orb: never hijack long-press into reposition mode;
-                            // holding >= 160ms engages persistent left-button down for reliable drag/select.
-                            repositionTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 160_000_000)
-                                guard !Task.isCancelled,
-                                      isTouching,
-                                      !repositionMode,
-                                      !buttonSentDown,
-                                      maxMovePt < 18.0 else { return }
-                                engageImmediateDown()
-                            }
                         } else {
+                            // Unified stationary hold (450ms) unlocks repositioning for Left/Middle/Right;
+                            // placing a 2nd finger on canvas at any time before 450ms immediately engages mouse_down for drag-select.
                             repositionTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 420_000_000)
+                                try? await Task.sleep(nanoseconds: 450_000_000)
                                 guard !Task.isCancelled,
                                       isTouching,
                                       !repositionMode,
@@ -670,11 +725,6 @@ private struct IOSFloatingMouseOrbButton: View {
                     } else if !buttonSentDown {
                         if store.canvasExtraTouchActive {
                             engageImmediateDown()
-                        } else if btn == 1 {
-                            if maxMovePt >= 18.0 {
-                                repositionTask?.cancel()
-                                repositionTask = nil
-                            }
                         } else if maxMovePt >= 14.0 {
                             repositionTask?.cancel()
                             repositionTask = nil
@@ -687,7 +737,6 @@ private struct IOSFloatingMouseOrbButton: View {
                     let wasRepositioning = repositionMode
                     let wasDown = buttonSentDown
                     let moved = maxMovePt
-                    let elapsed = CACurrentMediaTime() - touchDownTs
                     isTouching = false
                     repositionMode = false
                     buttonSentDown = false
@@ -702,15 +751,11 @@ private struct IOSFloatingMouseOrbButton: View {
                             isLandscape: isLandscape
                         )
                     } else if wasDown {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
-                            onButton(btn, false)
-                        }
-                    } else if elapsed < 0.40 && moved < 14.0 {
+                        onButton(btn, false)
+                    } else if moved < 14.0 {
                         store.triggerHapticClick()
                         onButton(btn, true)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
-                            onButton(btn, false)
-                        }
+                        onButton(btn, false)
                     }
                 }
         )
@@ -733,6 +778,8 @@ private struct IOSFloatingMouseScrollTrack: View {
     let isLandscape: Bool
     let stageSize: CGSize
     let safeInsets: EdgeInsets
+    let rightReserve: CGFloat
+    let bottomReserve: CGFloat
     let onScroll: (_ dy: Int32) -> Void
 
     @GestureState private var gestureActive = false
@@ -761,12 +808,12 @@ private struct IOSFloatingMouseScrollTrack: View {
     }
 
     private func clampCenter(_ raw: CGPoint) -> CGPoint {
-        let halfW = trackW * 0.5 + 8
+        let halfW = max(22, trackW * 0.5 + 8)
         let halfH = trackH * 0.5 + 6
         let minX = safeInsets.leading + halfW
-        let maxX = max(minX, stageSize.width - safeInsets.trailing - halfW)
+        let maxX = max(minX, stageSize.width - safeInsets.trailing - rightReserve - halfW)
         let minY = safeInsets.top + halfH
-        let maxY = max(minY, stageSize.height - safeInsets.bottom - halfH)
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - bottomReserve - halfH)
         return CGPoint(
             x: min(maxX, max(minX, raw.x)),
             y: min(maxY, max(minY, raw.y))
@@ -843,6 +890,7 @@ private struct IOSFloatingMouseScrollTrack: View {
             .background(Color(white: 0.86), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .offset(y: wheelThumbOffset)
         }
+        .frame(width: max(44, trackW), height: max(44, trackH))
         .opacity(repositionMode ? 1.0 : opacity)
         .scaleEffect(repositionMode ? 1.08 : 1.0)
         .shadow(color: repositionMode ? RemotePalette.primaryBlue.opacity(0.42) : .clear, radius: 8, y: 2)
@@ -987,10 +1035,10 @@ struct IOSOnboardingGuideOverlay: View {
                     Text("双模手势操作指南").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
                     HStack(spacing: 22) {
                         gestureBadge("hand.point.up.left", "直触滑动滚轮")
-                        gestureBadge("hand.tap", "长按/双指右键")
+                        gestureBadge("hand.tap", "长按拖动")
                         gestureBadge("arrow.up.and.down", "双击拖拽/双指缩放")
                     }
-                    Text("屏幕触控：轻点左键 · 滑动滚轮 · 长按右键 · 双指轻点切换精准光标 · 三指开关键盘\n鼠标指针：单指控光标 · 双指轻点右键 · 长按悬浮鼠标按键可拖移")
+                    Text("屏幕触控：轻点左键 · 滑动滚轮 · 长按拖动 · 三指长按右键 · 三指轻点切换虚拟鼠标 · 双指缩放\n鼠标指针：单指控光标 · 双指轻点右键 · 长按悬浮鼠标按键可拖移")
                         .font(.system(size: 11.5))
                         .foregroundStyle(RemotePalette.textSecondary)
                         .multilineTextAlignment(.center)
@@ -1401,6 +1449,8 @@ struct IOSLightFileTransferSheet: View {
             }
         }
         .background(RemotePalette.lightBg.ignoresSafeArea())
+        .preferredColorScheme(.light)
+        .environment(\.colorScheme, .light)
         .sheet(item: Binding(
             get: { shareFileUrl.map { LightShareURL(url: $0) } },
             set: { if $0 == nil { shareFileUrl = nil } }
@@ -1629,6 +1679,7 @@ struct IOSRemoteTerminalSheet: View {
             .padding(10)
         }
         .background(Color(red: 0.05, green: 0.067, blue: 0.09).ignoresSafeArea())
+        .preferredColorScheme(.dark)
         .task {
             if !bridge.ptyConnected {
                 _ = await bridge.openPty(hubUrl: hubWsUrl, targetId: targetId, sessionId: "ios-main", cols: 90, rows: 28, forceRelay: forceRelay)
@@ -1729,6 +1780,7 @@ struct IOSPortForwardSheet: View {
             }
         }
         .background(RemotePalette.drawerBg.ignoresSafeArea())
+        .preferredColorScheme(.dark)
     }
 }
 

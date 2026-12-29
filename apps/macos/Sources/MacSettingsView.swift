@@ -42,7 +42,7 @@ struct MacSettingsView: View {
     @State private var relayPolicyBusy: Bool = false
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.9"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0"
     }
 
     var body: some View {
@@ -342,12 +342,54 @@ struct MacSettingsView: View {
                             .padding(.top, 1)
                         Text(
                             hostManager.isAdHocSigned
-                                ? "当前使用临时 Ad-hoc 签名运行，重新编译会刷新签名导致旧权限条目失效；建议使用持久化签名安装至 /Applications/Qlink.app 后授权。"
+                                ? "当前使用临时 Ad-hoc 签名运行（非 Developer ID 签名），更新或重编译后 macOS 会使旧 TCC 权限失效；若授权异常，请在系统设置中移除旧条目并重新勾选 Qlink 后重启。"
                                 : "当前运行路径为 \(hostManager.runningBundlePath)，建议固定从 /Applications/Qlink.app 启动以保证系统权限持续生效。"
                         )
                         .font(.system(size: 11.5))
                         .foregroundStyle(palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(palette.orangeSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                } else if !hostManager.screenRecordingGranted || !hostManager.accessibilityGranted || !hostManager.inputMonitoringGranted {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.accent)
+                            .padding(.top, 1)
+                        Text("若更新版本后部分权限未生效，可在「系统设置 → 隐私与安全性」中取消勾选 Qlink 后重新勾选，再点击右上角「重启 Qlink 生效」。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(palette.accentSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
+                if let fileWarn = hostManager.fileAccessWarning, !fileWarn.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "folder.badge.questionmark")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.orange)
+                            .padding(.top, 1)
+                        Text(fileWarn)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Button("前往授权") {
+                            hostManager.openSystemPrivacyPane(.filesAndFolders)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button {
+                            hostManager.clearFileAccessWarning()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(10)
                     .background(palette.orangeSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -359,7 +401,7 @@ struct MacSettingsView: View {
                     title: "屏幕录制权限（macOS 被控端）",
                     subtitle: "ScreenCaptureKit 采集所需 · 首次勾选后点击右上角「重启 Qlink 生效」"
                 ) {
-                    permissionBadgeOrButton(granted: hostManager.screenRecordingGranted, buttonLabel: "去授权") {
+                    permissionBadgeOrButton(granted: hostManager.screenRecordingGranted, buttonLabel: "前往授权") {
                         hostManager.requestScreenRecordingPermission()
                     }
                 }
@@ -370,9 +412,33 @@ struct MacSettingsView: View {
                     title: "辅助功能权限（macOS 被控端）",
                     subtitle: "CGEvent 远程鼠标、滚轮与全键盘注入所需"
                 ) {
-                    permissionBadgeOrButton(granted: hostManager.accessibilityGranted, buttonLabel: "去授权") {
+                    permissionBadgeOrButton(granted: hostManager.accessibilityGranted, buttonLabel: "前往授权") {
                         hostManager.requestAccessibilityPermission()
                     }
+                }
+
+                Divider().overlay(palette.borderHairline)
+
+                settingsRow(
+                    title: "输入监控权限（防窥屏本地退出）",
+                    subtitle: "用于监听防窥屏全局本地退出快捷键（⌘⌥P），确保物理端随时可退出防窥幕布"
+                ) {
+                    permissionBadgeOrButton(granted: hostManager.inputMonitoringGranted, buttonLabel: "前往授权") {
+                        hostManager.requestInputMonitoringPermission()
+                    }
+                }
+
+                Divider().overlay(palette.borderHairline)
+
+                settingsRow(
+                    title: "本地网络权限（局域网 P2P 直连）",
+                    subtitle: "macOS 15+ 局域网设备发现与低延迟直连所需（系统不提供静默查询接口，可在设置中核验）"
+                ) {
+                    Button("前往系统设置") {
+                        hostManager.openSystemPrivacyPane(.localNetwork)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 Divider().overlay(palette.borderHairline)
@@ -381,7 +447,7 @@ struct MacSettingsView: View {
                     title: "麦克风权限",
                     subtitle: "远程语音对讲与麦克风透传所需"
                 ) {
-                    permissionBadgeOrButton(granted: hostManager.microphoneStatus == .authorized, buttonLabel: "请求授权") {
+                    permissionBadgeOrButton(granted: hostManager.microphoneStatus == .authorized, buttonLabel: "前往授权") {
                         hostManager.requestMicrophonePermission()
                     }
                 }

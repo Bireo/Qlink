@@ -1,5 +1,6 @@
 package io.qlink.viewer
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.content.ClipData
@@ -30,8 +31,10 @@ import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -146,6 +149,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -285,7 +289,7 @@ private suspend fun fetchDeviceMacAddressFromHub(
  * and broadcasts it over UDP port 9 to all active LAN interface directed subnet broadcasts
  * as well as 255.255.255.255.
  */
-private suspend fun sendWolMagicPacket(macBytes: ByteArray): Result<Int> = withContext(Dispatchers.IO) {
+private suspend fun sendWolMagicPacket(context: Context, macBytes: ByteArray): Result<Int> = withContext(Dispatchers.IO) {
     runCatching {
         require(macBytes.size == 6) { "MAC 地址长度无效" }
         val packet = ByteArray(102)
@@ -312,13 +316,15 @@ private suspend fun sendWolMagicPacket(macBytes: ByteArray): Result<Int> = withC
 
         var sentCount = 0
         var lastErr: Throwable? = null
-        DatagramSocket().use { socket ->
-            socket.broadcast = true
-            for (addr in targets) {
-                runCatching {
-                    socket.send(DatagramPacket(packet, packet.size, addr, 9))
-                    sentCount++
-                }.onFailure { lastErr = it }
+        LanMulticastLock(context).use {
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                for (addr in targets) {
+                    runCatching {
+                        socket.send(DatagramPacket(packet, packet.size, addr, 9))
+                        sentCount++
+                    }.onFailure { lastErr = it }
+                }
             }
         }
         if (sentCount == 0) {
@@ -515,11 +521,14 @@ fun authenticateSystemUnlock(
 
 class MainActivity : FragmentActivity() {
     private lateinit var nativeClient: QlinkNative
+    internal lateinit var lanMulticastLock: LanMulticastLock
     private val audioPlayer = LowLatencyAudioPlayer()
     @Volatile
     internal var remoteInputPassthroughActive: Boolean = false
     @Volatile
     internal var remoteLocalInputBlocked: Boolean = false
+    @Volatile
+    internal var remoteImeTabActive: Boolean = false
     internal var isInPipModeState by mutableStateOf(false)
     private var gamepadButtonsMask: Int = 0
     private var gamepadHatMask: Int = 0
@@ -553,10 +562,13 @@ class MainActivity : FragmentActivity() {
         if (remoteInputPassthroughActive && event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
             // Prevent hijacking hardware keyboard / key events when a local dialog, overlay,
             // AppleTextField, or local non-remote EditText currently holds input focus.
+            // Only route/trap keys into SentinelImeEditText when Tab 0 (System IME) is active;
+            // when Tab 1 (Quick Combos) or Tab 2 (Full Virtual Keyboard) is open, let external
+            // hardware keyboards flow cleanly to remote input.
             val focused = currentFocus
-            val isLocalNonRemoteEditText = focused is EditText &&
-                !focused.javaClass.simpleName.contains("SentinelIme", ignoreCase = true)
-            if (isLocalNonRemoteEditText || remoteLocalInputBlocked || !hasWindowFocus() || LocalTextInputFocusGuard.isFocused()) {
+            val focusedLocalText = focused is EditText &&
+                (focused.tag != SENTINEL_IME_TAG || remoteImeTabActive)
+            if (focusedLocalText || remoteLocalInputBlocked || !hasWindowFocus() || LocalTextInputFocusGuard.isFocused()) {
                 return super.dispatchKeyEvent(event)
             }
 
@@ -692,6 +704,7 @@ class MainActivity : FragmentActivity() {
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
+        lanMulticastLock = LanMulticastLock(this)
         DevTelemetry.init(this)
         val probedCaps = CodecCapabilityProbe.probe(this)
         nativeClient.setVideoCaps(
@@ -732,6 +745,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::lanMulticastLock.isInitialized) {
+            lanMulticastLock.release()
+        }
+        QlinkKeepAliveService.stopAll(this)
         audioPlayer.release()
         nativeClient.destroy()
     }
@@ -745,7 +762,39 @@ private fun QlinkAndroidRoot(
 ) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("qlink_v2_prefs", Context.MODE_PRIVATE) }
+    val permissionController = remember(activity) { AndroidPermissionController(activity) }
+    val lanMulticastLock = remember(activity) {
+        (activity as? MainActivity)?.lanMulticastLock ?: LanMulticastLock(activity)
+    }
+    val lanLockEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    var lanDiscoveryReleaseJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
+
+    fun beginLanDiscoveryMulticastLock() {
+        lanLockEpoch.incrementAndGet()
+        lanDiscoveryReleaseJob?.cancel()
+        lanDiscoveryReleaseJob = null
+        lanMulticastLock.acquire()
+    }
+
+    fun releaseLanDiscoveryMulticastLock(delayMs: Long = 0L) {
+        val epoch = lanLockEpoch.incrementAndGet()
+        lanDiscoveryReleaseJob?.cancel()
+        if (delayMs <= 0L) {
+            lanDiscoveryReleaseJob = null
+            lanMulticastLock.release()
+        } else {
+            lanDiscoveryReleaseJob = scope.launch {
+                try {
+                    delay(delayMs)
+                } finally {
+                    if (lanLockEpoch.get() == epoch) {
+                        lanMulticastLock.release()
+                    }
+                }
+            }
+        }
+    }
 
     var hubHttp by remember {
         val saved = prefs.getString("hub_http", HubAccountClient.DEFAULT_HUB_HTTP).orEmpty().trim()
@@ -1087,8 +1136,14 @@ private fun QlinkAndroidRoot(
                         }
                     }
                 }
+                Lifecycle.Event.ON_RESUME -> {
+                    permissionController.refresh(activity)
+                }
                 Lifecycle.Event.ON_STOP -> {
                     isAppStarted = false
+                    if (curActiveRemoteTargetId == null) {
+                        releaseLanDiscoveryMulticastLock()
+                    }
                     val inAndroidPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                         activity.isInPictureInPictureMode
                     val mainPip = (activity as? MainActivity)?.isInPipModeState == true
@@ -1111,7 +1166,10 @@ private fun QlinkAndroidRoot(
             }
         }
         activity.lifecycle.addObserver(observer)
-        onDispose { activity.lifecycle.removeObserver(observer) }
+        onDispose {
+            releaseLanDiscoveryMulticastLock()
+            activity.lifecycle.removeObserver(observer)
+        }
     }
 
     fun refreshDevices(silent: Boolean = false) {
@@ -1438,13 +1496,15 @@ private fun QlinkAndroidRoot(
             if (savedMac.isBlank()) {
                 prefs.edit().putString("wol_mac_${dev.deviceId}", formatted).apply()
             }
-            sendWolMagicPacket(macBytes)
+            sendWolMagicPacket(activity, macBytes)
                 .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
                 .onFailure { err -> showToast("WoL 发送失败：${sanitizeNetworkErrorMessage(err, "请检查局域网连接")}") }
         }
     }
 
     fun exitRemoteSession() {
+        releaseLanDiscoveryMulticastLock()
+        QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
         val prevTarget = activeRemoteTargetId
         if (!prevTarget.isNullOrBlank() && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
             scope.launch {
@@ -1595,11 +1655,17 @@ private fun QlinkAndroidRoot(
             hasFirstVideoFrame = false
             surfaceDecoderRef.get()?.resetForNewSession()
             remoteController.lastVideoFrameAtMs = 0L
+            remoteController.lastTelemetryAtMs = 0L
             lastTelemetryExMs.set(0L)
             telemetry = TelemetryState(routeName = "连接中")
             remoteController.telemetry = ExtendedTelemetry(routeName = "连接中", isRelayOnly = false)
             sessionStatus = "连接信令服务..."
             nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
+            if (!effectiveForceRelay) {
+                beginLanDiscoveryMulticastLock()
+            } else {
+                releaseLanDiscoveryMulticastLock()
+            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             nativeClient.connect(
                 hubUrl = wsUrl,
@@ -1630,6 +1696,7 @@ private fun QlinkAndroidRoot(
                         when (stateCode) {
                             QlinkNative.STATE_CONNECTED -> {
                                 isConnected = true
+                                releaseLanDiscoveryMulticastLock(delayMs = 5_000L)
                                 val effRoute = route.ifBlank { "IPv4 P2P" }
                                 val isRelay = effRoute.contains("纯中转") || effRoute.contains("Relay", ignoreCase = true)
                                 telemetry = telemetry.copy(routeName = effRoute)
@@ -1639,9 +1706,9 @@ private fun QlinkAndroidRoot(
                                 )
                                 sessionStatus = "同步桌面画面..."
                                 val decNow = surfaceDecoderRef.get()
-                                // Sync early first-frame render; only reset decoder if no frames have arrived yet
+                                // Sync early frame readiness; only reset decoder if no frames have arrived yet
                                 // for this session (never discard a fresh IDR that already started decoding!).
-                                if (decNow != null && decNow.hasRenderedFirstFrame()) {
+                                if (decNow != null && decNow.hasReadyFirstFrame()) {
                                     hasFirstVideoFrame = true
                                 } else if (decNow != null && !hasFirstVideoFrame && !decNow.hasReceivedFrames()) {
                                     decNow.resetForNewSession()
@@ -1660,6 +1727,8 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_ERROR -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                releaseLanDiscoveryMulticastLock()
+                                QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
                                 surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = localizeDetail(detail)
                                 if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
@@ -1678,6 +1747,8 @@ private fun QlinkAndroidRoot(
                             QlinkNative.STATE_DISCONNECTED -> {
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                releaseLanDiscoveryMulticastLock()
+                                QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
                                 surfaceDecoderRef.get()?.resetForNewSession()
                                 val wasKicked = detail.contains("接管") || detail.contains("主动断开")
                                 sessionStatus = if (wasKicked) detail else "连接已断开"
@@ -1702,6 +1773,9 @@ private fun QlinkAndroidRoot(
                                 // user never sees a frozen 0fps frame and quality preset re-pushes on reconnect.
                                 isConnected = false
                                 hasFirstVideoFrame = false
+                                if (!effectiveForceRelay) {
+                                    beginLanDiscoveryMulticastLock()
+                                }
                                 surfaceDecoderRef.get()?.resetForNewSession()
                                 sessionStatus = localizeDetail(detail)
                             }
@@ -1753,10 +1827,13 @@ private fun QlinkAndroidRoot(
                             rttMs = rttMs,
                             fecRecovered = fecRecovered,
                         )
+                        remoteController.lastTelemetryAtMs = System.currentTimeMillis()
                         remoteController.telemetry = remoteController.telemetry.copy(
                             routeName = rName,
                             isRelayOnly = isRelay,
                             fps = fps,
+                            submittedFps = 0f,
+                            renderedFps = null,
                             kbps = kbps,
                             rttMs = rttMs,
                             fecRecovered = fecRecovered,
@@ -1804,6 +1881,9 @@ private fun QlinkAndroidRoot(
 
     LaunchedEffect(
         remoteController.showDrawer,
+        remoteController.showKeyboard,
+        remoteController.keyboardActiveTab,
+        remoteController.keyboardLocalDialogOpen,
         remoteController.showFileTransferModal,
         remoteController.showTerminalModal,
         remoteController.showPortForwardModal,
@@ -1817,8 +1897,13 @@ private fun QlinkAndroidRoot(
         pendingPowerConfirm,
         pendingWolMacDevice,
     ) {
+        val imeTabOpen = remoteController.showKeyboard && remoteController.keyboardActiveTab == 0
+        val keyboardBlocksHardware = imeTabOpen ||
+            (remoteController.showKeyboard && remoteController.keyboardLocalDialogOpen)
+        (activity as? MainActivity)?.remoteImeTabActive = imeTabOpen
         (activity as? MainActivity)?.remoteLocalInputBlocked = (
             remoteController.showDrawer ||
+                keyboardBlocksHardware ||
                 remoteController.showFileTransferModal ||
                 remoteController.showTerminalModal ||
                 remoteController.showPortForwardModal ||
@@ -1909,6 +1994,7 @@ private fun QlinkAndroidRoot(
                         hasFirstVideoFrame = hasFirstVideoFrame,
                         statusText = sessionStatus,
                         controller = remoteController,
+                        permissionController = permissionController,
                         onSurfaceReady = { dec ->
                             val currentGen = remoteSessionGenRef.get()
                             earlyIdrBuffer.consumeForSurface(currentGen)?.let { buffered ->
@@ -1936,8 +2022,8 @@ private fun QlinkAndroidRoot(
                                 dec.stop()
                             }
                         },
-                        onFirstFrameRendered = {
-                            activity.runOnUiThread {
+                        onFirstFrameReady = { dec ->
+                            if (isConnected && surfaceDecoderRef.get() === dec && dec.hasReadyFirstFrame()) {
                                 hasFirstVideoFrame = true
                             }
                         },
@@ -1996,7 +2082,8 @@ private fun QlinkAndroidRoot(
                                     }
                                 }
                         },
-                        onClose = { showQrScanner = false }
+                        onClose = { showQrScanner = false },
+                        permissionController = permissionController,
                     )
                 }
 
@@ -2225,7 +2312,7 @@ private fun QlinkAndroidRoot(
                                         prefs.edit().putString("wol_mac_${wolDev.deviceId}", formatted).apply()
                                         pendingWolMacDevice = null
                                         scope.launch {
-                                            sendWolMagicPacket(macBytes)
+                                            sendWolMagicPacket(activity, macBytes)
                                                 .onSuccess { count -> showToast("已向 $formatted 发送 WoL 魔术包（${count} 路广播）") }
                                                 .onFailure { err -> showToast("WoL 发送失败：${sanitizeNetworkErrorMessage(err, "请检查局域网连接")}") }
                                         }
@@ -2286,6 +2373,8 @@ private fun QlinkAndroidRoot(
                                         localDeviceId = localDeviceId,
                                         activeTransfer = remoteController.activeFileTransfer,
                                         onClearActiveTransfer = { remoteController.activeFileTransfer = null },
+                                        permissionController = permissionController,
+                                        remoteController = remoteController,
                                         onToast = ::showToast
                                     )
                                     else -> ProfileTab(
@@ -2294,6 +2383,7 @@ private fun QlinkAndroidRoot(
                                         deviceModel = deviceModelName,
                                         localDeviceId = localDeviceId,
                                         hubHttp = hubHttp,
+                                        permissionController = permissionController,
                                         forceRelay = forceRelay,
                                         allowPureRelay = allowPureRelay,
                                         defaultMuted = defaultMuted,
@@ -5166,6 +5256,7 @@ private fun ProfileTab(
     deviceModel: String,
     localDeviceId: String,
     hubHttp: String,
+    permissionController: AndroidPermissionController,
     forceRelay: Boolean,
     allowPureRelay: Boolean,
     defaultMuted: Boolean,
@@ -5218,6 +5309,37 @@ private fun ProfileTab(
 
     // Req 12: Personal Info & Edit Profile modal state
     val context = LocalContext.current
+    val hostActivity = remember(context) { AndroidPermissionController.findActivity(context) }
+    val permSnap = permissionController.snapshot
+    var permSettingsDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val micSettingsPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val next = permissionController.onPermissionResult(hostActivity, Manifest.permission.RECORD_AUDIO, granted)
+        if (!granted && next == PermissionState.PERMANENTLY_DENIED) {
+            permSettingsDialog = "需要麦克风权限" to "麦克风权限已被拒绝，请前往系统设置手动开启。"
+        }
+    }
+    val cameraSettingsPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val next = permissionController.onPermissionResult(hostActivity, Manifest.permission.CAMERA, granted)
+        if (!granted && next == PermissionState.PERMANENTLY_DENIED) {
+            permSettingsDialog = "需要相机权限" to "相机权限已被拒绝，请前往系统设置手动开启。"
+        }
+    }
+    val notifSettingsPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val next = permissionController.onPermissionResult(hostActivity, Manifest.permission.POST_NOTIFICATIONS, granted)
+        if (!granted && next == PermissionState.PERMANENTLY_DENIED) {
+            permissionController.openNotificationSettings(context)
+        }
+    }
+    val legacyStorageSettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        val snap = permissionController.onMultiplePermissionsResult(hostActivity)
+        if (!snap.isStorageGranted && snap.storage == PermissionState.PERMANENTLY_DENIED) {
+            permSettingsDialog = "需要存储读写权限" to "存储权限已被拒绝，请前往系统设置手动开启。"
+        }
+    }
+
     val remotePrefs = remember { context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE) }
     var prefClipboardSync by remember { mutableStateOf(remotePrefs.getBoolean("clipboard_sync", true)) }
     var cacheSizeText by remember { mutableStateOf("计算中...") }
@@ -5234,7 +5356,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.2.9" }
+        }.getOrNull().orEmpty().ifBlank { "2.3.0" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),
@@ -5457,7 +5579,168 @@ private fun ProfileTab(
                     )
                 }
 
-                // Group 4: 通用与关于
+                // Group 4: 系统权限与保活
+                ProfileGroupLabel("系统权限与保活")
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardWhite),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val (micFg, micBg) = permissionBadgeColors(permSnap.microphone)
+                    val (camFg, camBg) = permissionBadgeColors(permSnap.camera)
+                    val (storeFg, storeBg) = permissionBadgeColors(permSnap.storage)
+                    val (notifFg, notifBg) = permissionBadgeColors(permSnap.notifications)
+                    val (pipLabel, pipFg, pipBg) = when {
+                        !permSnap.pipSupported -> Triple("不支持", TextSecondary, Color(0xFFF0F2F6))
+                        permSnap.pipAllowed -> Triple("已授权", Color(0xFF16A34A), Color(0xFFE8F9EE))
+                        else -> Triple("已拒绝", Color(0xFFDC2626), Color(0xFFFEE2E2))
+                    }
+                    val (batLabel, batFg, batBg) = if (permSnap.batteryOptimizationIgnored) {
+                        Triple("已授权", Color(0xFF16A34A), Color(0xFFE8F9EE))
+                    } else {
+                        Triple("已优化", Color(0xFFD97706), Color(0xFFFEF3C7))
+                    }
+                    Column {
+                        PermissionStatusRow(
+                            iconContent = { QlinkIconMicOn(tint = it, size = 19.dp) },
+                            title = "麦克风",
+                            subtitle = if (permSnap.microphone == PermissionState.PERMANENTLY_DENIED) {
+                                "已被拒绝，点此前往系统设置开启"
+                            } else {
+                                "用于远程控制双向语音传声"
+                            },
+                            badgeText = permSnap.microphone.badgeLabel,
+                            badgeTextColor = micFg,
+                            badgeBgColor = micBg,
+                            onClick = {
+                                when (permissionController.getMicrophoneState(hostActivity)) {
+                                    PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
+                                    PermissionState.PERMANENTLY_DENIED -> {
+                                        permSettingsDialog = "需要麦克风权限" to "麦克风权限已被拒绝，请前往系统设置手动开启。"
+                                    }
+                                    else -> {
+                                        permissionController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO)
+                                        micSettingsPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+                        PermissionStatusRow(
+                            iconContent = { QlinkScanQrIcon(tint = it, size = 19.dp) },
+                            title = "相机",
+                            subtitle = if (permSnap.camera == PermissionState.PERMANENTLY_DENIED) {
+                                "已被拒绝，点此前往系统设置开启"
+                            } else {
+                                "仅用于扫码授权登录"
+                            },
+                            badgeText = permSnap.camera.badgeLabel,
+                            badgeTextColor = camFg,
+                            badgeBgColor = camBg,
+                            onClick = {
+                                when (permissionController.getCameraState(hostActivity)) {
+                                    PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
+                                    PermissionState.PERMANENTLY_DENIED -> {
+                                        permSettingsDialog = "需要相机权限" to "相机权限已被拒绝，请前往系统设置手动开启。"
+                                    }
+                                    else -> {
+                                        permissionController.preparePermissionRequest(Manifest.permission.CAMERA)
+                                        cameraSettingsPermLauncher.launch(Manifest.permission.CAMERA)
+                                    }
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+                        PermissionStatusRow(
+                            iconContent = { QlinkTabFolderIcon(tint = it, size = 19.dp) },
+                            title = "所有文件访问",
+                            subtitle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                "用于文件传输与电脑访问手机目录"
+                            } else {
+                                "旧版存储读写权限，用于本地文件浏览"
+                            },
+                            badgeText = permSnap.storage.badgeLabel,
+                            badgeTextColor = storeFg,
+                            badgeBgColor = storeBg,
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    permissionController.openAllFilesAccessSettings(context)
+                                } else {
+                                    when (permissionController.getStorageState(hostActivity)) {
+                                        PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
+                                        PermissionState.PERMANENTLY_DENIED -> {
+                                            permSettingsDialog = "需要存储读写权限" to "存储权限已被拒绝，请前往系统设置手动开启。"
+                                        }
+                                        else -> {
+                                            permissionController.preparePermissionRequests(
+                                                AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
+                                            )
+                                            legacyStorageSettingsLauncher.launch(
+                                                AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+                        PermissionStatusRow(
+                            iconContent = { Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = it, modifier = Modifier.size(19.dp)) },
+                            title = "通知",
+                            subtitle = "用于语音传声与传输保活状态提示",
+                            badgeText = permSnap.notifications.badgeLabel,
+                            badgeTextColor = notifFg,
+                            badgeBgColor = notifBg,
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    when (permissionController.getNotificationState(hostActivity)) {
+                                        PermissionState.NOT_REQUESTED,
+                                        PermissionState.DENIED_CAN_ASK -> {
+                                            permissionController.preparePermissionRequest(Manifest.permission.POST_NOTIFICATIONS)
+                                            notifSettingsPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        else -> permissionController.openNotificationSettings(context)
+                                    }
+                                } else {
+                                    permissionController.openNotificationSettings(context)
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+                        PermissionStatusRow(
+                            iconContent = { QlinkIconPip(tint = it, size = 19.dp) },
+                            title = "画中画",
+                            subtitle = "切出应用时小窗悬浮查看远控画面",
+                            badgeText = pipLabel,
+                            badgeTextColor = pipFg,
+                            badgeBgColor = pipBg,
+                            onClick = {
+                                if (permSnap.pipSupported) {
+                                    permissionController.openAppDetailsSettings(context)
+                                } else {
+                                    onToast("当前系统不支持画中画功能")
+                                }
+                            },
+                        )
+                        HorizontalDivider(color = DividerGray, modifier = Modifier.padding(start = 66.dp))
+                        PermissionStatusRow(
+                            iconContent = { Icon(Icons.Rounded.Bolt, contentDescription = null, tint = it, modifier = Modifier.size(19.dp)) },
+                            title = "电池后台保活",
+                            subtitle = if (permSnap.batteryOptimizationIgnored) {
+                                "已设为无限制，切后台连接更稳"
+                            } else {
+                                "系统省电可能中断后台远控，建议设为无限制"
+                            },
+                            badgeText = batLabel,
+                            badgeTextColor = batFg,
+                            badgeBgColor = batBg,
+                            onClick = { permissionController.openBatteryOptimizationSettings(context) },
+                        )
+                    }
+                }
+
+                // Group 5: 通用与关于
                 ProfileGroupLabel("通用与关于")
                 Card(
                     shape = RoundedCornerShape(22.dp),
@@ -6399,13 +6682,17 @@ private fun ProfileTab(
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("屏幕触控 · 单指滑动", "未放大时页面滚动 / 放大后平移视野")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("屏幕触控 · 单指长按", "出现进度光环后触发右键")
+                                    InfoKvRow("屏幕触控 · 单指长按", "默认左键拖动（可在操作抽屉切换为右键）")
+                                    HorizontalDivider(color = DividerGray)
+                                    InfoKvRow("屏幕触控 · 三指长按", "触发鼠标右键")
+                                    HorizontalDivider(color = DividerGray)
+                                    InfoKvRow("屏幕触控 · 三指轻点", "呼出/收起虚拟鼠标与悬浮鼠键")
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("屏幕触控 · 双击按住拖动", "左键拖拽 / 框选文本")
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("屏幕触控 · 双指轻点", "呼出/收起精准虚拟箭头")
                                     HorizontalDivider(color = DividerGray)
-                                    InfoKvRow("屏幕触控 · 双指捏合 / 滑动", "缩放画面 / 放大后双指滚动页面")
+                                    InfoKvRow("屏幕触控 · 双指捏合 / 滑动", "缩放画面 / 放大后双指平移画面")
                                     HorizontalDivider(color = DividerGray)
                                     InfoKvRow("平板触控模式", "原生多点触屏直传 Windows 触控")
                                     HorizontalDivider(color = DividerGray)
@@ -6633,6 +6920,21 @@ private fun ProfileTab(
                 )
             }
         }
+    }
+
+    permSettingsDialog?.let { (dlgTitle, dlgSub) ->
+        AppleModalSheetDialog(
+            onDismiss = { permSettingsDialog = null },
+            title = dlgTitle,
+            subtitle = dlgSub,
+            primaryLabel = "前往系统设置",
+            onPrimary = {
+                permSettingsDialog = null
+                permissionController.openAppDetailsSettings(context)
+            },
+            secondaryLabel = "取消",
+            onSecondary = { permSettingsDialog = null },
+        )
     }
 
     if (showLogoutConfirm) {
@@ -6897,6 +7199,73 @@ private fun ProfileTab(
                 )
             }
         }
+    }
+}
+
+private fun permissionBadgeColors(state: PermissionState): Pair<Color, Color> = when (state) {
+    PermissionState.GRANTED -> Color(0xFF16A34A) to Color(0xFFE8F9EE)
+    PermissionState.NOT_REQUESTED -> BrandBlue to BrandBlueSoft
+    PermissionState.DENIED_CAN_ASK,
+    PermissionState.PERMANENTLY_DENIED -> Color(0xFFDC2626) to Color(0xFFFEE2E2)
+}
+
+@Composable
+private fun PermissionStatusRow(
+    iconContent: @Composable (Color) -> Unit,
+    title: String,
+    subtitle: String,
+    badgeText: String,
+    badgeTextColor: Color,
+    badgeBgColor: Color,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(Color(0xFFF0F2F6)),
+            contentAlignment = Alignment.Center,
+        ) {
+            iconContent(TextPrimary)
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+            Text(
+                subtitle,
+                fontSize = 12.sp,
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Surface(
+            shape = CircleShape,
+            color = badgeBgColor,
+        ) {
+            Text(
+                text = badgeText,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = badgeTextColor,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            )
+        }
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = Color(0xFFAEAEB2),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

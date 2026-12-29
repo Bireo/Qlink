@@ -132,6 +132,16 @@ impl NetSqc {
     /// Feeds measured Receiver delivery throughput (`rx_bytes_delta / dt`, in kbps) into an EWMA
     /// anchor so mild wireless/5G jitter never crushes `total_budget_kbps` far below what the link
     /// is actively delivering with low loss.
+    pub fn observe_delivery_window(&mut self, kbps: u32, elapsed_ms: u32) {
+        if kbps == 0 || elapsed_ms == 0 { return; }
+        let sample = f64::from(kbps.min(150_000));
+        let alpha = 1.0 - (-f64::from(elapsed_ms.min(2000)) / 1000.0).exp();
+        if self.delivery_rate_ema_kbps <= 0.0 {
+            self.delivery_rate_ema_kbps = sample;
+        } else {
+            self.delivery_rate_ema_kbps += alpha * (sample - self.delivery_rate_ema_kbps);
+        }
+    }
     pub fn observe_delivery_rate_kbps(&mut self, delivery_kbps: u32) {
         if delivery_kbps == 0 {
             return;
@@ -158,11 +168,8 @@ impl NetSqc {
     /// Computes video bitrate after reserving FEC parity overhead so wire rate NEVER exceeds budget.
     #[inline]
     pub fn video_bitrate_for_budget(total_budget_kbps: u32, fec_ratio: f32) -> u32 {
-        let denom = 1.0 + fec_ratio.clamp(0.0, 0.50);
-        ((total_budget_kbps as f32) / denom)
-            .floor()
-            .max(800.0)
-            .min(total_budget_kbps as f32) as u32
+        let ratio = if fec_ratio.is_finite() { fec_ratio.clamp(0.0, 0.50) } else { 0.50 };
+        (f64::from(total_budget_kbps) / (1.0 + f64::from(ratio))).floor() as u32
     }
 
     /// Unified send-side pressure signal (replaces direct `video_tx_task` mutations of `target_bitrate`!).
@@ -361,13 +368,21 @@ impl NetSqc {
         self.total_budget_kbps = ((self.total_budget_kbps as f32) * factor)
             .round()
             .clamp(1_450.0, ceiling as f32) as u32;
-        // Congestion-collapse & low-bitrate FEC guard: cap FEC to 16% during severe queue/loss
-        // or when total budget <= 3 Mbps so parity doesn't bloat IDRs and worsen latency.
-        let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.06, 0.35);
-        self.fec_ratio = if s.transport_loss_pct >= 18.0 || rtt_delta >= 120.0 {
+        // Congestion-collapse FEC guard: suppress FEC to 16% ONLY when queueing/RTT delta
+        // confirms genuine bufferbloat, NOT when high random loss (>=18%) occurs on a flat queue!
+        let queue_congested = rtt_delta >= 120.0;
+        let max_fec = if queue_congested {
+            0.16
+        } else if s.transport_loss_pct >= 18.0 && rtt_delta < 35.0 {
+            0.50
+        } else if self.total_budget_kbps <= 3_000 && s.transport_loss_pct < 12.0 {
+            0.18
+        } else {
+            0.35
+        };
+        let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(0.06, max_fec);
+        self.fec_ratio = if queue_congested {
             raw_fec.min(0.16)
-        } else if self.total_budget_kbps <= 3_000 {
-            raw_fec.min(0.18)
         } else {
             raw_fec
         };
@@ -534,9 +549,16 @@ impl NetSqc {
             } else {
                 self.lan_rtt_streak = 0;
             }
-            let micro_cooled = self
-                .last_gradient_backoff_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(40));
+            // Preserve the fast emergency response. Only ordinary high-RTT
+            // fluctuations need an extended cooldown.
+            let cooldown = if severe_loss || q_est >= 100.0 || s.rtt_ms <= 60.0 {
+                40
+            } else {
+                s.rtt_ms.clamp(40.0, 500.0) as u64
+            };
+            let micro_cooled = self.last_gradient_backoff_at.is_none_or(|t| {
+                now.saturating_duration_since(t) >= Duration::from_millis(cooldown)
+            });
             if !micro_cooled {
                 let capped = self.total_budget_kbps.min(ceiling);
                 return SqcDecision {
@@ -571,8 +593,20 @@ impl NetSqc {
                 as u32;
             self.lan_rtt_streak = 0;
             if self.route != SqcRouteKind::LanDirect || s.transport_loss_pct >= 2.0 {
-                let raw_fec = ((s.transport_loss_pct / 100.0) * 1.6).clamp(fec_floor, 0.28);
-                self.fec_ratio = if s.transport_loss_pct >= 18.0 || q_est >= 80.0 {
+                // Only cap FEC at 16% when the bottleneck queue is genuinely congested or growing;
+                // high non-congestive random wireless loss (>=18%) with a flat queue MUST retain
+                // strong FEC (up to 50%) while `video_bitrate_for_budget` preserves total wire budget.
+                let queue_congested =
+                    q_est >= 80.0 || (q_est >= 40.0 && s.gradient_ms_per_s > g_th);
+                let max_fec = if queue_congested {
+                    0.16
+                } else if s.transport_loss_pct >= 18.0 && q_est < 35.0 && s.gradient_ms_per_s <= g_th {
+                    0.50
+                } else {
+                    0.35
+                };
+                let raw_fec = ((s.transport_loss_pct / 100.0) * 1.8).clamp(fec_floor, max_fec);
+                self.fec_ratio = if queue_congested {
                     raw_fec.min(0.16)
                 } else {
                     raw_fec
@@ -1116,5 +1150,57 @@ mod tests {
                 d.total_budget_kbps
             );
         }
+    }
+
+    #[test]
+    fn high_random_loss_with_flat_queue_preserves_emergency_fec_while_congested_queue_caps_it() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+
+        // High random loss (25%) with flat/non-growing queue (10ms, 0 gradient):
+        // must NOT crush FEC down to 16%!
+        let mut sqc_flat = NetSqc::new(SqcRouteKind::DirectP2p, 4_000, TuningProfile::default());
+        let d_flat = sqc_flat.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 10.0,
+                rtt_ms: 80.0,
+                transport_loss_pct: 25.0,
+                fec_unrec_frames: 4,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 2_000,
+                bitrate_ceiling_kbps: 12_000,
+            },
+            t0,
+        );
+        assert!(
+            d_flat.fec_ratio >= 0.40,
+            "25% random loss with flat queue must keep strong FEC (>=0.40), got {}",
+            d_flat.fec_ratio
+        );
+        let wire_est = (d_flat.video_bitrate_kbps as f32) * (1.0 + d_flat.fec_ratio);
+        assert!(wire_est <= (d_flat.total_budget_kbps as f32) + 2.0);
+
+        // True queue congestion (95ms queue + rising gradient): still caps FEC to <=0.16!
+        let mut sqc_cong = NetSqc::new(SqcRouteKind::DirectP2p, 4_000, TuningProfile::default());
+        let d_cong = sqc_cong.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 45.0,
+                queue_delay_ms: 95.0,
+                rtt_ms: 175.0,
+                transport_loss_pct: 25.0,
+                fec_unrec_frames: 4,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 2_000,
+                bitrate_ceiling_kbps: 12_000,
+            },
+            t0,
+        );
+        assert!(
+            d_cong.fec_ratio <= 0.16 + 1e-6,
+            "congested queue (95ms) must still cap FEC at <=0.16, got {}",
+            d_cong.fec_ratio
+        );
     }
 }

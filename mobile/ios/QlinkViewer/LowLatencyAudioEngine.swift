@@ -432,18 +432,46 @@ final class LowLatencyAudioEngine {
     }
 
     /// Restores full-bandwidth `.playback` audio output after microphone capture stops.
-    func restorePlaybackCategoryIfNeeded() {
+    /// Pass `reactivate: false` when tearing down / disconnecting so iOS does not keep the audio
+    /// session active unnecessarily and clears the orange microphone indicator immediately.
+    func restorePlaybackCategoryIfNeeded(reactivate: Bool = true) {
         audioQueue.async { [weak self] in
             guard let self else { return }
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? session.setPreferredSampleRate(48_000)
-            try? session.setActive(true)
+            if session.category != .playback {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            if reactivate {
+                try? session.setPreferredSampleRate(48_000)
+                try? session.setActive(true)
+            } else {
+                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            }
             #endif
-            if self.started && !self.engine.isRunning {
+            if reactivate && self.started && !self.engine.isRunning {
                 _ = try? self.engine.start()
             }
+        }
+    }
+
+    /// Teardown-safe audio session cleanup used when disconnecting / exiting a remote session.
+    /// Explicitly leaves `.playAndRecord` without calling `setActive(true)` so iOS clears
+    /// the lock-screen orange microphone dot immediately.
+    func deactivateAudioSessionAfterMicStop() {
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            if self.started {
+                self.engine.stop()
+                self.started = false
+            }
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            if session.category == .playAndRecord || session.category == .record {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            #endif
         }
     }
 

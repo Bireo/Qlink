@@ -23,10 +23,10 @@ enum IOSDrawerRoute: Hashable {
     /// Compact short routes stay cleanly at 1/3 height; rich scrollable routes allow 1/3 <-> 2/3 expansion.
     var allowsExpandedHeight: Bool {
         switch self {
-        case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork, .securityPrivacy:
+        case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork,
+             .security, .securityPrivacy, .screenResolution:
             return true
-        case .screen, .screenResolution, .screenScale, .peripherals,
-             .security, .tools, .moreAutoHide, .systemActions:
+        case .screen, .screenScale, .peripherals, .tools, .moreAutoHide, .systemActions:
             return false
         }
     }
@@ -234,6 +234,7 @@ struct IOSRemoteActionDrawerHost: View {
             Text("创建后将自动进入沉浸式键位编辑画布，可自由添加摇杆、按键或应用预设模板。")
         }
         .ignoresSafeArea(.keyboard)
+        .preferredColorScheme(.dark)
     }
 
     private static func bottomSafeScrollPadding() -> CGFloat {
@@ -282,7 +283,7 @@ struct IOSRemoteActionDrawerHost: View {
                     HStack(spacing: 8) {
                         RemoteQuickTileButton(icon: "power", label: "退出远控", action: onExitRemote)
                         if !store.viewOnly {
-                            RemoteQuickTileButton(icon: "eye.slash.circle", label: "隐藏底栏") {
+                            RemoteQuickTileButton(icon: "eye.slash.circle", label: store.isLandscape ? "隐藏侧栏" : "隐藏底栏") {
                                 onCloseDrawer()
                                 store.toolbarCollapsed = true
                             }
@@ -317,8 +318,9 @@ struct IOSRemoteActionDrawerHost: View {
                                         store.showTransientToast("当前主机仅有 1 个显示器")
                                         return
                                     }
-                                    let next = (bridge.activeDisplayIndex + 1) % UInt32(bridge.displays.count)
-                                    store.switchDisplay(next, bridge: bridge)
+                                    let currentPos = bridge.displays.firstIndex(where: { $0.index == bridge.activeDisplayIndex }) ?? 0
+                                    let nextDisplay = bridge.displays[(currentPos + 1) % bridge.displays.count]
+                                    store.switchDisplay(nextDisplay.index, bridge: bridge)
                                 }
                             }
                             if store.micQuickBarVisible {
@@ -374,7 +376,12 @@ struct IOSRemoteActionDrawerHost: View {
                             options: [.init(0, "屏幕触控"), .init(1, "鼠标指针")],
                             selectedIndex: store.inputMode == .touch ? 0 : 1
                         ) { idx in
-                            store.inputMode = idx == 0 ? .touch : .mousePointer
+                            let nextMode: IOSControlInputMode = idx == 0 ? .touch : .mousePointer
+                            store.inputMode = nextMode
+                            if nextMode == .mousePointer {
+                                store.precisionPointerMode = false
+                                store.tabletTouchMode = false
+                            }
                             store.persist()
                         }
                         .padding(8)
@@ -449,7 +456,99 @@ struct IOSRemoteActionDrawerHost: View {
                                 title: "平板触控模式",
                                 subtitle: "原生多点触控直通 Windows（最高 5 指）",
                                 isOn: $store.tabletTouchMode
-                            ) { _ in store.persist() }
+                            ) { enabled in
+                                if enabled {
+                                    store.inputMode = .touch
+                                    store.precisionPointerMode = false
+                                }
+                                store.persist()
+                            }
+                            RemoteRowDividerView()
+                            RemoteSwitchRowView(
+                                title: "精准指针",
+                                subtitle: "相对移动 · 轻点确认 · 按住拖动 · 三指轻点唤出虚拟鼠标",
+                                isOn: $store.precisionPointerMode
+                            ) { enabled in
+                                if enabled {
+                                    store.inputMode = .touch
+                                    store.tabletTouchMode = false
+                                    onRequestExpand?()
+                                }
+                                store.persist()
+                            }
+                            if store.precisionPointerMode {
+                                RemoteRowDividerView()
+                                RemoteSwitchRowView(title: "显示鼠标按键", isOn: $store.showMouseButtons) { _ in store.persist() }
+                                if store.showMouseButtons {
+                                    RemoteRowDividerView()
+                                    VStack(spacing: 8) {
+                                        HStack(spacing: 8) {
+                                            Text("按键透明度")
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundStyle(RemotePalette.textPrimary)
+                                            Spacer()
+                                            Text("\(Int(round(store.mouseButtonsOpacity * 100)))%")
+                                                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                                .foregroundStyle(RemotePalette.textSecondary)
+                                        }
+                                        HStack(spacing: 10) {
+                                            Slider(value: $store.mouseButtonsOpacity, in: 0.15...1.0)
+                                                .tint(RemotePalette.primaryBlue)
+                                                .onChange(of: store.mouseButtonsOpacity) { _ in store.persist() }
+                                            Button {
+                                                store.resetMouseButtonPositions()
+                                                store.triggerHapticSelection()
+                                                store.showTransientToast("已重置鼠标按键位置")
+                                            } label: {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: "arrow.counterclockwise")
+                                                        .font(.system(size: 11, weight: .semibold))
+                                                    Text("重置位置")
+                                                        .font(.system(size: 11.5, weight: .semibold))
+                                                }
+                                                .foregroundStyle(RemotePalette.primaryBlue)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(RemotePalette.primaryBlue.opacity(0.14), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 9)
+                                }
+                            } else if !store.tabletTouchMode {
+                                RemoteRowDividerView()
+                                VStack(alignment: .leading, spacing: 7) {
+                                    HStack(spacing: 8) {
+                                        Text("单指长按动作")
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(RemotePalette.textPrimary)
+                                        Spacer()
+                                        Text(store.directTouchLongPressAction.label)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(RemotePalette.textSecondary)
+                                    }
+                                    RemoteSegmentedBarView(
+                                        options: [
+                                            .init(0, IOSDirectTouchLongPressAction.leftDrag.label),
+                                            .init(1, IOSDirectTouchLongPressAction.rightClick.label),
+                                        ],
+                                        selectedIndex: store.directTouchLongPressAction == .leftDrag ? 0 : 1,
+                                        height: 30
+                                    ) { idx in
+                                        store.directTouchLongPressAction = (idx == 0) ? .leftDrag : .rightClick
+                                        store.triggerHapticSelection()
+                                        store.persist()
+                                    }
+                                    Text("直触手势：三指长按触发右键菜单 · 三指轻点唤出/收起虚拟鼠标")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(RemotePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                            }
                             RemoteRowDividerView()
                             RemoteSwitchRowView(title: "显示虚拟光标", isOn: $store.virtualMouseInTouch) { _ in store.persist() }
                         }
@@ -932,6 +1031,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1042,6 +1142,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1285,6 +1386,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1370,6 +1472,7 @@ struct IOSRemoteActionDrawerHost: View {
                     }
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1421,6 +1524,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(12)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1454,6 +1558,7 @@ struct IOSRemoteActionDrawerHost: View {
                 }
                 .remoteCard()
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
@@ -1472,8 +1577,21 @@ struct IOSRemoteActionDrawerHost: View {
                                 .foregroundStyle(.white)
                         }
                         .padding(.bottom, 4)
-                        kv("帧延时", "\(Int(t.frameDelayMs)) ms")
-                        kv("帧率", "\(Int(t.fps))")
+                        kv("帧延时", String(format: "%.1f ms", t.displayFrameDelayMs))
+                        if t.segmentedSumMs > 0.1 {
+                            kv(
+                                "分项耗时",
+                                String(
+                                    format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms",
+                                    t.capP50Ms, t.encP50Ms, t.netFecP50Ms, t.decP50Ms, t.presentP50Ms
+                                )
+                            )
+                            Text("注：sub 为解码提交耗时（非 GPU 解码完成耗时）")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(RemotePalette.textSecondary)
+                                .padding(.leading, 90)
+                        }
+                        kv("帧率", "\(Int(t.displayFps.rounded())) fps")
                         kv("带宽占用", String(format: "%.1f Mbps", t.kbps / 1000))
                         kv("丢包率", String(format: "%.1f%%", t.lossPct))
                         RemoteRowDividerView().padding(.vertical, 3)
@@ -1497,6 +1615,7 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(14)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }

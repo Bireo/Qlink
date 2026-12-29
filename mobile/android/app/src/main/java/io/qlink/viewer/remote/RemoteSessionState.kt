@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.qlink.viewer.QlinkNative
+import io.qlink.viewer.SecureCredentialStore
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -85,6 +86,14 @@ data class ExtendedTelemetry(
     val rttMs: Float = 0f,
     val frameDelayMs: Float = 0f,
     val fps: Float = 0f,
+    val submittedFps: Float = 0f,
+    val renderedFps: Float? = null,
+    val capP50Ms: Float = 0f,
+    val encP50Ms: Float = 0f,
+    val netFecP50Ms: Float = 0f,
+    val decP50Ms: Float = 0f,
+    val presentP50Ms: Float = 0f,
+    val fecUnrecFrames: Int = 0,
     val kbps: Float = 0f,
     val lossPct: Float = 0f,
     val fecRecovered: Int = 0,
@@ -100,7 +109,26 @@ data class ExtendedTelemetry(
     val activeFps: Int = 0,
     val resolutionLabel: String = "1080P",
     val networkTypeLabel: String = "Wi-Fi",
-)
+) {
+    /** Real rendered FPS when reported (>0), falling back to submitted FPS, then transport FPS. */
+    val displayFps: Float
+        get() = when {
+            renderedFps != null && renderedFps > 0f -> renderedFps
+            submittedFps > 0f -> submittedFps
+            else -> fps
+        }
+
+    /** Additive one-way pipeline latency segments (capture + encode + net/FEC + decode + present). */
+    val additiveLatencyTotalMs: Float
+        get() = capP50Ms + encP50Ms + netFecP50Ms + decP50Ms + presentP50Ms
+
+    val hasLatencyBreakdown: Boolean
+        get() = additiveLatencyTotalMs > 0.05f
+
+    /** Frame latency matching the additive pipeline breakdown when segmented metrics are present. */
+    val effectiveFrameDelayMs: Float
+        get() = if (frameDelayMs > 0.05f) frameDelayMs else additiveLatencyTotalMs
+}
 
 data class QuickLaunchApp(
     val id: String,
@@ -124,6 +152,9 @@ class RemoteSessionController(
     val nativeClient: QlinkNative,
 ) {
     private val prefs = context.getSharedPreferences("qlink_remote_ui_v2", Context.MODE_PRIVATE)
+    private val secureCredStore = SecureCredentialStore.forSharedPreferences(prefs).apply {
+        migrateAllLegacyUnlockPasswords()
+    }
     private val deviceQualityPrefs = context.getSharedPreferences("qlink_device_quality_v1", Context.MODE_PRIVATE)
     private var activeQualityDeviceId: String? = null
 
@@ -131,10 +162,14 @@ class RemoteSessionController(
     var showDrawer by mutableStateOf(false)
     @Volatile
     var lastVideoFrameAtMs: Long = 0L
+    @Volatile
+    var lastTelemetryAtMs: Long = 0L
     /** Monotonic elapsedRealtime lease during which external pickers/permissions must NOT trigger background auto-disconnect. */
     @Volatile
     var suppressBackgroundDisconnectUntilMs: Long = 0L
     var showKeyboard by mutableStateOf(false)
+    var keyboardActiveTab by mutableIntStateOf(0)
+    var keyboardLocalDialogOpen by mutableStateOf(false)
     var showKeymapEditor by mutableStateOf(false)
     var showFileTransferModal by mutableStateOf(false)
     var showTerminalModal by mutableStateOf(false)
@@ -169,6 +204,8 @@ class RemoteSessionController(
     val canvasExtraTouchActive = mutableStateOf(false)
     var tabletTouchMode by mutableStateOf(prefs.getBoolean("tablet_touch_mode", false))
     var virtualMouseInTouch by mutableStateOf(prefs.getBoolean("virtual_mouse_in_touch", false))
+    /** Direct-touch single-finger long-press behavior: false = left-button drag (default), true = right-click. */
+    var touchLongPressRightClick by mutableStateOf(prefs.getBoolean("touch_long_press_right_click", false))
 
     // Quality settings (per-device persisted via qlink_device_quality_v1; default AUTO / 60fps / 100%)
     var targetFps by mutableIntStateOf(60)
@@ -208,7 +245,7 @@ class RemoteSessionController(
     // Security settings (auto-unlock persisted per target device with legacy global fallback)
     var hostSessionLocked by mutableStateOf(false)
     var autoUnlockEnabled by mutableStateOf(prefs.getBoolean("auto_unlock_enabled", false))
-    var autoUnlockPassword by mutableStateOf(prefs.getString("auto_unlock_pwd", "") ?: "")
+    var autoUnlockPassword by mutableStateOf(secureCredStore.loadUnlockPassword(null))
     var lockOnDisconnect by mutableStateOf(prefs.getBoolean("lock_on_disconnect", false))
     var hostMuted by mutableStateOf(prefs.getBoolean("host_muted", false))
     var restoreHostSoundOnExit by mutableStateOf(prefs.getBoolean("restore_host_sound", true))
@@ -315,6 +352,7 @@ class RemoteSessionController(
         showMouseButtons = prefs.getBoolean("show_mouse_buttons", true)
         mouseButtonsOpacity = prefs.getFloat("mouse_buttons_opacity", 0.78f).coerceIn(0.15f, 1.0f)
         keymapOpacity = prefs.getFloat("km_opacity", 0.78f).coerceIn(0.15f, 1.0f)
+        touchLongPressRightClick = prefs.getBoolean("touch_long_press_right_click", false)
     }
 
     /**
@@ -339,7 +377,7 @@ class RemoteSessionController(
             customBitrateKbps = 8000
             selectedScalePct = 100
             autoUnlockEnabled = prefs.getBoolean("auto_unlock_enabled", false)
-            autoUnlockPassword = prefs.getString("auto_unlock_pwd", "") ?: ""
+            autoUnlockPassword = secureCredStore.loadUnlockPassword(null)
             return
         }
         val prefix = "${cleanId}_"
@@ -352,17 +390,12 @@ class RemoteSessionController(
         selectedScalePct = deviceQualityPrefs.getInt("${prefix}screen_scale_pct", 100).coerceIn(50, 100)
 
         val enabledKey = "auto_unlock_enabled_$cleanId"
-        val pwdKey = "auto_unlock_pwd_$cleanId"
         autoUnlockEnabled = if (prefs.contains(enabledKey)) {
             prefs.getBoolean(enabledKey, false)
         } else {
             prefs.getBoolean("auto_unlock_enabled", false)
         }
-        autoUnlockPassword = if (prefs.contains(pwdKey)) {
-            prefs.getString(pwdKey, "") ?: ""
-        } else {
-            prefs.getString("auto_unlock_pwd", "") ?: ""
-        }
+        autoUnlockPassword = secureCredStore.loadUnlockPassword(cleanId)
     }
 
     /**
@@ -420,6 +453,7 @@ class RemoteSessionController(
             .putFloat("mouse_buttons_opacity", mouseButtonsOpacity.coerceIn(0.15f, 1.0f))
             .putBoolean("tablet_touch_mode", tabletTouchMode)
             .putBoolean("virtual_mouse_in_touch", virtualMouseInTouch)
+            .putBoolean("touch_long_press_right_click", touchLongPressRightClick)
             .remove("quality_intent")
             .remove("true_color_444")
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
@@ -444,12 +478,22 @@ class RemoteSessionController(
         val devId = activeQualityDeviceId?.trim().orEmpty()
         if (devId.isNotEmpty()) {
             ed.putBoolean("auto_unlock_enabled_$devId", autoUnlockEnabled)
-                .putString("auto_unlock_pwd_$devId", autoUnlockPassword)
+                .remove(SecureCredentialStore.deviceLegacyKey(devId))
         } else {
             ed.putBoolean("auto_unlock_enabled", autoUnlockEnabled)
-                .putString("auto_unlock_pwd", autoUnlockPassword)
+                .remove(SecureCredentialStore.LEGACY_GLOBAL_KEY)
         }
         ed.apply()
+        val credSaved = secureCredStore.saveUnlockPassword(devId.takeIf { it.isNotEmpty() }, autoUnlockPassword)
+        if (!credSaved && autoUnlockPassword.isNotEmpty()) {
+            runCatching {
+                android.util.Log.w(
+                    "RemoteSessionState",
+                    "Failed to encrypt auto-unlock password for device=${devId.ifEmpty { "global" }}",
+                )
+            }
+            inlineToast = "自动解锁密码加密保存失败，请重新输入并保存"
+        }
     }
 
     fun pushQualityToHost() {
@@ -528,9 +572,9 @@ class RemoteSessionController(
             inlineToast = "当前主机仅有 1 个显示器"
             return
         }
-        val next = (activeDisplayIndex + 1) % displays.size
-        switchDisplay(next)
-        inlineToast = "已切换至 ${displays.getOrNull(next)?.friendlyName ?: "显示器 ${next + 1}"}"
+        val nextItem = resolveNextDisplayItem(displays, activeDisplayIndex) ?: return
+        switchDisplay(nextItem.index)
+        inlineToast = "已切换至 ${nextItem.friendlyName.ifBlank { "显示器 ${nextItem.index + 1}" }}"
     }
 
     fun isSuperResConfirmedActive(): Boolean {
@@ -552,7 +596,12 @@ class RemoteSessionController(
     fun activeSuperResTierLabel(): String? {
         if (!isSuperResConfirmedActive()) return null
         val streamW = if (telemetry.activeWidth >= 320) telemetry.activeWidth else 0
-        return if (streamW >= 3200 || telemetry.resolutionLabel.startsWith("2160")) "4K" else "2K"
+        val streamH = if (telemetry.activeHeight >= 240) telemetry.activeHeight else 0
+        return if (streamH >= 2000 || (streamW >= 3800 && streamH >= 1600) || (streamH == 0 && telemetry.resolutionLabel.startsWith("2160"))) {
+            "4K"
+        } else {
+            "2K"
+        }
     }
 
     fun requestSuperRes(mode: String) {
@@ -632,12 +681,7 @@ class RemoteSessionController(
         }
         if (msg.startsWith("unlock_failed:")) {
             val reason = msg.removePrefix("unlock_failed:").trim()
-            inlineToast = when {
-                reason.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED", ignoreCase = true) ->
-                    "自动解锁失败：被控端需开启系统服务权限 (QlinkHostService) 才能操作 Windows 锁屏"
-                reason.isBlank() -> "自动解锁失败，请手动输入密码"
-                else -> "自动解锁失败：$reason"
-            }
+            inlineToast = formatUnlockFailedMessage(reason)
             return
         }
         if (msg.startsWith("resolution_error:")) {
@@ -773,14 +817,43 @@ class RemoteSessionController(
         return true
     }
 
+    var cameraCapturing by mutableStateOf(false)
+
     fun syncHostCursorVisibility() {
         // Hide Windows native cursor whenever virtual cursor is active (pointer mode, touch virtual mouse, or 2-finger precision arrow)
-        val useVirtualCursor = !viewOnly &&
+        val useVirtualCursor = !viewOnly && !cameraCapturing &&
             (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch || precisionPointerMode)
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_CURSOR_VISIBLE, !useVirtualCursor, "")
     }
 
+    private val mappedKeys = HeldInputs()
+    private val mouseButtons = HeldInputs()
+    val anyMouseHeld get() = mouseButtons.active
+    val mouseSequence get() = mouseButtons.sequence
+    var inputEpoch by mutableIntStateOf(0)
+        private set
+
+    fun mappedKey(vk: Int, down: Boolean) {
+        if (down && viewOnly) return
+        if (mappedKeys.change(vk, down)) nativeClient.sendKey(vk, 0, down)
+    }
+
+    fun mouseButton(button: Int, down: Boolean, x: Float? = null, y: Float? = null) {
+        if (down && viewOnly) return
+        if (!mouseButtons.change(button, down)) return
+        when (button) {
+            1 -> externalLeftButtonHeld = down
+            2 -> externalRightButtonHeld = down
+            3 -> externalMiddleButtonHeld = down
+        }
+        if (x != null && y != null) nativeClient.sendMouseButtonAt(x, y, button, down)
+        else nativeClient.sendMouseButton(button, down)
+    }
+
     fun releaseAllRemoteInput() {
+        inputEpoch++
+        mappedKeys.clear()
+        mouseButtons.clear()
         externalLeftButtonHeld = false
         externalMiddleButtonHeld = false
         externalRightButtonHeld = false
@@ -797,6 +870,7 @@ class RemoteSessionController(
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (obj.optString("type")) {
             "telemetry_ex" -> {
+                lastTelemetryAtMs = System.currentTimeMillis()
                 val cur = telemetry
                 val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex }
                 val aw = obj.optInt("active_width", 0)
@@ -814,12 +888,38 @@ class RemoteSessionController(
                 } else {
                     obj.optInt("route_code", 0) == 3
                 }
+                val parsedSubmittedFps = if (obj.has("submitted_fps") && !obj.isNull("submitted_fps")) {
+                    obj.optDouble("submitted_fps", 0.0).toFloat().coerceAtLeast(0f)
+                } else {
+                    0f
+                }
+                val parsedRenderedFps = if (obj.has("rendered_fps") && !obj.isNull("rendered_fps")) {
+                    obj.optDouble("rendered_fps", 0.0).toFloat().takeIf { it > 0f }
+                } else {
+                    null
+                }
+                val capMs = obj.optDouble("cap_p50_ms", cur.capP50Ms.toDouble()).toFloat().coerceAtLeast(0f)
+                val encMs = obj.optDouble("enc_p50_ms", cur.encP50Ms.toDouble()).toFloat().coerceAtLeast(0f)
+                val netMs = obj.optDouble("net_fec_p50_ms", cur.netFecP50Ms.toDouble()).toFloat().coerceAtLeast(0f)
+                val decMs = obj.optDouble("dec_p50_ms", cur.decP50Ms.toDouble()).toFloat().coerceAtLeast(0f)
+                val presMs = obj.optDouble("present_p50_ms", cur.presentP50Ms.toDouble()).toFloat().coerceAtLeast(0f)
+                val rawFrameDelayMs = obj.optDouble("frame_delay_ms", cur.frameDelayMs.toDouble()).toFloat().coerceAtLeast(0f)
+                val additiveSum = capMs + encMs + netMs + decMs + presMs
+                val effectiveDelay = if (rawFrameDelayMs > 0.05f) rawFrameDelayMs else additiveSum
                 telemetry = cur.copy(
                     routeName = obj.optString("route", cur.routeName),
                     isRelayOnly = isRelay,
                     rttMs = obj.optDouble("rtt_ms", cur.rttMs.toDouble()).toFloat(),
-                    frameDelayMs = obj.optDouble("frame_delay_ms", cur.frameDelayMs.toDouble()).toFloat(),
+                    frameDelayMs = effectiveDelay,
                     fps = obj.optDouble("fps", cur.fps.toDouble()).toFloat(),
+                    submittedFps = parsedSubmittedFps,
+                    renderedFps = parsedRenderedFps,
+                    capP50Ms = capMs,
+                    encP50Ms = encMs,
+                    netFecP50Ms = netMs,
+                    decP50Ms = decMs,
+                    presentP50Ms = presMs,
+                    fecUnrecFrames = obj.optInt("fec_unrec_frames", cur.fecUnrecFrames),
                     kbps = obj.optDouble("kbps", cur.kbps.toDouble()).toFloat(),
                     lossPct = obj.optDouble("loss_pct", cur.lossPct.toDouble()).toFloat(),
                     fecRecovered = obj.optInt("fec_recovered", cur.fecRecovered),
@@ -972,5 +1072,47 @@ class RemoteSessionController(
                 )
             }
         }
+    }
+}
+
+internal fun resolveNextDisplayItem(
+    displays: List<RemoteDisplayItem>,
+    activeDisplayIndex: Int,
+): RemoteDisplayItem? {
+    if (displays.isEmpty()) return null
+    val curPos = displays.indexOfFirst { it.index == activeDisplayIndex }
+    val nextPos = if (curPos >= 0) (curPos + 1) % displays.size else 0
+    return displays[nextPos]
+}
+
+internal fun resolveActiveResolutionSpec(
+    activeWidth: Int,
+    activeHeight: Int,
+    displayWidth: Int?,
+    displayHeight: Int?,
+    selectedScalePct: Int,
+    superResActive: Boolean,
+    selectedResolution: String,
+): String = when {
+    superResActive && activeWidth >= 320 && activeHeight >= 240 ->
+        "${activeWidth}x${activeHeight}"
+    displayWidth != null && displayWidth >= 320 && displayHeight != null && displayHeight >= 240 ->
+        "${displayWidth}x${displayHeight}"
+    selectedScalePct >= 100 && activeWidth >= 320 && activeHeight >= 240 ->
+        "${activeWidth}x${activeHeight}"
+    else -> selectedResolution
+}
+
+internal fun formatUnlockFailedMessage(rawReason: String): String {
+    val reason = rawReason.trim()
+    return when {
+        reason.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED", ignoreCase = true) ->
+            "自动解锁失败：被控端需开启系统服务权限 (QlinkHostService) 才能操作 Windows 锁屏"
+        reason.contains("UNLOCK_STILL_LOCKED", ignoreCase = true) ->
+            "自动解锁失败：锁屏密码或 PIN 不正确，请核对后重试"
+        reason.contains("UNLOCK_DESKTOP_ATTACH_FAILED", ignoreCase = true) ->
+            "自动解锁失败：被控端无法附着安全桌面，请确认系统服务运行正常后重试"
+        reason.isBlank() -> "自动解锁失败，请手动输入密码"
+        else -> "自动解锁失败：$reason"
     }
 }

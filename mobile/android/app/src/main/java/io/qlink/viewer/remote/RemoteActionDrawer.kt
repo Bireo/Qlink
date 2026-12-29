@@ -13,12 +13,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -34,6 +36,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,7 +117,6 @@ fun RemoteActionDrawerHost(
     val current = stack.lastOrNull() ?: DrawerRoute.MAIN
     // Hoisted per-route ScrollStates so returning to any parent page restores its exact scroll pixel
     val scrollStates = remember { DrawerRoute.entries.associateWith { ScrollState(0) } }
-    val mainQuickRowScrollState = remember { ScrollState(0) }
     var lastPopAtMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(current) {
         onRouteCanExpandChanged(current.allowsExpandedHeight)
@@ -148,7 +152,6 @@ fun RemoteActionDrawerHost(
                 controller = controller,
                 keymapStore = keymapStore,
                 scrollState = scrollStates.getValue(DrawerRoute.MAIN),
-                quickRowScrollState = mainQuickRowScrollState,
                 topDragModifier = topDragModifier,
                 onPush = ::push,
                 onRotateScreen = onRotateScreen,
@@ -323,10 +326,11 @@ fun RemoteActionDrawerHost(
 
     if (showAutoUnlockPwdDialog) {
         var pwdDraft by remember { mutableStateOf(controller.autoUnlockPassword) }
+        var showPwd by remember { mutableStateOf(false) }
         AppleModalSheetDialog(
             onDismiss = { showAutoUnlockPwdDialog = false },
             title = "设置本地自动解锁密码",
-            subtitle = "密码仅保存在手机本地，绝不上传至任何服务器。",
+            subtitle = "密码采用 Android Keystore 加密仅保存在手机本地，绝不上传至任何服务器。",
             darkTheme = true,
             primaryLabel = "保存",
             onPrimary = {
@@ -343,6 +347,23 @@ fun RemoteActionDrawerHost(
                 onValueChange = { pwdDraft = it },
                 placeholder = "Windows 锁屏密码 / PIN",
                 darkTheme = true,
+                visualTransformation = if (showPwd) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailingIcon = {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable { showPwd = !showPwd },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (showPwd) {
+                            QlinkIconEye(tint = Color(0xCCFFFFFF), size = 18.dp)
+                        } else {
+                            QlinkIconEyeOff(tint = Color(0x99FFFFFF), size = 18.dp)
+                        }
+                    }
+                },
             )
         }
     }
@@ -513,12 +534,12 @@ private fun DrawerSwitchRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainDrawerPage(
     controller: RemoteSessionController,
     keymapStore: KeymapProfileStore,
     scrollState: ScrollState,
-    quickRowScrollState: ScrollState,
     topDragModifier: Modifier = Modifier,
     onPush: (DrawerRoute) -> Unit,
     onRotateScreen: () -> Unit,
@@ -574,16 +595,15 @@ private fun MainDrawerPage(
             }
         }
 
-        // 2. Horizontal Refined Quick Tiles Row using unified QlinkIcons
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(quickRowScrollState),
+        // Wrap quick actions so landscape dismissal cannot steal their scroll gesture.
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             DrawerQuickTile("退出远控", onClick = onExitRemote) { tint -> QlinkIconPower(tint = tint, size = 19.dp) }
             if (!controller.viewOnly) {
-                DrawerQuickTile("隐藏底栏", onClick = {
+                DrawerQuickTile(if (controller.isLandscape) "隐藏侧栏" else "隐藏底栏", onClick = {
                     onCloseDrawer()
                     controller.toolbarCollapsed = true
                 }) { tint -> QlinkIconEyeOff(tint = tint, size = 19.dp) }
@@ -679,7 +699,7 @@ private fun MainDrawerPage(
                             controller.inputMode = if (idx == 0) ControlInputMode.TOUCH else ControlInputMode.MOUSE_POINTER
                             if (controller.inputMode == ControlInputMode.MOUSE_POINTER) {
                                 controller.precisionPointerMode = false
-                            } else {
+                            } else if (!controller.precisionPointerMode) {
                                 controller.mouseButtonsEditMode = false
                             }
                             controller.persist()
@@ -836,7 +856,7 @@ private fun MainDrawerPage(
                 } else {
                     DrawerSwitchRow(
                         title = "平板触控模式",
-                        subtitle = "原生多点触屏直传 Windows（关闭为手机直控：滑动滚屏、长按右键）",
+                        subtitle = "原生触屏直传 Windows，双指缩放开启时捏合调整本地画面。关闭平板模式后长按可拖动",
                         iconContent = { tint -> QlinkIconTouchHand(tint = tint, size = 19.dp) },
                         checked = controller.tabletTouchMode,
                         onCheckedChange = {
@@ -847,8 +867,171 @@ private fun MainDrawerPage(
                     )
                     RemoteRowDivider()
                     DrawerSwitchRow(
+                        title = "双指缩放画面",
+                        iconContent = { tint -> QlinkIconFullscreen(tint = tint, size = 19.dp) },
+                        checked = controller.pinchZoomEnabled,
+                        onCheckedChange = {
+                            controller.pinchZoomEnabled = it
+                            controller.persist()
+                        },
+                    )
+                    RemoteRowDivider()
+                    DrawerSwitchRow(
+                        title = "精准指针",
+                        subtitle = "相对移动 · 轻点确认 · 三指轻点呼出/收起虚拟鼠标",
+                        iconContent = { tint -> QlinkIconPointerArrow(tint = tint, size = 19.dp) },
+                        checked = controller.precisionPointerMode,
+                        onCheckedChange = { enabled ->
+                            if (enabled) controller.tabletTouchMode = false
+                            else controller.mouseButtonsEditMode = false
+                            controller.precisionPointerMode = enabled
+                            controller.persist()
+                        },
+                    )
+                    AnimatedVisibility(
+                        visible = controller.precisionPointerMode,
+                        modifier = Modifier.clipToBounds(),
+                    ) {
+                        Column(modifier = Modifier.clipToBounds()) {
+                            RemoteRowDivider()
+                            DrawerSwitchRow(
+                                title = "显示悬浮鼠标按键",
+                                iconContent = { tint -> QlinkIconMouse(tint = tint, size = 19.dp) },
+                                checked = controller.showMouseButtons,
+                                onCheckedChange = {
+                                    controller.showMouseButtons = it
+                                    if (!it) controller.mouseButtonsEditMode = false
+                                    controller.persist()
+                                },
+                            )
+                            if (controller.showMouseButtons) {
+                                RemoteRowDivider()
+                                DrawerSwitchRow(
+                                    title = "调整鼠标按键位置",
+                                    subtitle = "开启后可在画布自由拖动左/中/右键及滚轮条",
+                                    iconContent = { tint -> QlinkIconEdit(tint = tint, size = 18.dp) },
+                                    checked = controller.mouseButtonsEditMode,
+                                    onCheckedChange = { enabled ->
+                                        controller.mouseButtonsEditMode = enabled
+                                        if (enabled) {
+                                            onCloseDrawer()
+                                            controller.inlineToast = "拖动蓝框内鼠标按键调整位置，完成后点击顶部「完成」"
+                                        }
+                                    },
+                                )
+                                RemoteRowDivider()
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "按键透明度",
+                                            color = RemoteColors.TextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                        Text(
+                                            text = "${(controller.mouseButtonsOpacity * 100).toInt()}%",
+                                            color = RemoteColors.TextSecondary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        AppleCupertinoSlider(
+                                            value = controller.mouseButtonsOpacity.coerceIn(0.15f, 1.0f),
+                                            onValueChange = { next ->
+                                                controller.mouseButtonsOpacity = next
+                                                controller.persist()
+                                            },
+                                            valueRange = 0.15f..1.0f,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .height(32.dp)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(RemoteColors.CardSurfaceAlt)
+                                                .clickable {
+                                                    RemoteHaptics.click(context, controller.keyClickHaptic)
+                                                    controller.resetMouseButtonPositions()
+                                                    controller.inlineToast = "已重置鼠标按键位置"
+                                                }
+                                                .padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            QlinkIconRefreshReset(tint = RemoteColors.PrimaryBlue, size = 14.dp)
+                                            Text(
+                                                text = "重置位置",
+                                                color = RemoteColors.TextPrimary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RemoteRowDivider()
+                    if (!controller.precisionPointerMode) {
+                        DrawerSwitchRow(
+                            title = "长按触发右键",
+                            subtitle = "默认单指长按为左键拖动；开启后改为右键（三指长按始终右键）",
+                            iconContent = { tint -> QlinkIconMouse(tint = tint, size = 19.dp) },
+                            checked = controller.touchLongPressRightClick,
+                            onCheckedChange = {
+                                controller.touchLongPressRightClick = it
+                                controller.persist()
+                            },
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            QlinkIconMouse(tint = RemoteColors.TextSecondary, size = 19.dp)
+                            Spacer(Modifier.width(11.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "长按触发右键",
+                                    color = RemoteColors.TextSecondary,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = "精准指针模式下默认左键拖动，三指长按触发右键",
+                                    color = RemoteColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 15.5.sp,
+                                )
+                            }
+                        }
+                    }
+                    RemoteRowDivider()
+                    DrawerSwitchRow(
                         title = "显示虚拟光标",
-                        subtitle = "双指轻点画面亦可随时呼出/收起精准虚拟箭头",
+                        subtitle = "在直触模式下显示点击位置",
                         iconContent = { tint -> QlinkIconPointerArrow(tint = tint, size = 19.dp) },
                         checked = controller.virtualMouseInTouch,
                         onCheckedChange = {
@@ -1292,21 +1475,24 @@ private fun ScreenResolutionSubPage(controller: RemoteSessionController, scrollS
     val activeDisp = controller.displays.firstOrNull { it.index == controller.activeDisplayIndex } ?: controller.displays.firstOrNull()
     val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
     val hostNativeH = activeDisp?.nativeHeight?.takeIf { it > 0 } ?: activeDisp?.height ?: 1080
-    val resLabel = controller.telemetry.resolutionLabel
-    val curSpec = when {
-        resLabel.startsWith("2160") -> "3840x2160"
-        resLabel.startsWith("1440") -> "2560x1440"
-        else -> activeDisp?.let { "${it.width}x${it.height}" } ?: controller.selectedResolution
-    }
+    val curSpec = resolveActiveResolutionSpec(
+        activeWidth = controller.telemetry.activeWidth,
+        activeHeight = controller.telemetry.activeHeight,
+        displayWidth = activeDisp?.width,
+        displayHeight = activeDisp?.height,
+        selectedScalePct = controller.selectedScalePct,
+        superResActive = controller.isSuperResConfirmedActive(),
+        selectedResolution = controller.selectedResolution,
+    )
     val nativeSpec = "${hostNativeW}x${hostNativeH}"
     val hostModes = buildList {
         val base = if (activeDisp != null && activeDisp.supportedModes.isNotEmpty()) {
             activeDisp.supportedModes.mapNotNull { m ->
-                val p = m.split("x")
+                val p = m.trim().lowercase().split("x")
                 if (p.size == 2) {
-                    val w = p[0].toIntOrNull()
-                    val h = p[1].toIntOrNull()
-                    if (w != null && h != null) Triple(m, "$w × $h", w to h) else null
+                    val w = p[0].trim().toIntOrNull()
+                    val h = p[1].trim().toIntOrNull()
+                    if (w != null && h != null) Triple("${w}x${h}", "$w × $h", w to h) else null
                 } else null
             }
         } else {
@@ -1835,8 +2021,21 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, scrollStat
                         Text("网络延时：${t.rttMs.toInt()} ms", color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(4.dp))
-                    NetKv("帧延时", "${t.frameDelayMs.toInt()} ms")
-                    NetKv("帧率", "${t.fps.toInt()}")
+                    NetKv("帧延时", "${t.effectiveFrameDelayMs.toInt()} ms")
+                    if (t.hasLatencyBreakdown) {
+                        NetKv(
+                            "延迟分段",
+                            String.format(
+                                "采%.1f / 编%.1f / 网%.1f / 解%.1f / 显%.1f ms",
+                                t.capP50Ms,
+                                t.encP50Ms,
+                                t.netFecP50Ms,
+                                t.decP50Ms,
+                                t.presentP50Ms,
+                            ),
+                        )
+                    }
+                    NetKv("帧率", "${t.displayFps.toInt()} fps")
                     NetKv("带宽占用", String.format("%.1f Mbps", t.kbps / 1000f))
                     NetKv("丢包率", String.format("%.1f%%", t.lossPct))
                     RemoteRowDivider()

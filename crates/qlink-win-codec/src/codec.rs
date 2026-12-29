@@ -309,6 +309,16 @@ pub trait VideoEncoder: Send {
         nv12_tex: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Vec<EncodedPacket>>;
+    /// Optional per-frame dirty rectangle hint (in capture source coordinates `src_w x src_h`)
+    /// for opt-in NVENC ROI quantization (`QLINK_NVENC_ROI=1`). Default is a no-op so
+    /// AMF / oneVPL / MF remain completely untouched.
+    fn set_next_frame_dirty_rects(
+        &mut self,
+        _rects: &[crate::vram_ring::DirtyRect],
+        _src_w: u32,
+        _src_h: u32,
+    ) {
+    }
     /// Node B2：实时查询当前是否激活整帧事件异步编码（受 `QLINK_DISABLE_NVENC_ASYNC` 实时控制）。
     fn supports_async_encode(&self) -> bool {
         false

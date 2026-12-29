@@ -10,9 +10,10 @@ use bytes::Bytes;
 pub use qlink_proto::media::{is_ltr_disabled, is_rlnc_disabled};
 use qlink_proto::media::{
     rlnc_shard_slice_len, NackShardsDatagram, RlncFrameBoundary, RlncRepairHeader,
-    RlncSourceHeader, VideoShardHeader, FLAG_KEYFRAME, FLAG_LTR_RECOVERY, FLAG_NEW_FRAME,
-    FLAG_RLNC_END_OF_FRAME, FLAG_RLNC_REPAIR, MAX_RLNC_BOUNDARIES, MAX_RLNC_REPAIR_HEADER_LEN,
-    MAX_RLNC_SHARDS, MAX_RLNC_WINDOW, MAX_RLNC_WINDOW_SPAN_MS, MEDIA_VIDEO_RLNC_V1,
+    RlncSourceHeader, VideoShardHeader, FLAG_INTRA_REFRESH, FLAG_KEYFRAME, FLAG_LTR_RECOVERY,
+    FLAG_NEW_FRAME, FLAG_RLNC_END_OF_FRAME, FLAG_RLNC_REPAIR, MAX_RLNC_BOUNDARIES,
+    MAX_RLNC_REPAIR_HEADER_LEN, MAX_RLNC_SHARDS, MAX_RLNC_WINDOW, MAX_RLNC_WINDOW_SPAN_MS,
+    MEDIA_VIDEO_RLNC_V1,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -44,6 +45,18 @@ const MAX_DEFERRED_BEHIND_KEYFRAME: usize = 20;
 /// Capped at 75ms: on high-RTT 5G/cross-carrier links (>=75ms), waiting 1.45*RTT+15ms for a P-frame
 /// NACK adds 130-190ms tail stalls; rely on 0-RTT RS-FEC recovery instead.
 pub const PFRAME_NACK_MAX_RTT_MS: f64 = 75.0;
+/// Maximum RTT (ms) for dedicated keyframe / recovery IDR selective shard NACK retransmission.
+/// Retransmitting 1-2 missing IDR shards up to 350ms RTT is far cheaper and faster than waiting
+/// 500-1000ms to encode and transmit a brand new full IDR keyframe.
+pub const KEYFRAME_NACK_MAX_RTT_MS: f64 = 350.0;
+/// Maximum parity ratio for normal P-frames (bounded to preserve wire byte budget).
+pub const MAX_NORMAL_PARITY_RATIO: f32 = 0.50;
+/// Maximum parity ratio for emergency recovery / IDR keyframes (breaks 30%-loss 22% IDR failure cliff).
+pub const MAX_RECOVERY_PARITY_RATIO: f32 = 0.75;
+/// Default number of consecutive clean intra-refresh frames required to sweep light damage.
+const DEFAULT_INTRA_REFRESH_CYCLE_FRAMES: u32 = 12;
+/// Bounded wall-clock deadline before an unfinished progressive intra-refresh falls back to IDR.
+const DEFAULT_INTRA_REFRESH_TIMEOUT: Duration = Duration::from_millis(650);
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrameMeta {
@@ -73,10 +86,22 @@ pub fn plan_shards(frame_len: usize, parity_ratio: f32) -> (usize, usize, usize)
 }
 
 /// Computes `(data_shards, parity_shards, shard_len)` for a frame with an explicit negotiated shard payload ceiling.
+/// Normal frames stay capped at `MAX_NORMAL_PARITY_RATIO` (`0.50`).
 pub fn plan_shards_with_mtu(
     frame_len: usize,
     parity_ratio: f32,
     max_shard_payload: usize,
+) -> (usize, usize, usize) {
+    plan_shards_with_cap(frame_len, parity_ratio, max_shard_payload, MAX_NORMAL_PARITY_RATIO)
+}
+
+/// Computes `(data_shards, parity_shards, shard_len)` with an explicit upper parity cap
+/// (up to `MAX_RECOVERY_PARITY_RATIO` = `0.75` for recovery/keyframe IDRs).
+pub fn plan_shards_with_cap(
+    frame_len: usize,
+    parity_ratio: f32,
+    max_shard_payload: usize,
+    max_parity_ratio: f32,
 ) -> (usize, usize, usize) {
     let clamped_mtu = (max_shard_payload.clamp(512, 1420)) & !1;
     let effective_len = frame_len.max(2);
@@ -88,7 +113,16 @@ pub fn plan_shards_with_mtu(
     } else {
         raw_shard_len
     };
-    let ratio = parity_ratio.clamp(0.0, 0.5);
+    let cap = if max_parity_ratio.is_finite() {
+        max_parity_ratio.clamp(0.0, MAX_RECOVERY_PARITY_RATIO)
+    } else {
+        MAX_NORMAL_PARITY_RATIO
+    };
+    let ratio = if parity_ratio.is_finite() {
+        parity_ratio.clamp(0.0, cap)
+    } else {
+        0.0
+    };
     let parity_shards = if ratio <= 0.001 {
         0
     } else {
@@ -134,7 +168,13 @@ pub fn encode_frame_v2_with_mtu(
     if frame.is_empty() {
         return Err("cannot FEC-encode an empty frame".into());
     }
-    let (k, m, shard_len) = plan_shards_with_mtu(frame.len(), parity_ratio, max_shard_payload);
+    let is_recovery = meta.keyframe || (v2.extra_flags & FLAG_LTR_RECOVERY) != 0;
+    let max_ratio = if is_recovery {
+        MAX_RECOVERY_PARITY_RATIO
+    } else {
+        MAX_NORMAL_PARITY_RATIO
+    };
+    let (k, m, shard_len) = plan_shards_with_cap(frame.len(), parity_ratio, max_shard_payload, max_ratio);
     if k + m > MAX_TOTAL_SHARDS {
         return Err(format!("frame too large for FEC ({k}+{m} shards)"));
     }
@@ -229,13 +269,22 @@ pub struct ReconstructedFrame {
 pub struct FecOutput {
     pub completed: Vec<ReconstructedFrame>,
     pub dropped_frames: u32,
+    pub dependency_drops: u32,
     pub fec_recovered_shards: u32,
     /// Data shards that were reconstructed by parity AND still never arrived after the
     /// UDP reorder verification window (distinguishes genuine packet loss from benign reordering!).
     pub confirmed_lost_shards: u32,
     pub need_idr: bool,
+    /// True when a progressive `FLAG_INTRA_REFRESH` recovery cycle completed cleanly without an IDR.
+    pub intra_refresh_converged: bool,
     /// Phase 2.1: Time-budget gated selective shard NACK datagrams (`0x24`, 14 bytes each).
     pub nack_requests: Vec<NackShardsDatagram>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IntraRefreshState {
+    deadline: Instant,
+    clean_frames_remaining: u32,
 }
 
 struct FrameAssembly {
@@ -273,6 +322,7 @@ pub struct FecDecoder {
     reorder_grace: Duration,
     /// Live smoothed RTT in milliseconds (0.0 when unknown).
     rtt_ms: f64,
+    output_reserve_ms: f64,
     /// Recently parity-reconstructed frames waiting briefly to verify whether missing data
     /// shards were genuinely lost or merely arrived 0.1-15ms out-of-order behind a parity shard.
     verify_missing: BTreeMap<u32, (Instant, Vec<usize>)>,
@@ -290,6 +340,11 @@ pub struct FecDecoder {
     ltr_sent_at: Option<Instant>,
     ltr_min_frame_id: Option<u32>,
     ltr_recovery_until: Option<Instant>,
+    /// True when the active stream carries `FLAG_INTRA_REFRESH` slices (e.g. NVENC rolling IR).
+    stream_intra_refresh: bool,
+    intra_refresh_cycle_frames: u32,
+    intra_refresh_timeout: Duration,
+    intra_refresh_state: Option<IntraRefreshState>,
 }
 
 impl Default for FecDecoder {
@@ -308,6 +363,7 @@ impl FecDecoder {
             broken_chain: false,
             reorder_grace: REORDER_GRACE,
             rtt_ms: 0.0,
+            output_reserve_ms: 0.0,
             verify_missing: BTreeMap::new(),
             ltr_enabled: false,
             require_explicit_ltr_flag: false,
@@ -317,7 +373,28 @@ impl FecDecoder {
             ltr_sent_at: None,
             ltr_min_frame_id: None,
             ltr_recovery_until: None,
+            stream_intra_refresh: false,
+            intra_refresh_cycle_frames: DEFAULT_INTRA_REFRESH_CYCLE_FRAMES,
+            intra_refresh_timeout: DEFAULT_INTRA_REFRESH_TIMEOUT,
+            intra_refresh_state: None,
         }
+    }
+
+    /// Configures the progressive `FLAG_INTRA_REFRESH` convergence frame count and bounded timeout
+    /// before falling back to a full IDR request.
+    pub fn set_intra_refresh_cycle(&mut self, cycle_frames: u32, timeout: Duration) {
+        self.intra_refresh_cycle_frames = cycle_frames.max(1);
+        self.intra_refresh_timeout = timeout.max(Duration::from_millis(50));
+    }
+
+    #[inline]
+    pub fn is_intra_refresh_recovering(&self) -> bool {
+        self.intra_refresh_state.is_some()
+    }
+
+    #[inline]
+    pub fn is_stream_intra_refresh(&self) -> bool {
+        self.stream_intra_refresh
     }
 
     /// Node B3：配置是否启用高 RTT LTR 参考帧局部失效自愈（运行期仍受 `QLINK_DISABLE_LTR` 实时门控）。
@@ -349,6 +426,9 @@ impl FecDecoder {
 
     /// Updates the reorder grace window and R9 NACK time-budget gate from live QUIC RTT so cross-network
     /// P2P/5G jitter never triggers spurious reference-chain breaks or wasteful high-RTT P-frame NACKs.
+    pub fn set_output_reserve_ms(&mut self, ms: f64) {
+        self.output_reserve_ms = if ms.is_finite() { ms.clamp(0.0, 40.0) } else { 0.0 };
+    }
     pub fn set_rtt_ms(&mut self, rtt_ms: f64) {
         if rtt_ms.is_finite() && rtt_ms >= 0.0 {
             self.rtt_ms = rtt_ms;
@@ -357,15 +437,18 @@ impl FecDecoder {
         }
     }
 
-    fn keyframe_expire_limit(&self) -> Duration {
-        if self.rtt_ms > 0.0 {
-            // Allow up to 680ms on high-RTT 4G links so large IDR keyframes finish wire+HARQ delivery
-            // instead of expiring mid-flight and triggering an infinite IDR death spiral!
-            let ms = (self.rtt_ms * 3.0).clamp(KEYFRAME_EXPIRE.as_millis() as f64, 680.0);
-            Duration::from_millis(ms as u64)
+    fn keyframe_expire_limit_for(&self, data_shards: usize, nack_in_flight: bool) -> Duration {
+        let base_ms = if self.rtt_ms > 0.0 {
+            (self.rtt_ms * 3.0).clamp(KEYFRAME_EXPIRE.as_millis() as f64, 900.0)
         } else {
-            KEYFRAME_EXPIRE
-        }
+            KEYFRAME_EXPIRE.as_millis() as f64
+        };
+        let pacing_ms = if nack_in_flight && data_shards >= 8 {
+            ((data_shards as f64) * 4.0).min(160.0)
+        } else {
+            0.0
+        };
+        Duration::from_millis((base_ms + pacing_ms).min(950.0) as u64)
     }
 
     fn pframe_effective_grace(&self, assembly: &FrameAssembly) -> Duration {
@@ -394,9 +477,12 @@ impl FecDecoder {
         now: Instant,
         rtt_ms: f64,
         reorder_grace: Duration,
+        output_reserve_ms: f64,
         force_tail_check: bool,
     ) -> Option<NackShardsDatagram> {
-        let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
+        let is_kf = assembly.meta.is_keyframe();
+        let is_recovery = is_kf || assembly.meta.is_ltr_recovery();
+        let max_rounds = if is_recovery || rtt_ms < 10.0 { 3 } else { 2 };
         if !rtt_ms.is_finite() || rtt_ms <= 0.0 || assembly.nack_rounds >= max_rounds {
             return None;
         }
@@ -406,10 +492,16 @@ impl FecDecoder {
         if total_received >= k {
             return None;
         }
-        let is_kf = assembly.meta.is_keyframe();
 
-        // Cooldown between NACK rounds for the same frame (~1.1 RTT, clamped 4..35ms so LAN 2nd-round tail rescue works!).
-        let cooldown = Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0);
+        // Cooldown between NACK rounds for the same frame:
+        // - Keyframe/recovery frames scale with real RTT (up to 360ms) so Round 2 fires only after
+        //   Round 1's retransmission had a full RTT to arrive instead of burning max_rounds early!
+        // - Low-RTT P-frames keep the tight 4..35ms LAN/P2P cooldown.
+        let cooldown = if is_recovery {
+            Duration::from_secs_f64((rtt_ms * 1.15).clamp(8.0, 360.0) / 1000.0)
+        } else {
+            Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0)
+        };
         if assembly
             .nack_sent_at
             .is_some_and(|t| now.saturating_duration_since(t) < cooldown)
@@ -420,13 +512,23 @@ impl FecDecoder {
         // R9 Time-Budget Gate:
         let age_ms = now.saturating_duration_since(assembly.created_at).as_secs_f64() * 1000.0;
         let predicted_arrival_ms = age_ms + rtt_ms * 1.2;
-        if is_kf {
-            let kf_budget_ms = (rtt_ms * 2.5).max(KEYFRAME_EXPIRE.as_millis() as f64);
+        if is_recovery {
+            if rtt_ms > KEYFRAME_NACK_MAX_RTT_MS {
+                return None;
+            }
+            let pacing_allowance_ms = if k >= 8 {
+                ((k as f64) * 4.0).min(160.0)
+            } else {
+                0.0
+            };
+            let kf_budget_ms = (rtt_ms * 2.8 + pacing_allowance_ms)
+                .max(KEYFRAME_EXPIRE.as_millis() as f64 + pacing_allowance_ms)
+                .min(950.0);
             if predicted_arrival_ms >= kf_budget_ms {
                 return None;
             }
         } else {
-            // Strict R9 gate: NEVER send P-frame NACK when RTT >= 40ms!
+            // Strict R9 gate: NEVER send P-frame NACK when RTT >= PFRAME_NACK_MAX_RTT_MS (75ms)!
             if rtt_ms >= PFRAME_NACK_MAX_RTT_MS {
                 return None;
             }
@@ -435,37 +537,53 @@ impl FecDecoder {
             let p_budget_ms = (rtt_ms * 1.85 + 22.0)
                 .max(reorder_grace.as_millis() as f64 + 22.0)
                 .clamp(45.0, 250.0);
-            if predicted_arrival_ms >= p_budget_ms {
+            if output_reserve_ms > 0.0 {
+                qlink_proto::exp_flags::record_exp_flag_trigger(
+                    qlink_proto::exp_flags::ExpFlag::OutputDeadline,
+                );
+            }
+            if predicted_arrival_ms + output_reserve_ms >= p_budget_ms {
                 return None;
             }
         }
 
         // Decide whether we have concrete evidence of unrecoverable loss beyond FEC parity:
         // Add a small reorder credit so 1-2 packet Wi-Fi/5G UDP micro-reordering never triggers false NACKs.
+        // For paced multi-shard recovery keyframes (`k >= 6`), require a genuine tail-silence gap
+        // (>=28ms WAN / >=12ms LAN) so normal 5-15ms serialization/pacing intervals under loss never
+        // falsely NACK still-in-flight shards!
         let seen_span = assembly.highest_shard_seen + 1;
         let observed_holes = seen_span.saturating_sub(total_received);
         let tail_arrived = assembly.highest_shard_seen + 1 >= k + m;
         let reorder_credit = if rtt_ms >= 30.0 { 2 } else { 1 };
         let holes_exceed_parity = observed_holes > m.saturating_add(reorder_credit);
-        let stall_threshold_ms = if rtt_ms < 25.0 { 4 } else { 6 };
-        let tail_stalled = force_tail_check
-            && now.saturating_duration_since(assembly.last_shard_at)
-                >= Duration::from_millis(stall_threshold_ms);
+        let silence_ms = now.saturating_duration_since(assembly.last_shard_at).as_millis() as u64;
+        let stall_threshold_ms = if is_recovery && k >= 6 {
+            if rtt_ms < 25.0 { 12 } else { 28 }
+        } else if rtt_ms < 25.0 {
+            4
+        } else {
+            6
+        };
+        let tail_stalled = force_tail_check && silence_ms >= stall_threshold_ms;
 
         if !(tail_arrived || holes_exceed_parity || tail_stalled) {
             return None;
         }
 
         // Request only genuinely missing data shards:
-        // - If tail arrived or stalled, scan `0..k` up to `deficit + 1`.
-        // - If triggered early mid-frame (`holes_exceed_parity`), ONLY scan `0..k.min(highest_shard_seen)`
-        //   so in-flight shards ahead of `highest_shard_seen` are NEVER falsely NACKed!
-        let (scan_end, want) = if tail_arrived || tail_stalled {
+        // - If tail arrived (or prolonged tail silence >=45ms after partial delivery), scan `0..k`
+        //   for the exact deficit (+1/+2 margin on recovery keyframes to survive 20-30% NACK loss).
+        // - If triggered mid-frame before tail arrived, ONLY scan `0..k.min(highest_shard_seen)`
+        //   so still-paced in-flight shards ahead of `highest_shard_seen` are NEVER falsely NACKed!
+        let full_tail_lost = tail_arrived || (tail_stalled && (assembly.highest_shard_seen + 1 >= k || silence_ms >= 45));
+        let (scan_end, want) = if full_tail_lost {
             let deficit = k.saturating_sub(total_received);
-            (k, (deficit + 1).min(48))
+            let margin = if is_recovery && deficit <= 4 { 2 } else { 1 };
+            (k, (deficit + margin).min(48))
         } else {
-            let confirmed_excess = observed_holes.saturating_sub(m);
-            (k.min(assembly.highest_shard_seen), (confirmed_excess + 1).clamp(1, 48))
+            let confirmed_excess = observed_holes.saturating_sub(m).max(1);
+            (k.min(assembly.highest_shard_seen), (confirmed_excess + 1).clamp(1, 16))
         };
         let mut missing = Vec::with_capacity(want);
         for idx in 0..scan_end {
@@ -476,7 +594,7 @@ impl FecDecoder {
                 }
             }
         }
-        let nack = NackShardsDatagram::from_missing_indices(assembly.meta.frame_id, is_kf, &missing)?;
+        let nack = NackShardsDatagram::from_missing_indices(assembly.meta.frame_id, is_recovery, &missing)?;
         assembly.nack_sent_at = Some(now);
         assembly.nack_rounds = assembly.nack_rounds.saturating_add(1);
         Some(nack)
@@ -490,9 +608,11 @@ impl FecDecoder {
         now: Instant,
         rtt_ms: f64,
         reorder_grace: Duration,
+        output_reserve_ms: f64,
         force_tail_check: bool,
     ) -> Vec<NackShardsDatagram> {
-        let max_rounds = if rtt_ms < 10.0 { 3 } else { 2 };
+        let is_kf = meta.is_keyframe();
+        let max_rounds = if is_kf || rtt_ms < 10.0 { 3 } else { 2 };
         if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
             return Vec::new();
         }
@@ -500,8 +620,11 @@ impl FecDecoder {
         if k == 0 || meta.received_source_shards.len() >= k {
             return Vec::new();
         }
-        let is_kf = meta.is_keyframe();
-        let cooldown = Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0);
+        let cooldown = if is_kf {
+            Duration::from_secs_f64((rtt_ms * 1.15).clamp(8.0, 360.0) / 1000.0)
+        } else {
+            Duration::from_secs_f64((rtt_ms * 1.1).clamp(4.0, 35.0) / 1000.0)
+        };
         let in_cooldown = meta
             .nack_sent_at
             .is_some_and(|t| now.saturating_duration_since(t) < cooldown);
@@ -511,6 +634,9 @@ impl FecDecoder {
         let age_ms = now.saturating_duration_since(meta.created_at).as_secs_f64() * 1000.0;
         let predicted_arrival_ms = age_ms + rtt_ms * 1.2;
         if is_kf {
+            if rtt_ms > KEYFRAME_NACK_MAX_RTT_MS {
+                return Vec::new();
+            }
             let kf_budget_ms = (rtt_ms * 2.5).max(KEYFRAME_EXPIRE.as_millis() as f64);
             if predicted_arrival_ms >= kf_budget_ms {
                 return Vec::new();
@@ -522,7 +648,12 @@ impl FecDecoder {
             let p_budget_ms = (rtt_ms * 1.85 + 22.0)
                 .max(reorder_grace.as_millis() as f64 + 22.0)
                 .clamp(45.0, 250.0);
-            if predicted_arrival_ms >= p_budget_ms {
+            if output_reserve_ms > 0.0 {
+                qlink_proto::exp_flags::record_exp_flag_trigger(
+                    qlink_proto::exp_flags::ExpFlag::OutputDeadline,
+                );
+            }
+            if predicted_arrival_ms + output_reserve_ms >= p_budget_ms {
                 return Vec::new();
             }
         }
@@ -532,7 +663,13 @@ impl FecDecoder {
         let tail_arrived = meta.highest_shard_seen + 1 >= k;
         let reorder_credit: usize = if rtt_ms >= 30.0 { 2 } else { 1 };
         let holes_detected = observed_holes > reorder_credit.saturating_add(1);
-        let stall_threshold_ms = if rtt_ms < 25.0 { 5 } else { 8 };
+        let stall_threshold_ms = if is_kf && k >= 6 {
+            if rtt_ms < 25.0 { 12 } else { 28 }
+        } else if rtt_ms < 25.0 {
+            5
+        } else {
+            8
+        };
         let tail_stalled = force_tail_check
             && now.saturating_duration_since(meta.last_packet_at)
                 >= Duration::from_millis(stall_threshold_ms);
@@ -624,11 +761,71 @@ impl FecDecoder {
 
     fn break_chain(&mut self, out: &mut FecOutput) {
         self.broken_chain = true;
+        self.intra_refresh_state = None;
         self.deferred_p_frames.clear();
         // Drop all pending non-keyframes; keep any in-flight keyframe so recovery stays instant!
         self.pending.retain(|_, a| a.meta.is_keyframe());
         self.rlnc.retain_only_keyframes_and_reset_window();
         out.need_idr = true;
+    }
+
+    /// Attempts progressive `FLAG_INTRA_REFRESH` absorption for a single light P-frame loss
+    /// instead of immediately triggering a full IDR storm. Escalates to full IDR if damage
+    /// repeats within the active refresh cycle or the cycle times out.
+    fn try_progressive_intra_refresh(
+        &mut self,
+        bad_frame_id: u32,
+        lost_count: usize,
+        now: Instant,
+        out: &mut FecOutput,
+    ) -> bool {
+        if !self.stream_intra_refresh
+            || !self.has_seen_keyframe
+            || self.broken_chain
+            || self.ltr_recovery_until.is_some()
+            || self.intra_refresh_state.is_some()
+            || lost_count > 1
+            || !self
+                .last_completed_frame
+                .is_some_and(|last| bad_frame_id == last.wrapping_add(1))
+        {
+            return false;
+        }
+        self.intra_refresh_state = Some(IntraRefreshState {
+            deadline: now + self.intra_refresh_timeout,
+            clean_frames_remaining: self.intra_refresh_cycle_frames,
+        });
+        if self
+            .last_completed_frame
+            .is_none_or(|last| Self::is_frame_id_newer(bad_frame_id, last))
+        {
+            self.last_completed_frame = Some(bad_frame_id);
+        }
+        self.flush_ready_deferred(now, out);
+        true
+    }
+
+    fn deliver_pframe(&mut self, frame: ReconstructedFrame, now: Instant, out: &mut FecOutput) {
+        let has_ir = (frame.flags & FLAG_INTRA_REFRESH) != 0;
+        if has_ir {
+            self.stream_intra_refresh = true;
+        }
+        if let Some(mut st) = self.intra_refresh_state {
+            if !has_ir || now >= st.deadline {
+                self.intra_refresh_state = None;
+                self.break_chain(out);
+                return;
+            }
+            st.clean_frames_remaining = st.clean_frames_remaining.saturating_sub(1);
+            if st.clean_frames_remaining == 0 {
+                self.intra_refresh_state = None;
+                out.intra_refresh_converged = true;
+            } else {
+                self.intra_refresh_state = Some(st);
+            }
+        }
+        self.last_completed_frame = Some(frame.frame_id);
+        out.completed.push(frame);
     }
 
     /// Node B3：当满足前置守卫且未处于挂起恢复窗口时，发射 `0x24` LTR-NACK 并开启受控时间窗；
@@ -687,7 +884,7 @@ impl FecDecoder {
                 .any(|(&id, m)| Self::is_frame_id_newer(frame_id, id) && m.is_keyframe())
     }
 
-    fn flush_ready_deferred(&mut self, out: &mut FecOutput) {
+    fn flush_ready_deferred(&mut self, now: Instant, out: &mut FecOutput) {
         if self.broken_chain {
             self.deferred_p_frames.clear();
             return;
@@ -703,8 +900,10 @@ impl FecDecoder {
                 break;
             }
             let (frame, _) = self.deferred_p_frames.remove(&next_id).unwrap();
-            self.last_completed_frame = Some(frame.frame_id);
-            out.completed.push(frame);
+            self.deliver_pframe(frame, now, out);
+            if self.broken_chain {
+                break;
+            }
         }
     }
 
@@ -739,6 +938,10 @@ impl FecDecoder {
         }
         if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
             self.clear_ltr_pending();
+            self.break_chain(&mut out);
+        }
+        if self.intra_refresh_state.is_some_and(|st| now >= st.deadline) {
+            self.intra_refresh_state = None;
             self.break_chain(&mut out);
         }
         // Record late-arriving data shards for recently parity-completed frames so benign
@@ -836,7 +1039,7 @@ impl FecDecoder {
         if total_received < k {
             let rtt_ms = self.rtt_ms;
             let reorder_grace = self.reorder_grace;
-            if let Some(nack) = Self::maybe_build_nack(entry, now, rtt_ms, reorder_grace, false) {
+            if let Some(nack) = Self::maybe_build_nack(entry, now, rtt_ms, reorder_grace, self.output_reserve_ms, false) {
                 out.nack_requests.push(nack);
             }
             return out;
@@ -878,12 +1081,14 @@ impl FecDecoder {
                     self.deferred_p_frames
                         .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
                     self.has_seen_keyframe = true;
+                    self.stream_intra_refresh = (frame.flags & FLAG_INTRA_REFRESH) != 0;
+                    self.intra_refresh_state = None;
                     self.clear_ltr_pending();
                     self.broken_chain = false;
                     out.need_idr = false;
                     self.last_completed_frame = Some(frame.frame_id);
                     out.completed.push(frame);
-                    self.flush_ready_deferred(&mut out);
+                    self.flush_ready_deferred(now, &mut out);
                     return out;
                 }
 
@@ -924,11 +1129,25 @@ impl FecDecoder {
                                 .any(|&other| Self::is_frame_id_newer(id, other))
                         })
                         .unwrap_or(evictable_p[0]);
-                    out.dropped_frames += evictable_p.len() as u32 + 1;
+                    let evicted_count = evictable_p.len();
                     for id in evictable_p {
                         self.pending.remove(&id);
                     }
-                    // Reference frame lost -> attempt 1-RTT LTR invalidation or break chain for IDR!
+                    if (frame.flags & FLAG_INTRA_REFRESH) != 0
+                        && frame.frame_id == bad_id.wrapping_add(1)
+                        && self.try_progressive_intra_refresh(bad_id, evicted_count, now, &mut out)
+                    {
+                        // Recovering progressively: do not discard the newly completed frame!
+                        out.dropped_frames += evicted_count as u32;
+                        self.deliver_pframe(frame, now, &mut out);
+                        self.flush_ready_deferred(now, &mut out);
+                        return out;
+                    }
+                    // Reference frame lost -> `evicted_count` genuine frame drops plus 1 newly
+                    // completed dependent frame discarded (`dropped_frames - dependency_drops == evicted_count`).
+                    out.dependency_drops += 1;
+                    out.dropped_frames += evicted_count as u32 + 1;
+                    self.intra_refresh_state = None;
                     self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
                     return out;
                 }
@@ -954,7 +1173,7 @@ impl FecDecoder {
                             self.clear_ltr_pending();
                             self.last_completed_frame = Some(frame.frame_id);
                             out.completed.push(frame);
-                            self.flush_ready_deferred(&mut out);
+                            self.flush_ready_deferred(now, &mut out);
                             return out;
                         }
                         let has_older_ltr = self.pending.iter().any(|(&id, a)| {
@@ -988,7 +1207,7 @@ impl FecDecoder {
                             self.clear_ltr_pending();
                             self.last_completed_frame = Some(frame.frame_id);
                             out.completed.push(frame);
-                            self.flush_ready_deferred(&mut out);
+                            self.flush_ready_deferred(now, &mut out);
                             return out;
                         } else {
                             return out;
@@ -1003,9 +1222,8 @@ impl FecDecoder {
                 if still_older || !self.is_contiguous_next(frame.frame_id) {
                     self.push_deferred(frame, now, deferred_cap);
                 } else {
-                    self.last_completed_frame = Some(frame.frame_id);
-                    out.completed.push(frame);
-                    self.flush_ready_deferred(&mut out);
+                    self.deliver_pframe(frame, now, &mut out);
+                    self.flush_ready_deferred(now, &mut out);
                 }
             }
         }
@@ -1020,6 +1238,11 @@ impl FecDecoder {
         let mut out = FecOutput::default();
         if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
             self.clear_ltr_pending();
+            self.break_chain(&mut out);
+            return out;
+        }
+        if self.intra_refresh_state.is_some_and(|st| now >= st.deadline) {
+            self.intra_refresh_state = None;
             self.break_chain(&mut out);
             return out;
         }
@@ -1046,7 +1269,6 @@ impl FecDecoder {
         }
         let newest_deferred = self.newest_deferred_id();
         let grace = self.reorder_grace;
-        let kf_expire = self.keyframe_expire_limit();
         // A keyframe is paced out at wire rate and may legitimately occupy the chain for up to
         // `KEYFRAME_EXPIRE`. While it is still assembling, every P-frame behind it is unusable
         // anyway, so their loss budget must NOT collapse to the short reorder grace just because
@@ -1060,7 +1282,10 @@ impl FecDecoder {
             .filter_map(|(&id, a)| {
                 let is_kf = a.meta.is_keyframe();
                 let limit = if is_kf {
-                    kf_expire
+                    self.keyframe_expire_limit_for(
+                        usize::from(a.meta.data_shards),
+                        a.nack_sent_at.is_some(),
+                    )
                 } else if !keyframe_in_flight
                     && newest_deferred.is_some_and(|d| Self::is_frame_id_newer(d, id))
                 {
@@ -1078,7 +1303,10 @@ impl FecDecoder {
         for (&id, m) in &self.rlnc.frames {
             let is_kf = m.is_keyframe();
             let limit = if is_kf {
-                kf_expire
+                self.keyframe_expire_limit_for(
+                    usize::from(m.data_shards),
+                    m.nack_sent_at.is_some(),
+                )
             } else if !keyframe_in_flight
                 && newest_deferred.is_some_and(|d| Self::is_frame_id_newer(d, id))
             {
@@ -1138,7 +1366,8 @@ impl FecDecoder {
                 if any_kf_expired {
                     self.clear_ltr_pending();
                     self.break_chain(&mut out);
-                } else {
+                } else if !self.try_progressive_intra_refresh(bad_id, expired.len(), now, &mut out) {
+                    self.intra_refresh_state = None;
                     self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
                 }
             }
@@ -1146,7 +1375,7 @@ impl FecDecoder {
             let rtt_ms = self.rtt_ms;
             for assembly in self.pending.values_mut() {
                 if assembly.meta.is_keyframe() {
-                    if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, true) {
+                    if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, self.output_reserve_ms, true) {
                         out.nack_requests.push(nack);
                     }
                 }
@@ -1155,7 +1384,7 @@ impl FecDecoder {
             for meta in self.rlnc.frames.values_mut() {
                 if meta.is_keyframe() {
                     out.nack_requests.extend(Self::maybe_build_rlnc_nacks(
-                        meta, pivots, now, rtt_ms, grace, true,
+                        meta, pivots, now, rtt_ms, grace, self.output_reserve_ms, true,
                     ));
                 }
             }
@@ -1165,14 +1394,14 @@ impl FecDecoder {
         // Check surviving pending frames for tail-loss NACK eligibility (R9 time-budget gated).
         let rtt_ms = self.rtt_ms;
         for assembly in self.pending.values_mut() {
-            if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, true) {
+            if let Some(nack) = Self::maybe_build_nack(assembly, now, rtt_ms, grace, self.output_reserve_ms, true) {
                 out.nack_requests.push(nack);
             }
         }
         let pivots = &self.rlnc.pivots;
         for meta in self.rlnc.frames.values_mut() {
             out.nack_requests.extend(Self::maybe_build_rlnc_nacks(
-                meta, pivots, now, rtt_ms, grace, true,
+                meta, pivots, now, rtt_ms, grace, self.output_reserve_ms, true,
             ));
         }
 
@@ -1191,14 +1420,21 @@ impl FecDecoder {
                     .last_completed_frame
                     .map(|l| l.wrapping_add(1))
                     .unwrap_or_else(|| stale_id.unwrap_or(0));
+                let missing_count = stale_id
+                    .map(|sid| sid.wrapping_sub(bad_id) as usize)
+                    .unwrap_or(1)
+                    .max(1);
                 out.dropped_frames += 1;
-                self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
+                if !self.try_progressive_intra_refresh(bad_id, missing_count, now, &mut out) {
+                    self.intra_refresh_state = None;
+                    self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
+                }
                 return out;
             }
         }
 
         if !self.deferred_p_frames.is_empty() {
-            self.flush_ready_deferred(&mut out);
+            self.flush_ready_deferred(now, &mut out);
         }
 
         out
@@ -1306,6 +1542,10 @@ impl FecDecoder {
         let mut out = FecOutput::default();
         if self.ltr_recovery_until.is_some_and(|dl| now >= dl) {
             self.clear_ltr_pending();
+            self.break_chain(&mut out);
+        }
+        if self.intra_refresh_state.is_some_and(|st| now >= st.deadline) {
+            self.intra_refresh_state = None;
             self.break_chain(&mut out);
         }
 
@@ -1489,12 +1729,14 @@ impl FecDecoder {
                 self.deferred_p_frames
                     .retain(|&id, _| Self::is_frame_id_newer(id, frame.frame_id));
                 self.has_seen_keyframe = true;
+                self.stream_intra_refresh = (frame.flags & FLAG_INTRA_REFRESH) != 0;
+                self.intra_refresh_state = None;
                 self.clear_ltr_pending();
                 self.broken_chain = false;
                 out.need_idr = false;
                 self.last_completed_frame = Some(frame.frame_id);
                 out.completed.push(frame);
-                self.flush_ready_deferred(&mut out);
+                self.flush_ready_deferred(now, &mut out);
                 continue;
             }
 
@@ -1542,7 +1784,7 @@ impl FecDecoder {
                             .any(|&(other, _)| Self::is_frame_id_newer(id, other))
                     })
                     .unwrap_or(evictable_ids[0].0);
-                out.dropped_frames += evictable_ids.len() as u32 + 1;
+                let evicted_count = evictable_ids.len();
                 for (id, is_rlnc) in evictable_ids {
                     if is_rlnc {
                         self.rlnc.frames.remove(&id);
@@ -1550,6 +1792,19 @@ impl FecDecoder {
                         self.pending.remove(&id);
                     }
                 }
+                if (frame.flags & FLAG_INTRA_REFRESH) != 0
+                    && frame.frame_id == bad_id.wrapping_add(1)
+                    && self.try_progressive_intra_refresh(bad_id, evicted_count, now, &mut out)
+                {
+                    // Accumulate without clobbering counts from earlier frames in this RLNC batch.
+                    out.dropped_frames += evicted_count as u32;
+                    self.deliver_pframe(frame, now, &mut out);
+                    self.flush_ready_deferred(now, &mut out);
+                    continue;
+                }
+                out.dependency_drops += 1;
+                out.dropped_frames += evicted_count as u32 + 1;
+                self.intra_refresh_state = None;
                 self.trigger_ltr_or_break_chain(bad_id, now, &mut out);
                 return out;
             }
@@ -1601,7 +1856,7 @@ impl FecDecoder {
                         self.clear_ltr_pending();
                         self.last_completed_frame = Some(frame.frame_id);
                         out.completed.push(frame);
-                        self.flush_ready_deferred(&mut out);
+                        self.flush_ready_deferred(now, &mut out);
                         continue;
                     } else {
                         continue;
@@ -1614,9 +1869,8 @@ impl FecDecoder {
             if still_older || !self.is_contiguous_next(frame.frame_id) {
                 self.push_deferred(frame, now, deferred_cap);
             } else {
-                self.last_completed_frame = Some(frame.frame_id);
-                out.completed.push(frame);
-                self.flush_ready_deferred(&mut out);
+                self.deliver_pframe(frame, now, &mut out);
+                self.flush_ready_deferred(now, &mut out);
             }
         }
 
@@ -1634,6 +1888,7 @@ impl FecDecoder {
                 now,
                 rtt_ms,
                 grace,
+                self.output_reserve_ms,
                 newer_frame_arrived,
             ));
         }
@@ -1966,7 +2221,16 @@ impl SlidingRlncEncoder {
             | (if v2.protocol_v2 { v2.extra_flags } else { 0 }))
             & !(FLAG_RLNC_REPAIR | FLAG_RLNC_END_OF_FRAME);
 
-        let ratio = parity_ratio.clamp(0.0, 0.5);
+        let max_ratio = if meta.keyframe {
+            MAX_RECOVERY_PARITY_RATIO
+        } else {
+            MAX_NORMAL_PARITY_RATIO
+        };
+        let ratio = if parity_ratio.is_finite() {
+            parity_ratio.clamp(0.0, max_ratio)
+        } else {
+            0.0
+        };
         let mut out = Vec::with_capacity(data_shards + (data_shards as f32 * ratio).ceil() as usize + 1);
         let mut last_frame_sym_seq = 0u32;
 
@@ -4591,5 +4855,453 @@ mod tests {
         }
         let frame_b = completed_b.expect("NACKed >48-shard IDR must complete cleanly");
         assert_eq!(frame_b.data.as_ref(), large_idr.as_slice());
+    }
+
+    #[test]
+    fn recovery_keyframe_supports_75pct_parity_while_pframe_stays_capped_at_50pct() {
+        let payload = vec![0xABu8; 16 * 1024];
+        let kf_shards = encode_frame_v2_with_mtu(
+            &payload,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 9000,
+                keyframe: true,
+                new_frame: true,
+            },
+            FrameTelemetryV2 {
+                protocol_v2: true,
+                ..Default::default()
+            },
+            0.75,
+            MAX_SHARD_PAYLOAD,
+        )
+        .unwrap();
+        let (k_kf, m_kf, _) =
+            plan_shards_with_cap(payload.len(), 0.75, MAX_SHARD_PAYLOAD, MAX_RECOVERY_PARITY_RATIO);
+        assert_eq!(kf_shards.len(), k_kf + m_kf);
+        assert!(
+            (m_kf as f32) / (k_kf as f32) >= 0.75,
+            "emergency keyframe must reach >=75% parity (got {m_kf}/{k_kf})"
+        );
+
+        let p_shards = encode_frame_v2_with_mtu(
+            &payload,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 2,
+                rtp_ts_90k: 12000,
+                keyframe: false,
+                new_frame: true,
+            },
+            FrameTelemetryV2 {
+                protocol_v2: true,
+                ..Default::default()
+            },
+            0.75,
+            MAX_SHARD_PAYLOAD,
+        )
+        .unwrap();
+        let (k_p, m_p, _) = plan_shards_with_mtu(payload.len(), 0.75, MAX_SHARD_PAYLOAD);
+        assert_eq!(p_shards.len(), k_p + m_p);
+        assert!(
+            m_p < m_kf,
+            "normal P-frame must remain capped at 50% parity ({m_p}) below recovery keyframe ({m_kf})"
+        );
+
+        // Drop 40% of shards (10 out of 27) -> 75% parity recovers in 0-RTT!
+        let mut dec = FecDecoder::new();
+        let t0 = Instant::now();
+        let mut recovered = None;
+        for (i, s) in kf_shards.into_iter().enumerate() {
+            if i < m_kf {
+                continue; // Drop `m_kf` consecutive data shards (extreme burst!)
+            }
+            let out = dec.push_datagram(s, t0);
+            if let Some(f) = out.completed.into_iter().next() {
+                recovered = Some(f);
+            }
+        }
+        let f = recovered.expect("75% parity keyframe must survive dropping m_kf shards in 0-RTT");
+        assert_eq!(f.data.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn high_rtt_300ms_keyframe_nack_rescues_while_pframe_nack_stays_suppressed() {
+        let t0 = Instant::now();
+        let mut dec = FecDecoder::new();
+        dec.set_rtt_ms(300.0);
+
+        let kf = vec![0x5Au8; 18 * 1024];
+        let kf_shards = encode_frame(
+            &kf,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 1,
+                rtp_ts_90k: 9000,
+                keyframe: true,
+                new_frame: true,
+            },
+            0.20,
+        )
+        .unwrap();
+        let (k, m, _) = plan_shards_with_cap(kf.len(), 0.20, MAX_SHARD_PAYLOAD, MAX_RECOVERY_PARITY_RATIO);
+        // Drop m + 2 data shards so FEC alone is short by 2 shards -> requires NACK rescue at 300ms RTT.
+        let drop_count = m + 2;
+        let mut nacks = Vec::new();
+        for (i, s) in kf_shards.iter().enumerate() {
+            if i < drop_count {
+                continue;
+            }
+            let out = dec.push_datagram(s.clone(), t0 + Duration::from_millis(10));
+            nacks.extend(out.nack_requests);
+        }
+        assert_eq!(nacks.len(), 1, "300ms RTT keyframe must emit dedicated NACK");
+        assert!(nacks[0].is_keyframe());
+        assert!(
+            nacks[0].missing_indices().len() >= 3,
+            "keyframe NACK with deficit=2 should request extra safety margin shards, got {:?}",
+            nacks[0].missing_indices()
+        );
+
+        // Cooldown at 300ms RTT must NOT burn round 2 at +50ms before round 1 arrives!
+        let early_exp = dec.expire(t0 + Duration::from_millis(60));
+        assert!(
+            early_exp.nack_requests.is_empty(),
+            "keyframe NACK cooldown must scale with RTT (no premature round-2 burn at 60ms)"
+        );
+
+        // Round-1 retransmission arrives at +310ms (1 RTT) -> keyframe completes before expiry!
+        let mut kf_done = None;
+        for idx in nacks[0].missing_indices() {
+            let out = dec.push_datagram(kf_shards[idx as usize].clone(), t0 + Duration::from_millis(310));
+            if let Some(f) = out.completed.into_iter().next() {
+                kf_done = Some(f);
+            }
+        }
+        let f = kf_done.expect("300ms RTT keyframe must complete cleanly via NACK rescue");
+        assert_eq!(f.data.len(), kf.len());
+        assert_eq!(k + m, kf_shards.len());
+
+        // P-frame at 300ms RTT must STILL suppress NACK (`PFRAME_NACK_MAX_RTT_MS = 75ms`).
+        let p2 = vec![0x33u8; 4 * 1024];
+        let p2_shards = encode_frame(
+            &p2,
+            FrameMeta {
+                codec: 2,
+                display_index: 0,
+                frame_id: 2,
+                rtp_ts_90k: 12000,
+                keyframe: false,
+                new_frame: true,
+            },
+            0.0,
+        )
+        .unwrap();
+        let mut p_nacks = Vec::new();
+        for (i, s) in p2_shards.iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            let out = dec.push_datagram(s.clone(), t0 + Duration::from_millis(340));
+            p_nacks.extend(out.nack_requests);
+        }
+        p_nacks.extend(dec.expire(t0 + Duration::from_millis(355)).nack_requests);
+        assert!(p_nacks.is_empty(), "P-frame NACK must stay suppressed at 300ms RTT");
+    }
+
+    #[test]
+    fn intra_refresh_progressive_recovery_and_timeout_or_repeat_damage_idr_fallback() {
+        let t0 = Instant::now();
+        let ir_v2 = FrameTelemetryV2 {
+            protocol_v2: true,
+            extra_flags: FLAG_INTRA_REFRESH,
+            ..Default::default()
+        };
+        let encode_ir = |frame_id: u32, keyframe: bool| {
+            encode_frame_v2(
+                &vec![frame_id as u8; 3 * 1024],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id,
+                    rtp_ts_90k: frame_id * 3000,
+                    keyframe,
+                    new_frame: true,
+                },
+                ir_v2,
+                0.0,
+            )
+            .unwrap()
+        };
+
+        // Case 1: Light single-frame P-frame loss heals progressively within refresh cycle (0 IDR requested!).
+        let mut dec = FecDecoder::new();
+        dec.set_intra_refresh_cycle(6, Duration::from_millis(400));
+        for s in encode_ir(1, true) {
+            let out = dec.push_datagram(s, t0);
+            assert!(!out.need_idr);
+        }
+        assert!(dec.is_stream_intra_refresh());
+
+        // Frame 2 loses shard 1 (light single-frame damage); Frame 3 arrives after reorder grace.
+        let f2 = encode_ir(2, false);
+        let _ = dec.push_datagram(f2[0].clone(), t0 + Duration::from_millis(16));
+        let mut need_idr = false;
+        let mut delivered_ids = Vec::new();
+        for s in encode_ir(3, false) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(60));
+            need_idr |= out.need_idr;
+            delivered_ids.extend(out.completed.iter().map(|f| f.frame_id));
+        }
+        assert!(!need_idr, "single P-frame loss on FLAG_INTRA_REFRESH stream must not trigger IDR storm");
+        assert!(dec.is_intra_refresh_recovering());
+        assert_eq!(delivered_ids, vec![3], "Frame 3 must decode progressively without waiting for IDR");
+
+        // Next 5 clean FLAG_INTRA_REFRESH frames (4..=8) complete the 6-frame refresh cycle.
+        let mut converged = false;
+        for fid in 4..=8u32 {
+            for s in encode_ir(fid, false) {
+                let out = dec.push_datagram(s, t0 + Duration::from_millis(60 + u64::from(fid) * 16));
+                assert!(!out.need_idr);
+                converged |= out.intra_refresh_converged;
+            }
+        }
+        assert!(converged, "refresh cycle must report convergence after 6 clean IR frames");
+        assert!(!dec.is_intra_refresh_recovering());
+
+        // Case 2: Repeated damage during active refresh cycle immediately escalates to full IDR!
+        let f9 = encode_ir(9, false);
+        let _ = dec.push_datagram(f9[0].clone(), t0 + Duration::from_millis(250));
+        for s in encode_ir(10, false) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(300));
+            assert!(!out.need_idr);
+        }
+        assert!(dec.is_intra_refresh_recovering());
+        let f11 = encode_ir(11, false);
+        let _ = dec.push_datagram(f11[0].clone(), t0 + Duration::from_millis(316));
+        let mut escalated = false;
+        for s in encode_ir(12, false) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(360));
+            escalated |= out.need_idr;
+        }
+        assert!(escalated, "second damage inside active refresh cycle must fall back to full IDR");
+        assert!(!dec.is_intra_refresh_recovering());
+
+        // Case 3: Stalled refresh cycle exceeding timeout falls back to full IDR cleanly!
+        let mut dec2 = FecDecoder::new();
+        dec2.set_intra_refresh_cycle(10, Duration::from_millis(300));
+        for s in encode_ir(1, true) {
+            let _ = dec2.push_datagram(s, t0);
+        }
+        let p2 = encode_ir(2, false);
+        let _ = dec2.push_datagram(p2[0].clone(), t0 + Duration::from_millis(16));
+        for s in encode_ir(3, false) {
+            let out = dec2.push_datagram(s, t0 + Duration::from_millis(60));
+            assert!(!out.need_idr);
+        }
+        assert!(dec2.is_intra_refresh_recovering());
+        // Stream stalls past 300ms deadline -> expire() must fall back to full IDR!
+        let exp = dec2.expire(t0 + Duration::from_millis(370));
+        assert!(exp.need_idr, "stalled intra-refresh past bounded timeout must request full IDR");
+        assert!(!dec2.is_intra_refresh_recovering());
+    }
+
+    #[test]
+    fn plan_shards_with_cap_and_rlnc_handle_non_finite_and_keyframe_recovery_parity() {
+        // Non-finite cap/ratio inputs must never panic or yield invalid parity counts.
+        let (k1, m1, s1) = plan_shards_with_cap(8 * 1024, f32::NAN, MAX_SHARD_PAYLOAD, f32::NAN);
+        assert!(k1 > 0 && m1 == 0 && s1 >= 2 && s1 % 2 == 0);
+        let (k2, m2, _) = plan_shards_with_cap(8 * 1024, 0.60, MAX_SHARD_PAYLOAD, f32::NAN);
+        let (_, m2_norm, _) =
+            plan_shards_with_cap(8 * 1024, 0.60, MAX_SHARD_PAYLOAD, MAX_NORMAL_PARITY_RATIO);
+        assert_eq!(m2, m2_norm, "non-finite max_parity_ratio must fall back to MAX_NORMAL_PARITY_RATIO");
+        assert!(k2 > 0);
+        let (_, m3, _) = plan_shards_with_cap(8 * 1024, f32::INFINITY, MAX_SHARD_PAYLOAD, f32::INFINITY);
+        assert_eq!(m3, 0, "non-finite parity_ratio must default to 0.0");
+
+        let t0 = Instant::now();
+        let payload = vec![0xABu8; 16 * 1024];
+        let v2 = FrameTelemetryV2 {
+            protocol_v2: true,
+            ..Default::default()
+        };
+
+        // RLNC NaN parity_ratio must not panic and emits 0 repair packets.
+        let mut enc_nan = SlidingRlncEncoder::new();
+        let nan_pkts = enc_nan
+            .encode_frame_with_mtu(
+                &payload,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 3000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                v2,
+                f32::NAN,
+                MAX_SHARD_PAYLOAD,
+                1450,
+                t0,
+            )
+            .unwrap();
+        let nan_repairs = nan_pkts.iter().filter(|p| p[2] & FLAG_RLNC_REPAIR != 0).count();
+        assert_eq!(nan_repairs, 0, "NaN parity_ratio in RLNC must emit 0 repair packets");
+
+        // RLNC keyframe with parity_ratio = 0.75 must unlock >50% recovery parity (up to 75%).
+        let mut enc_kf = SlidingRlncEncoder::new();
+        let kf_pkts = enc_kf
+            .encode_frame_with_mtu(
+                &payload,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 1,
+                    rtp_ts_90k: 3000,
+                    keyframe: true,
+                    new_frame: true,
+                },
+                v2,
+                0.75,
+                MAX_SHARD_PAYLOAD,
+                1450,
+                t0,
+            )
+            .unwrap();
+        let kf_src = kf_pkts.iter().filter(|p| p[2] & FLAG_RLNC_REPAIR == 0).count();
+        let kf_rep = kf_pkts.iter().filter(|p| p[2] & FLAG_RLNC_REPAIR != 0).count();
+        assert!(
+            (kf_rep as f32) / (kf_src as f32) >= 0.70,
+            "RLNC keyframe must reach >50% recovery parity (~75%), got {kf_rep}/{kf_src}"
+        );
+
+        // Normal P-frame with parity_ratio = 0.75 remains capped at <= 50%.
+        let mut enc_p = SlidingRlncEncoder::new();
+        let p_pkts = enc_p
+            .encode_frame_with_mtu(
+                &payload,
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id: 2,
+                    rtp_ts_90k: 6000,
+                    keyframe: false,
+                    new_frame: true,
+                },
+                v2,
+                0.75,
+                MAX_SHARD_PAYLOAD,
+                1450,
+                t0,
+            )
+            .unwrap();
+        let p_src = p_pkts.iter().filter(|p| p[2] & FLAG_RLNC_REPAIR == 0).count();
+        let p_rep = p_pkts.iter().filter(|p| p[2] & FLAG_RLNC_REPAIR != 0).count();
+        assert!(
+            p_rep < kf_rep && p_rep <= p_src / 2 + 1,
+            "RLNC P-frame must remain capped at 50% ({p_rep}/{p_src}) below keyframe ({kf_rep}/{kf_src})"
+        );
+    }
+
+    #[test]
+    fn intra_refresh_rejects_unseen_prior_gap_and_dependency_drops_accounting_is_exact() {
+        let t0 = Instant::now();
+        let ir_v2 = FrameTelemetryV2 {
+            protocol_v2: true,
+            extra_flags: FLAG_INTRA_REFRESH,
+            ..Default::default()
+        };
+        let encode_ir = |frame_id: u32, keyframe: bool| {
+            encode_frame_v2(
+                &vec![frame_id as u8; 3 * 1024],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id,
+                    rtp_ts_90k: frame_id * 3000,
+                    keyframe,
+                    new_frame: true,
+                },
+                ir_v2,
+                0.0,
+            )
+            .unwrap()
+        };
+
+        // 2-frame gap: frame 2 is 100%-lost (unseen) AND frame 3 is partial; frame 4 arrives complete.
+        // Progressive IR MUST reject (`bad_frame_id=3 != last_completed(1)+1`) and request full IDR!
+        let mut dec = FecDecoder::new();
+        dec.set_intra_refresh_cycle(6, Duration::from_millis(400));
+        for s in encode_ir(1, true) {
+            let out = dec.push_datagram(s, t0);
+            assert!(!out.need_idr);
+        }
+        let f3 = encode_ir(3, false);
+        let _ = dec.push_datagram(f3[0].clone(), t0 + Duration::from_millis(32));
+        let mut need_idr = false;
+        let mut dep_drops = 0u32;
+        let mut total_drops = 0u32;
+        for s in encode_ir(4, false) {
+            let out = dec.push_datagram(s, t0 + Duration::from_millis(90));
+            need_idr |= out.need_idr;
+            dep_drops += out.dependency_drops;
+            total_drops += out.dropped_frames;
+        }
+        assert!(
+            need_idr,
+            "2-frame gap (frame 2 100%-lost + frame 3 partial) must trigger full IDR instead of progressive IR"
+        );
+        assert!(!dec.is_intra_refresh_recovering());
+        assert_eq!(dep_drops, 1, "1 newly completed dependent frame (frame 4) was discarded");
+        assert_eq!(
+            total_drops - dep_drops,
+            1,
+            "dropped_frames - dependency_drops must equal evicted incomplete frame count (1)"
+        );
+
+        // Non-IR multi-eviction check: 2 evicted incomplete frames (frames 2 & 3) + 1 discarded dependent (frame 4).
+        let mut dec2 = FecDecoder::new();
+        let plain_v2 = FrameTelemetryV2 {
+            protocol_v2: true,
+            ..Default::default()
+        };
+        let encode_plain = |frame_id: u32, keyframe: bool| {
+            encode_frame_v2(
+                &vec![frame_id as u8; 3 * 1024],
+                FrameMeta {
+                    codec: 2,
+                    display_index: 0,
+                    frame_id,
+                    rtp_ts_90k: frame_id * 3000,
+                    keyframe,
+                    new_frame: true,
+                },
+                plain_v2,
+                0.0,
+            )
+            .unwrap()
+        };
+        for s in encode_plain(1, true) {
+            let _ = dec2.push_datagram(s, t0);
+        }
+        let p2 = encode_plain(2, false);
+        let p3 = encode_plain(3, false);
+        let _ = dec2.push_datagram(p2[0].clone(), t0 + Duration::from_millis(16));
+        let _ = dec2.push_datagram(p3[0].clone(), t0 + Duration::from_millis(32));
+        let mut dep2 = 0u32;
+        let mut tot2 = 0u32;
+        for s in encode_plain(4, false) {
+            let out = dec2.push_datagram(s, t0 + Duration::from_millis(120));
+            dep2 += out.dependency_drops;
+            tot2 += out.dropped_frames;
+        }
+        assert_eq!(dep2, 1, "only the 1 newly completed dependent frame counts as dependency_drop");
+        assert_eq!(tot2, 3, "2 evicted unreceived frames + 1 dependent discard = 3 total dropped");
+        assert_eq!(tot2 - dep2, 2, "net genuine unreceived drops must be 2");
     }
 }

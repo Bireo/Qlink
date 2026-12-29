@@ -86,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.qlink.viewer.QlinkKeepAliveService
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -104,6 +105,7 @@ fun BlackConnectingOverlay(
     onReconnect: (() -> Unit)? = null,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    awaitingSurfaceFrame: Boolean = false,
 ) {
     val inf = rememberInfiniteTransition(label = "connect_spin")
     val angle by inf.animateFloat(
@@ -119,7 +121,8 @@ fun BlackConnectingOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black),
+            // Keep the TextureView composited while it acquires the first frame.
+            .background(Color.Black.copy(alpha = if (awaitingSurfaceFrame) 0.85f else 1f)),
     ) {
         Column(
             modifier = Modifier.align(Alignment.Center),
@@ -429,6 +432,7 @@ fun BlackHostUpdateOverlay(
 @Composable
 fun RemoteNetworkHudOverlay(
     controller: RemoteSessionController,
+    isConnected: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val t = controller.telemetry
@@ -441,11 +445,31 @@ fun RemoteNetworkHudOverlay(
             stallCheckTick++
         }
     }
-    val videoStalled = remember(t.fps, controller.lastVideoFrameAtMs, stallCheckTick) {
-        val lastMs = controller.lastVideoFrameAtMs
-        t.fps < 0.5f && (lastMs == 0L || (System.currentTimeMillis() - lastMs) > 2_000L)
+    val streamState = remember(
+        isConnected,
+        t.displayFps,
+        t.rttMs,
+        t.lossPct,
+        t.fecUnrecFrames,
+        controller.lastVideoFrameAtMs,
+        controller.lastTelemetryAtMs,
+        stallCheckTick,
+    ) {
+        evaluateHudStreamState(
+            isConnected = isConnected,
+            displayFps = t.displayFps,
+            rttMs = t.rttMs,
+            lossPct = t.lossPct,
+            fecUnrecFrames = t.fecUnrecFrames,
+            lastVideoFrameAtMs = controller.lastVideoFrameAtMs,
+            lastTelemetryAtMs = controller.lastTelemetryAtMs,
+            nowMs = System.currentTimeMillis(),
+        )
     }
-    val rttCompact = if (videoStalled || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()}ms"
+    val isRecovering = streamState == HudStreamState.RECOVERING
+    val isStaticIdle = streamState == HudStreamState.STATIC_IDLE
+    val shownFps = t.displayFps.toInt()
+    val rttCompact = if (isRecovering || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()}ms"
 
     Surface(
         onClick = { compact = !compact },
@@ -472,7 +496,7 @@ fun RemoteNetworkHudOverlay(
                         .background(
                             when {
                                 relayWarn -> Color(0xFFFF453A)
-                                videoStalled -> RemoteColors.WarningOrange
+                                isRecovering -> RemoteColors.WarningOrange
                                 t.rttMs < 60f -> RemoteColors.OnlineGreen
                                 else -> RemoteColors.WarningOrange
                             }
@@ -489,10 +513,14 @@ fun RemoteNetworkHudOverlay(
                     )
                 }
                 Text(
-                    text = if (videoStalled) "恢复中 · $rttCompact" else "$rttCompact · ${t.fps.toInt()}fps",
+                    text = when {
+                        isRecovering -> "恢复中 · $rttCompact"
+                        isStaticIdle -> "$rttCompact · 静止"
+                        else -> "$rttCompact · ${shownFps}fps"
+                    },
                     color = when {
                         relayWarn -> Color(0xFFFFE68C)
-                        videoStalled -> RemoteColors.WarningOrange
+                        isRecovering -> RemoteColors.WarningOrange
                         else -> Color(0xEEFFFFFF)
                     },
                     fontSize = 10.sp,
@@ -503,16 +531,33 @@ fun RemoteNetworkHudOverlay(
             }
         } else {
             val bwText = if (t.kbps >= 1000f) String.format("%.1f Mbps", t.kbps / 1000f) else String.format("%.1f Kbps", t.kbps)
-            val lines = listOf(
-                controller.formattedDuration,
-                t.routeName,
-                if (videoStalled) "恢复中" else "${t.fps.toInt()} fps",
-                bwText,
-                if (videoStalled || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()} ms",
-                "${t.frameDelayMs.toInt()} ms frm.",
-                String.format("%.1f%% loss", t.lossPct),
-                t.resolutionLabel,
-            )
+            val fpsText = when {
+                isRecovering -> "0 fps (恢复中)"
+                isStaticIdle -> "${shownFps} fps (静止)"
+                else -> "$shownFps fps"
+            }
+            val lines = buildList {
+                add(controller.formattedDuration)
+                add(t.routeName)
+                add(fpsText)
+                add(if (isRecovering) "-- Kbps" else bwText)
+                add(if (isRecovering || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()} ms")
+                add(if (isRecovering) "-- ms frm." else "${t.effectiveFrameDelayMs.toInt()} ms frm.")
+                if (!isRecovering && t.hasLatencyBreakdown) {
+                    add(
+                        String.format(
+                            "c%.0f·e%.0f·n%.0f·d%.0f·p%.0f ms",
+                            t.capP50Ms,
+                            t.encP50Ms,
+                            t.netFecP50Ms,
+                            t.decP50Ms,
+                            t.presentP50Ms,
+                        )
+                    )
+                }
+                add(if (isRecovering) "-- loss" else String.format("%.1f%% loss", t.lossPct))
+                add(t.resolutionLabel)
+            }
             Column(
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
@@ -615,7 +660,8 @@ fun LandscapeRightActionRail(
         Column(
             modifier = Modifier
                 .fillMaxHeight()
-                .width(44.dp)
+                .width(52.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(vertical = 6.dp, horizontal = 2.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceEvenly,
@@ -687,8 +733,11 @@ private fun CustomBarNavItem(
  */
 @Composable
 fun FloatingMouseOrbsBar(
+    mappedControls: Set<Int> = emptySet(),
     controller: RemoteSessionController,
     isLandscape: Boolean = false,
+    actionBarVisible: Boolean = true,
+    videoAspect: Float = 16f / 9f,
     onButton: (button: Int, pressed: Boolean) -> Unit,
     onScroll: (dy: Int) -> Unit = {},
     onInteraction: () -> Unit = {},
@@ -716,39 +765,75 @@ fun FloatingMouseOrbsBar(
         val bw = boxSize.width.coerceAtLeast(1).toFloat()
         val bh = boxSize.height.coerceAtLeast(1).toFloat()
         val orbSizePx = with(density) { 44.dp.toPx() }
-        val scrollW = with(density) { 28.dp.toPx() }
+        val scrollHitW = with(density) { 48.dp.toPx() }
         val scrollH = with(density) { 104.dp.toPx() }
         val edgePad = with(density) { 8.dp.toPx() }
-        val toolbarReservePx = with(density) { 44.dp.toPx() }
+        val bottomBarReservePx = with(density) { 44.dp.toPx() }
+        val rightRailReservePx = with(density) { 52.dp.toPx() }
+        // Only reserve space for the toolbar when it is visible (or will reappear after leaving editMode).
+        val reserveToolbar = actionBarVisible || (editMode && !controller.toolbarCollapsed && !controller.viewOnly)
+        val rightToolbarReservePx = if (isLandscape && reserveToolbar) rightRailReservePx else 0f
+        val bottomToolbarReservePx = if (!isLandscape && reserveToolbar) bottomBarReservePx else 0f
 
         val leftReservePx = safeLeftPx + edgePad
         val topReservePx = safeTopPx + edgePad + if (editMode) with(density) { 48.dp.toPx() } else 0f
-        val rightReservePx = safeRightPx + edgePad + if (isLandscape) toolbarReservePx else 0f
-        val bottomReservePx = safeBottomPx + edgePad + if (!isLandscape) toolbarReservePx else 0f
+        val rightReservePx = safeRightPx + edgePad + rightToolbarReservePx
+        val bottomReservePx = safeBottomPx + edgePad + bottomToolbarReservePx
 
-        // Android-dedicated default coordinates avoiding bottom bar (portrait) & 44dp right rail (landscape)
+        val orbHalf = orbSizePx * 0.5f
+        val scrollHalfW = scrollHitW * 0.5f
+        val scrollHalfH = scrollH * 0.5f
+
+        // Compute the bottom edge of the centered fitted remote video in portrait so defaults sit cleanly
+        // inside the bottom safe black bar below the 16:9 desktop without covering the Windows taskbar/icons.
+        val stageW = (bw - safeLeftPx - safeRightPx - rightToolbarReservePx).coerceAtLeast(1f)
+        val stageH = (bh - safeTopPx - safeBottomPx - bottomToolbarReservePx).coerceAtLeast(1f)
+        val fittedVideoH = minOf(stageH, stageW / videoAspect.coerceIn(0.4f, 4f))
+        val videoBottomPx = safeTopPx + (stageH + fittedVideoH) * 0.5f
+        val availBottomPx = bh - bottomReservePx
+
         val defScrollCx = if (isLandscape) {
-            bw - rightReservePx - with(density) { 28.dp.toPx() }
+            bw - rightReservePx - scrollHalfW
         } else {
-            bw - rightReservePx - with(density) { 24.dp.toPx() }
+            bw - rightReservePx - scrollHalfW
         }
         val defScrollCy = if (isLandscape) {
             bh * 0.50f
         } else {
-            bh - bottomReservePx - with(density) { 122.dp.toPx() }
+            val minSafeScrollY = videoBottomPx + scrollHalfH + with(density) { 8.dp.toPx() }
+            val maxSafeScrollY = (availBottomPx - scrollHalfH - with(density) { 4.dp.toPx() }).coerceAtLeast(topReservePx + scrollHalfH)
+            if (minSafeScrollY <= maxSafeScrollY) {
+                (availBottomPx - scrollHalfH - with(density) { 14.dp.toPx() }).coerceIn(minSafeScrollY, maxSafeScrollY)
+            } else {
+                ((videoBottomPx + availBottomPx) * 0.5f).coerceIn(topReservePx + scrollHalfH, maxSafeScrollY)
+            }
         }
-        val defMidCx = defScrollCx - with(density) { 52.dp.toPx() }
-        val defMidCy = defScrollCy
+        val portraitButtonsRightBound = (defScrollCx - scrollHalfW - with(density) { 12.dp.toPx() }).coerceAtLeast(leftReservePx + orbSizePx * 2f)
+        val portraitButtonsSpan = (portraitButtonsRightBound - leftReservePx).coerceAtLeast(orbSizePx * 2f)
+        val portraitRowCy = if (!isLandscape) {
+            val preferredCy = availBottomPx - with(density) { 30.dp.toPx() }
+            val minBlackBarCy = videoBottomPx + orbHalf + with(density) { 10.dp.toPx() }
+            val maxBlackBarCy = (availBottomPx - orbHalf).coerceAtLeast(topReservePx + orbHalf)
+            preferredCy.coerceAtLeast(minOf(minBlackBarCy, maxBlackBarCy)).coerceAtMost(maxBlackBarCy)
+        } else {
+            bh - bottomReservePx - with(density) { 34.dp.toPx() }
+        }
+        val defMidCx = if (isLandscape) {
+            defScrollCx - with(density) { 56.dp.toPx() }
+        } else {
+            leftReservePx + portraitButtonsSpan * 0.52f
+        }
+        val defMidCy = if (isLandscape) defScrollCy else portraitRowCy
         val defLeftCx = if (isLandscape) {
             bw * 0.54f
         } else {
-            bw * 0.34f
+            leftReservePx + portraitButtonsSpan * 0.22f
         }
-        val defLeftCy = bh - bottomReservePx - with(density) { 34.dp.toPx() }
+        val defLeftCy = portraitRowCy
         val defRightCx = if (isLandscape) {
             defLeftCx + with(density) { 82.dp.toPx() }
         } else {
-            bw * 0.66f
+            leftReservePx + portraitButtonsSpan * 0.82f
         }
         val defRightCy = defLeftCy
 
@@ -768,11 +853,8 @@ fun FloatingMouseOrbsBar(
         }
 
         if (boxSize.width > 1 && boxSize.height > 1) {
-            val orbHalf = orbSizePx * 0.5f
-            val scrollHalfW = scrollW * 0.5f
-            val scrollHalfH = scrollH * 0.5f
 
-            FixedMouseCircleOrb(
+            if (editMode || 3 !in mappedControls) FixedMouseCircleOrb(
                 controlId = "middle",
                 zone = MouseHighlightZone.MIDDLE,
                 btn = 3,
@@ -791,7 +873,7 @@ fun FloatingMouseOrbsBar(
                 onButton = onButton,
                 onInteraction = onInteraction,
             )
-            VisualScrollSliderTrack(
+            if (editMode || 0 !in mappedControls) VisualScrollSliderTrack(
                 controlId = "scroll",
                 controller = controller,
                 isLandscape = isLandscape,
@@ -808,7 +890,7 @@ fun FloatingMouseOrbsBar(
                 onScroll = onScroll,
                 onInteraction = onInteraction,
             )
-            FixedMouseCircleOrb(
+            if (editMode || 1 !in mappedControls) FixedMouseCircleOrb(
                 controlId = "left",
                 zone = MouseHighlightZone.LEFT,
                 btn = 1,
@@ -827,7 +909,7 @@ fun FloatingMouseOrbsBar(
                 onButton = onButton,
                 onInteraction = onInteraction,
             )
-            FixedMouseCircleOrb(
+            if (editMode || 2 !in mappedControls) FixedMouseCircleOrb(
                 controlId = "right",
                 zone = MouseHighlightZone.RIGHT,
                 btn = 2,
@@ -1012,11 +1094,6 @@ private fun FixedMouseCircleOrb(
                     } else {
                         pressed = true
                         RemoteHaptics.click(context, controller.keyClickHaptic)
-                        when (btn) {
-                            1 -> controller.externalLeftButtonHeld = true
-                            2 -> controller.externalRightButtonHeld = true
-                            3 -> controller.externalMiddleButtonHeld = true
-                        }
                         curOnButton(btn, true)
                         try {
                             while (true) {
@@ -1027,11 +1104,6 @@ private fun FixedMouseCircleOrb(
                             }
                         } finally {
                             pressed = false
-                            when (btn) {
-                                1 -> controller.externalLeftButtonHeld = false
-                                2 -> controller.externalRightButtonHeld = false
-                                3 -> controller.externalMiddleButtonHeld = false
-                            }
                             curOnButton(btn, false)
                         }
                     }
@@ -1132,7 +1204,7 @@ private fun VisualScrollSliderTrack(
 
     val trackW = 28.dp
     val trackH = 104.dp
-    val hitW = 38.dp
+    val hitW = 48.dp
     val hitH = 114.dp
     val thumbH = 36.dp
     val hitWPx = with(density) { hitW.toPx() }
@@ -1380,12 +1452,25 @@ fun FloatingControlOrb(
 
     var posXNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyX, defaultX).coerceIn(0f, 1f)) }
     var posYNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyY, defaultY).coerceIn(0f, 1f)) }
-    val targetYNorm = if (avoidKeyboardBottom) posYNorm.coerceAtMost(if (isLandscape) 0.20f else 0.26f) else posYNorm
+    var keyboardOverrideYNorm by remember(isLandscape) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(avoidKeyboardBottom) {
+        if (!avoidKeyboardBottom) {
+            keyboardOverrideYNorm = null
+        }
+    }
+    val avoidCapY = if (isLandscape) 0.20f else 0.26f
+    val targetYNorm = when {
+        !avoidKeyboardBottom -> posYNorm
+        keyboardOverrideYNorm != null -> keyboardOverrideYNorm!!
+        else -> posYNorm.coerceAtMost(avoidCapY)
+    }
 
     val animX = remember { Animatable(posXNorm) }
     val animY = remember { Animatable(targetYNorm) }
+    var dragXNorm by remember(isLandscape) { mutableFloatStateOf(posXNorm) }
+    var dragYNorm by remember(isLandscape) { mutableFloatStateOf(targetYNorm) }
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
-    var dragging by remember { mutableStateOf(false) }
+    var dragging by remember(isLandscape) { mutableStateOf(false) }
     var idleDimmed by remember { mutableStateOf(false) }
     var lastInteractTick by remember { mutableIntStateOf(0) }
 
@@ -1406,6 +1491,9 @@ fun FloatingControlOrb(
     val curSafeBottom by rememberUpdatedState(safeBottomPx)
     val curKeyX by rememberUpdatedState(keyX)
     val curKeyY by rememberUpdatedState(keyY)
+    val curAvoidKeyboardBottom by rememberUpdatedState(avoidKeyboardBottom)
+    val curAnimX by rememberUpdatedState(animX.value)
+    val curAnimY by rememberUpdatedState(animY.value)
     val curOnExpand by rememberUpdatedState(onExpandToolbar)
     val curOnInteraction by rememberUpdatedState(onInteraction)
 
@@ -1452,8 +1540,8 @@ fun FloatingControlOrb(
     ) {
         val w = containerSize.width.coerceAtLeast(1).toFloat()
         val h = containerSize.height.coerceAtLeast(1).toFloat()
-        val drawXNorm = if (dragging) posXNorm else animX.value
-        val drawYNorm = if (dragging) posYNorm else animY.value
+        val drawXNorm = if (dragging) dragXNorm else animX.value
+        val drawYNorm = if (dragging) dragYNorm else animY.value
         val leftPx = (drawXNorm * w - hitSizePx * 0.5f).coerceIn(
             minLeft(w, safeLeftPx),
             maxLeft(w, safeLeftPx, safeRightPx),
@@ -1471,18 +1559,22 @@ fun FloatingControlOrb(
                 .pointerInput(isLandscape) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        val startKeyX = curKeyX
+                        val startKeyY = curKeyY
                         lastInteractTick++
                         curOnInteraction()
                         var totalDelta = Offset.Zero
                         var movedDist = 0f
                         var didDrag = false
+                        var liftedNormally = false
                         val cw0 = curContainerSize.width.coerceAtLeast(1).toFloat()
                         val ch0 = curContainerSize.height.coerceAtLeast(1).toFloat()
-                        var liveLeft = (posXNorm * cw0 - hitSizePx * 0.5f).coerceIn(
+                        // Start dragging from the visually displayed (possibly keyboard-avoided) position, never raw posYNorm!
+                        var liveLeft = (curAnimX * cw0 - hitSizePx * 0.5f).coerceIn(
                             minLeft(cw0, curSafeLeft),
                             maxLeft(cw0, curSafeLeft, curSafeRight),
                         )
-                        var liveTop = (posYNorm * ch0 - hitSizePx * 0.5f).coerceIn(
+                        var liveTop = (curAnimY * ch0 - hitSizePx * 0.5f).coerceIn(
                             minTop(ch0, curSafeTop),
                             maxTop(ch0, curSafeTop, curSafeBottom),
                         )
@@ -1490,7 +1582,10 @@ fun FloatingControlOrb(
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val pt = event.changes.firstOrNull { it.id == down.id }
-                                if (pt == null || !pt.pressed) break
+                                if (pt == null || !pt.pressed) {
+                                    liftedNormally = true
+                                    break
+                                }
                                 val delta = pt.positionChange()
                                 totalDelta += delta
                                 movedDist = totalDelta.getDistance()
@@ -1499,7 +1594,6 @@ fun FloatingControlOrb(
                                     val ch = curContainerSize.height.coerceAtLeast(1).toFloat()
                                     if (!didDrag) {
                                         didDrag = true
-                                        dragging = true
                                         RemoteHaptics.medium(context)
                                         liveLeft = (liveLeft + totalDelta.x).coerceIn(
                                             minLeft(cw, curSafeLeft),
@@ -1509,6 +1603,9 @@ fun FloatingControlOrb(
                                             minTop(ch, curSafeTop),
                                             maxTop(ch, curSafeTop, curSafeBottom),
                                         )
+                                        dragXNorm = ((liveLeft + hitSizePx * 0.5f) / cw).coerceIn(0f, 1f)
+                                        dragYNorm = ((liveTop + hitSizePx * 0.5f) / ch).coerceIn(0f, 1f)
+                                        dragging = true
                                     } else if (delta != Offset.Zero) {
                                         liveLeft = (liveLeft + delta.x).coerceIn(
                                             minLeft(cw, curSafeLeft),
@@ -1518,26 +1615,32 @@ fun FloatingControlOrb(
                                             minTop(ch, curSafeTop),
                                             maxTop(ch, curSafeTop, curSafeBottom),
                                         )
+                                        dragXNorm = ((liveLeft + hitSizePx * 0.5f) / cw).coerceIn(0f, 1f)
+                                        dragYNorm = ((liveTop + hitSizePx * 0.5f) / ch).coerceIn(0f, 1f)
                                     }
-                                    posXNorm = ((liveLeft + hitSizePx * 0.5f) / cw).coerceIn(0f, 1f)
-                                    posYNorm = ((liveTop + hitSizePx * 0.5f) / ch).coerceIn(0f, 1f)
                                     pt.consume()
                                 }
                             }
                         } finally {
                             lastInteractTick++
-                            if (didDrag) {
+                            if (didDrag && liftedNormally) {
                                 val cw = curContainerSize.width.coerceAtLeast(1).toFloat()
                                 val ch = curContainerSize.height.coerceAtLeast(1).toFloat()
                                 val minL = minLeft(cw, curSafeLeft)
                                 val maxL = maxLeft(cw, curSafeLeft, curSafeRight)
-                                val releaseXNorm = posXNorm
+                                val releaseXNorm = dragXNorm
                                 val releaseYNorm = ((liveTop + hitSizePx * 0.5f) / ch).coerceIn(0f, 1f)
                                 val snapLeft = if (liveLeft + hitSizePx * 0.5f < cw * 0.5f) minL else maxL
                                 val snapXNorm = ((snapLeft + hitSizePx * 0.5f) / cw).coerceIn(0f, 1f)
                                 posXNorm = snapXNorm
-                                posYNorm = releaseYNorm
-                                prefs.edit().putFloat(curKeyX, snapXNorm).putFloat(curKeyY, releaseYNorm).apply()
+                                if (curAvoidKeyboardBottom) {
+                                    // Keep orb where user dropped it during this keyboard session without corrupting persisted posYNorm.
+                                    keyboardOverrideYNorm = releaseYNorm
+                                    prefs.edit().putFloat(startKeyX, snapXNorm).apply()
+                                } else {
+                                    posYNorm = releaseYNorm
+                                    prefs.edit().putFloat(startKeyX, snapXNorm).putFloat(startKeyY, releaseYNorm).apply()
+                                }
                                 scope.launch {
                                     animX.snapTo(releaseXNorm)
                                     animY.snapTo(releaseYNorm)
@@ -1615,7 +1718,7 @@ fun OnboardingGuideOverlay(
                         GuideGestureBadge("双指滚动缩放") { QlinkIconMouse(tint = Color.White, size = 26.dp) }
                     }
                     Text(
-                        "触控模式单指直接拖拽/长按右键 · 双指轻点呼出精准虚拟箭头",
+                        "直触模式：单指长按拖动 · 三指长按右键 · 三指轻点呼出/收起虚拟鼠标",
                         color = RemoteColors.TextSecondary,
                         fontSize = 12.5.sp,
                         textAlign = TextAlign.Center,
@@ -1730,6 +1833,25 @@ fun LightFileTransferModal(
     val received = remember { mutableStateListOf<String>() }
     val sent = remember { mutableStateListOf<String>() }
     var expandedGroup by remember { mutableIntStateOf(0) } // 0=none,1=inProgress,2=received,3=sent
+
+    LaunchedEffect(inProgress.size) {
+        val activeLabel = inProgress.firstOrNull().orEmpty()
+        QlinkKeepAliveService.setFileTransferActive(
+            context = context,
+            active = inProgress.isNotEmpty(),
+            label = activeLabel,
+            source = QlinkKeepAliveService.FILE_SOURCE_MODAL,
+        )
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            QlinkKeepAliveService.setFileTransferActive(
+                context = context,
+                active = false,
+                source = QlinkKeepAliveService.FILE_SOURCE_MODAL,
+            )
+        }
+    }
 
     fun loadRemoteDir(path: String) {
         scope.launch {
