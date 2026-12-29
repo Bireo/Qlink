@@ -38,6 +38,11 @@ impl WinCapturer {
     /// stalls at `DXGI_ERROR_WAIT_TIMEOUT` (0 fps) forever. WGC hooks DWM directly on the primary
     /// hardware GPU (e.g. RTX 3060) for true same-GPU zero-copy NVENC.
     pub fn prefers_wgc_for_display(display_index: u32) -> bool {
+        // Microsoft's Windows.Graphics.Capture security model forbids capturing WinSta0\Winlogon
+        // (returning stale pre-lock frames or all-black #000000 textures). Always use DXGI/GDI while locked.
+        if crate::system_ops::is_workstation_locked() {
+            return false;
+        }
         let mgr = qlink_vdd::VirtualDisplayManager::global();
         if mgr.is_solo_mode_active() || !mgr.status_snapshot().active_monitor_uids.is_empty() {
             return true;
@@ -48,30 +53,33 @@ impl WinCapturer {
     }
 
     pub fn open_wgc_or_gdi(display_index: u32) -> Result<Self> {
-        match WgcCapturer::open(display_index) {
-            Ok(wgc) => {
-                tracing::info!(
-                    adapter = %wgc.adapter_name,
-                    origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
-                    width = wgc.width,
-                    height = wgc.height,
-                    "Opened zero-copy WGC VRAM capture"
-                );
-                Ok(Self::Wgc(wgc))
-            }
-            Err(wgc_err) => {
-                tracing::warn!(
-                    wgc_err = %wgc_err,
-                    "WGC capture unavailable; falling back to GDI BitBlt capture"
-                );
-                let g = GdiCapturer::open_display(display_index)?;
-                Ok(Self::Gdi(g))
+        if !crate::system_ops::is_workstation_locked() {
+            match WgcCapturer::open(display_index) {
+                Ok(wgc) => {
+                    tracing::info!(
+                        adapter = %wgc.adapter_name,
+                        origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
+                        width = wgc.width,
+                        height = wgc.height,
+                        "Opened zero-copy WGC VRAM capture"
+                    );
+                    return Ok(Self::Wgc(wgc));
+                }
+                Err(wgc_err) => {
+                    tracing::warn!(
+                        wgc_err = %wgc_err,
+                        "WGC capture unavailable; falling back to GDI BitBlt capture"
+                    );
+                }
             }
         }
+        let g = GdiCapturer::open_display(display_index)?;
+        Ok(Self::Gdi(g))
     }
 
     pub fn open(display_index: u32) -> Result<Self> {
-        if Self::prefers_wgc_for_display(display_index) {
+        let locked = crate::system_ops::is_workstation_locked();
+        if !locked && Self::prefers_wgc_for_display(display_index) {
             match WgcCapturer::open(display_index) {
                 Ok(wgc) => {
                     tracing::info!(
@@ -100,30 +108,38 @@ impl WinCapturer {
                     origin = format!("({}, {})", d.origin_x, d.origin_y),
                     width = d.width,
                     height = d.height,
+                    locked,
                     "Opened DXGI Desktop Duplication capture"
                 );
                 Ok(Self::Dxgi(d))
             }
             Err(dxgi_err) => {
-                match WgcCapturer::open(display_index) {
-                    Ok(wgc) => {
-                        tracing::info!(
-                            adapter = %wgc.adapter_name,
-                            origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
-                            width = wgc.width,
-                            height = wgc.height,
-                            dxgi_err = %dxgi_err,
-                            "DXGI unavailable (hybrid-GPU/Optimus); opened zero-copy WGC VRAM capture!"
-                        );
-                        return Ok(Self::Wgc(wgc));
+                if !locked {
+                    match WgcCapturer::open(display_index) {
+                        Ok(wgc) => {
+                            tracing::info!(
+                                adapter = %wgc.adapter_name,
+                                origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
+                                width = wgc.width,
+                                height = wgc.height,
+                                dxgi_err = %dxgi_err,
+                                "DXGI unavailable (hybrid-GPU/Optimus); opened zero-copy WGC VRAM capture!"
+                            );
+                            return Ok(Self::Wgc(wgc));
+                        }
+                        Err(wgc_err) => {
+                            tracing::warn!(
+                                dxgi_err = %dxgi_err,
+                                wgc_err = %wgc_err,
+                                "DXGI & WGC capture unavailable; falling back to GDI BitBlt capture"
+                            );
+                        }
                     }
-                    Err(wgc_err) => {
-                        tracing::warn!(
-                            dxgi_err = %dxgi_err,
-                            wgc_err = %wgc_err,
-                            "DXGI & WGC capture unavailable; falling back to GDI BitBlt capture"
-                        );
-                    }
+                } else {
+                    tracing::info!(
+                        dxgi_err = %dxgi_err,
+                        "Workstation locked (Winlogon); skipping WGC and falling back directly to GDI BitBlt"
+                    );
                 }
                 let g = GdiCapturer::open_display(display_index)?;
                 tracing::info!(

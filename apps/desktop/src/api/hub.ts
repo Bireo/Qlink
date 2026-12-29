@@ -606,13 +606,6 @@ export async function hubHealth(hubHttp: string): Promise<HubHealth> {
   return { ...res, latencyMs };
 }
 
-export async function hubGetRelayPolicy(
-  hubHttp: string,
-  token: string
-): Promise<{ ok: boolean; allow_pure_relay: boolean }> {
-  return apiFetch(hubHttp, "/api/admin/relay-policy", { method: "GET" }, token);
-}
-
 export async function hubSetRelayPolicy(
   hubHttp: string,
   token: string,

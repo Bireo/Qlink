@@ -9,6 +9,7 @@ import Darwin
 import Foundation
 import IOKit.pwr_mgt
 import Metal
+import Network
 import Security
 import ServiceManagement
 
@@ -75,14 +76,6 @@ enum MacAutostartStatus: Equatable {
             return reason.isEmpty ? "当前不可用" : reason
         }
     }
-}
-
-struct MacFileAccessReport: Equatable {
-    let rootPath: String
-    let rootReadable: Bool
-    let rootWritable: Bool
-    let restrictedFolders: [String]
-    let warningMessage: String?
 }
 
 struct MacHardwareSnapshot: Equatable {
@@ -162,12 +155,6 @@ final class MacSystemServices {
         CGPreflightScreenCaptureAccess()
     }
 
-    /// Silent check only: never calls `SCShareableContent.excludingDesktopWindows(...)` here,
-    /// as macOS 15+ Sequoia treats ScreenCaptureKit enumeration as an active capture prompt.
-    func probeScreenRecordingLive() async -> Bool {
-        CGPreflightScreenCaptureAccess()
-    }
-
     func isInputMonitoringGranted() -> Bool {
         CGPreflightListenEventAccess()
     }
@@ -175,10 +162,23 @@ final class MacSystemServices {
     @discardableResult
     func requestInputMonitoringPermission(openSettings: Bool = true) -> Bool {
         let granted = CGRequestListenEventAccess()
-        if openSettings {
-            openSystemPrivacyPane(.inputMonitoring)
+        if !granted && openSettings {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.openSystemPrivacyPane(.inputMonitoring)
+            }
         }
         return granted
+    }
+
+    /// Triggers macOS 15+ Sequoia's native Local Network consent prompt and registers Qlink
+    /// in System Settings -> Privacy & Security -> Local Network via a brief `_qlink._udp` browse.
+    func triggerLocalNetworkPrompt() {
+        let queue = DispatchQueue(label: "io.qlink.mac.localnet.probe")
+        let browser = NWBrowser(for: .bonjour(type: "_qlink._udp", domain: nil), using: .udp)
+        browser.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 1.5) {
+            browser.cancel()
+        }
     }
 
     func automationStatusForSystemEvents() -> MacAutomationStatus {
@@ -311,8 +311,10 @@ final class MacSystemServices {
     @discardableResult
     func requestScreenRecordingPermission(openSettings: Bool = true) -> Bool {
         let granted = CGRequestScreenCaptureAccess()
-        if openSettings {
-            openSystemPrivacyPane(.screenCapture)
+        if !granted && openSettings {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self.openSystemPrivacyPane(.screenCapture)
+            }
         }
         return granted
     }
@@ -326,7 +328,9 @@ final class MacSystemServices {
     func requestAccessibilityPermission(prompt: Bool = true, openSettings: Bool = true) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
-        if openSettings {
+        // When `prompt == true`, macOS displays its native Accessibility consent dialog with an
+        // "Open System Settings" button; avoid immediately stealing focus on top of that dialog.
+        if !trusted && openSettings && !prompt {
             openSystemPrivacyPane(.accessibility)
         }
         return trusted
@@ -355,33 +359,6 @@ final class MacSystemServices {
         @unknown default:
             completion?(false)
         }
-    }
-
-    /// Passive metadata check only: never enumerates Desktop/Documents/Downloads via
-    /// `contentsOfDirectory`, which triggers 3 separate macOS TCC folder prompts on launch.
-    func probeFileAccessStatus(rootPath: String? = nil) -> MacFileAccessReport {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let targetRoot = (rootPath?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? home
-        let rootReadable = fm.isReadableFile(atPath: targetRoot)
-        let rootWritable = fm.isWritableFile(atPath: targetRoot)
-
-        let warning: String?
-        if !rootReadable {
-            warning = "当前无法读取文件传输根目录（\(targetRoot)），请在「系统设置 → 隐私与安全性 → 文件与文件夹」授权访问。"
-        } else if !rootWritable {
-            warning = "当前文件传输根目录（\(targetRoot)）为只读，远控上传文件将无法写入。"
-        } else {
-            warning = nil
-        }
-
-        return MacFileAccessReport(
-            rootPath: targetRoot,
-            rootReadable: rootReadable,
-            rootWritable: rootWritable,
-            restrictedFolders: [],
-            warningMessage: warning
-        )
     }
 
     /// Detects POSIX EPERM/EACCES, Cocoa read/write permission-denied errors, or Rust FFI EPERM/EACCES strings.

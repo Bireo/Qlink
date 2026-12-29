@@ -168,13 +168,8 @@ fun QrScannerScreen(
     }
 
     fun requestCameraOrOpenSettings() {
-        val state = permController.getCameraState(activity)
-        if (state == PermissionState.PERMANENTLY_DENIED) {
-            showCameraSettingsDialog = true
-        } else {
-            permController.preparePermissionRequest(Manifest.permission.CAMERA)
-            launcher.launch(Manifest.permission.CAMERA)
-        }
+        permController.preparePermissionRequest(Manifest.permission.CAMERA)
+        launcher.launch(Manifest.permission.CAMERA)
     }
 
     LaunchedEffect(Unit) {

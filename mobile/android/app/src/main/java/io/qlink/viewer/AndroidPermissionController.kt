@@ -283,7 +283,7 @@ class AndroidPermissionController(context: Context) {
         permission: String,
         controller: RemoteSessionController? = null,
     ) {
-        stateMachine.markRequested(permission)
+        val _unused = permission
         extendBackgroundDisconnectLease(controller)
     }
 
@@ -291,7 +291,7 @@ class AndroidPermissionController(context: Context) {
         permissions: Array<String>,
         controller: RemoteSessionController? = null,
     ) {
-        permissions.forEach { stateMachine.markRequested(it) }
+        val _unused = permissions
         extendBackgroundDisconnectLease(controller)
     }
 
@@ -301,6 +301,9 @@ class AndroidPermissionController(context: Context) {
         granted: Boolean,
         controller: RemoteSessionController? = null,
     ): PermissionState {
+        if (!granted) {
+            stateMachine.markRequested(permission)
+        }
         settleBackgroundDisconnectLease(controller)
         val refreshed = refresh(activity)
         return when (permission) {
@@ -318,7 +321,11 @@ class AndroidPermissionController(context: Context) {
     fun onMultiplePermissionsResult(
         activity: Activity?,
         controller: RemoteSessionController? = null,
+        results: Map<String, Boolean> = emptyMap(),
     ): PermissionSnapshot {
+        for ((perm, granted) in results) {
+            if (!granted) stateMachine.markRequested(perm)
+        }
         settleBackgroundDisconnectLease(controller)
         return refresh(activity)
     }

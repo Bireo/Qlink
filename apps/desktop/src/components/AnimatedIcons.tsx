@@ -82,30 +82,6 @@ export const AnimatedRefreshSvg: React.FC<{ size?: number; spinning?: boolean }>
   </svg>
 );
 
-export const AnimatedGearSvg: React.FC<{ size?: number; active?: boolean }> = ({
-  size = 15,
-  active = false,
-}) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    className={`svg-gear ${active ? "active" : ""}`}
-  >
-    <path
-      d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
-      fill="currentColor"
-      fillOpacity="0.18"
-      stroke="currentColor"
-      strokeWidth="1.95"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    />
-    <circle cx="12" cy="12" r="3.1" fill="var(--bg-sidebar, #fff)" stroke="currentColor" strokeWidth="2" />
-  </svg>
-);
-
 export const AnimatedChevronSvg: React.FC<{ open: boolean; size?: number }> = ({
   open,
   size = 13,
@@ -283,30 +259,34 @@ function makeAppleIcon(
   return ({
     size = 16,
     color = "currentColor",
-    strokeWidth = 2.05,
+    strokeWidth,
     className = "",
     style,
     fill = "none",
-  }) => (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke={color}
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={`qsvg-icon ${animClass} ${className}`.trim()}
-      style={style}
-      aria-hidden="true"
-    >
-      {render(strokeWidth, fill)}
-    </svg>
-  );
+  }) => {
+    const resolvedStroke = strokeWidth ?? (size <= 15 ? 2.35 : 2.25);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke={color}
+        strokeWidth={resolvedStroke}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        shapeRendering="geometricPrecision"
+        className={`qsvg-icon ${animClass} ${className}`.trim()}
+        style={style}
+        aria-hidden="true"
+      >
+        {render(resolvedStroke, fill)}
+      </svg>
+    );
+  };
 }
 
-const DF = { fill: "currentColor", fillOpacity: 0.18 } as const;
+const DF = { fill: "currentColor", fillOpacity: 0.22 } as const;
 
 export const Activity = makeAppleIcon("qsvg-wave", () => (
   <polyline points="22 12 18 12 15 20.5 9 3.5 6 12 2 12" />
@@ -433,15 +413,6 @@ export const File = makeAppleIcon("", () => (
   </>
 ));
 
-export const FileDown = makeAppleIcon("qsvg-bounce-down", () => (
-  <>
-    <path d="M14.5 2.5H6.5A2.5 2.5 0 0 0 4 5v14a2.5 2.5 0 0 0 2.5 2.5h11A2.5 2.5 0 0 0 20 19V8Z" {...DF} />
-    <path d="M14 2.5V7a1.5 1.5 0 0 0 1.5 1.5H20" />
-    <path d="M12 17.5v-5.5" />
-    <path d="m9.5 15 2.5 2.5 2.5-2.5" />
-  </>
-));
-
 export const Folder = makeAppleIcon("", () => (
   <path
     d="M19.5 20A2.5 2.5 0 0 0 22 17.5v-9A2.5 2.5 0 0 0 19.5 6h-7.4a2 2 0 0 1-1.66-.89L9.6 3.89A2 2 0 0 0 7.94 3H4.5A2.5 2.5 0 0 0 2 5.5v12A2.5 2.5 0 0 0 4.5 20Z"
@@ -487,15 +458,6 @@ export const Globe = makeAppleIcon("", () => (
     <circle cx="12" cy="12" r="9.5" {...DF} />
     <path d="M12 2.5a14 14 0 0 0 0 19 14 14 0 0 0 0-19" />
     <path d="M2.5 12h19" />
-  </>
-));
-
-export const Grid2x2 = makeAppleIcon("", () => (
-  <>
-    <rect x="3" y="3" width="7.8" height="7.8" rx="2.6" {...DF} />
-    <rect x="13.2" y="3" width="7.8" height="7.8" rx="2.6" {...DF} />
-    <rect x="3" y="13.2" width="7.8" height="7.8" rx="2.6" {...DF} />
-    <rect x="13.2" y="13.2" width="7.8" height="7.8" rx="2.6" {...DF} />
   </>
 ));
 
@@ -589,14 +551,6 @@ export const Mail = makeAppleIcon("", () => (
   </>
 ));
 
-export const Menu = makeAppleIcon("", () => (
-  <>
-    <line x1="4" x2="20" y1="6.5" y2="6.5" />
-    <line x1="4" x2="20" y1="12" y2="12" />
-    <line x1="4" x2="20" y1="17.5" y2="17.5" />
-  </>
-));
-
 export const Minus = makeAppleIcon("", () => (
   <path d="M5 12h14" />
 ));
@@ -628,14 +582,6 @@ export const MoreHorizontal = makeAppleIcon("", () => (
     <circle cx="5.5" cy="12" r="1.6" fill="currentColor" stroke="none" />
     <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
     <circle cx="18.5" cy="12" r="1.6" fill="currentColor" stroke="none" />
-  </>
-));
-
-export const MoreVertical = makeAppleIcon("", () => (
-  <>
-    <circle cx="12" cy="5.5" r="1.5" fill="currentColor" stroke="none" />
-    <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
-    <circle cx="12" cy="18.5" r="1.5" fill="currentColor" stroke="none" />
   </>
 ));
 
@@ -739,20 +685,6 @@ export const ShieldCheck = makeAppleIcon("", () => (
   </>
 ));
 
-export const SlidersHorizontal = makeAppleIcon("", () => (
-  <>
-    <line x1="21" x2="14.5" y1="5" y2="5" />
-    <line x1="9.5" x2="3" y1="5" y2="5" />
-    <line x1="21" x2="12.5" y1="12" y2="12" />
-    <line x1="7.5" x2="3" y1="12" y2="12" />
-    <line x1="21" x2="16.5" y1="19" y2="19" />
-    <line x1="11.5" x2="3" y1="19" y2="19" />
-    <circle cx="12" cy="5" r="2.2" {...DF} />
-    <circle cx="10" cy="12" r="2.2" {...DF} />
-    <circle cx="14" cy="19" r="2.2" {...DF} />
-  </>
-));
-
 export const Smartphone = makeAppleIcon("", () => (
   <>
     <rect width="13.5" height="19.5" x="5.25" y="2.25" rx="3.2" {...DF} />
@@ -813,21 +745,6 @@ export const Upload = makeAppleIcon("qsvg-bounce-up", () => (
     <path d="M21 15v3.5A2.5 2.5 0 0 1 18.5 21h-13A2.5 2.5 0 0 1 3 18.5V15" />
     <polyline points="16.5 8 12 3.5 7.5 8" />
     <line x1="12" x2="12" y1="3.5" y2="15" />
-  </>
-));
-
-export const User = makeAppleIcon("", () => (
-  <>
-    <path d="M19 21v-1.8a4.2 4.2 0 0 0-4.2-4.2H9.2A4.2 4.2 0 0 0 5 19.2V21" {...DF} />
-    <circle cx="12" cy="7.5" r="4" {...DF} />
-  </>
-));
-
-export const UserCheck = makeAppleIcon("", () => (
-  <>
-    <path d="M16 21v-1.8A4.2 4.2 0 0 0 11.8 15H6.2A4.2 4.2 0 0 0 2 19.2V21" {...DF} />
-    <circle cx="9" cy="7.5" r="4" {...DF} />
-    <polyline points="16.2 11.2 18.2 13.2 22 9.2" />
   </>
 ));
 

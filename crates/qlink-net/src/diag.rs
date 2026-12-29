@@ -727,24 +727,6 @@ impl ConnectTelemetryOutbox {
     }
 }
 
-/// Submit a telemetry report without retaining a client-side outbox handle.
-pub fn report_connect_telemetry_async(hub_ws_url: &str, mut report: ConnectTelemetryReport) {
-    let Some(outbox) = ConnectTelemetryOutbox::open(hub_ws_url, None) else { return; };
-    if !report.attempt_id.is_empty() {
-        outbox.enqueue(report);
-    } else if report.sanitize() {
-        // Legacy event-only reports have no replay key.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    post_connect_telemetry(&outbox.endpoint, &report),
-                ).await;
-            });
-        }
-    }
-}
-
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

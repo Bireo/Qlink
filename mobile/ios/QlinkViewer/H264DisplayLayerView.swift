@@ -2,12 +2,10 @@ import AVFoundation
 import CoreMedia
 import SwiftUI
 #if os(iOS)
-import GameController
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
-import VideoToolbox
 
 /// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
 /// Supports native 120Hz ProMotion displays, CMTimebase monotonic sync, strict IDR gating,
@@ -423,32 +421,6 @@ final class H264DisplayLayerController {
         stateLock.unlock()
         if schedule {
             queue.async { [weak self] in self?.drainPendingUnits() }
-        }
-    }
-
-    private func containsIdr(_ data: Data, codec: UInt8) -> Bool {
-        data.withUnsafeBytes { raw -> Bool in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            while i + 3 < bytes.count {
-                if bytes[i] == 0 && bytes[i + 1] == 0 {
-                    var header = -1
-                    if bytes[i + 2] == 1 { header = i + 3 }
-                    else if i + 4 < bytes.count && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                        header = i + 4
-                    }
-                    if header >= 0 {
-                        if codec == 2 {
-                            let nalType = (bytes[header] >> 1) & 0x3F
-                            if nalType >= 16 && nalType <= 21 { return true }
-                        } else if bytes[header] & 0x1f == 5 {
-                            return true
-                        }
-                    }
-                }
-                i += 1
-            }
-            return false
         }
     }
 
@@ -1156,6 +1128,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
     var onPencil: ((Float, Float, UITouch.Phase) -> Void)? = nil
 
     var onNativeTap: ((Float, Float) -> Void)? = nil
+    var onPointerHover: ((Float, Float) -> Void)? = nil
+    var onIndirectScroll: ((Int32, Int32) -> Void)? = nil
+    var onPointerPrimaryButton: ((Float, Float, Bool) -> Void)? = nil
+    var onPointerSecondaryButton: ((Float, Float, Bool) -> Void)? = nil
+    var hideSystemPointerInVideoRect: Bool = false
+    var isGcMouseCapturing: (() -> Bool)? = nil
     var onStageAttached: ((UIView) -> Void)? = nil
     var onViewportGesture: (() -> Void)? = nil
 
@@ -1181,6 +1159,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
         v.canStartOneFingerInertia = canStartOneFingerInertia
         v.onNativeTouchFrame = onNativeTouchFrame
         v.onNativeTap = onNativeTap
+        v.onPointerHover = onPointerHover
+        v.onIndirectScroll = onIndirectScroll
+        v.onPointerPrimaryButton = onPointerPrimaryButton
+        v.onPointerSecondaryButton = onPointerSecondaryButton
+        v.setHideSystemPointerInVideoRect(hideSystemPointerInVideoRect)
+        v.isGcMouseCapturing = isGcMouseCapturing
         v.onPencil = onPencil
         v.onViewportChanged = { scale, pan in
             if zoomScale != scale { zoomScale = scale }
@@ -1211,6 +1195,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.canStartOneFingerInertia = canStartOneFingerInertia
         uiView.onNativeTouchFrame = onNativeTouchFrame
         uiView.onNativeTap = onNativeTap
+        uiView.onPointerHover = onPointerHover
+        uiView.onIndirectScroll = onIndirectScroll
+        uiView.onPointerPrimaryButton = onPointerPrimaryButton
+        uiView.onPointerSecondaryButton = onPointerSecondaryButton
+        uiView.setHideSystemPointerInVideoRect(hideSystemPointerInVideoRect)
+        uiView.isGcMouseCapturing = isGcMouseCapturing
         uiView.onPencil = onPencil
         if wasTablet && (!isTabletTouchMode || !isTouchMode) {
             uiView.cancelAllNativeTouches()
@@ -1225,7 +1215,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         uiView.setKeyboardPanY(keyboardPanY)
     }
 
-    final class TouchDisplayView: UIView, UIGestureRecognizerDelegate {
+    final class TouchDisplayView: UIView, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
         let controller: H264DisplayLayerController
         var pinchZoomEnabled: Bool = true
         var onTouch: ((Float, Float, Float, Float, CGPoint, UITouch.Phase, TimeInterval) -> Void)?
@@ -1252,6 +1242,18 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var ignoredLetterboxTouches: Set<ObjectIdentifier> = []
         private var activeNativeTouches: [ObjectIdentifier: (id: UInt32, x: Float, y: Float, startPt: CGPoint)] = [:]
         var onNativeTap: ((Float, Float) -> Void)?
+        var onPointerHover: ((Float, Float) -> Void)?
+        var onIndirectScroll: ((Int32, Int32) -> Void)?
+        var onPointerPrimaryButton: ((Float, Float, Bool) -> Void)?
+        var onPointerSecondaryButton: ((Float, Float, Bool) -> Void)?
+        var isGcMouseCapturing: (() -> Bool)?
+        private var hideSystemPointerInVideoRect: Bool = false
+        private var pointerInteraction: UIPointerInteraction? = nil
+        private var activePrimaryPointerTouch: (id: ObjectIdentifier, nx: Float, ny: Float)? = nil
+        private var activeSecondaryPointerTouch: (id: ObjectIdentifier, nx: Float, ny: Float)? = nil
+        private var indirectScrollAccumX: CGFloat = 0
+        private var indirectScrollAccumY: CGFloat = 0
+        private var indirectScrollLastTrans: CGPoint = .zero
         private var nativeTapCandidate: ObjectIdentifier?
         private var nextNativeTouchId: UInt32 = 1
         private var ignoredPalms = Set<ObjectIdentifier>()
@@ -1353,15 +1355,106 @@ struct H264DisplayLayerView: UIViewRepresentable {
             // are handled directly by our unified touch-chord state machine in `dispatch(...)`.
             twoFingerTap.require(toFail: pinch)
             twoFingerTap.require(toFail: twoFingerPan)
+
+            // iPadOS hardware mouse / Magic Keyboard trackpad hover + indirect scroll support
+            // (operates seamlessly in ALL modes including Keymap when GCMouse is not capturing raw deltas).
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(handlePointerHover(_:)))
+            addGestureRecognizer(hover)
+
+            let indirectScroll = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
+            indirectScroll.allowedScrollTypesMask = .all
+            indirectScroll.allowedTouchTypes = []
+            indirectScroll.cancelsTouchesInView = false
+            addGestureRecognizer(indirectScroll)
+
+            let pi = UIPointerInteraction(delegate: self)
+            addInteraction(pi)
+            pointerInteraction = pi
         }
         required init?(coder: NSCoder) { fatalError() }
+
+        func setHideSystemPointerInVideoRect(_ hide: Bool) {
+            guard hideSystemPointerInVideoRect != hide else { return }
+            hideSystemPointerInVideoRect = hide
+            pointerInteraction?.invalidate()
+        }
+
+        func pointerInteraction(
+            _ interaction: UIPointerInteraction,
+            regionFor request: UIPointerRegionRequest,
+            defaultRegion: UIPointerRegion
+        ) -> UIPointerRegion? {
+            guard hideSystemPointerInVideoRect, !isHardwareMouseOwningPointer() else { return nil }
+            let rect = videoContentRect()
+            guard rect.width > 1, rect.height > 1, rect.contains(request.location) else { return nil }
+            return UIPointerRegion(rect: rect, identifier: "qlink.video.canvas" as NSString)
+        }
+
+        func pointerInteraction(
+            _ interaction: UIPointerInteraction,
+            styleFor region: UIPointerRegion
+        ) -> UIPointerStyle? {
+            guard (region.identifier as? String) == "qlink.video.canvas" else { return nil }
+            return .hidden()
+        }
+
+        private func isHardwareMouseOwningPointer() -> Bool {
+            isGcMouseCapturing?() ?? false
+        }
+
+        @objc private func handlePointerHover(_ gr: UIHoverGestureRecognizer) {
+            guard !isHardwareMouseOwningPointer() else { return }
+            switch gr.state {
+            case .began, .changed:
+                let pt = gr.location(in: self)
+                guard videoContentRect().insetBy(dx: -4, dy: -4).contains(pt) else { return }
+                let (nx, ny) = normalizedDesktopPoint(from: pt, exact: true)
+                onPointerHover?(nx, ny)
+            default:
+                break
+            }
+        }
+
+        @objc private func handleIndirectScroll(_ gr: UIPanGestureRecognizer) {
+            guard !isHardwareMouseOwningPointer() else { return }
+            switch gr.state {
+            case .began:
+                indirectScrollLastTrans = .zero
+                indirectScrollAccumX = 0
+                indirectScrollAccumY = 0
+            case .changed:
+                let trans = gr.translation(in: self)
+                let dxPt = trans.x - indirectScrollLastTrans.x
+                let dyPt = trans.y - indirectScrollLastTrans.y
+                indirectScrollLastTrans = trans
+                indirectScrollAccumX += dxPt * 4.5
+                indirectScrollAccumY += dyPt * 4.5
+                let wx = Int32(indirectScrollAccumX.rounded(.towardZero))
+                let wy = Int32(indirectScrollAccumY.rounded(.towardZero))
+                if wx != 0 || wy != 0 {
+                    indirectScrollAccumX -= CGFloat(wx)
+                    indirectScrollAccumY -= CGFloat(wy)
+                    onIndirectScroll?(-wx, wy)
+                }
+            default:
+                indirectScrollLastTrans = .zero
+                indirectScrollAccumX = 0
+                indirectScrollAccumY = 0
+            }
+        }
+
+        /// Allows upper overlay layers (such as Keymap) to forward unclaimed indirect pointer
+        /// touches straight into the display canvas without dropping them on the floor.
+        func forwardPointerTouches(_ touches: Set<UITouch>, event: UIEvent?, phase: UITouch.Phase) {
+            dispatch(touches, event: event, phase: phase)
+        }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldReceive touch: UITouch
         ) -> Bool {
             if touch.type == .pencil || pencil != nil || ignoredPalms.contains(ObjectIdentifier(touch)) { return false }
-            if GCMouse.current != nil && touch.type == .indirectPointer {
+            if isHardwareMouseOwningPointer() && touch.type == .indirectPointer {
                 return false
             }
             if isTouchMode && isTabletTouchMode {
@@ -1399,6 +1492,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
         func interruptInput() {
             stopScrollInertia()
             cancelPencil()
+            if let sec = activeSecondaryPointerTouch {
+                activeSecondaryPointerTouch = nil
+                onPointerSecondaryButton?(sec.nx, sec.ny, false)
+            }
+            if let pri = activePrimaryPointerTouch {
+                activePrimaryPointerTouch = nil
+                onPointerPrimaryButton?(pri.nx, pri.ny, false)
+            }
             cancelActiveSingleTouch()
             cancelAllNativeTouches()
             cancelThreeFingerChord(markMoved: false)
@@ -1828,6 +1929,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             t = CATransform3DScale(t, scale, scale, 1)
             controller.displayLayer.transform = t
             CATransaction.commit()
+            pointerInteraction?.invalidate()
         }
 
         private func fittedVideoSize() -> (vx0: CGFloat, vy0: CGFloat, vidW: CGFloat, vidH: CGFloat) {
@@ -1895,8 +1997,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func filterIndirectPointerTouches(_ touches: Set<UITouch>) -> Set<UITouch> {
-            guard GCMouse.current != nil else { return touches }
-            return touches.filter { $0.type != .indirectPointer }
+            guard isHardwareMouseOwningPointer() else { return touches }
+            return touches.filter {
+                $0.type != .indirectPointer
+                    || activeSecondaryPointerTouch?.id == ObjectIdentifier($0)
+                    || activePrimaryPointerTouch?.id == ObjectIdentifier($0)
+            }
         }
 
         private func videoContentRect() -> CGRect {
@@ -2064,6 +2170,61 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
             guard !filtered.isEmpty else { return }
 
+            // Handle unlocked iPadOS / AssistiveTouch indirect mouse & trackpad clicks directly
+            // at exact inverse-projected desktop coordinates (0-offset, bypasses touch-trackpad acceleration).
+            if let secTouch = filtered.first(where: { t in
+                t.type == .indirectPointer && (
+                    (phase == .began && (event?.buttonMask.contains(.secondary) ?? false))
+                    || activeSecondaryPointerTouch?.id == ObjectIdentifier(t)
+                )
+            }) {
+                let pt = secTouch.location(in: self)
+                let (nx, ny) = normalizedDesktopPoint(from: pt, exact: true)
+                switch phase {
+                case .began:
+                    guard videoContentRect().insetBy(dx: -4, dy: -4).contains(pt) else { return }
+                    activeSecondaryPointerTouch = (ObjectIdentifier(secTouch), nx, ny)
+                    onPointerSecondaryButton?(nx, ny, true)
+                case .moved:
+                    activeSecondaryPointerTouch = (ObjectIdentifier(secTouch), nx, ny)
+                    onPointerHover?(nx, ny)
+                case .ended, .cancelled:
+                    activeSecondaryPointerTouch = nil
+                    onPointerSecondaryButton?(nx, ny, false)
+                default:
+                    break
+                }
+                return
+            }
+
+            if let priTouch = filtered.first(where: { t in
+                t.type == .indirectPointer && (
+                    phase == .began || activePrimaryPointerTouch?.id == ObjectIdentifier(t)
+                )
+            }) {
+                let pt = priTouch.location(in: self)
+                let (nx, ny) = normalizedDesktopPoint(from: pt, exact: true)
+                switch phase {
+                case .began:
+                    guard videoContentRect().insetBy(dx: -4, dy: -4).contains(pt) else { return }
+                    activePrimaryPointerTouch = (ObjectIdentifier(priTouch), nx, ny)
+                    onPointerPrimaryButton?(nx, ny, true)
+                case .moved:
+                    activePrimaryPointerTouch = (ObjectIdentifier(priTouch), nx, ny)
+                    onPointerHover?(nx, ny)
+                case .ended, .cancelled:
+                    activePrimaryPointerTouch = nil
+                    onPointerPrimaryButton?(nx, ny, false)
+                default:
+                    break
+                }
+                return
+            }
+
+            // Never leak unclaimed indirect pointer touches (e.g. letterbox .moved/.ended) into finger gestures.
+            let directFiltered = filtered.filter { $0.type != .indirectPointer }
+            guard !directFiltered.isEmpty else { return }
+
             // Letterbox Black-Bar Guard: in Direct Touch & Tablet Multi-Touch modes, ignore touches
             // starting in portrait black letterbox bars so taps never clamp to desktop edges!
             let touches: Set<UITouch>
@@ -2071,7 +2232,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 if phase == .began {
                     let validRect = videoContentRect().insetBy(dx: -4, dy: -4)
                     var accepted: Set<UITouch> = []
-                    for t in filtered {
+                    for t in directFiltered {
                         let key = ObjectIdentifier(t)
                         if validRect.contains(t.location(in: self)) {
                             accepted.insert(t)
@@ -2082,7 +2243,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     touches = accepted
                 } else {
                     var accepted: Set<UITouch> = []
-                    for t in filtered {
+                    for t in directFiltered {
                         let key = ObjectIdentifier(t)
                         if ignoredLetterboxTouches.contains(key) {
                             if phase == .ended || phase == .cancelled {
@@ -2096,9 +2257,9 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 }
             } else {
                 if phase == .ended || phase == .cancelled {
-                    for t in filtered { ignoredLetterboxTouches.remove(ObjectIdentifier(t)) }
+                    for t in directFiltered { ignoredLetterboxTouches.remove(ObjectIdentifier(t)) }
                 }
-                touches = filtered
+                touches = directFiltered
             }
             guard !touches.isEmpty else { return }
 
@@ -2125,8 +2286,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
 
             let allViewTouches = event?.touches(for: self)?.filter {
-                $0.type != .pencil && !ignoredPalms.contains(ObjectIdentifier($0)) &&
-                (GCMouse.current == nil || $0.type != .indirectPointer)
+                $0.type != .pencil && $0.type != .indirectPointer
+                    && !ignoredPalms.contains(ObjectIdentifier($0))
                     && !ignoredLetterboxTouches.contains(ObjectIdentifier($0))
             } ?? []
             let activeViewTouches = allViewTouches.filter {

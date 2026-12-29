@@ -107,6 +107,8 @@ class QlinkNative(identityPath: String?) {
         @JvmStatic private external fun nativeExportDiagnostics(handle: Long, outPath: String, sliceOnly: Boolean): Int
     }
 
+    private val nativeLock = Any()
+    @Volatile
     private var handle: Long = if (nativeLoaded) {
         runCatching { nativeCreate(identityPath) }.getOrDefault(0L)
     } else 0L
@@ -116,12 +118,15 @@ class QlinkNative(identityPath: String?) {
     fun isReady(): Boolean = nativeLoaded && handle != 0L
 
     fun setEventListener(listener: QlinkListener) {
-        if (!isReady()) return
-        if (eventCtx != 0L) {
-            runCatching { nativeClearEventListener(handle, eventCtx) }
+        synchronized(nativeLock) {
+            if (!isReady()) return
+            val oldEvt = eventCtx
             eventCtx = 0L
+            if (oldEvt != 0L) {
+                runCatching { nativeClearEventListener(handle, oldEvt) }
+            }
+            eventCtx = runCatching { nativeSetEventListener(handle, listener) }.getOrDefault(0L)
         }
-        eventCtx = runCatching { nativeSetEventListener(handle, listener) }.getOrDefault(0L)
     }
 
     fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
@@ -179,21 +184,23 @@ class QlinkNative(identityPath: String?) {
         allowPureRelay: Boolean = true,
         listener: QlinkListener,
     ) {
-        disconnect()
-        if (!isReady()) {
-            listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
-            return
+        synchronized(nativeLock) {
+            disconnectLocked()
+            if (!isReady()) {
+                listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
+                return
+            }
+            setAllowPureRelay(allowPureRelay)
+            DevTelemetry.log(
+                level = "INFO",
+                domain = "ffi.session",
+                action = "connect",
+                outcome = "ok",
+                phase = "CONNECTING",
+                data = mapOf("target" to targetId, "force_relay" to forceRelay, "relay_assist" to relayAssist),
+            )
+            cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
         }
-        setAllowPureRelay(allowPureRelay)
-        DevTelemetry.log(
-            level = "INFO",
-            domain = "ffi.session",
-            action = "connect",
-            outcome = "ok",
-            phase = "CONNECTING",
-            data = mapOf("target" to targetId, "force_relay" to forceRelay, "relay_assist" to relayAssist),
-        )
-        cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
     }
 
     fun sendMouseAbs(x: Float, y: Float) { if (isReady()) nativeSendMouseAbs(handle, x, y) }
@@ -369,23 +376,34 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) runCatching { nativeRecordDecodePresent(handle, decMs, presentMs) }
     }
 
-    fun disconnect() {
-        if (isReady() && cbCtx != 0L) {
-            DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
-            runCatching { nativeDisconnect(handle, cbCtx) }
+    private fun disconnectLocked() {
+        val oldCtx = cbCtx
+        if (isReady() && oldCtx != 0L) {
             cbCtx = 0L
+            DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
+            runCatching { nativeDisconnect(handle, oldCtx) }
+        }
+    }
+
+    fun disconnect() {
+        synchronized(nativeLock) {
+            disconnectLocked()
         }
     }
 
     fun destroy() {
-        disconnect()
-        if (isReady() && eventCtx != 0L) {
-            runCatching { nativeClearEventListener(handle, eventCtx) }
+        synchronized(nativeLock) {
+            disconnectLocked()
+            val oldEvt = eventCtx
             eventCtx = 0L
-        }
-        if (isReady()) {
-            runCatching { nativeDestroy(handle) }
-            handle = 0L
+            if (isReady() && oldEvt != 0L) {
+                runCatching { nativeClearEventListener(handle, oldEvt) }
+            }
+            val oldHandle = handle
+            if (nativeLoaded && oldHandle != 0L) {
+                handle = 0L
+                runCatching { nativeDestroy(oldHandle) }
+            }
         }
     }
 

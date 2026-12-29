@@ -91,24 +91,6 @@ object MobileFileAgent {
         }
     }
 
-    fun createAllFilesAccessIntent(context: Context): Intent {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val appIntent = Intent(
-                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (appIntent.resolveActivity(context.packageManager) != null) {
-                return appIntent
-            }
-            return Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:${context.packageName}"),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-
     /**
      * Resolves the accessible root directory and whether full storage permission is still needed.
      */

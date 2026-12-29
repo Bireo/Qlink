@@ -532,7 +532,6 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
 /// iOS (`NWPathMonitor`): immediately wakes Qlink's `netmon` watcher and invalidates relay netcheck cache.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_notify_network_changed() {
-    qlink_net::netcheck::invalidate_netcheck_cache();
     let _ = qlink_net::netmon::notify_network_changed(
         qlink_net::netmon::NetworkChangeSource::MobileFfi,
     );
@@ -1039,9 +1038,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.3.0-macos".into()
+                                "2.3.1-macos".into()
                             } else {
-                                "2.3.0-mobile".into()
+                                "2.3.1-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -1641,20 +1640,44 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 0.0
                             };
                             // Report true segmented one-way pipeline latency (cap + enc + net/FEC + dec + present)
-                            // instead of synthetic `full_rtt + 0.35*frame_ms` that double-counted the return path.
+                            // aligned with the HUD component breakdown instead of mismatched synthetic fallbacks.
+                            let seg_sum_ms = lat.cap_p50_ms
+                                + lat.enc_p50_ms
+                                + lat.net_fec_p50_ms
+                                + lat.dec_p50_ms
+                                + lat.present_p50_ms;
                             let frame_delay_ms = if lat.total_p50_ms > 0.5 {
                                 lat.total_p50_ms
+                            } else if seg_sum_ms > 0.5 {
+                                seg_sum_ms
                             } else {
                                 (rtt_ms * 0.5)
                                     + lat.dec_p50_ms.max(4.0)
                                     + if fps > 1.0 { (1000.0 / fps).min(40.0) * 0.35 } else { 6.0 }
                             };
                             let live_route = session.current_route_live();
-                            let live_host_ip = session.conn.remote_address().ip().to_string();
-                            let live_client_ip = session
+                            let live_host_ip = session
                                 .conn
-                                .local_ip()
-                                .map(|ip| ip.to_string())
+                                .remote_address()
+                                .ip()
+                                .to_canonical()
+                                .to_string();
+                            let live_client_ip = session
+                                .mux_handle()
+                                .relay_observed_addr()
+                                .map(|sa| sa.ip().to_canonical().to_string())
+                                .or_else(|| {
+                                    session
+                                        .conn
+                                        .local_ip()
+                                        .map(|ip| ip.to_canonical().to_string())
+                                })
+                                .or_else(|| {
+                                    qlink_net::nic::probe_route_local_ips()
+                                        .into_iter()
+                                        .next()
+                                        .map(|ip| ip.to_canonical().to_string())
+                                })
                                 .unwrap_or_else(|| "auto".into());
                             if live_route != active_route {
                                 active_route = live_route;
@@ -3874,28 +3897,6 @@ async fn resolve_viewer_stun_override(
         return None;
     }
     qlink_net::connector::resolve_relay_addr(spec).await
-}
-
-#[allow(dead_code)]
-fn derive_stun_addr_from_hub(hub_ws_url: &str) -> Option<std::net::SocketAddr> {
-    let trimmed = hub_ws_url
-        .trim()
-        .trim_start_matches("wss://")
-        .trim_start_matches("ws://")
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host_port = trimmed.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if !host.is_empty() {
-        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            return Some(std::net::SocketAddr::new(ip, 3478));
-        }
-    }
-    "8.156.41.13:3478".parse().ok()
 }
 
 fn strip_ansi_csi(s: &str) -> String {

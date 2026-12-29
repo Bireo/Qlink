@@ -2033,6 +2033,10 @@ async fn accept_peer_session(
     }
 
     let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
+    let host_has_edge_free_relay = relay_grant
+        .as_ref()
+        .is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
+    let host_allow_edge_race = host_allow_pure_relay || host_has_edge_free_relay;
     let masque_relay_slot: Arc<Mutex<Option<MasqueRelayHandle>>> = Arc::new(Mutex::new(None));
     let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
     let cf_ws_bg_slot: Arc<Mutex<Option<CfWsBackgroundDial>>> = Arc::new(Mutex::new(None));
@@ -2044,7 +2048,7 @@ async fn accept_peer_session(
             relay_grant.as_ref(),
             sid16,
             'h',
-            host_allow_pure_relay,
+            host_allow_edge_race,
         )
         .await;
         relay_mode_now = prepared_relay.mode;
@@ -2067,7 +2071,7 @@ async fn accept_peer_session(
                     bg_grant.as_ref(),
                     sid16,
                     'h',
-                    host_allow_pure_relay,
+                    host_allow_edge_race,
                 )
                 .await;
                 if bg_disarmed.load(AtomicOrdering::Acquire) {
@@ -2525,6 +2529,10 @@ async fn accept_peer_session(
             });
         }
     }
+    let initial_edge_free_relay = matches!(
+        initial_physical,
+        PhysicalTarget::MasqueRelay | PhysicalTarget::WsRelay
+    ) && host_has_edge_free_relay;
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
 
     // Host arms BGP Assist ONLY when the Viewer explicitly opted into persistent relay assist!
@@ -2979,7 +2987,7 @@ async fn accept_peer_session(
     let ctrl_pacer = pacer.clone();
     let live_route = Arc::new(std::sync::atomic::AtomicU8::new(route_to_u8(won.route)));
     let assist_bootstrap_only = Arc::new(AtomicBool::new(
-        assist_only_grant && won.route == RouteKind::RelayBackup,
+        assist_only_grant && won.route == RouteKind::RelayBackup && !initial_edge_free_relay,
     ));
     let ctrl_assist_bootstrap_only = assist_bootstrap_only.clone();
     let ctrl_assist_only_grant = assist_only_grant;

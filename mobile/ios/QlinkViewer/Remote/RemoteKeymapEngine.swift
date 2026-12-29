@@ -533,6 +533,7 @@ struct IOSKeymapRuntimeOverlay: View {
     let onMouseButton: (UInt32, Bool) -> Void
     let onCameraTransform: (CGPoint, CGFloat?) -> Void
     var onCanvasTap: ((Float, Float) -> Void)? = nil
+    var onIndirectPointerTouch: ((Set<UITouch>, UIEvent?, UITouch.Phase) -> Void)? = nil
     var releaseToken: Int = 0
 
     @StateObject private var visual = IOSKeymapVisualState()
@@ -576,6 +577,7 @@ struct IOSKeymapRuntimeOverlay: View {
                     onMouseButton: onMouseButton,
                     onCameraTransform: onCameraTransform,
                     onCanvasTap: onCanvasTap,
+                    onIndirectPointerTouch: onIndirectPointerTouch,
                     releaseToken: releaseToken
                 )
 
@@ -764,6 +766,7 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
     let onMouseButton: (UInt32, Bool) -> Void
     let onCameraTransform: (CGPoint, CGFloat?) -> Void
     let onCanvasTap: ((Float, Float) -> Void)?
+    let onIndirectPointerTouch: ((Set<UITouch>, UIEvent?, UITouch.Phase) -> Void)?
     let releaseToken: Int
 
     func makeUIView(context: Context) -> IOSKeymapMultiTouchUIView {
@@ -795,6 +798,7 @@ private struct IOSKeymapMultiTouchSurface: UIViewRepresentable {
         uiView.onMouseButton = onMouseButton
         uiView.onCameraTransform = onCameraTransform
         uiView.onCanvasTap = onCanvasTap
+        uiView.onIndirectPointerTouch = onIndirectPointerTouch
     }
 }
 
@@ -811,6 +815,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
     weak var visual: IOSKeymapVisualState?
     var onOpenKeyboard: (() -> Void)?
     var onCanvasTap: ((Float, Float) -> Void)?
+    var onIndirectPointerTouch: ((Set<UITouch>, UIEvent?, UITouch.Phase) -> Void)?
     var onMouseButton: ((UInt32, Bool) -> Void)?
     var onCameraTransform: ((CGPoint, CGFloat?) -> Void)?
     private var cameraViewport = false
@@ -821,6 +826,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
     private enum TouchRole {
         case widget(IOSKeymapWidget, lastScrollY: CGFloat, joyVks: Set<UInt32>)
         case camera3D(startPt: CGPoint, lastPt: CGPoint, totalTravel: CGFloat, holdBtn: UInt32, accumX: Double, accumY: Double)
+        case forwardedPointer
     }
 
     private var activeTouches: [ObjectIdentifier: TouchRole] = [:]
@@ -887,7 +893,7 @@ private final class IOSKeymapMultiTouchUIView: UIView {
         if let touches = event?.allTouches, !touches.isEmpty {
             return touches.allSatisfy { $0.type == .indirectPointer }
         }
-        if #available(iOS 13.4, *), event?.type == .hover {
+        if #available(iOS 13.4, *), let t = event?.type, t == .hover || t == .scroll {
             return true
         }
         return false
@@ -895,10 +901,15 @@ private final class IOSKeymapMultiTouchUIView: UIView {
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard bounds.contains(point) else { return false }
+        // Never block hardware mouse hover or scroll-wheel/trackpad scroll events from reaching the video canvas.
+        if #available(iOS 13.4, *), let t = event?.type, t == .hover || t == .scroll {
+            return false
+        }
         if hitWidget(at: point) != nil {
             return true
         }
-        // Pass indirect trackpad/mouse events through when not hitting a keymap widget
+        // Pass indirect trackpad/mouse events straight through to the canvas (keep finger touches
+        // routed to camera3D even when a Bluetooth mouse is paired/idle).
         if isIndirectPointerEvent(event) {
             return false
         }
@@ -1091,7 +1102,13 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                 case .keyboardTrigger:
                     break
                 }
-            } else if t.type != .indirectPointer && inCameraZone(pt) {
+            } else if t.type == .indirectPointer {
+                // UIKit's `event?.allTouches` can be empty during `point(inside:)`, causing
+                // `inCameraZone` to claim an indirect mouse/trackpad click. NEVER drop it:
+                // forward directly to the underlying video canvas!
+                activeTouches[tid] = .forwardedPointer
+                onIndirectPointerTouch?([t], event, .began)
+            } else if inCameraZone(pt) {
                 let holdBtn: UInt32
                 switch profile.camera3D.triggerMode {
                 case .holdLeft: holdBtn = 1
@@ -1209,11 +1226,14 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                     accumX: accumX,
                     accumY: accumY
                 )
+
+            case .forwardedPointer:
+                onIndirectPointerTouch?([t], event, .moved)
             }
         }
     }
 
-    private func finishTouches(_ touches: Set<UITouch>, cancelled: Bool) {
+    private func finishTouches(_ touches: Set<UITouch>, event: UIEvent?, cancelled: Bool) {
         for t in touches {
             let tid = ObjectIdentifier(t)
             guard let role = activeTouches.removeValue(forKey: tid) else { continue }
@@ -1263,6 +1283,9 @@ private final class IOSKeymapMultiTouchUIView: UIView {
                     let ny = Float(max(0, min(1, startPt.y / max(1, bounds.height))))
                     onCanvasTap?(nx, ny)
                 }
+
+            case .forwardedPointer:
+                onIndirectPointerTouch?([t], event, cancelled ? .cancelled : .ended)
             }
         }
         if cameraViewport {
@@ -1275,11 +1298,11 @@ private final class IOSKeymapMultiTouchUIView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finishTouches(touches, cancelled: false)
+        finishTouches(touches, event: event, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finishTouches(touches, cancelled: true)
+        finishTouches(touches, event: event, cancelled: true)
     }
 }
 

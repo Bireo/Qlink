@@ -20,8 +20,6 @@ import java.util.concurrent.atomic.AtomicLong
  * - Includes a 1.2s startup watchdog that automatically falls back from vendor low-latency keys
  *   (e.g. Qualcomm c2.qti.avc.decoder stalls) to standard hardware and finally software AVC.
  */
-typealias VideoSurfaceDecoder = H264SurfaceDecoder
-
 class H264SurfaceDecoder(
     private val surface: Surface,
     private val releaseSurfaceOnStop: Boolean = false,
@@ -1616,25 +1614,6 @@ internal fun parseSpsDimensions(spsRaw: ByteArray?): Pair<Int, Int>? {
             null
         }
     }.getOrNull()
-}
-
-private fun containsAnnexBIrapHevc(data: ByteArray): Boolean {
-    var i = 0
-    while (i + 3 < data.size) {
-        if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
-            val hdr = when {
-                data[i + 2].toInt() == 1 -> i + 3
-                i + 4 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> i + 4
-                else -> -1
-            }
-            if (hdr >= 0) {
-                val nalType = (data[hdr].toInt() shr 1) and 0x3F
-                if (nalType in 16..21) return true
-            }
-        }
-        i += 1
-    }
-    return false
 }
 
 /**

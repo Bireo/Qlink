@@ -1002,35 +1002,6 @@ fun QlinkIconLock(tint: Color, size: Dp = 20.dp, modifier: Modifier = Modifier) 
 }
 
 @Composable
-fun QlinkIconUnlock(tint: Color, size: Dp = 20.dp, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier.size(size)) {
-        val sw = iconStrokePx(1.85.dp)
-        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        // Open shackle arch (right side raised)
-        drawArc(
-            color = tint,
-            startAngle = 180f,
-            sweepAngle = 148f,
-            useCenter = false,
-            topLeft = Offset(u(7.6f), u(3.0f)),
-            size = Size(u(8.8f), u(8.6f)),
-            style = stroke,
-        )
-        drawLine(tint, Offset(u(7.6f), u(7.3f)), Offset(u(7.6f), u(10.4f)), sw, cap = StrokeCap.Round)
-        // Lock body
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(u(4.4f), u(10.4f)),
-            size = Size(u(15.2f), u(10.4f)),
-            cornerRadius = CornerRadius(u(2.6f), u(2.6f)),
-            style = stroke,
-        )
-        // Keyhole dot
-        drawCircle(tint, radius = u(1.3f), center = Offset(u(12.0f), u(15.6f)))
-    }
-}
-
-@Composable
 fun QlinkIconTerminal(tint: Color, size: Dp = 20.dp, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier.size(size)) {
         val sw = iconStrokePx(1.85.dp)

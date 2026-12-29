@@ -230,8 +230,8 @@ fun AndroidFileTransferScreen(
 
     val legacyStorageLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { _ ->
-        val snap = permController.onMultiplePermissionsResult(activity, remoteController)
+    ) { results ->
+        val snap = permController.onMultiplePermissionsResult(activity, remoteController, results)
         val granted = snap.isStorageGranted || MobileFileAgent.hasAllFilesAccess(ctx)
         val newlyGranted = granted && !hasAllFilesPermission
         hasAllFilesPermission = granted

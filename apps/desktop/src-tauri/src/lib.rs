@@ -265,17 +265,6 @@ fn sign_api_request(
     build_signed_request_headers(&state.identity, &method, &path, &body_sha256)
 }
 
-#[tauri::command]
-fn security_devtool_triggered(app: AppHandle, reason: String) {
-    let _ = app;
-    let sanitized: String = reason
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
-    eprintln!("[QLINK-SECURITY] DevTools/tampering warning: {sanitized}");
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct HostLaunchOptions {
     hub_ws_url: String,
@@ -3084,8 +3073,19 @@ fn run_elevated_and_wait(exe: &Path, args: &[String]) -> Result<(), String> {
     extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
     }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    }
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcessId() -> u32;
         fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -3121,10 +3121,25 @@ fn run_elevated_and_wait(exe: &Path, args: &[String]) -> Result<(), String> {
     let file = win_to_wide_null(&exe.to_string_lossy());
     let params_str = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
     let params = win_to_wide_null(&params_str);
+    // Use our own foreground HWND if active so UAC prompts reliably surface above the app window.
+    let parent_hwnd = unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid: u32 = 0;
+        if !fg.is_null() {
+            GetWindowThreadProcessId(fg, &mut pid);
+        }
+        if pid == GetCurrentProcessId() {
+            fg
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    let co_hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
     let mut info = ShellExecuteInfoW {
         cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
         f_mask: SEE_MASK_NOCLOSEPROCESS,
-        hwnd: std::ptr::null_mut(),
+        hwnd: parent_hwnd,
         lp_verb: verb.as_ptr(),
         lp_file: file.as_ptr(),
         lp_parameters: params.as_ptr(),
@@ -3139,6 +3154,9 @@ fn run_elevated_and_wait(exe: &Path, args: &[String]) -> Result<(), String> {
         h_process: std::ptr::null_mut(),
     };
     let ok = unsafe { ShellExecuteExW(&mut info) != 0 };
+    if co_hr == 0 || co_hr == 1 {
+        unsafe { CoUninitialize() };
+    }
     if !ok {
         return Err("需要管理员权限以配置 QlinkHostService（UAC 提权已取消或被拒绝）".into());
     }
@@ -6499,13 +6517,14 @@ const GITHUB_REPO_PREFIX: &str = "https://github.com/Bireo/Qlink/";
 const GITHUB_API_REPO_PREFIX: &str = "https://api.github.com/repos/Bireo/Qlink/";
 const GITHUB_MIRROR_PREFIXES: &[&str] = &[
     "https://edgeone.gh-proxy.org/",
+    "https://ghproxy.net/",
+    "https://v6.gh-proxy.org/",
     "https://gh-proxy.org/",
     "https://gh-proxy.com/",
     "https://hk.gh-proxy.org/",
-    "https://ghproxy.net/",
 ];
 
-const UPDATE_MANIFEST_RACE_TIMEOUT_MS: i32 = 8_000;
+const UPDATE_MANIFEST_RACE_TIMEOUT_MS: i32 = 12_000;
 const UPDATE_PROBE_TIMEOUT_MS: i32 = 2_500;
 const UPDATE_PROBE_BYTES: usize = 64 * 1024;
 const UPDATE_DIRECT_FAST_THRESHOLD_MS: u64 = 450;
@@ -6804,6 +6823,56 @@ mod winhttp_updater {
             bytes_read: *mut u32,
         ) -> i32;
         fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
+        fn WinHttpGetIEProxyConfigForCurrentUser(
+            proxy_config: *mut WinHttpCurrentUserIeProxyConfig,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[repr(C)]
+    struct WinHttpCurrentUserIeProxyConfig {
+        f_auto_detect: i32,
+        lpsz_auto_config_url: *mut u16,
+        lpsz_proxy: *mut u16,
+        lpsz_proxy_bypass: *mut u16,
+    }
+
+    impl Drop for WinHttpCurrentUserIeProxyConfig {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.lpsz_auto_config_url.is_null() {
+                    GlobalFree(self.lpsz_auto_config_url as *mut c_void);
+                }
+                if !self.lpsz_proxy.is_null() {
+                    GlobalFree(self.lpsz_proxy as *mut c_void);
+                }
+                if !self.lpsz_proxy_bypass.is_null() {
+                    GlobalFree(self.lpsz_proxy_bypass as *mut c_void);
+                }
+            }
+        }
+    }
+
+    fn read_wide_z(ptr: *const u16) -> Option<Vec<u16>> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *ptr.add(len) != 0 && len < 4096 {
+                len += 1;
+            }
+            if len == 0 {
+                return None;
+            }
+            let mut out = std::slice::from_raw_parts(ptr, len).to_vec();
+            out.push(0);
+            Some(out)
+        }
     }
 
     struct WinHttpGuard(*mut c_void);
@@ -6824,7 +6893,8 @@ mod winhttp_updater {
         status_code: u32,
     }
 
-    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const INTERNET_SCHEME_HTTPS: i32 = 2;
@@ -6877,111 +6947,191 @@ mod winhttp_updater {
         object_w.push(0);
 
         let agent_w: Vec<u16> = "Qlink-Updater/2.3\0".encode_utf16().collect();
-        let mut h_session = unsafe {
-            WinHttpOpen(
-                agent_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
-        };
-        if h_session.is_null() {
-            h_session = unsafe {
-                WinHttpOpen(
-                    agent_w.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                )
-            };
-        }
-        if h_session.is_null() {
-            return Err("初始化系统网络组件失败".into());
-        }
-        let session_guard = WinHttpGuard(h_session);
-        unsafe {
-            WinHttpSetTimeouts(h_session, timeouts.0, timeouts.1, timeouts.2, timeouts.3);
-        }
-
-        let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
-        if h_conn.is_null() {
-            return Err("无法连接更新服务器".into());
-        }
-        let conn_guard = WinHttpGuard(h_conn);
-
         let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
         let req_flags = if comps.n_scheme == INTERNET_SCHEME_HTTPS {
             WINHTTP_FLAG_SECURE
         } else {
             0
         };
-        let h_req = unsafe {
-            WinHttpOpenRequest(
-                h_conn,
-                verb_w.as_ptr(),
-                object_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                req_flags,
-            )
-        };
-        if h_req.is_null() {
-            return Err("创建更新请求失败".into());
-        }
-        let req_guard = WinHttpGuard(h_req);
-
         let headers_w: Option<Vec<u16>> =
             extra_headers.map(|h| h.encode_utf16().chain(std::iter::once(0)).collect());
         let (headers_ptr, headers_len) = match &headers_w {
             Some(w) => (w.as_ptr(), w.len().saturating_sub(1) as u32),
             None => (std::ptr::null(), 0u32),
         };
-        if unsafe {
-            WinHttpSendRequest(
-                h_req,
-                headers_ptr,
-                headers_len,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            )
-        } == 0
-        {
-            return Err(format!(
-                "连接更新服务器失败 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
-            return Err(format!(
-                "等待更新服务器响应超时 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
 
-        let mut status_code: u32 = 0;
-        let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
-        unsafe {
-            WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                &mut status_code as *mut u32 as *mut c_void,
-                &mut status_sz,
-                std::ptr::null_mut(),
-            );
-        }
+        // Inspect the current user's WinINET/Windows system proxy directly to avoid 4-8s WPAD stalls
+        // when no proxy is configured, honor explicit proxies (e.g. Clash/Mihomo), and split the
+        // timeout budget across attempts so fallback NEVER starves past the race deadline.
+        let mut ie_cfg = WinHttpCurrentUserIeProxyConfig {
+            f_auto_detect: 0,
+            lpsz_auto_config_url: std::ptr::null_mut(),
+            lpsz_proxy: std::ptr::null_mut(),
+            lpsz_proxy_bypass: std::ptr::null_mut(),
+        };
+        let has_ie_cfg = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie_cfg) != 0 };
+        let named_proxy = if has_ie_cfg {
+            read_wide_z(ie_cfg.lpsz_proxy)
+        } else {
+            None
+        };
+        let named_bypass = if has_ie_cfg {
+            read_wide_z(ie_cfg.lpsz_proxy_bypass)
+        } else {
+            None
+        };
+        let has_pac = has_ie_cfg && read_wide_z(ie_cfg.lpsz_auto_config_url).is_some();
+        let has_wpad = has_ie_cfg && ie_cfg.f_auto_detect != 0;
 
-        Ok(OpenedRequest {
-            _session: session_guard,
-            _conn: conn_guard,
-            req: req_guard,
-            status_code,
-        })
+        enum ProxyAttempt {
+            Named,
+            NoProxy,
+            AutoProxy,
+        }
+        let mut attempts: Vec<ProxyAttempt> = Vec::with_capacity(3);
+        if named_proxy.is_some() {
+            attempts.push(ProxyAttempt::Named);
+            attempts.push(ProxyAttempt::NoProxy);
+        } else if has_pac {
+            attempts.push(ProxyAttempt::AutoProxy);
+            attempts.push(ProxyAttempt::NoProxy);
+        } else {
+            attempts.push(ProxyAttempt::NoProxy);
+            if has_wpad {
+                attempts.push(ProxyAttempt::AutoProxy);
+            }
+        }
+        let attempt_count = attempts.len().max(1) as i32;
+        let split_timeout = |ms: i32| -> i32 {
+            if attempt_count <= 1 {
+                ms
+            } else {
+                (ms / attempt_count).max(1_200)
+            }
+        };
+        let per_timeouts = (
+            split_timeout(timeouts.0),
+            split_timeout(timeouts.1),
+            split_timeout(timeouts.2),
+            split_timeout(timeouts.3),
+        );
+
+        let mut last_err = String::from("连接更新服务器失败");
+        for (idx, attempt) in attempts.iter().enumerate() {
+            let (access_type, proxy_ptr, bypass_ptr) = match attempt {
+                ProxyAttempt::Named => (
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                    named_proxy.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                    named_bypass.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                ),
+                ProxyAttempt::NoProxy => (
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ),
+                ProxyAttempt::AutoProxy => (
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ),
+            };
+            let h_session = unsafe {
+                WinHttpOpen(agent_w.as_ptr(), access_type, proxy_ptr, bypass_ptr, 0)
+            };
+            if h_session.is_null() {
+                last_err = "初始化系统网络组件失败".into();
+                continue;
+            }
+            let session_guard = WinHttpGuard(h_session);
+            unsafe {
+                WinHttpSetTimeouts(
+                    h_session,
+                    per_timeouts.0,
+                    per_timeouts.1,
+                    per_timeouts.2,
+                    per_timeouts.3,
+                );
+            }
+
+            let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
+            if h_conn.is_null() {
+                last_err = "无法连接更新服务器".into();
+                continue;
+            }
+            let conn_guard = WinHttpGuard(h_conn);
+
+            let h_req = unsafe {
+                WinHttpOpenRequest(
+                    h_conn,
+                    verb_w.as_ptr(),
+                    object_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    req_flags,
+                )
+            };
+            if h_req.is_null() {
+                last_err = "创建更新请求失败".into();
+                continue;
+            }
+            let req_guard = WinHttpGuard(h_req);
+
+            if unsafe {
+                WinHttpSendRequest(
+                    h_req,
+                    headers_ptr,
+                    headers_len,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                )
+            } == 0
+            {
+                last_err = format!("连接更新服务器失败 ({})", std::io::Error::last_os_error());
+                continue;
+            }
+            if unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) } == 0 {
+                last_err = format!(
+                    "等待更新服务器响应超时 ({})",
+                    std::io::Error::last_os_error()
+                );
+                continue;
+            }
+
+            let mut status_code: u32 = 0;
+            let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    h_req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    std::ptr::null(),
+                    &mut status_code as *mut u32 as *mut c_void,
+                    &mut status_sz,
+                    std::ptr::null_mut(),
+                );
+            }
+
+            // If an explicit/PAC proxy returns a proxy gateway error (407/502/503) and a direct
+            // fallback attempt remains, retry directly via NO_PROXY instead of failing immediately.
+            let is_proxy_attempt = !matches!(attempt, ProxyAttempt::NoProxy);
+            if is_proxy_attempt
+                && idx + 1 < attempts.len()
+                && matches!(status_code, 407 | 502 | 503)
+            {
+                last_err = format!("代理返回异常状态 (HTTP {status_code})");
+                continue;
+            }
+
+            return Ok(OpenedRequest {
+                _session: session_guard,
+                _conn: conn_guard,
+                req: req_guard,
+                status_code,
+            });
+        }
+        Err(last_err)
     }
 
     fn query_header_string(h_req: *mut c_void, info_level: u32) -> Option<String> {
@@ -7010,7 +7160,11 @@ mod winhttp_updater {
     }
 
     pub(super) fn get_text(url: &str, max_bytes: usize, timeout_ms: i32) -> Result<String, String> {
-        let opened = open_and_send(url, None, (timeout_ms, timeout_ms, timeout_ms, timeout_ms))?;
+        let opened = open_and_send(
+            url,
+            Some("Accept: application/json\r\n"),
+            (timeout_ms, timeout_ms, timeout_ms, timeout_ms),
+        )?;
         if opened.status_code != 200 {
             return Err(format!("更新源返回异常状态 (HTTP {})", opened.status_code));
         }
@@ -8502,7 +8656,6 @@ pub fn run() {
             dev_clear_events,
             dev_export_zip_bundle,
             sign_api_request,
-            security_devtool_triggered,
             fetch_update_manifest,
             download_update_file,
             open_external_url,

@@ -4934,7 +4934,7 @@ private struct IOSProfileTab: View {
                         icon: "info.circle",
                         title: "关于 Qlink",
                         subtitle: "端到端加密 · QUIC + RS-FEC 低延迟引擎",
-                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0")"
+                        trailingValue: "v\(((Bundle.main.infoDictionary?["QlinkFullVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.1")"
                     ) { activeSubPage = .about }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -5619,8 +5619,14 @@ private struct IOSProfileTab: View {
                                 permissionCenterRow(
                                     icon: permissionsManager.biometricsIcon,
                                     title: permissionsManager.biometricsTitle,
-                                    subtitle: "用于验证机主身份，安全解锁本机 Keychain 保存的电脑锁屏密码",
-                                    badgeText: permissionsManager.biometricsStatus == .notDetermined ? "未录入" : permissionsManager.biometricsStatus.label,
+                                    subtitle: permissionsManager.biometricsStatus == .notDetermined
+                                        ? "尚未录入，请先在系统「面容 ID 与密码」中完成录入"
+                                        : "用于验证机主身份，安全解锁本机 Keychain 保存的电脑锁屏密码",
+                                    badgeText: permissionsManager.biometricsStatus == .notDetermined
+                                        ? "未录入"
+                                        : (permissionsManager.biometricsStatus == .granted && !permissionsManager.biometricsVerifiedOnce
+                                            ? "可用/待验证"
+                                            : permissionsManager.biometricsStatus.label),
                                     badgeTextColor: permissionsManager.biometricsStatus.badgeTextColor,
                                     badgeFillColor: permissionsManager.biometricsStatus.badgeFillColor,
                                     actionTitle: permissionsManager.biometricsStatus == .granted

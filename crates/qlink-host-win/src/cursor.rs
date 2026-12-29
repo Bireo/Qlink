@@ -408,12 +408,6 @@ impl FrameCursorOverlay {
         }
     }
 
-    /// Polls the live Windows cursor position & shape without headless fallback; returns `true` if changed.
-    #[allow(dead_code)]
-    pub fn poll(&mut self) -> bool {
-        self.poll_with_fallback(false)
-    }
-
     /// Polls the live Windows cursor position & shape; when `fallback_allowed` is true and Windows
     /// has never reported a visible cursor (`CURSOR_SHOWING == 0` with invalid `hCursor`, e.g.
     /// headless / Solo VDD session), renders a standard arrow cursor at `ptScreenPos` while still

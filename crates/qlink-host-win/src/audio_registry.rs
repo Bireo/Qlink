@@ -172,10 +172,10 @@ impl HostAudioDspBridge {
         }
         let st = self.ensure_started();
         let frame = DspAudioFrame::from_slice(mid_480);
-        if !st.worker.try_submit_mic_frame(frame) {
-            return false;
-        }
-        if let Some(clean) = st.worker.recv_clean_frame_timeout(Duration::from_millis(8)) {
+        if let Some(clean) = st
+            .worker
+            .process_mic_frame_sync(frame, Duration::from_millis(8))
+        {
             let clean_slice = clean.as_slice();
             if clean_slice.len() == mid_480.len() {
                 mid_480.copy_from_slice(clean_slice);

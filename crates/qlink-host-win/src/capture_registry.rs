@@ -68,6 +68,7 @@ pub struct VideoProducerControl {
     pub thermal_fps_cap: Arc<AtomicU32>,
     cooling: Mutex<Option<(Instant, Instant)>>,
     pub delta_frame_bytes: Arc<AtomicUsize>,
+    pub last_idr_bytes: Arc<AtomicUsize>,
     pub link_clean: Arc<AtomicBool>,
     /// Expiring limit owned by the controlling session. Never change user presets.
     pub weak_limit: Mutex<Option<(Instant, qlink_media::weak_link::Level)>>,
@@ -195,6 +196,7 @@ impl VideoProducerControl {
             thermal_fps_cap: Arc::new(AtomicU32::new(0)),
             cooling: Mutex::new(None),
             delta_frame_bytes: Arc::new(AtomicUsize::new(0)),
+            last_idr_bytes: Arc::new(AtomicUsize::new(0)),
             link_clean: Arc::new(AtomicBool::new(true)),
             weak_limit: Mutex::new(None),
             quality_intent_mode: Arc::new(AtomicU8::new(QualityIntentMode::Auto as u8)),
@@ -719,7 +721,12 @@ impl CaptureRegistry {
             };
             // Never let another display, rendition or IDR steer this producer's content probe.
             if let Some(producer) = &rend.producer {
-                producer.delta_frame_bytes.store(if frame.keyframe { 0 } else { frame.data.len() }, Ordering::Release);
+                if frame.keyframe {
+                    producer.delta_frame_bytes.store(0, Ordering::Release);
+                    producer.last_idr_bytes.store(frame.data.len(), Ordering::Release);
+                } else {
+                    producer.delta_frame_bytes.store(frame.data.len(), Ordering::Release);
+                }
             }
             (
                 rend.subscribers.values().cloned().collect(),

@@ -17,7 +17,6 @@ pub mod lan_discovery;
 pub mod masque_relay;
 pub mod migration;
 pub mod mux;
-pub mod netcheck;
 pub mod netmon;
 pub mod nic;
 pub mod pmtu;

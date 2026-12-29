@@ -346,10 +346,11 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @
 final class AppUpdateManager: ObservableObject {
     nonisolated static let githubMirrorPrefixes: [String] = [
         "https://edgeone.gh-proxy.org/",
+        "https://ghproxy.net/",
+        "https://v6.gh-proxy.org/",
         "https://gh-proxy.org/",
         "https://gh-proxy.com/",
         "https://hk.gh-proxy.org/",
-        "https://ghproxy.net/",
     ]
 
     @Published var checking = false
@@ -1008,18 +1009,26 @@ final class AppUpdateManager: ObservableObject {
             return UpdateManifest(version: "", notes: "当前无 Dev 通道新版本", mandatory: false, ios: nil)
         }
 
-        // Hard rule: production OTA pulls strictly from GitHub Releases + verified public HTTPS mirrors (zero Aliyun traffic).
+        // Hard rule: production OTA pulls strictly from GitHub Releases + verified public HTTPS mirrors
+        // + official GitHub Releases REST API fallback (zero Aliyun traffic).
         let canonicalManifestURL = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
         let candidateURLs = Self.buildCandidateURLs(forCanonicalGitHubURL: canonicalManifestURL)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 15
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let raceSession = URLSession(configuration: cfg)
+        defer { raceSession.invalidateAndCancel() }
 
         let winner: UpdateManifest? = await withTaskGroup(of: UpdateManifest?.self) { group in
             for url in candidateURLs {
                 group.addTask {
-                    var req = URLRequest(url: url, timeoutInterval: 10)
+                    var req = URLRequest(url: url, timeoutInterval: 12)
                     req.cachePolicy = .reloadIgnoringLocalCacheData
                     req.setValue("application/json", forHTTPHeaderField: "Accept")
                     req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
-                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                    guard let (data, resp) = try? await raceSession.data(for: req),
                           let http = resp as? HTTPURLResponse,
                           (200...299).contains(http.statusCode),
                           let decoded = try? JSONDecoder().decode(UpdateManifest.self, from: data),
@@ -1044,6 +1053,47 @@ final class AppUpdateManager: ObservableObject {
 
         if let winner {
             return winner
+        }
+
+        // Fallback when update-manifest.json mirrors/direct all fail: query official GitHub
+        // Releases REST API (avoids release-assets 302 redirect chains; only used as fallback so
+        // update-manifest.json SHA-256 and mandatory flags always take precedence when reachable).
+        if let apiURL = URL(string: "https://api.github.com/repos/Bireo/Qlink/releases/latest") {
+            var req = URLRequest(url: apiURL, timeoutInterval: 12)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await raceSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let rawTag = obj["tag_name"] as? String {
+                let ver = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+                let notes = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let assets = (obj["assets"] as? [[String: Any]]) ?? []
+                let ipaAsset = assets.first {
+                    let name = ($0["name"] as? String)?.lowercased() ?? ""
+                    return name.hasPrefix("qlink-ios-") && name.hasSuffix(".ipa")
+                }
+                let ipaURL = (ipaAsset?["browser_download_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ver.isEmpty,
+                   let ipaURL, !ipaURL.isEmpty,
+                   Self.isCanonicalGitHubURL(ipaURL) {
+                    let ipaSize = (ipaAsset?["size"] as? NSNumber)?.int64Value
+                    return UpdateManifest(
+                        version: ver,
+                        notes: notes.isEmpty ? "稳定性与体验优化" : notes,
+                        mandatory: false,
+                        ios: UpdatePlatformAsset(
+                            url: ipaURL,
+                            sha256: nil,
+                            size: ipaSize,
+                            altstore_source_url: "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json"
+                        )
+                    )
+                }
+            }
         }
         throw NSError(domain: "QlinkUpdater", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法连接 GitHub 更新源，请检查网络后重试"])
     }

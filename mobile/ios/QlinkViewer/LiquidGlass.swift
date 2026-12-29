@@ -455,79 +455,6 @@ struct DeviceRealWallpaperView: View {
     }
 }
 
-/// Minimalist compact UU-Remote style orbital connecting & loading animation.
-struct UuOrbitalLoaderView: View {
-    let title: String
-    let subtitle: String
-    var logoSize: CGFloat = 34
-
-    @State private var spin = false
-    @State private var pulse1 = false
-    @State private var pulse2 = false
-
-    var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .stroke(Color(red: 0.0, green: 0.478, blue: 1.0).opacity(pulse1 ? 0.0 : 0.40), lineWidth: 1.4)
-                    .frame(width: logoSize + 18, height: logoSize + 18)
-                    .scaleEffect(pulse1 ? 1.36 : 0.94)
-
-                Circle()
-                    .stroke(Color(red: 0.22, green: 0.72, blue: 1.0).opacity(pulse2 ? 0.0 : 0.34), lineWidth: 1.2)
-                    .frame(width: logoSize + 18, height: logoSize + 18)
-                    .scaleEffect(pulse2 ? 1.36 : 0.94)
-
-                Circle()
-                    .stroke(Color.white.opacity(0.14), lineWidth: 2.1)
-                    .frame(width: logoSize + 22, height: logoSize + 22)
-
-                Circle()
-                    .trim(from: 0.0, to: 0.28)
-                    .stroke(
-                        AngularGradient(
-                            colors: [Color(red: 0.0, green: 0.478, blue: 1.0), Color(red: 0.28, green: 0.78, blue: 1.0)],
-                            center: .center
-                        ),
-                        style: StrokeStyle(lineWidth: 2.3, lineCap: .round)
-                    )
-                    .frame(width: logoSize + 22, height: logoSize + 22)
-                    .rotationEffect(.degrees(spin ? 360 : 0))
-
-                QlinkLogoView(size: logoSize, darkStyle: true, animated: true)
-            }
-            .frame(width: logoSize + 30, height: logoSize + 30)
-
-            if !title.isEmpty {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-            if !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.white.opacity(0.74))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-            }
-        }
-        .onAppear {
-            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
-                spin = true
-            }
-            withAnimation(.easeOut(duration: 2.0).repeatForever(autoreverses: false)) {
-                pulse1 = true
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                withAnimation(.easeOut(duration: 2.0).repeatForever(autoreverses: false)) {
-                    pulse2 = true
-                }
-            }
-        }
-    }
-}
-
 /// UU-Remote style sleek modeled mouse button icon (highlights Left / Middle / Right without any text).
 struct UuMouseButtonIcon: View {
     enum Zone { case left, middle, right }
@@ -631,19 +558,30 @@ struct IOSBlackConnectingOverlay: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 Spacer()
-                ZStack {
-                    Circle()
-                        .trim(from: 0.04, to: 0.42)
-                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
-                    Circle()
-                        .trim(from: 0.54, to: 0.92)
-                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
-                }
-                .frame(width: 34, height: 34)
-                .rotationEffect(.degrees(spinning ? 360 : 0))
-                .onAppear {
-                    withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
-                        spinning = true
+                if showReconnect {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(Color.orange.opacity(0.92))
+                        .frame(width: 44, height: 44)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                } else {
+                    ZStack {
+                        Circle()
+                            .trim(from: 0.04, to: 0.42)
+                            .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                        Circle()
+                            .trim(from: 0.54, to: 0.92)
+                            .stroke(Color.white, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+                    }
+                    .frame(width: 34, height: 34)
+                    .rotationEffect(.degrees(spinning ? 360 : 0))
+                    .onAppear {
+                        withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                            spinning = true
+                        }
+                    }
+                    .onDisappear {
+                        spinning = false
                     }
                 }
 

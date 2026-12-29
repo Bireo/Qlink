@@ -486,6 +486,8 @@ private final class IOSTouchScratchState {
     var gcMouseAccumY: Double = 0
     var gcScrollAccumX: Double = 0
     var gcScrollAccumY: Double = 0
+    var lastGcMouseInputTs: CFTimeInterval = 0
+    var hasSeenGenuineKeyboardKey = false
     var longPressTask: Task<Void, Never>? = nil
 }
 
@@ -497,6 +499,7 @@ struct IOSRemoteWorkspaceShell: View {
     let targetId: String
     let targetName: String
     @ObservedObject var store: RemoteSessionStore
+    @ObservedObject private var pointerLockManager = QlinkPointerLockManager.shared
     @StateObject private var keymapStore = IOSKeymapStore()
     @State private var cursorBox = IOSCursorModelBox()
     @State private var touchScratch = IOSTouchScratchState()
@@ -521,7 +524,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var resetZoomTick: Int = 0
     @State private var zoomPillDimmed: Bool = false
     @State private var zoomPillIdleTick: Int = 0
-    @State private var promptedForCurrentLock: Bool = false
+    @State private var dismissedUnlockPillForCurrentLock: Bool = false
     @State private var authUnlockInFlight: Bool = false
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
@@ -607,8 +610,17 @@ struct IOSRemoteWorkspaceShell: View {
             store.showDrawer = false
             drawerExpanded = false
             drawerDismissing = false
+            if store.autoHideToolbar == .always {
+                store.toolbarCollapsed = true
+            }
         }
         bumpUiActivity()
+    }
+
+    private func triggerFullscreenWindow(atX x: Float, y: Float) {
+        guard store.fullscreenWindowGuideActive else { return }
+        store.fullscreenWindowGuideActive = false
+        bridge.toggleWindowFullscreen(atX: x, y: y)
     }
 
     private func toggleOrientation() {
@@ -743,11 +755,75 @@ struct IOSRemoteWorkspaceShell: View {
         })
     }
 
-    private var shouldUseLocalVirtualCursor: Bool {
+    private var hasConnectedHardwareMouse: Bool {
+        GCMouse.current != nil || !GCMouse.mice().isEmpty
+    }
+
+    private var wantsSystemPointerLock: Bool {
+        guard hasConnectedHardwareMouse,
+              Self.acceptsPeripheralInput(store, bridge),
+              bridge.hasFirstVideoFrame,
+              store.externalMouseMode != .disabled else {
+            return false
+        }
+        if store.externalMouseMode == .gameRelativeLocked {
+            return true
+        }
+        // On iPhone, iOS only delivers raw GCMouse deltas while Root Pointer Lock is active;
+        // we integrate those deltas into local 120Hz virtual cursor + MouseAbs for 0-drift control.
+        return !QlinkOrientationManager.isPad && store.externalMouseMode == .autoDesktopAbsolute
+    }
+
+    private var isRelativeLockedMouseActive: Bool {
+        hasConnectedHardwareMouse
+            && store.externalMouseMode == .gameRelativeLocked
+            && pointerLockManager.isSystemLocked
+            && Self.acceptsPeripheralInput(store, bridge)
+    }
+
+    private var isAbsoluteIndirectPointerActive: Bool {
         !store.viewOnly
-            && !captureCamera
-            && GCMouse.current == nil
-            && (usesTrackpad || store.virtualMouseInTouch || store.precisionPointerMode)
+            && store.externalMouseMode != .disabled
+            && !isRelativeLockedMouseActive
+    }
+
+    private var shouldUseLocalVirtualCursor: Bool {
+        guard !store.viewOnly, !captureCamera else { return false }
+        if store.activePointerSource == .hardwareRelativeLocked && isRelativeLockedMouseActive {
+            return false
+        }
+        return usesTrackpad
+            || store.virtualMouseInTouch
+            || store.precisionPointerMode
+            || store.activePointerSource == .indirectAbsolute
+            || store.activePointerSource == .gcMouseVirtualAbsolute
+    }
+
+    private func updateExternalMouseRuntimeDetail() {
+        guard hasConnectedHardwareMouse else {
+            store.externalMouseRuntimeDetail = ""
+            return
+        }
+        switch store.externalMouseMode {
+        case .disabled:
+            store.externalMouseRuntimeDetail = "已停用外设鼠标直通（仅触控模式）"
+        case .gameRelativeLocked:
+            if pointerLockManager.isSystemLocked {
+                store.externalMouseRuntimeDetail = "游戏指针锁定已激活 · 原始相对位移直通中"
+            } else {
+                store.externalMouseRuntimeDetail = "等待系统指针锁定（需全屏并轻点远程画面；未锁定时自动按桌面绝对模式兜底）"
+            }
+        case .autoDesktopAbsolute:
+            if QlinkOrientationManager.isPad {
+                store.externalMouseRuntimeDetail = "桌面绝对零偏移模式 · 画布内自动隐藏系统灰点"
+            } else if pointerLockManager.isSystemLocked {
+                store.externalMouseRuntimeDetail = "蓝牙鼠标虚拟光标模式已激活 · 零偏移控制中"
+            } else if (CACurrentMediaTime() - touchScratch.lastGcMouseInputTs) < 5.0 {
+                store.externalMouseRuntimeDetail = "蓝牙鼠标已激活 · 正在驱动虚拟光标"
+            } else {
+                store.externalMouseRuntimeDetail = "已配对 · 轻点画面激活直通（或在系统设置开启辅助触控），触屏虚拟光标随时可用"
+            }
+        }
     }
 
     private func syncHostCursorVisibility() {
@@ -757,20 +833,16 @@ struct IOSRemoteWorkspaceShell: View {
 
     private func performExit() {
         store.precisionPointerMode = false
+        store.showFloatingHandwriting = false
+        QlinkPointerLockManager.setLocked(false)
         onExit()
     }
 
     private func togglePrecisionPointerMode(at centroidNorm: CGPoint? = nil, fromThreeFingerTap: Bool = false) {
-        guard GCMouse.current == nil else {
-            if store.precisionPointerMode {
-                store.precisionPointerMode = false
-                syncHostCursorVisibility()
-            }
-            return
-        }
         guard !store.viewOnly, !usesTrackpad, !store.tabletTouchMode else { return }
         releaseHeldDragIfNeeded()
         cancelLongPressHalo()
+        store.activePointerSource = .touchVirtual
         store.precisionPointerMode.toggle()
         store.triggerHapticSelection()
         if store.precisionPointerMode {
@@ -832,27 +904,41 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private func maybePromptAutoUnlockForLockedHost() {
+    private var shouldShowLockScreenUnlockPill: Bool {
+        bridge.isConnected
+            && bridge.hasFirstVideoFrame
+            && bridge.hostSessionLocked
+            && !bridge.authChallengeRequired
+            && !store.viewOnly
+            && store.autoUnlockEnabled
+            && !store.autoUnlockPassword.isEmpty
+            && !dismissedUnlockPillForCurrentLock
+            && !store.showDrawer
+            && !store.showKeyboard
+    }
+
+    private func triggerFaceIdUnlockFromLockPill() {
         guard bridge.isConnected,
               bridge.hostSessionLocked,
               !bridge.authChallengeRequired,
               !store.viewOnly,
-              store.autoUnlockEnabled,
               !store.autoUnlockPassword.isEmpty,
-              !promptedForCurrentLock,
               !authUnlockInFlight else {
             return
         }
-        promptedForCurrentLock = true
+        if !bridge.hostRunningAsSystem {
+            store.showTransientToast("被控端未开启系统服务模式，请手动解锁或在电脑端开启 QlinkHostService", duration: 4.5)
+            return
+        }
         authUnlockInFlight = true
-        authenticateWithDeviceOwner(reason: "验证身份以自动解锁远程电脑") { ok, _ in
+        authenticateWithDeviceOwner(reason: "验证身份以解锁远程电脑") { ok, _ in
             authUnlockInFlight = false
             if ok {
                 guard bridge.isConnected, !store.viewOnly else { return }
                 store.triggerAutoUnlockNow(using: bridge)
-                store.showTransientToast("验证通过，正在自动解锁电脑...")
+                store.showTransientToast("验证通过，正在解锁电脑...")
             } else {
-                store.showTransientToast("已取消自动解锁")
+                store.showTransientToast("已取消面容解锁")
             }
         }
     }
@@ -862,21 +948,25 @@ struct IOSRemoteWorkspaceShell: View {
         updateKeyboardViewportPan()
     }
 
-    // Convert the keyboard from its screen to this specific stage, including Split View
-    // and Stage Manager offsets. A floating keyboard does not cover the entire bottom.
+    // Convert the keyboard from its screen to the full window & stage, supporting
+    // docked, Split View, Stage Manager, iPad floating/shortcut bars, and WeType's
+    // two-stage candidate toolbar expansion (`keyboardWillChangeFrame` + `keyboardDidChangeFrame`).
     private func updateKeyboardViewportPan() {
         let bh = stageSize.height
         let bw = stageSize.width
         guard bh > 1, bw > 1 else { return }
         var dock: CGFloat = 0
         if !keyboardScreenFrame.isNull, let stage = touchScratch.stage, let win = stage.window {
-            let frame = stage.convert(keyboardScreenFrame, from: win.screen.coordinateSpace)
-            let overlap = frame.intersection(stage.bounds)
-            if !overlap.isNull && frame.maxY >= stage.bounds.maxY - 2 && overlap.width >= bw * 0.75 {
-                dock = overlap.height
+            let winFrame = win.convert(keyboardScreenFrame, from: win.screen.coordinateSpace)
+            let winOverlap = winFrame.intersection(win.bounds)
+            // Require bottom-docked anchor (`maxY` near window bottom) so an iPad Floating
+            // Keyboard dragged mid-screen never shoves the IME toolbar off the top edge, while
+            // still tracking WeType candidate bars and narrow bottom shortcut bars.
+            if !winOverlap.isNull && winOverlap.height > 20 && winFrame.maxY >= win.bounds.maxY - 8 && winFrame.minY < win.bounds.maxY - 1 {
+                dock = max(0, win.bounds.maxY - winFrame.minY)
             }
         }
-        if imeKeyboardHeight != dock { imeKeyboardHeight = dock }
+        if abs(imeKeyboardHeight - dock) > 0.5 { imeKeyboardHeight = dock }
         let panel = store.showKeyboard ? customKeyboardHeight + 2 : 0
         let covered = min(bh, dock + panel)
         let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
@@ -995,6 +1085,7 @@ struct IOSRemoteWorkspaceShell: View {
     private static func acceptsPeripheralInput(_ store: RemoteSessionStore, _ bridge: QlinkBridge) -> Bool {
         UIApplication.shared.applicationState == .active && bridge.isConnected &&
             !bridge.authChallengeRequired && !store.viewOnly && !store.showKeyboard &&
+            !store.showFloatingHandwriting &&
             !store.showDrawer && !store.showKeymapEditor && !store.showGuideOverlay &&
             !store.showTerminalModal && !store.showFileTransferModal &&
             !store.showPortForwardModal && !store.isPipMode && !store.isExiting
@@ -1005,12 +1096,19 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     private func teardownMouseHandlers() {
-        if let mouse = GCMouse.current?.mouseInput {
+        var seen = Set<ObjectIdentifier>()
+        var mice = GCMouse.mice()
+        if let cur = GCMouse.current { mice.append(cur) }
+        for m in mice where seen.insert(ObjectIdentifier(m)).inserted {
+            guard let mouse = m.mouseInput else { continue }
             mouse.mouseMovedHandler = nil
             mouse.scroll.valueChangedHandler = nil
             mouse.leftButton.pressedChangedHandler = nil
             mouse.rightButton?.pressedChangedHandler = nil
             mouse.middleButton?.pressedChangedHandler = nil
+            for aux in mouse.auxiliaryButtons ?? [] {
+                aux.pressedChangedHandler = nil
+            }
         }
         touchScratch.gcMouseAccumX = 0
         touchScratch.gcMouseAccumY = 0
@@ -1026,14 +1124,68 @@ struct IOSRemoteWorkspaceShell: View {
         teardownMouseHandlers()
     }
 
+    private static func isLikelyCompositeMouseKeyboard(kbVendor: String?, mouseVendor: String?, hasMouse: Bool) -> Bool {
+        guard hasMouse else { return false }
+        let kv = (kbVendor ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mv = (mouseVendor ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !kv.isEmpty && !mv.isEmpty && kv.caseInsensitiveCompare(mv) == .orderedSame {
+            return true
+        }
+        let lower = kv.lowercased()
+        if lower.contains("mouse") || lower.contains("nearlink") || lower.contains("trackpad") || lower.contains("鼠标") {
+            return true
+        }
+        if kv.isEmpty && !mv.isEmpty {
+            let mLower = mv.lowercased()
+            if mLower.contains("mouse") || mLower.contains("nearlink") || mLower.contains("atk")
+                || mLower.contains("logi") || mLower.contains("razer") || mLower.contains("g pro")
+                || mLower.contains("viper") || mLower.contains("deathadder") {
+                return true
+            }
+        }
+        return false
+    }
+
     private func setupHardwarePeripherals() {
         let controllers = GCController.controllers()
         store.connectedGamepadCount = controllers.count
-        store.connectedKeyboardName = GCKeyboard.coalesced != nil ? "外接实体键盘" : "无"
-        store.connectedMouseName = GCMouse.current != nil ? "外接蓝牙鼠标" : "无"
-        if GCMouse.current != nil && store.precisionPointerMode {
-            store.precisionPointerMode = false
+
+        let primaryMouse = GCMouse.current ?? GCMouse.mice().first
+        let mouseVendor = primaryMouse?.vendorName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMouseName: String = {
+            guard primaryMouse != nil else { return "无" }
+            if let v = mouseVendor, !v.isEmpty { return v }
+            return "外接蓝牙鼠标"
+        }()
+        store.connectedMouseName = resolvedMouseName
+
+        if let kbObj = GCKeyboard.coalesced {
+            let kbVendor = kbObj.vendorName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isComposite = !touchScratch.hasSeenGenuineKeyboardKey &&
+                Self.isLikelyCompositeMouseKeyboard(
+                    kbVendor: kbVendor,
+                    mouseVendor: mouseVendor,
+                    hasMouse: primaryMouse != nil
+                )
+            store.externalKeyboardIsCompositeMouse = isComposite
+            if isComposite {
+                store.connectedKeyboardName = "无"
+            } else if let v = kbVendor, !v.isEmpty {
+                store.connectedKeyboardName = v
+            } else {
+                store.connectedKeyboardName = "外接实体键盘"
+            }
+        } else {
+            touchScratch.hasSeenGenuineKeyboardKey = false
+            store.externalKeyboardIsCompositeMouse = false
+            store.connectedKeyboardName = "无"
         }
+
+        if primaryMouse == nil && store.activePointerSource != .touchVirtual {
+            store.activePointerSource = .touchVirtual
+        }
+        updateExternalMouseRuntimeDetail()
+        QlinkPointerLockManager.setLocked(wantsSystemPointerLock)
 
         for (idx, gc) in controllers.prefix(4).enumerated() {
             guard let gp = gc.extendedGamepad else { continue }
@@ -1073,6 +1225,13 @@ struct IOSRemoteWorkspaceShell: View {
                     guard let bridge, let store, let scratch,
                           let vk = Self.hidUsageToWinVk(keyCode.rawValue) else { return }
                     if pressed {
+                        guard store.externalKeyboardEnabled else { return }
+                        if store.externalKeyboardIsCompositeMouse {
+                            scratch.hasSeenGenuineKeyboardKey = true
+                            store.externalKeyboardIsCompositeMouse = false
+                            let v = GCKeyboard.coalesced?.vendorName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            store.connectedKeyboardName = (v?.isEmpty == false) ? v! : "外接实体键盘"
+                        }
                         guard Self.acceptsPeripheralInput(store, bridge), scratch.physicalKeys.insert(vk).inserted else { return }
                     } else if scratch.physicalKeys.remove(vk) == nil { return }
                     bridge.sendKey(vk: vk, pressed: pressed)
@@ -1080,24 +1239,69 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
 
-        if let mouse = GCMouse.current?.mouseInput {
-            mouse.mouseMovedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, dx, dy in
+        var seenMice = Set<ObjectIdentifier>()
+        var allMice = GCMouse.mice()
+        if let cur = GCMouse.current { allMice.append(cur) }
+        for mouseObj in allMice where seenMice.insert(ObjectIdentifier(mouseObj)).inserted {
+            guard let mouse = mouseObj.mouseInput else { continue }
+            mouse.mouseMovedHandler = { [weak bridge, weak store, weak scratch = touchScratch, weak cursor = cursorModel] _, dx, dy in
                 Task { @MainActor in
-                    guard let bridge, let store, let scratch, Self.acceptsPeripheralInput(store, bridge) else { return }
-                    scratch.gcMouseAccumX += Double(dx) * 1.6
-                    scratch.gcMouseAccumY += Double(-dy) * 1.6
-                    let ix = Int32(scratch.gcMouseAccumX.rounded(.towardZero))
-                    let iy = Int32(scratch.gcMouseAccumY.rounded(.towardZero))
-                    if ix != 0 || iy != 0 {
-                        scratch.gcMouseAccumX -= Double(ix)
-                        scratch.gcMouseAccumY -= Double(iy)
-                        bridge.sendMouseRel(dx: ix, dy: iy)
+                    guard let bridge, let store, let scratch, let cursor,
+                          store.externalMouseMode != .disabled,
+                          Self.acceptsPeripheralInput(store, bridge) else { return }
+                    let isLocked = QlinkPointerLockManager.shared.isSystemLocked
+                    let speed = max(0.3, min(3.0, store.pointerSpeed))
+
+                    // Path A: True Pointer Lock + Game Relative Mode -> zero-drift raw relative passthrough.
+                    if store.externalMouseMode == .gameRelativeLocked && isLocked {
+                        scratch.lastGcMouseInputTs = CACurrentMediaTime()
+                        if store.activePointerSource != .hardwareRelativeLocked {
+                            store.activePointerSource = .hardwareRelativeLocked
+                            bridge.setHostCursorVisible(true)
+                        }
+                        scratch.gcMouseAccumX += Double(dx) * speed * 1.2
+                        scratch.gcMouseAccumY += Double(-dy) * speed * 1.2
+                        let ix = Int32(scratch.gcMouseAccumX.rounded(.towardZero))
+                        let iy = Int32(scratch.gcMouseAccumY.rounded(.towardZero))
+                        if ix != 0 || iy != 0 {
+                            scratch.gcMouseAccumX -= Double(ix)
+                            scratch.gcMouseAccumY -= Double(iy)
+                            bridge.sendMouseRel(dx: ix, dy: iy)
+                        }
+                        return
+                    }
+
+                    // Path B: iPhone Desktop Absolute Mode -> integrate GCMouse deltas into local 120Hz
+                    // virtual cursor + MouseAbs only while OS Pointer Lock is active (mutually exclusive
+                    // with AssistiveTouch indirectPointer events to prevent double-firing).
+                    if !QlinkOrientationManager.isPad && store.externalMouseMode == .autoDesktopAbsolute && isLocked {
+                        scratch.lastGcMouseInputTs = CACurrentMediaTime()
+                        if store.activePointerSource != .gcMouseVirtualAbsolute {
+                            store.activePointerSource = .gcMouseVirtualAbsolute
+                            bridge.setHostCursorVisible(false)
+                        }
+                        let normGain = 0.00115 * speed
+                        let next = CGPoint(
+                            x: min(1.0, max(0.0, cursor.norm.x + CGFloat(Double(dx) * normGain))),
+                            y: min(1.0, max(0.0, cursor.norm.y + CGFloat(Double(-dy) * normGain)))
+                        )
+                        cursor.norm = next
+                        bridge.sendMouseAbs(x: Float(next.x), y: Float(next.y))
                     }
                 }
             }
             mouse.scroll.valueChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, dx, dy in
                 Task { @MainActor in
-                    guard let bridge, let store, let scratch, Self.acceptsPeripheralInput(store, bridge) else { return }
+                    guard let bridge, let store, let scratch,
+                          store.externalMouseMode != .disabled,
+                          Self.acceptsPeripheralInput(store, bridge) else { return }
+                    let isLocked = QlinkPointerLockManager.shared.isSystemLocked
+                    let gcOwnsPrimary = isLocked && (
+                        store.externalMouseMode == .gameRelativeLocked
+                            || (!QlinkOrientationManager.isPad && store.externalMouseMode == .autoDesktopAbsolute)
+                    )
+                    guard gcOwnsPrimary else { return }
+                    scratch.lastGcMouseInputTs = CACurrentMediaTime()
                     scratch.gcScrollAccumX += Double(dx) * 120.0
                     scratch.gcScrollAccumY += Double(dy) * 120.0
                     let wx = Int32(scratch.gcScrollAccumX.rounded(.towardZero))
@@ -1109,18 +1313,46 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
             }
-            let buttons: [(UInt32, GCControllerButtonInput?)] = [
-                (1, mouse.leftButton), (2, mouse.rightButton), (3, mouse.middleButton)
+            var buttons: [(UInt32, GCControllerButtonInput?, Bool)] = [
+                (1, mouse.leftButton, false),
+                (2, mouse.rightButton, false),
+                (3, mouse.middleButton, true),
             ]
-            for (code, input) in buttons {
-                input?.pressedChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch] _, _, pressed in
+            if let aux = mouse.auxiliaryButtons {
+                if aux.count > 0 { buttons.append((4, aux[0], true)) }
+                if aux.count > 1 { buttons.append((5, aux[1], true)) }
+            }
+            for (code, input, alwaysPassthrough) in buttons {
+                input?.pressedChangedHandler = { [weak bridge, weak store, weak scratch = touchScratch, weak cursor = cursorModel] _, _, pressed in
                     Task { @MainActor in
-                        guard let bridge, let store, let scratch else { return }
+                        guard let bridge, let store, let scratch, let cursor,
+                              store.externalMouseMode != .disabled else { return }
+                        let isLocked = QlinkPointerLockManager.shared.isSystemLocked
+                        let gcOwnsPrimary = isLocked && (
+                            store.externalMouseMode == .gameRelativeLocked
+                                || (!QlinkOrientationManager.isPad && store.externalMouseMode == .autoDesktopAbsolute)
+                        )
                         if pressed {
+                            guard gcOwnsPrimary || alwaysPassthrough else { return }
                             guard Self.acceptsPeripheralInput(store, bridge),
                                   scratch.physicalButtons.insert(code).inserted else { return }
-                        } else if scratch.physicalButtons.remove(code) == nil { return }
-                        bridge.sendMouseButton(code, pressed: pressed)
+                        } else if scratch.physicalButtons.remove(code) == nil {
+                            return
+                        }
+                        scratch.lastGcMouseInputTs = CACurrentMediaTime()
+                        if store.externalMouseMode == .gameRelativeLocked && isLocked {
+                            bridge.sendMouseButton(code, pressed: pressed)
+                        } else {
+                            bridge.sendMouseButtonAt(x: Float(cursor.norm.x), y: Float(cursor.norm.y), button: code, pressed: pressed)
+                        }
+                        if code == 1 && !pressed && store.fullscreenWindowGuideActive {
+                            store.fullscreenWindowGuideActive = false
+                            if store.externalMouseMode == .gameRelativeLocked && isLocked {
+                                bridge.toggleWindowFullscreen(atX: -1, y: -1)
+                            } else {
+                                bridge.toggleWindowFullscreen(atX: Float(cursor.norm.x), y: Float(cursor.norm.y))
+                            }
+                        }
                     }
                 }
             }
@@ -1150,6 +1382,9 @@ struct IOSRemoteWorkspaceShell: View {
         case 0x38: return 0xBF // /
         case 0x39: return 0x14 // Caps
         case 0x3A...0x45: return UInt32(0x70 + (usage - 0x3A)) // F1..F12
+        case 0x46: return 0x2C // PrintScreen
+        case 0x47: return 0x91 // ScrollLock
+        case 0x48: return 0x13 // Pause
         case 0x49: return 0x2D // Ins
         case 0x4A: return 0x24 // Home
         case 0x4B: return 0x21 // PgUp
@@ -1160,10 +1395,25 @@ struct IOSRemoteWorkspaceShell: View {
         case 0x50: return 0x25 // Left
         case 0x51: return 0x28 // Down
         case 0x52: return 0x26 // Up
-        case 0xE0, 0xE4: return 0x11 // Ctrl
-        case 0xE1, 0xE5: return 0x10 // Shift
-        case 0xE2, 0xE6: return 0x12 // Alt
-        case 0xE3, 0xE7: return 0x5B // Win/Cmd
+        case 0x53: return 0x90 // NumLock
+        case 0x54: return 0x6F // Numpad /
+        case 0x55: return 0x6A // Numpad *
+        case 0x56: return 0x6D // Numpad -
+        case 0x57: return 0x6B // Numpad +
+        case 0x58: return 0x0D // Numpad Enter
+        case 0x59...0x61: return UInt32(0x61 + (usage - 0x59)) // Numpad 1..9
+        case 0x62: return 0x60 // Numpad 0
+        case 0x63: return 0x6E // Numpad .
+        case 0x65: return 0x5D // Apps / Context Menu
+        case 0x68...0x73: return UInt32(0x7C + (usage - 0x68)) // F13..F24
+        case 0xE0: return 0xA2 // Left Ctrl
+        case 0xE1: return 0xA0 // Left Shift
+        case 0xE2: return 0xA4 // Left Alt
+        case 0xE3: return 0x5B // Left Win/Cmd
+        case 0xE4: return 0xA3 // Right Ctrl
+        case 0xE5: return 0xA1 // Right Shift
+        case 0xE6: return 0xA5 // Right Alt
+        case 0xE7: return 0x5C // Right Win/Cmd
         default: return nil
         }
     }
@@ -1243,6 +1493,10 @@ struct IOSRemoteWorkspaceShell: View {
 
     private func handleCanvasTouch(x: Float, y: Float, relDx: Float, relDy: Float, viewPt: CGPoint, phase: UITouch.Phase, timestamp: TimeInterval) {
         guard !store.viewOnly, !touchScratch.pencilDown else { return }
+        if phase == .began && store.activePointerSource != .touchVirtual {
+            store.activePointerSource = .touchVirtual
+            syncHostCursorVisibility()
+        }
         let pt = CGPoint(x: CGFloat(x), y: CGFloat(y))
         let pointerSlop: CGFloat = QlinkOrientationManager.isPad && usesTrackpad ? 5 : 6
 
@@ -1282,10 +1536,6 @@ struct IOSRemoteWorkspaceShell: View {
             touchScratch.lastTapEndTs = 0
 
             if !usesTrackpad {
-                if store.precisionPointerMode && GCMouse.current != nil {
-                    store.precisionPointerMode = false
-                    syncHostCursorVisibility()
-                }
                 guard !store.tabletTouchMode else { return }
                 let scratch = touchScratch
                 // Keep both clicks on one host pixel, including on high-DPI desktops.
@@ -1550,8 +1800,7 @@ struct IOSRemoteWorkspaceShell: View {
                     touchScratch.lastTapAtDate = Date()
                     maybeShowTextFieldPill()
                     if store.fullscreenWindowGuideActive {
-                        bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
-                        store.fullscreenWindowGuideActive = false
+                        triggerFullscreenWindow(atX: cx, y: cy)
                     }
                 }
             } else if !usesTrackpad && !store.tabletTouchMode {
@@ -1577,8 +1826,7 @@ struct IOSRemoteWorkspaceShell: View {
                     touchScratch.lastTapAtDate = Date()
                     maybeShowTextFieldPill()
                     if store.fullscreenWindowGuideActive {
-                        bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
-                        store.fullscreenWindowGuideActive = false
+                        triggerFullscreenWindow(atX: cx, y: cy)
                     }
                 }
             } else if !touchScratch.longPressFired && finalMaxDisp < pointerSlop && totalDur <= 0.38 {
@@ -1594,8 +1842,7 @@ struct IOSRemoteWorkspaceShell: View {
                 touchScratch.lastTapEndTs = touchScratch.isPotentialDoubleTapDrag ? 0 : nowTs
                 touchScratch.lastTapViewPt = touchScratch.touchDownViewPt
                 if store.fullscreenWindowGuideActive {
-                    bridge.sendChord(modVk: 0x12, keyVk: 0x0D)
-                    store.fullscreenWindowGuideActive = false
+                    triggerFullscreenWindow(atX: cx, y: cy)
                 }
             }
             touchScratch.isPotentialDoubleTapDrag = false
@@ -1748,6 +1995,13 @@ struct IOSRemoteWorkspaceShell: View {
                                 cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
                                 bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: true)
                                 bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: false)
+                                if store.fullscreenWindowGuideActive {
+                                    triggerFullscreenWindow(atX: nx, y: ny)
+                                }
+                            },
+                            onIndirectPointerTouch: { touches, event, phase in
+                                let stage = touchScratch.stage as? H264DisplayLayerView.TouchDisplayView
+                                stage?.forwardPointerTouches(touches, event: event, phase: phase)
                             },
                             releaseToken: keymapReleaseToken
                         )
@@ -1792,6 +2046,9 @@ struct IOSRemoteWorkspaceShell: View {
                                     store.showDrawer = false
                                     drawerExpanded = false
                                     drawerDragOffset = 0
+                                    if store.autoHideToolbar == .always {
+                                        store.toolbarCollapsed = true
+                                    }
                                 }
                                 bumpUiActivity()
                             } else {
@@ -1996,6 +2253,9 @@ struct IOSRemoteWorkspaceShell: View {
                                     withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                         store.showDrawer = false
                                         drawerExpanded = false
+                                        if store.autoHideToolbar == .always {
+                                            store.toolbarCollapsed = true
+                                        }
                                     }
                                     bumpUiActivity()
                                 }
@@ -2008,6 +2268,83 @@ struct IOSRemoteWorkspaceShell: View {
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
+                }
+
+                // Compact Non-Blocking Draggable & Resizable iPad Handwriting Panel
+                if QlinkOrientationManager.isPad && store.showFloatingHandwriting && !store.viewOnly && bridge.isConnected {
+                    IOSFloatingHandwritingPanel(
+                        containerSize: shellSize,
+                        safeInsets: safeInsets,
+                        bottomDockReserve: imeKeyboardHeight > 0 ? (imeKeyboardHeight + 10) : max(6, safeInsets.bottom),
+                        onSend: { text in
+                            guard !store.viewOnly, bridge.isConnected else { return 0 }
+                            return bridge.sendText(text)
+                        },
+                        onClose: {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                store.showFloatingHandwriting = false
+                            }
+                        }
+                    )
+                    .coordinateSpace(name: "handwritingStage")
+                    .ignoresSafeArea(.keyboard)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
+                }
+
+                // UU-Remote-style Manual Face ID / Touch ID Unlock Capsule on Windows Lock Screen
+                // (never auto-prompts Face ID; user explicitly taps this pill to verify & unlock).
+                if shouldShowLockScreenUnlockPill {
+                    VStack {
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Button {
+                                triggerFaceIdUnlockFromLockPill()
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if authUnlockInFlight {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: SystemPermissionsManager.currentBiometricsState().icon)
+                                            .font(.system(size: 15, weight: .semibold))
+                                    }
+                                    Text(authUnlockInFlight ? "正在验证..." : "使用面容解锁")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.leading, 14)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 9)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(authUnlockInFlight)
+
+                            Button {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    dismissedUnlockPillForCurrentLock = true
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.72))
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 6)
+                        }
+                        .background(
+                            Capsule()
+                                .fill(.ultraThinMaterial)
+                                .overlay(Capsule().fill(Color(red: 0.04, green: 0.44, blue: 0.96).opacity(0.72)))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
+                        )
+                        .shadow(color: Color.black.opacity(0.32), radius: 14, y: 6)
+                        .padding(.bottom, effectiveLandscape ? max(16, safeInsets.bottom + 8) : (safeInsets.bottom + (store.toolbarCollapsed ? 22 : 68)))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 // Compact Tri-Modal Keyboard (Portrait + Landscape ergonomic layout; toolbar hides into floating orb!)
@@ -2038,9 +2375,10 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                         )
                         .padding(.horizontal, effectiveLandscape ? max(10, max(safeInsets.leading, safeInsets.trailing)) : 6)
-                        .padding(.bottom, imeKeyboardHeight > 0 ? (imeKeyboardHeight + 2) : max(2, safeInsets.bottom))
+                        .padding(.bottom, imeKeyboardHeight > 0 ? (imeKeyboardHeight + 8) : max(6, safeInsets.bottom))
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                    .ignoresSafeArea(.keyboard)
                 }
 
                 // Portrait Bottom Action Bar (only after first video frame — never leak over black connecting screen!)
@@ -2364,23 +2702,58 @@ struct IOSRemoteWorkspaceShell: View {
                 .transition(.opacity)
             }
 
-            // Transient Toast (compact bottom-center floating pill, 2s auto-dismiss, never blocks top HUD/notch)
+            // Top-Center Fullscreen Window Guide Capsule (cancelable, visible across all modes)
+            if store.fullscreenWindowGuideActive && bridge.isConnected && !store.viewOnly {
+                VStack {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(RemotePalette.primaryBlue)
+                        Text("点击目标窗口即可全屏 / 还原")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Button {
+                            store.fullscreenWindowGuideActive = false
+                        } label: {
+                            Text("取消")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
+                    .overlay(Capsule().strokeBorder(RemotePalette.primaryBlue.opacity(0.55), lineWidth: 0.8))
+                    .padding(.top, safeInsets.top + 10)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Transient Toast (top-center floating pill avoiding bottom virtual mouse controls & drawer)
             if let toast = store.inlineToast {
                 VStack {
-                    Spacer()
                     Text(toast)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.88))
-                        .padding(.bottom, max(24, bottomBarTotalReserve + 16))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6))
+                        .padding(.top, safeInsets.top + (store.fullscreenWindowGuideActive ? 48 : 12))
+                        .padding(.horizontal, 20)
                         .padding(
                             .trailing,
                             (effectiveLandscape && store.showDrawer)
                                 ? (safeInsets.trailing + landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
                                 : 0
                         )
+                    Spacer()
                 }
                 .allowsHitTesting(false)
             }
@@ -2393,6 +2766,32 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
             .ignoresSafeArea(.container)
+            .onChange(of: wantsSystemPointerLock) { shouldLock in
+                QlinkPointerLockManager.setLocked(shouldLock)
+                updateExternalMouseRuntimeDetail()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: pointerLockManager.isSystemLocked) { locked in
+                if locked && store.externalMouseMode == .gameRelativeLocked {
+                    store.activePointerSource = .hardwareRelativeLocked
+                } else if !locked && store.activePointerSource == .hardwareRelativeLocked {
+                    store.activePointerSource = .touchVirtual
+                }
+                updateExternalMouseRuntimeDetail()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.externalMouseMode) { mode in
+                if mode == .disabled && store.activePointerSource != .touchVirtual {
+                    store.activePointerSource = .touchVirtual
+                }
+                releasePhysicalInputs()
+                QlinkPointerLockManager.setLocked(wantsSystemPointerLock)
+                updateExternalMouseRuntimeDetail()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.activePointerSource) { _ in
+                syncHostCursorVisibility()
+            }
 
             // Immersive Keymap Editor (handles its own safe area)
             if store.showKeymapEditor {
@@ -2486,6 +2885,11 @@ struct IOSRemoteWorkspaceShell: View {
             keyboardScreenFrame = endFrame
             updateKeyboardViewportPan()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
+            guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            keyboardScreenFrame = endFrame
+            updateKeyboardViewportPan()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardScreenFrame = .null
             updateKeyboardViewportPan()
@@ -2529,7 +2933,7 @@ struct IOSRemoteWorkspaceShell: View {
             setupHardwarePeripherals()
             syncHostSettingsIfConnected()
             if bridge.isConnected && bridge.hostSessionLocked {
-                maybePromptAutoUnlockForLockedHost()
+                dismissedUnlockPillForCurrentLock = false
             }
             lastPasteboardChangeCount = UIPasteboard.general.changeCount
             bridge.onRemoteClipboard = { text in
@@ -2568,7 +2972,16 @@ struct IOSRemoteWorkspaceShell: View {
             setupHardwarePeripherals()
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in
-            store.precisionPointerMode = false
+            setupHardwarePeripherals()
+            syncHostCursorVisibility()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidBecomeCurrent)) { _ in
+            setupHardwarePeripherals()
+            syncHostCursorVisibility()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidStopBeingCurrent)) { _ in
+            releasePhysicalInputs()
+            teardownMouseHandlers()
             setupHardwarePeripherals()
             syncHostCursorVisibility()
         }
@@ -2582,11 +2995,11 @@ struct IOSRemoteWorkspaceShell: View {
             if connected {
                 syncHostSettingsIfConnected()
                 if bridge.hostSessionLocked {
-                    maybePromptAutoUnlockForLockedHost()
+                    dismissedUnlockPillForCurrentLock = false
                 }
             } else {
                 connectHapticPlayed = false
-                promptedForCurrentLock = false
+                dismissedUnlockPillForCurrentLock = false
                 authUnlockInFlight = false
                 store.micActive = false
                 bridge.setMicCaptureEnabled(false)
@@ -2607,18 +3020,14 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
         }
-        .onChange(of: bridge.hostSessionLocked) { locked in
-            if locked {
-                maybePromptAutoUnlockForLockedHost()
-            } else {
-                promptedForCurrentLock = false
-            }
+        .onChange(of: bridge.hostSessionLocked) { _ in
+            dismissedUnlockPillForCurrentLock = false
         }
         .onChange(of: bridge.authChallengeRequired) { needed in
             if !needed && bridge.isConnected {
                 syncHostSettingsIfConnected()
                 if bridge.hostSessionLocked {
-                    maybePromptAutoUnlockForLockedHost()
+                    dismissedUnlockPillForCurrentLock = false
                 }
             }
         }
@@ -2829,12 +3238,18 @@ struct IOSRemoteWorkspaceShell: View {
                 interruptRemoteInput()
                 store.precisionPointerMode = false
                 store.showKeyboard = false
+                store.showFloatingHandwriting = false
                 store.micActive = false
                 bridge.setMicCaptureEnabled(false)
             } else if store.micActive && bridge.isConnected {
                 bridge.setMicCaptureEnabled(true)
             }
             syncHostCursorVisibility()
+        }
+        .onChange(of: bridge.isConnected) { connected in
+            if !connected {
+                store.showFloatingHandwriting = false
+            }
         }
         .onChange(of: store.inputMode) { mode in
             interruptRemoteInput()
@@ -2879,11 +3294,9 @@ struct IOSRemoteWorkspaceShell: View {
             interruptRemoteInput()
             syncHostCursorVisibility()
         }
-        .onChange(of: store.connectedMouseName) { name in
+        .onChange(of: store.connectedMouseName) { _ in
             interruptRemoteInput()
-            if name != "无" || GCMouse.current != nil {
-                store.precisionPointerMode = false
-            }
+            updateExternalMouseRuntimeDetail()
             syncHostCursorVisibility()
         }
         .onChange(of: bridge.activeDisplayIndex) { _ in
@@ -2959,10 +3372,11 @@ struct IOSRemoteWorkspaceShell: View {
                 bgTaskId = .invalid
             }
             store.precisionPointerMode = false
+            QlinkPointerLockManager.setLocked(false)
             teardownHardwarePeripherals()
             interruptRemoteInput()
             edgePanDriver.stop(reset: true)
-            promptedForCurrentLock = false
+            dismissedUnlockPillForCurrentLock = false
             authUnlockInFlight = false
             store.canvasExtraTouchActive = false
             pipManager.teardown()
@@ -3076,6 +3490,63 @@ struct IOSRemoteWorkspaceShell: View {
                         guard !store.viewOnly else { return }
                         cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
                         if store.showKeyboard { followKeyboardTarget() }
+                        if store.fullscreenWindowGuideActive {
+                            triggerFullscreenWindow(atX: x, y: y)
+                        }
+                    },
+                    onPointerHover: { x, y in
+                        guard isAbsoluteIndirectPointerActive, bridge.isConnected, !store.showDrawer, !store.showKeymapEditor, !store.showFloatingHandwriting else { return }
+                        if store.activePointerSource != .indirectAbsolute {
+                            store.activePointerSource = .indirectAbsolute
+                            syncHostCursorVisibility()
+                        }
+                        cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                        bridge.sendMouseAbs(x: x, y: y)
+                    },
+                    onIndirectScroll: { dx, dy in
+                        guard isAbsoluteIndirectPointerActive, bridge.isConnected, !store.showDrawer, !store.showKeymapEditor, !store.showFloatingHandwriting else { return }
+                        bridge.sendMouseWheel(dx: dx, dy: dy)
+                    },
+                    onPointerPrimaryButton: { x, y, pressed in
+                        guard bridge.isConnected else { return }
+                        if pressed {
+                            guard isAbsoluteIndirectPointerActive, !store.showDrawer, !store.showKeymapEditor, !store.showFloatingHandwriting else { return }
+                        }
+                        if store.activePointerSource != .indirectAbsolute {
+                            store.activePointerSource = .indirectAbsolute
+                            syncHostCursorVisibility()
+                        }
+                        cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                        bridge.sendMouseButtonAt(x: x, y: y, button: 1, pressed: pressed)
+                        if !pressed && store.fullscreenWindowGuideActive {
+                            triggerFullscreenWindow(atX: x, y: y)
+                        }
+                    },
+                    onPointerSecondaryButton: { x, y, pressed in
+                        guard bridge.isConnected else { return }
+                        if pressed {
+                            guard isAbsoluteIndirectPointerActive, !store.showDrawer, !store.showKeymapEditor, !store.showFloatingHandwriting else { return }
+                        }
+                        if store.activePointerSource != .indirectAbsolute {
+                            store.activePointerSource = .indirectAbsolute
+                            syncHostCursorVisibility()
+                        }
+                        cursorModel.norm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                        bridge.sendMouseButtonAt(x: x, y: y, button: 2, pressed: pressed)
+                    },
+                    hideSystemPointerInVideoRect: isAbsoluteIndirectPointerActive
+                        && bridge.isConnected
+                        && bridge.hasFirstVideoFrame
+                        && !store.showDrawer
+                        && !store.showKeymapEditor
+                        && !store.showFloatingHandwriting,
+                    isGcMouseCapturing: {
+                        isRelativeLockedMouseActive
+                            || store.externalMouseMode == .disabled
+                            || (!QlinkOrientationManager.isPad
+                                && hasConnectedHardwareMouse
+                                && store.externalMouseMode == .autoDesktopAbsolute
+                                && pointerLockManager.isSystemLocked)
                     },
                     onStageAttached: { touchScratch.stage = $0 },
                     onViewportGesture: { edgePanDriver.stop(reset: false) }

@@ -1742,6 +1742,9 @@ final class MacHostManager: ObservableObject {
     }
 
     func openSystemPrivacyPane(_ pane: MacPrivacyPane) {
+        if pane == .localNetwork {
+            sys.triggerLocalNetworkPrompt()
+        }
         sys.openSystemPrivacyPane(pane)
     }
 
@@ -1830,12 +1833,6 @@ final class MacHostManager: ObservableObject {
         }
     }
 
-    func applyAutoApproveSetting() {
-        if let h = hostHandle {
-            qlink_host_set_same_account_auto_approve(h, sameAccountAutoApprove)
-        }
-    }
-
     func startHosting(hubHttp: String, deviceName: String? = nil) {
         guard let h = hostHandle else { return }
         lastHostingHubHttp = hubHttp
@@ -1878,6 +1875,9 @@ final class MacHostManager: ObservableObject {
             let name = namePtr.map { String(cString: $0) } ?? "未知设备"
             let plat = platPtr.map { String(cString: $0) } ?? "unknown"
             Task { @MainActor in
+                if !mgr.sys.isAccessibilityGranted() {
+                    _ = mgr.sys.requestAccessibilityPermission(prompt: true, openSettings: false)
+                }
                 mgr.pendingRequest = PendingIncomingRequest(
                     sessionId: sid,
                     viewerName: name,

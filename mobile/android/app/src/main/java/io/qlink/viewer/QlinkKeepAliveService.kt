@@ -76,7 +76,9 @@ class QlinkKeepAliveService : Service() {
         val liveFileActive: Boolean
         val liveTargetName: String
         val liveFileLabel: String
+        val startedViaFgs: Boolean
         synchronized(stateLock) {
+            startedViaFgs = pendingStartForeground
             pendingStartForeground = false
             liveSessionActive = curSessionActive
             liveMicActive = curMicActive
@@ -92,18 +94,47 @@ class QlinkKeepAliveService : Service() {
         } else {
             0
         }
+        val mediaPlaybackFgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
+
+        fun tryStartForegroundWithFallbacks(notif: Notification, primaryType: Int): Boolean {
+            val types = LinkedHashSet<Int>(3).apply {
+                add(primaryType)
+                if (fallbackFgsType != 0) add(fallbackFgsType)
+                if (mediaPlaybackFgsType != 0) add(mediaPlaybackFgsType)
+            }
+            for (t in types) {
+                val n = if (t == primaryType) {
+                    notif
+                } else {
+                    buildNotification(
+                        micActive = false,
+                        fileActive = liveFileActive,
+                        targetName = targetName,
+                        fileLabel = fileLabel,
+                    )
+                }
+                val ok = runCatching {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, n, t)
+                    true
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+            return false
+        }
 
         fun satisfyFgsContractBeforeStop() {
-            if (!serviceRunning) {
+            if (!serviceRunning && startedViaFgs) {
                 val placeholder = buildNotification(
                     micActive = false,
                     fileActive = false,
                     targetName = targetName,
                     fileLabel = fileLabel,
                 )
-                runCatching {
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, placeholder, fallbackFgsType)
-                }
+                tryStartForegroundWithFallbacks(placeholder, fallbackFgsType)
             }
         }
 
@@ -152,31 +183,7 @@ class QlinkKeepAliveService : Service() {
             micPermissionGranted = hasMicPermission,
         )
 
-        val started = runCatching {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-            true
-        }.getOrElse { firstErr ->
-            // On Android 12–15+, if microphone FGS type is rejected, fall back cleanly to connectedDevice.
-            val canFallback = fgsType != fallbackFgsType && (
-                firstErr is SecurityException ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        firstErr is android.app.ForegroundServiceStartNotAllowedException)
-                )
-            if (canFallback) {
-                runCatching {
-                    val fallbackNotif = buildNotification(
-                        micActive = false,
-                        fileActive = fileActive,
-                        targetName = targetName,
-                        fileLabel = fileLabel,
-                    )
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, fallbackNotif, fallbackFgsType)
-                    true
-                }.getOrDefault(false)
-            } else {
-                false
-            }
-        }
+        val started = tryStartForegroundWithFallbacks(notification, fgsType)
 
         if (!started) {
             stopAndClear(startId)
@@ -365,23 +372,20 @@ class QlinkKeepAliveService : Service() {
                 putExtra(EXTRA_TARGET_NAME, curTargetName)
                 putExtra(EXTRA_FILE_LABEL, curFileLabel)
             }
-            if (serviceRunning) {
-                val updated = runCatching {
-                    appContext.startService(intent) != null
-                }.getOrDefault(false)
-                if (!updated) {
-                    serviceRunning = false
+            // Prefer `startService` while the app is foregrounded: onStartCommand still promotes
+            // to foreground via `startForeground()`, but if an Android 14-17 ROM rejects an FGS
+            // type, Android will NOT kill the process with ForegroundServiceDidNotStartInTimeException.
+            val startedNormal = runCatching {
+                appContext.startService(intent) != null
+            }.getOrDefault(false)
+            if (!startedNormal) {
+                serviceRunning = false
+                if (!pendingStartForeground) {
                     runCatching {
                         ContextCompat.startForegroundService(appContext, intent)
                     }.onSuccess {
                         pendingStartForeground = true
                     }
-                }
-            } else {
-                runCatching {
-                    ContextCompat.startForegroundService(appContext, intent)
-                }.onSuccess {
-                    pendingStartForeground = true
                 }
             }
         }

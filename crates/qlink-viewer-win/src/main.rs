@@ -1015,16 +1015,14 @@ async fn main() -> Result<()> {
                                                 ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
                                         }
                                         mono_frame.len = chunk_pairs as u16;
-                                        if d.try_submit_mic_frame(mono_frame) {
-                                            if let Some(out_frame) =
-                                                d.recv_clean_frame_timeout(Duration::from_millis(8))
-                                            {
-                                                for &s in out_frame.as_slice() {
-                                                    clean_stereo.push(s);
-                                                    clean_stereo.push(s);
-                                                }
-                                                continue;
+                                        if let Some(out_frame) = d
+                                            .process_mic_frame_sync(mono_frame, Duration::from_millis(8))
+                                        {
+                                            for &s in out_frame.as_slice() {
+                                                clean_stereo.push(s);
+                                                clean_stereo.push(s);
                                             }
+                                            continue;
                                         }
                                         failed = true;
                                         break;
@@ -1519,7 +1517,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-            client_version: "2.3.0".into(),
+            client_version: "2.3.1".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,

@@ -93,13 +93,6 @@ pub fn exp_flag_trigger_count(flag: ExpFlag) -> u64 {
     EXP_FLAG_TRIGGERS[flag.index()].load(Ordering::Relaxed)
 }
 
-/// Resets all experimental flag trigger counters to zero (useful at session start / tests).
-pub fn reset_exp_flag_triggers() {
-    for c in &EXP_FLAG_TRIGGERS {
-        c.store(0, Ordering::Relaxed);
-    }
-}
-
 /// Serializable snapshot of all 7 P1.3 experimental flag trigger counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpFlagTriggerSnapshot {

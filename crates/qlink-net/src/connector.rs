@@ -909,19 +909,6 @@ pub async fn stun_discover_many(
         .mapped_addrs
 }
 
-/// Discovers our NAT-mapped public address by sending a STUN Binding Request over `mux`.
-pub async fn stun_discover(
-    mux: &MuxHandle,
-    stun_rx: &mut mpsc::Receiver<DemuxPacket>,
-    stun_server: SocketAddr,
-    timeout: Duration,
-) -> Option<SocketAddr> {
-    stun_discover_many(mux, stun_rx, &[stun_server], timeout)
-        .await
-        .into_iter()
-        .next()
-}
-
 /// Synchronously gathers zero-latency local candidates (LAN IPv4/IPv6, Public IPv6, opt-in overlay)
 /// so ConnectRequest / ConnectResponse can be sent immediately without waiting for STUN/UPnP.
 pub fn gather_instant_candidates(local_port: u16) -> (Vec<Candidate>, Vec<IpAddr>) {
@@ -1266,17 +1253,6 @@ pub async fn gather_candidates_with_report(
     }
 }
 
-/// Backward-compatible wrapper returning only the sorted `Vec<Candidate>`.
-pub async fn gather_candidates(
-    mux: &MuxHandle,
-    stun_rx: &mut mpsc::Receiver<DemuxPacket>,
-    stun_server: Option<SocketAddr>,
-) -> Vec<Candidate> {
-    gather_candidates_with_report(mux, stun_rx, stun_server)
-        .await
-        .candidates
-}
-
 fn classify_route(kind: CandidateKind, addr: SocketAddr) -> RouteKind {
     if kind == CandidateKind::Relay {
         return RouteKind::RelayBackup;
@@ -1565,7 +1541,8 @@ pub async fn prepare_relay_race(
     allow_pure_relay: bool,
 ) -> PreparedRelayRace {
     let mode = relay_mode_from_env();
-    let Some(grant) = relay_grant.filter(|g| allow_pure_relay && !g.assist_only) else {
+    let has_edge_free = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
+    let Some(grant) = relay_grant.filter(|g| (allow_pure_relay && !g.assist_only) || has_edge_free) else {
         return PreparedRelayRace {
             mode,
             masque: None,
@@ -1849,56 +1826,6 @@ pub async fn prepare_relay_race(
     }
 }
 
-/// Runs the 4-tier Free-First race (backward-compatible wrapper defaulting `local_nat` to `NatType::Unknown`).
-pub async fn race_free_first(
-    mux: &MuxHandle,
-    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
-    probe_key: [u8; 32],
-    remote_candidates: &[Candidate],
-    relay_grant: Option<&RelayGrant>,
-    force_relay: bool,
-    p2p_grace: Duration,
-) -> Result<WonPath> {
-    race_free_first_with_nat(
-        mux,
-        probe_rx,
-        probe_key,
-        remote_candidates,
-        relay_grant,
-        force_relay,
-        p2p_grace,
-        NatType::Unknown,
-    )
-    .await
-}
-
-/// Runs the upgraded 4-tier Free-First race with NAT-aware Adaptive Port Prediction
-/// and Birthday-Attack Multi-Socket Symmetric NAT traversal.
-#[allow(clippy::too_many_arguments)]
-pub async fn race_free_first_with_nat(
-    mux: &MuxHandle,
-    probe_rx: &mut mpsc::Receiver<DemuxPacket>,
-    probe_key: [u8; 32],
-    remote_candidates: &[Candidate],
-    relay_grant: Option<&RelayGrant>,
-    force_relay: bool,
-    p2p_grace: Duration,
-    local_nat: NatType,
-) -> Result<WonPath> {
-    race_free_first_with_assist(
-        mux,
-        probe_rx,
-        probe_key,
-        remote_candidates,
-        relay_grant,
-        force_relay,
-        false,
-        p2p_grace,
-        local_nat,
-    )
-    .await
-}
-
 /// Runs the 4-tier Free-First race with optional Relay-Assisted P2P hole-punching (`relay_assist`):
 /// - When `force_relay` is `true`, skips P2P and forces pure Relay (diagnostic / test mode).
 /// - When `relay_assist` is `true` (and `force_relay` is `false`), pre-warms the Relay channel
@@ -1982,7 +1909,8 @@ pub async fn race_free_first_with_trickle(
     p2p_grace: Duration,
     local_nat_hint: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<WonPath> {
-    if force_relay && (!allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only)) {
+    let has_edge_free_relay = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
+    if force_relay && (!allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only)) && !has_edge_free_relay {
         return Err(anyhow!("中转服务维护中，暂不可用"));
     }
     let read_local_nat = || NatType::from_hint(local_nat_hint.load(std::sync::atomic::Ordering::Relaxed));
@@ -2675,6 +2603,36 @@ pub async fn race_free_first_with_trickle(
     }
 
     if !allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only) {
+        // Zero-Aliyun Edge Free Relay rescue: when Hub signed a Cloudflare Worker WS or MASQUE
+        // edge endpoint (`has_edge_free_relay`), activate it on double-Symmetric-NAT failure with
+        // ZERO bytes routed through Aliyun UDP/Signal WS!
+        if has_edge_free_relay {
+            let relay_mode_edge = relay_mode_from_env();
+            if relay_mode_edge.allows_masque() && mux.has_masque_relay() {
+                mux.set_relay_route(None);
+                tracing::info!(
+                    "Direct/P2P did not complete under assist_only; activating zero-Aliyun MASQUE edge relay"
+                );
+                return Ok(WonPath {
+                    route: RouteKind::RelayBackup,
+                    peer_addr: RELAY_VIRTUAL_PEER_V4,
+                    rtt_ms: 0.0,
+                    hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
+                });
+            }
+            if mux.has_ws_relay() {
+                mux.set_relay_route(None);
+                tracing::info!(
+                    "Direct/P2P did not complete under assist_only; activating zero-Aliyun CF WebSocket edge relay"
+                );
+                return Ok(WonPath {
+                    route: RouteKind::RelayBackup,
+                    peer_addr: RELAY_VIRTUAL_PEER_V4,
+                    rtt_ms: 0.0,
+                    hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
+                });
+            }
+        }
         // Minimal-traffic Punch-Assist Bootstrap: when pure relay is disabled (`assist_only`),
         // allow a tiny hard-capped UDP control-plane bootstrap ONLY when a valid `relay_grant`
         // + `relay_assist` is active so both peers can run 256-socket role-asymmetric `PunchSync v2`

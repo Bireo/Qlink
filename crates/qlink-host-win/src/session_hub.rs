@@ -875,7 +875,6 @@ impl HostSessionHub {
 pub struct MultiVoiceMixer {
     #[cfg(windows)]
     tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>,
-    mixed_frames: AtomicU64,
 }
 
 impl Default for MultiVoiceMixer {
@@ -889,7 +888,6 @@ impl MultiVoiceMixer {
         Self {
             #[cfg(windows)]
             tx: Mutex::new(None),
-            mixed_frames: AtomicU64::new(0),
         }
     }
 
@@ -921,7 +919,6 @@ impl MultiVoiceMixer {
         if pcm.is_empty() {
             return;
         }
-        self.mixed_frames.fetch_add(1, Ordering::Relaxed);
         let scaled: Vec<i16> = pcm
             .iter()
             .map(|&s| ((s as i32 * 7) / 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16)
@@ -965,11 +962,6 @@ impl MultiVoiceMixer {
         }
         #[cfg(not(windows))]
         let _ = scaled;
-    }
-
-    #[allow(dead_code)]
-    pub fn mixed_frame_count(&self) -> u64 {
-        self.mixed_frames.load(Ordering::Relaxed)
     }
 }
 

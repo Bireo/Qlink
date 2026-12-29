@@ -88,6 +88,7 @@ pub struct NetSqc {
     first_sample_at: Option<Instant>,
     probe_rtt: Option<ProbeRttState>,
     last_probe_ended_at: Option<Instant>,
+    probe_no_drop_streak: u8,
     lan_loss_streak: u32,
     lan_rtt_streak: u32,
     wan_jitter_streak: u32,
@@ -115,6 +116,7 @@ impl NetSqc {
             first_sample_at: None,
             probe_rtt: None,
             last_probe_ended_at: None,
+            probe_no_drop_streak: 0,
             lan_loss_streak: 0,
             lan_rtt_streak: 0,
             wan_jitter_streak: 0,
@@ -150,6 +152,7 @@ impl NetSqc {
         self.first_sample_at = None;
         self.probe_rtt = None;
         self.last_probe_ended_at = None;
+        self.probe_no_drop_streak = 0;
         self.last_backoff_at = None;
         self.last_ramp_at = None;
         self.clean_since = None;
@@ -214,6 +217,7 @@ impl NetSqc {
         transport_loss_pct: f32,
         fec_unrec_frames: u32,
         local_drop_frames: u32,
+        actual_bitrate_kbps: u32,
         q_est: f64,
         ceiling: u32,
         now: Instant,
@@ -265,6 +269,7 @@ impl NetSqc {
             self.last_probe_ended_at = Some(now);
             if state.probe_min_rtt_ms + 20.0 <= state.pre_probe_rtt_ms {
                 let prev = self.total_budget_kbps;
+                self.probe_no_drop_streak = 0;
                 self.baseline_rtt_ms = state.probe_min_rtt_ms;
                 self.baseline_at_last_drop_ms = state.probe_min_rtt_ms;
                 self.rtt_win_min_ms = state.probe_min_rtt_ms;
@@ -298,6 +303,9 @@ impl NetSqc {
                     reason: "sqc_probe_rtt_queue_cleared",
                 });
             } else {
+                // High RTT did not drop during drain -> physical propagation delay (e.g. VPN/international),
+                // NOT a standing queue! Exponentially back off future ProbeRTT cycles (10s -> 25s -> 60s).
+                self.probe_no_drop_streak = self.probe_no_drop_streak.saturating_add(1).min(4);
                 self.total_budget_kbps = state.pre_probe_budget_kbps.min(ceiling);
                 return Some(SqcDecision {
                     total_budget_kbps: self.total_budget_kbps,
@@ -312,17 +320,25 @@ impl NetSqc {
             }
         }
 
-        // Trigger conditions for starting a new ProbeRTT cycle (skip during acute >=100ms bloat burst)
+        // Trigger conditions for starting a new ProbeRTT cycle (skip during acute >=100ms bloat burst,
+        // skip during idle/static low-load streams <1.5 Mbps, and exponentially back off on physical high-RTT VPN links).
+        let probe_cooldown = match self.probe_no_drop_streak {
+            0 => Duration::from_secs(10),
+            1 => Duration::from_secs(25),
+            _ => Duration::from_secs(60),
+        };
         let probe_cooled = self
             .last_probe_ended_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+            .is_none_or(|t| now.saturating_duration_since(t) >= probe_cooldown);
         let baseline_stale = self
             .last_baseline_drop_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+            .is_none_or(|t| now.saturating_duration_since(t) >= probe_cooldown);
         let initial_check_due = self.last_probe_ended_at.is_none()
             && self
                 .first_sample_at
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4));
+        let active_load_ok =
+            self.delivery_rate_ema_kbps.max(f64::from(actual_bitrate_kbps)) >= 1_500.0;
 
         if rtt_ms >= 90.0
             && rtt_ms.is_finite()
@@ -330,6 +346,7 @@ impl NetSqc {
             && transport_loss_pct < 3.0
             && fec_unrec_frames == 0
             && local_drop_frames == 0
+            && active_load_ok
             && self.total_budget_kbps > 2_500
             && probe_cooled
             && (baseline_stale || initial_check_due)
@@ -473,6 +490,7 @@ impl NetSqc {
             s.transport_loss_pct,
             s.fec_unrec_frames,
             s.local_drop_frames,
+            s.actual_bitrate_kbps,
             0.0,
             ceiling,
             now,
@@ -550,13 +568,15 @@ impl NetSqc {
         }
 
         // 4. WAN / P2P / Relay congestion response (bounded wire budget = video + FEC)
-        // On direct P2P / 5G links, require 2 consecutive mild-jitter windows before cutting
-        // bitrate so isolated 5G radio scheduling blips (20-89ms RTT delta, <3% loss) never
-        // stall bitrate climb; genuine packet loss or >=90ms RTT spike still reacts immediately.
+        // Use baseline-relative jitter thresholds (`max(90ms, 0.45*baseline)` / `max(140ms, 0.65*baseline)`)
+        // so high-RTT VPN/5G links (~220ms physical RTT) absorb normal ±95ms radio/proxy jitter at 0% loss
+        // without collapsing to 3-7fps or oscillating 1440P <-> 900P!
+        let mild_jitter_cap_ms = (self.baseline_rtt_ms * 0.45).max(90.0);
+        let severe_rtt_delta_ms = (self.baseline_rtt_ms * 0.65).max(140.0);
         if self.route == SqcRouteKind::DirectP2p
             && s.transport_loss_pct < 3.0
             && s.fec_unrec_frames <= 1
-            && rtt_delta < 90.0
+            && rtt_delta < mild_jitter_cap_ms
         {
             self.wan_jitter_streak = self.wan_jitter_streak.saturating_add(1);
             if self.wan_jitter_streak < 2 {
@@ -591,7 +611,10 @@ impl NetSqc {
             };
         }
         let prev = self.total_budget_kbps;
-        let factor = if s.transport_loss_pct >= 8.0 || s.fec_unrec_frames >= 4 || rtt_delta >= 140.0 {
+        let factor = if s.transport_loss_pct >= 8.0
+            || s.fec_unrec_frames >= 4
+            || rtt_delta >= severe_rtt_delta_ms
+        {
             0.70
         } else {
             self.tuning.wan_loss_backoff_factor.max(0.78)
@@ -744,11 +767,24 @@ impl NetSqc {
 
         let is_wifi_lan = self.route == SqcRouteKind::LanDirect
             && (self.baseline_rtt_ms >= 4.0 || (self.baseline_rtt_ms <= 0.0 && s.rtt_ms >= 4.5));
-        let (q_th, g_th, floor_kbps, fec_floor) = match self.route {
+        let (base_q_th, g_th, floor_kbps, fec_floor) = match self.route {
             SqcRouteKind::LanDirect if is_wifi_lan => (22.0_f64, 30.0_f32, 6_000.0_f64, 0.0_f32),
             SqcRouteKind::LanDirect => (6.0_f64, 18.0_f32, 12_000.0_f64, 0.0_f32),
             SqcRouteKind::DirectP2p => (23.0_f64, 28.0_f32, 1_450.0_f64, 0.08_f32),
             SqcRouteKind::RelayBackup => (23.0_f64, 24.0_f32, 1_450.0_f64, 0.08_f32),
+        };
+        // On high-baseline VPN / overseas links (>80 ms RTT) with zero/negligible loss and a flat
+        // delay gradient, allow proportional jitter (up to 40% of baseline, capped at 120 ms) before
+        // cutting bitrate so normal VPN tunnel jitter doesn't trigger false bitrate collapses.
+        let q_th = if self.route != SqcRouteKind::LanDirect
+            && self.baseline_rtt_ms > 80.0
+            && s.transport_loss_pct < 1.0
+            && s.fec_unrec_frames == 0
+            && s.gradient_ms_per_s <= g_th
+        {
+            (self.baseline_rtt_ms * 0.40).clamp(base_q_th, 120.0)
+        } else {
+            base_q_th
         };
         let q_est = if s.queue_delay_ms.is_finite() {
             s.queue_delay_ms.max(0.0)
@@ -760,6 +796,7 @@ impl NetSqc {
             s.transport_loss_pct,
             s.fec_unrec_frames,
             s.local_drop_frames,
+            s.actual_bitrate_kbps,
             q_est,
             ceiling,
             now,
@@ -789,9 +826,14 @@ impl NetSqc {
             } else {
                 self.lan_rtt_streak = 0;
             }
+            let severe_q_th = if self.route != SqcRouteKind::LanDirect && self.baseline_rtt_ms > 80.0 {
+                (self.baseline_rtt_ms * 0.65).max(120.0)
+            } else {
+                120.0
+            };
             // Preserve the fast emergency response. Only ordinary high-RTT
             // fluctuations need an extended cooldown.
-            let cooldown = if severe_loss || q_est >= 100.0 || s.rtt_ms <= 60.0 {
+            let cooldown = if severe_loss || q_est >= severe_q_th || s.rtt_ms <= 60.0 {
                 40
             } else {
                 s.rtt_ms.clamp(40.0, 500.0) as u64
@@ -816,11 +858,11 @@ impl NetSqc {
             } else {
                 (1.0 - 0.18 * excess_ratio).clamp(0.72, 0.96)
             };
-            if severe_loss || q_est >= 120.0 {
+            if severe_loss || q_est >= severe_q_th {
                 beta = beta.min(0.75);
             }
             let effective_floor = if !severe_loss
-                && q_est < 100.0
+                && q_est < severe_q_th
                 && self.delivery_rate_ema_kbps >= 1_500.0
                 && self.route != SqcRouteKind::RelayBackup
             {
@@ -1609,5 +1651,92 @@ mod tests {
                 d.reason
             );
         }
+    }
+
+    #[test]
+    fn probe_rtt_backs_off_exponentially_on_physical_high_rtt_vpn() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+
+        // Advance 40 seconds on stable 240ms VPN physical RTT with active load (>1500 kbps).
+        // First ProbeRTT fires around t=4s, then backs off to >=25s gap instead of every 10s.
+        let mut probe_starts = Vec::new();
+        for step in 0..=400u64 {
+            let ms = step * 100;
+            let d = sqc.on_delay_gradient(
+                DelayGradientSample {
+                    gradient_ms_per_s: 0.0,
+                    queue_delay_ms: 0.0,
+                    rtt_ms: 240.0,
+                    transport_loss_pct: 0.0,
+                    fec_unrec_frames: 0,
+                    local_drop_frames: 0,
+                    actual_bitrate_kbps: 8_000,
+                    bitrate_ceiling_kbps: 10_000,
+                },
+                t0 + Duration::from_millis(ms),
+            );
+            if d.reason == "sqc_probe_rtt_drain" && probe_starts.last().copied().is_none_or(|p| ms - p > 1_000) {
+                probe_starts.push(ms);
+            }
+        }
+        assert!(
+            probe_starts.len() <= 2,
+            "physical high-RTT VPN must exponentially back off ProbeRTT (got starts at {probe_starts:?})"
+        );
+        if probe_starts.len() == 2 {
+            assert!(
+                probe_starts[1] - probe_starts[0] >= 24_000,
+                "second ProbeRTT must back off to >=25s gap, got {:?}",
+                probe_starts
+            );
+        }
+    }
+
+    #[test]
+    fn high_baseline_vpn_jitter_without_loss_preserves_budget() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        let t0 = Instant::now();
+        let mut sqc = NetSqc::new(SqcRouteKind::DirectP2p, 10_000, TuningProfile::default());
+
+        // Establish 260ms baseline RTT on VPN/5G, then inject 100ms jitter (<45% of 260ms = 117ms) with 0% loss.
+        let _ = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 0.0,
+                rtt_ms: 260.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 6_000,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0,
+        );
+        let d = sqc.on_delay_gradient(
+            DelayGradientSample {
+                gradient_ms_per_s: 0.0,
+                queue_delay_ms: 100.0,
+                rtt_ms: 360.0,
+                transport_loss_pct: 0.0,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 6_000,
+                bitrate_ceiling_kbps: 10_000,
+            },
+            t0 + Duration::from_millis(200),
+        );
+        assert_ne!(
+            d.reason, "sqc_gradient_severe_cut",
+            "100ms jitter on 260ms VPN baseline with 0% loss must not trigger severe cut"
+        );
+        assert!(
+            d.total_budget_kbps >= 9_000,
+            "budget must not collapse on baseline-proportional VPN jitter (got {})",
+            d.total_budget_kbps
+        );
     }
 }

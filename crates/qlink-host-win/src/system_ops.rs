@@ -1289,39 +1289,48 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         total_sent = total_sent.saturating_add(send_vk(VK_BACK));
         std::thread::sleep(Duration::from_millis(60));
 
-        // 5. Type each UTF-16 code unit via KEYEVENTF_UNICODE with 15ms spacing, then press Enter.
+        // 5. Type each credential character: prefer hardware virtual-key + scan code for ASCII
+        //    (Windows 11 LogonUI XAML PIN boxes ignore KEYEVENTF_UNICODE / VK_PACKET!), falling back
+        //    to KEYEVENTF_UNICODE only for non-ASCII characters; then press Enter.
         for &unit in &wide {
-            unsafe {
-                let pair = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dwExtraInfo: 0,
+            let sent_hw = char::from_u32(unit as u32)
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .is_some_and(crate::input::send_ascii_via_vk_scancode);
+            if sent_hw {
+                total_sent = total_sent.saturating_add(2);
+            } else {
+                unsafe {
+                    let pair = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
                             },
                         },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dwExtraInfo: 0,
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
                             },
                         },
-                    },
-                ];
-                total_sent = total_sent.saturating_add(SendInput(
-                    &pair,
-                    std::mem::size_of::<INPUT>() as i32,
-                ));
+                    ];
+                    total_sent = total_sent.saturating_add(SendInput(
+                        &pair,
+                        std::mem::size_of::<INPUT>() as i32,
+                    ));
+                }
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -1535,6 +1544,169 @@ pub fn spawn_host_power_keepalive() {
 #[cfg(not(windows))]
 pub fn spawn_host_power_keepalive() {}
 
+/// Parses `"window:toggle_fullscreen:<nx>,<ny>"` (or `"window:toggle_fullscreen:cursor"`).
+pub fn parse_fullscreen_window_arg(arg: &str) -> Option<(f32, f32)> {
+    let rest = arg.trim().strip_prefix("window:toggle_fullscreen:")?.trim();
+    if rest.eq_ignore_ascii_case("cursor") {
+        return Some((-1.0, -1.0));
+    }
+    let (xs, ys) = rest.split_once(',')?;
+    let x: f32 = xs.trim().parse().ok()?;
+    let y: f32 = ys.trim().parse().ok()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    if x < 0.0 && y < 0.0 {
+        return Some((-1.0, -1.0));
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+}
+
+/// Authoritatively toggles maximize/fullscreen on the top-level window located at normalized
+/// `(nx, ny)` inside `mon_rect` (uses live Win32 `GetCursorPos` when `nx < 0 || ny < 0`,
+/// and falls back to current foreground window if hit-test misses).
+/// - Standard desktop apps (Chrome/Edge/VS Code/Explorer/Office/WeChat): toggles `SW_MAXIMIZE` / `SW_RESTORE`.
+/// - Borderless/exclusive fullscreen games without `WS_MAXIMIZEBOX | WS_THICKFRAME`: sends `Alt+Enter`.
+#[cfg(windows)]
+pub fn toggle_window_fullscreen_at(nx: f32, ny: f32, mon_rect: Option<(i32, i32, u32, u32)>) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VK_MENU, VK_RETURN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowLongW, IsZoomed, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT,
+        GWL_STYLE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_RESTORE, WS_MAXIMIZEBOX,
+        WS_THICKFRAME,
+    };
+
+    unsafe {
+        let pt = if nx < 0.0 && ny < 0.0 {
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur).is_ok() {
+                cur
+            } else {
+                POINT { x: 0, y: 0 }
+            }
+        } else {
+            let (mx, my, mw, mh) = mon_rect.unwrap_or_else(|| {
+                let pw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+                let ph = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+                (0, 0, pw, ph)
+            });
+            POINT {
+                x: mx + (nx.clamp(0.0, 1.0) * mw.saturating_sub(1) as f32).round() as i32,
+                y: my + (ny.clamp(0.0, 1.0) * mh.saturating_sub(1) as f32).round() as i32,
+            }
+        };
+
+        let is_shell_surface = |hwnd: HWND| -> bool {
+            if hwnd.0.is_null() {
+                return true;
+            }
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut cls) as usize;
+            if n == 0 {
+                return false;
+            }
+            let name = String::from_utf16_lossy(&cls[..n]);
+            matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+        };
+
+        let mut target = WindowFromPoint(pt);
+        if !target.0.is_null() {
+            let root = GetAncestor(target, GA_ROOT);
+            if !root.0.is_null() {
+                target = root;
+            }
+        }
+        if is_shell_surface(target) {
+            let fg = GetForegroundWindow();
+            if is_shell_surface(fg) {
+                return false;
+            }
+            target = fg;
+        }
+
+        let _ = SetForegroundWindow(target);
+        let style = GetWindowLongW(target, GWL_STYLE) as u32;
+        let is_resizable_desktop = (style & (WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0)) != 0;
+        if is_resizable_desktop {
+            let cmd = if IsZoomed(target).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            let _ = ShowWindow(target, cmd);
+            return true;
+        }
+
+        // Borderless/exclusive game or console window without maximize/resize styles:
+        // allow brief focus settle before sending hardware Alt+Enter toggle.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let seq = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0x38,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0x1C,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0x1C,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0x38,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        SendInput(&seq, std::mem::size_of::<INPUT>() as i32) > 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn toggle_window_fullscreen_at(_nx: f32, _ny: f32, _mon_rect: Option<(i32, i32, u32, u32)>) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1575,5 +1747,27 @@ mod tests {
         assert!(s.is_empty());
         // Smoke-check lock detection does not panic on current desktop.
         let _ = is_workstation_locked();
+    }
+
+    #[test]
+    fn fullscreen_window_arg_parser_clamps_valid_coords_and_rejects_malformed() {
+        assert_eq!(
+            parse_fullscreen_window_arg("window:toggle_fullscreen:0.5000,0.2500"),
+            Some((0.5, 0.25))
+        );
+        assert_eq!(
+            parse_fullscreen_window_arg("window:toggle_fullscreen:1.5,-0.2"),
+            Some((1.0, 0.0))
+        );
+        assert_eq!(
+            parse_fullscreen_window_arg("window:toggle_fullscreen:-1.0,-1.0"),
+            Some((-1.0, -1.0))
+        );
+        assert_eq!(
+            parse_fullscreen_window_arg("window:toggle_fullscreen:cursor"),
+            Some((-1.0, -1.0))
+        );
+        assert_eq!(parse_fullscreen_window_arg("window:toggle_fullscreen:nan,0.5"), None);
+        assert_eq!(parse_fullscreen_window_arg("quality:fps=60"), None);
     }
 }

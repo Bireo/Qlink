@@ -32,21 +32,8 @@ export interface TargetElementLike {
 }
 
 const MD5_HEX_RE = /^[a-f0-9]{32}$/i;
-const SESSION_CLEANUP_HOOKS: Array<() => void> = [];
 let initialized = false;
 let tripped = false;
-
-/**
- * Registers a cleanup hook invoked immediately when DevTools/tampering is detected
- * (e.g. wipe in-memory access tokens and close signaling WebSockets).
- */
-export function registerSecurityTripHook(fn: () => void): () => void {
-  SESSION_CLEANUP_HOOKS.push(fn);
-  return () => {
-    const idx = SESSION_CLEANUP_HOOKS.indexOf(fn);
-    if (idx >= 0) SESSION_CLEANUP_HOOKS.splice(idx, 1);
-  };
-}
 
 /**
  * Determines whether anti-debug protection should activate.
@@ -132,25 +119,16 @@ function renderLocked403Fallback(): void {
   }
 }
 
-async function handleDevtoolDetected(reason: string): Promise<void> {
+async function handleDevtoolDetected(_reason: string): Promise<void> {
   if (tripped) return;
   tripped = true;
 
-  // 1. Immediately run registered memory cleanup hooks
-  for (const hook of SESSION_CLEANUP_HOOKS) {
-    try {
-      hook();
-    } catch {
-      // Never allow a cleanup hook to abort lockdown
-    }
-  }
-
-  // 2. Wipe sensitive session storage keys if present
+  // 1. Wipe sensitive session storage keys if present
   try {
     sessionStorage.clear();
   } catch {}
 
-  // 3. Redirect to static 403 shield (avoid native hide/exit on false positives)
+  // 2. Redirect to static 403 shield (avoid native hide/exit on false positives)
   try {
     if (typeof window !== "undefined") {
       renderLocked403Fallback();

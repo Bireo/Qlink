@@ -267,6 +267,7 @@ final class QlinkBridge: ObservableObject {
     @Published var hostPrivacyMode: UInt32 = 0
     @Published var hostMuted = false
     @Published var hostSessionLocked = false
+    @Published var hostRunningAsSystem = true
     @Published var gamepadDriverReady = false
 
     @Published var ptyOutput = ""
@@ -497,8 +498,14 @@ final class QlinkBridge: ObservableObject {
                 if authRejectedMessage != nil { authRejectedMessage = nil }
             }
             if let authMsg = obj["auth_message"] as? String, !authMsg.isEmpty, authMsg != "ok" {
-                lastHostStatusMessage = authMsg
-                hostStatusMessageSeq &+= 1
+                if authMsg == "sys_service:0" {
+                    hostRunningAsSystem = false
+                } else if authMsg == "sys_service:1" {
+                    hostRunningAsSystem = true
+                } else {
+                    lastHostStatusMessage = authMsg
+                    hostStatusMessageSeq &+= 1
+                }
             }
             if let m = obj["privacy_mode"] as? NSNumber, hostPrivacyMode != m.uint32Value { hostPrivacyMode = m.uint32Value }
             if let m = obj["host_muted"] as? Bool, hostMuted != m { hostMuted = m }
@@ -685,6 +692,7 @@ final class QlinkBridge: ObservableObject {
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
+        hostRunningAsSystem = true
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
@@ -1149,6 +1157,17 @@ final class QlinkBridge: ObservableObject {
         arg.withCString { qlink_client_send_host_command(h, action, enabled, $0) }
     }
 
+    func toggleWindowFullscreen(atX x: Float, y: Float) {
+        let useLiveCursor = x < 0 && y < 0
+        let cx: Float = useLiveCursor ? -1.0 : min(1, max(0, x))
+        let cy: Float = useLiveCursor ? -1.0 : min(1, max(0, y))
+        sendHostCommand(
+            action: 0,
+            enabled: true,
+            arg: String(format: "window:toggle_fullscreen:%.4f,%.4f", locale: Locale(identifier: "en_US_POSIX"), cx, cy)
+        )
+    }
+
     func sendAnnotationStroke(strokeId: UInt64, colorArgb: UInt32 = 0xFFFF_3B5C, thickness: Float = 4.0, pointsXy: [Float]) {
         guard let h = handle, pointsXy.count >= 2 else { return }
         pointsXy.withUnsafeBufferPointer { buf in
@@ -1532,6 +1551,7 @@ final class QlinkBridge: ObservableObject {
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
+        hostRunningAsSystem = true
         ptyConnected = false
         authChallengeRequired = false
         authRejectedMessage = nil

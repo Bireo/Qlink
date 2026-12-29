@@ -139,14 +139,6 @@ pub fn wallpaper_meta(id: &str) -> &'static PrivacyWallpaperMeta {
         .unwrap_or(&PRIVACY_WALLPAPERS[0])
 }
 
-pub fn wallpaper_index(id: &str) -> usize {
-    let norm = normalize_wallpaper_id(id);
-    PRIVACY_WALLPAPERS
-        .iter()
-        .position(|w| w.id == norm)
-        .unwrap_or(0)
-}
-
 #[cfg(feature = "privacy-wallpapers-full")]
 pub fn full_wallpaper_jpeg(id: &str) -> Option<&'static [u8]> {
     match normalize_wallpaper_id(id) {

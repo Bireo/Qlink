@@ -389,10 +389,17 @@ final class SystemPermissionsManager: ObservableObject {
         let ctx = LAContext()
         ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "验证身份以确认\(state.title)可用于自动解锁被控电脑") { [weak self] ok, _ in
             Task { @MainActor in
+                if ok {
+                    UserDefaults.standard.set(true, forKey: "qlink.ios.biometricsVerifiedOnce")
+                }
                 self?.refreshNonIntrusiveStatuses()
                 completion?(ok)
             }
         }
+    }
+
+    var biometricsVerifiedOnce: Bool {
+        UserDefaults.standard.bool(forKey: "qlink.ios.biometricsVerifiedOnce")
     }
 
     static func openAppSettings() {

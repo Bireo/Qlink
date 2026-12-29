@@ -29,263 +29,6 @@ fn to_wide_path(p: &Path) -> Vec<u16> {
         .collect()
 }
 
-#[cfg(windows)]
-#[allow(dead_code)]
-mod win_chrome {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-
-    #[repr(C)]
-    struct WinRect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    struct DwmMargins {
-        cx_left_width: i32,
-        cx_right_width: i32,
-        cy_top_height: i32,
-        cy_bottom_height: i32,
-    }
-
-    type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
-        fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
-        fn SetClassLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> usize;
-        fn CallWindowProcW(
-            prev: WndProcFn,
-            hwnd: *mut c_void,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> isize;
-        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn GetClientRect(hwnd: *mut c_void, rect: *mut WinRect) -> i32;
-        fn FillRect(hdc: *mut c_void, rect: *const WinRect, hbr: *mut c_void) -> i32;
-        fn SetWindowPos(
-            hwnd: *mut c_void,
-            insert_after: *mut c_void,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-        fn RedrawWindow(
-            hwnd: *mut c_void,
-            update_rect: *const WinRect,
-            update_rgn: *mut c_void,
-            flags: u32,
-        ) -> i32;
-        fn EnumChildWindows(
-            parent: *mut c_void,
-            cb: unsafe extern "system" fn(*mut c_void, isize) -> i32,
-            lparam: isize,
-        ) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateSolidBrush(color: u32) -> *mut c_void;
-    }
-
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut c_void,
-            attribute: u32,
-            pv_attribute: *const c_void,
-            cb_attribute: u32,
-        ) -> i32;
-        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const DwmMargins) -> i32;
-    }
-
-    const GWL_EXSTYLE: i32 = -20;
-    const GWLP_WNDPROC: i32 = -4;
-    const GCLP_HBRBACKGROUND: i32 = -10;
-    const WS_EX_WINDOWEDGE: isize = 0x0000_0100;
-    const WS_EX_CLIENTEDGE: isize = 0x0000_0200;
-    const WS_EX_STATICEDGE: isize = 0x0002_0000;
-    const WM_ERASEBKGND: u32 = 0x0014;
-    const WM_NCCALCSIZE: u32 = 0x0083;
-    const WM_NCPAINT: u32 = 0x0085;
-    const WM_NCACTIVATE: u32 = 0x0086;
-
-    const COLORREF_DARK_BG: u32 = 0x0026_1B16;
-    const COLORREF_LIGHT_BG: u32 = 0x00FF_FBF8;
-    const COLORREF_LIGHT_BORDER: u32 = 0x00E4_DDD6;
-    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-
-    const RDW_INVALIDATE: u32 = 0x0001;
-    const RDW_ERASE: u32 = 0x0004;
-    const RDW_ALLCHILDREN: u32 = 0x0080;
-    const RDW_UPDATENOW: u32 = 0x0100;
-    const RDW_FRAME: u32 = 0x0400;
-
-    static IS_DARK: AtomicBool = AtomicBool::new(false);
-    static DARK_BRUSH: AtomicIsize = AtomicIsize::new(0);
-    static LIGHT_BRUSH: AtomicIsize = AtomicIsize::new(0);
-    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-
-    unsafe fn theme_brush(dark: bool) -> *mut c_void {
-        let slot = if dark { &DARK_BRUSH } else { &LIGHT_BRUSH };
-        let existing = slot.load(Ordering::Acquire);
-        if existing != 0 {
-            return existing as *mut c_void;
-        }
-        let created = CreateSolidBrush(if dark {
-            COLORREF_DARK_BG
-        } else {
-            COLORREF_LIGHT_BG
-        });
-        if !created.is_null() {
-            slot.store(created as isize, Ordering::Release);
-        }
-        created
-    }
-
-    unsafe extern "system" fn paint_child_bg_proc(child_hwnd: *mut c_void, lparam: isize) -> i32 {
-        if lparam != 0 {
-            SetClassLongPtrW(child_hwnd, GCLP_HBRBACKGROUND, lparam);
-        }
-        1
-    }
-
-    unsafe extern "system" fn frameless_wndproc(
-        hwnd: *mut c_void,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
-        let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
-        let call_orig = |wp: usize, lp: isize| -> isize {
-            if orig_ptr != 0 {
-                let orig: WndProcFn = std::mem::transmute(orig_ptr);
-                CallWindowProcW(orig, hwnd, msg, wp, lp)
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        };
-
-        match msg {
-            WM_NCCALCSIZE => 0,
-            WM_NCPAINT => 0,
-            WM_NCACTIVATE => call_orig(wparam, -1),
-            WM_ERASEBKGND => {
-                let brush = theme_brush(IS_DARK.load(Ordering::Acquire));
-                if !brush.is_null() && wparam != 0 {
-                    let mut rc = WinRect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    if GetClientRect(hwnd, &mut rc) != 0 {
-                        FillRect(wparam as *mut c_void, &rc, brush);
-                        return 1;
-                    }
-                }
-                call_orig(wparam, lparam)
-            }
-            _ => call_orig(wparam, lparam),
-        }
-    }
-
-    pub fn apply(win: &tauri::WebviewWindow, dark: bool) {
-        IS_DARK.store(dark, Ordering::Release);
-        let Ok(hwnd) = win.hwnd() else {
-            return;
-        };
-        let raw_hwnd = hwnd.0 as *mut c_void;
-        if raw_hwnd.is_null() {
-            return;
-        }
-        unsafe {
-            let ex_style = GetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE);
-            let clean_ex = ex_style & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
-            if clean_ex != ex_style {
-                SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, clean_ex);
-            }
-
-            if SUBCLASSED_HWND
-                .compare_exchange(0, raw_hwnd as isize, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let prev = SetWindowLongPtrW(
-                    raw_hwnd,
-                    GWLP_WNDPROC,
-                    frameless_wndproc as *const () as usize as isize,
-                );
-                if prev != 0 {
-                    ORIG_WNDPROC.store(prev, Ordering::Release);
-                }
-            }
-
-            let brush = theme_brush(dark);
-            if !brush.is_null() {
-                SetClassLongPtrW(raw_hwnd, GCLP_HBRBACKGROUND, brush as isize);
-                EnumChildWindows(raw_hwnd, paint_child_bg_proc, brush as isize);
-            }
-
-            let ncrp_enabled: i32 = 2;
-            let use_dark: i32 = if dark { 1 } else { 0 };
-            let corner_pref: u32 = 2; // DWMWCP_ROUND
-            let bg_colorref: u32 = if dark {
-                COLORREF_DARK_BG
-            } else {
-                COLORREF_LIGHT_BG
-            };
-            let border_color: u32 = if dark {
-                DWMWA_COLOR_NONE
-            } else {
-                COLORREF_LIGHT_BORDER
-            };
-            let margins = DwmMargins {
-                cx_left_width: 0,
-                cx_right_width: 0,
-                cy_top_height: 0,
-                cy_bottom_height: 1,
-            };
-
-            let _ = DwmSetWindowAttribute(raw_hwnd, 2, &ncrp_enabled as *const _ as *const _, 4);
-            let _ = DwmExtendFrameIntoClientArea(raw_hwnd, &margins);
-            let _ = DwmSetWindowAttribute(raw_hwnd, 20, &use_dark as *const _ as *const _, 4);
-            let _ = DwmSetWindowAttribute(raw_hwnd, 33, &corner_pref as *const _ as *const _, 4);
-            let _ = DwmSetWindowAttribute(raw_hwnd, 34, &border_color as *const _ as *const _, 4);
-            let _ = DwmSetWindowAttribute(raw_hwnd, 35, &bg_colorref as *const _ as *const _, 4);
-
-            let _ = SetWindowPos(
-                raw_hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = RedrawWindow(
-                raw_hwnd,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
-            );
-        }
-    }
-}
-
 static ICON_LIGHT_RGBA: &[u8] = include_bytes!("../../icons/icon-light-64.rgba");
 static ICON_DARK_RGBA: &[u8] = include_bytes!("../../icons/icon-dark-64.rgba");
 
@@ -1166,8 +909,30 @@ pub fn install_host_service(install_dir: &Path) -> bool {
             }
             let _ = harden_service_path_dacl(&host_bin, false);
             let mut cmd = Command::new(&host_bin);
-            cmd.arg("--install-service")
+            cmd.arg("--install-service");
+            // On upgrades where `QlinkHostService` already has a custom `--hub-url` configured,
+            // omit `--hub-url` so `service_win::preserve_upgrade_service_args` preserves the user's
+            // existing Hub/identity settings. On fresh or unconfigured installs, pass the default
+            // Hub URL so the service immediately registers as `SERVICE_AUTO_START` under SYSTEM.
+            let already_configured = Command::new("sc.exe")
+                .args(["qc", "QlinkHostService"])
                 .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--hub-url"));
+            if !already_configured {
+                cmd.arg("--hub-url").arg("wss://8.156.41.13/ws");
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    let id_path = std::path::PathBuf::from(appdata)
+                        .join("qlink")
+                        .join("Qlink")
+                        .join("config")
+                        .join("host-identity.json");
+                    cmd.arg("--identity").arg(&id_path);
+                }
+            }
+            cmd.creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());

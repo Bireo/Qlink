@@ -526,6 +526,7 @@ fn phase3a_rt3_dual_thread_4slot_vram_ring_2k_120fps_real_encode_and_teardown_st
             cursor_baked_needed: false,
             cursor_patch: None,
             force_idr: i == 0 || i == 90,
+            ..Default::default()
         };
         if i % 30 == 15 {
             // Mix live 2K HDR FP16 frames right into the 4-slot ring!
@@ -607,6 +608,7 @@ fn phase3a_rt3_dual_thread_4slot_vram_ring_2k_120fps_real_encode_and_teardown_st
                     cursor_baked_needed: false,
                     cursor_patch: None,
                     force_idr: f == 0,
+                    ..Default::default()
                 },
             );
         }

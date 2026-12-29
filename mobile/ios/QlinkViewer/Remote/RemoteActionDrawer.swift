@@ -91,16 +91,14 @@ struct IOSRemoteActionDrawerHost: View {
     @State private var pwdDraft = ""
     @State private var showCreateProfileAlert = false
     @State private var newProfileNameDraft = ""
-    @State private var mouseSliderMode: Int = 0
+    @State private var showTouchModeInfo = false
     @State private var customBitrateDebounceTask: Task<Void, Never>? = nil
 
     private var current: IOSDrawerRoute { stack.last ?? .main }
 
     private func push(_ r: IOSDrawerRoute) {
         if let existingIdx = stack.firstIndex(of: r) {
-            withAnimation(.easeOut(duration: 0.16)) {
-                stack = Array(stack.prefix(existingIdx + 1))
-            }
+            stack = Array(stack.prefix(existingIdx + 1))
             onRouteCanExpandChanged?(r.allowsExpandedHeight)
             return
         }
@@ -108,16 +106,12 @@ struct IOSRemoteActionDrawerHost: View {
         if r.allowsExpandedHeight {
             onRequestExpand?()
         }
-        withAnimation(.easeOut(duration: 0.18)) {
-            stack.append(r)
-        }
+        stack.append(r)
     }
 
     private func pop() {
         if stack.count > 1 {
-            withAnimation(.easeOut(duration: 0.16)) {
-                stack.removeLast()
-            }
+            stack.removeLast()
             onRouteCanExpandChanged?(current.allowsExpandedHeight)
         } else {
             onCloseDrawer()
@@ -161,9 +155,13 @@ struct IOSRemoteActionDrawerHost: View {
     }
 
     var body: some View {
-        ZStack {
+        // Render only the active route inside an opaque container (no ZStack .id cross-fade)
+        // so high-frequency 10Hz telemetry updates NEVER leave parent-page text bleeding through!
+        Group {
             pageView(for: current)
-                .id(current)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(embeddedInSheet ? RemotePalette.drawerBg.opacity(0.98) : RemotePalette.drawerBg)
+                .transition(.identity)
         }
         .background(embeddedInSheet ? Color.clear : RemotePalette.drawerBg.opacity(0.97))
         .clipShape(RoundedRectangle(cornerRadius: embeddedInSheet ? 0 : 16, style: .continuous))
@@ -372,17 +370,35 @@ struct IOSRemoteActionDrawerHost: View {
 
                     // Touch / Mouse Pointer Card
                     VStack(spacing: 0) {
-                        RemoteSegmentedBarView(
-                            options: [.init(0, "屏幕触控"), .init(1, "鼠标指针")],
-                            selectedIndex: store.inputMode == .touch ? 0 : 1
-                        ) { idx in
-                            let nextMode: IOSControlInputMode = idx == 0 ? .touch : .mousePointer
-                            store.inputMode = nextMode
-                            if nextMode == .mousePointer {
-                                store.precisionPointerMode = false
-                                store.tabletTouchMode = false
+                        HStack(spacing: 7) {
+                            RemoteSegmentedBarView(
+                                options: [.init(0, "屏幕触控"), .init(1, "鼠标指针")],
+                                selectedIndex: store.inputMode == .touch ? 0 : 1
+                            ) { idx in
+                                let nextMode: IOSControlInputMode = idx == 0 ? .touch : .mousePointer
+                                store.inputMode = nextMode
+                                if nextMode == .mousePointer {
+                                    store.precisionPointerMode = false
+                                    store.tabletTouchMode = false
+                                }
+                                store.persist()
                             }
-                            store.persist()
+
+                            Button {
+                                showTouchModeInfo = true
+                                store.triggerHapticSelection()
+                            } label: {
+                                Image(systemName: "exclamationmark.circle")
+                                    .font(.system(size: 16.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("操控模式说明")
+                            .popover(isPresented: $showTouchModeInfo, arrowEdge: .top) {
+                                touchModeInfoPopover
+                            }
                         }
                         .padding(8)
 
@@ -391,70 +407,64 @@ struct IOSRemoteActionDrawerHost: View {
                         if store.inputMode == .mousePointer {
                             RemoteSwitchRowView(title: "显示鼠标按键", isOn: $store.showMouseButtons) { _ in store.persist() }
                             RemoteRowDividerView()
-                            let isOpacityMode = store.showMouseButtons && mouseSliderMode == 0
                             VStack(spacing: 8) {
                                 HStack(spacing: 8) {
-                                    Text(isOpacityMode ? "按键透明度" : "指针移动速度")
+                                    Text("指针移动速度")
                                         .font(.system(size: 13.5, weight: .medium))
                                         .foregroundStyle(RemotePalette.textPrimary)
-                                    if store.showMouseButtons {
-                                        Button {
-                                            mouseSliderMode = mouseSliderMode == 0 ? 1 : 0
-                                            store.triggerHapticSelection()
-                                        } label: {
-                                            HStack(spacing: 3) {
-                                                Image(systemName: "arrow.left.arrow.right")
-                                                    .font(.system(size: 9.5, weight: .semibold))
-                                                Text(isOpacityMode ? "指针速度" : "透明度")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                            }
-                                            .foregroundStyle(RemotePalette.primaryBlue)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3.5)
-                                            .background(RemotePalette.primaryBlue.opacity(0.16), in: Capsule())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
                                     Spacer()
-                                    Text(isOpacityMode ? "\(Int(round(store.mouseButtonsOpacity * 100)))%" : String(format: "%.1fx", store.pointerSpeed))
+                                    Text(String(format: "%.1fx", store.pointerSpeed))
                                         .font(.system(size: 12.5, weight: .medium).monospacedDigit())
                                         .foregroundStyle(RemotePalette.textSecondary)
                                 }
-                                HStack(spacing: 10) {
-                                    if isOpacityMode {
-                                        Slider(value: $store.mouseButtonsOpacity, in: 0.15...1.0)
-                                            .tint(RemotePalette.primaryBlue)
-                                            .onChange(of: store.mouseButtonsOpacity) { _ in store.persist() }
-                                    } else {
-                                        Slider(value: $store.pointerSpeed, in: 0.4...2.5)
-                                            .tint(RemotePalette.primaryBlue)
-                                            .onChange(of: store.pointerSpeed) { _ in store.persist() }
-                                    }
-                                    Button {
-                                        store.resetMouseButtonPositions()
-                                        store.triggerHapticSelection()
-                                        store.showTransientToast("已重置鼠标按键位置")
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Image(systemName: "arrow.counterclockwise")
-                                                .font(.system(size: 11, weight: .semibold))
-                                            Text("重置位置")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                        }
-                                        .foregroundStyle(RemotePalette.primaryBlue)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(RemotePalette.primaryBlue.opacity(0.14), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                                Slider(value: $store.pointerSpeed, in: 0.4...2.5)
+                                    .tint(RemotePalette.primaryBlue)
+                                    .onChange(of: store.pointerSpeed) { _ in store.persist() }
                             }
                             .padding(.horizontal, 11)
                             .padding(.vertical, 9)
+
+                            if store.showMouseButtons {
+                                RemoteRowDividerView()
+                                VStack(spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Text("按键透明度")
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(RemotePalette.textPrimary)
+                                        Spacer()
+                                        Text("\(Int(round(store.mouseButtonsOpacity * 100)))%")
+                                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(RemotePalette.textSecondary)
+                                    }
+                                    HStack(spacing: 10) {
+                                        Slider(value: $store.mouseButtonsOpacity, in: 0.15...1.0)
+                                            .tint(RemotePalette.primaryBlue)
+                                            .onChange(of: store.mouseButtonsOpacity) { _ in store.persist() }
+                                        Button {
+                                            store.resetMouseButtonPositions()
+                                            store.triggerHapticSelection()
+                                            store.showTransientToast("已重置鼠标按键位置")
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "arrow.counterclockwise")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                Text("重置位置")
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                            }
+                                            .foregroundStyle(RemotePalette.primaryBlue)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(RemotePalette.primaryBlue.opacity(0.14), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                            }
                         } else {
                             RemoteSwitchRowView(
                                 title: "平板触控模式",
-                                subtitle: "原生多点触控直通 Windows（最高 5 指）",
                                 isOn: $store.tabletTouchMode
                             ) { enabled in
                                 if enabled {
@@ -466,7 +476,6 @@ struct IOSRemoteActionDrawerHost: View {
                             RemoteRowDividerView()
                             RemoteSwitchRowView(
                                 title: "精准指针",
-                                subtitle: "相对移动 · 轻点确认 · 按住拖动 · 三指轻点唤出虚拟鼠标",
                                 isOn: $store.precisionPointerMode
                             ) { enabled in
                                 if enabled {
@@ -520,15 +529,9 @@ struct IOSRemoteActionDrawerHost: View {
                             } else if !store.tabletTouchMode {
                                 RemoteRowDividerView()
                                 VStack(alignment: .leading, spacing: 7) {
-                                    HStack(spacing: 8) {
-                                        Text("单指长按动作")
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(RemotePalette.textPrimary)
-                                        Spacer()
-                                        Text(store.directTouchLongPressAction.label)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(RemotePalette.textSecondary)
-                                    }
+                                    Text("单指长按动作")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(RemotePalette.textPrimary)
                                     RemoteSegmentedBarView(
                                         options: [
                                             .init(0, IOSDirectTouchLongPressAction.leftDrag.label),
@@ -541,10 +544,6 @@ struct IOSRemoteActionDrawerHost: View {
                                         store.triggerHapticSelection()
                                         store.persist()
                                     }
-                                    Text("直触手势：三指长按触发右键菜单 · 三指轻点唤出/收起虚拟鼠标")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(RemotePalette.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 9)
@@ -1182,7 +1181,21 @@ struct IOSRemoteActionDrawerHost: View {
 
     // MARK: - Peripherals
     private var peripheralsPage: some View {
-        VStack(spacing: 0) {
+        let kbDisplay: String = {
+            if store.connectedKeyboardName != "无" { return store.connectedKeyboardName }
+            if store.externalKeyboardIsCompositeMouse { return "未连接（已过滤鼠标复合键）" }
+            return "未连接"
+        }()
+        let mouseConnected = store.connectedMouseName != "无"
+        let mouseModeIdx: Int = {
+            switch store.externalMouseMode {
+            case .autoDesktopAbsolute: return 0
+            case .gameRelativeLocked: return 1
+            case .disabled: return 2
+            }
+        }()
+
+        return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "外设", onBack: pop)
             ScrollView {
                 VStack(spacing: 10) {
@@ -1197,16 +1210,59 @@ struct IOSRemoteActionDrawerHost: View {
                         peripheralStatusRow(
                             icon: "keyboard",
                             title: "外接键盘",
-                            value: store.connectedKeyboardName == "无" ? "未连接" : store.connectedKeyboardName,
-                            hint: "连接蓝牙或有线键盘后自动直通键码"
+                            value: kbDisplay,
+                            hint: store.externalKeyboardIsCompositeMouse
+                                ? "已自动忽略蓝牙鼠标自带的复合键盘接口；按下真实实体键盘任意键会自动激活"
+                                : "连接蓝牙或有线键盘后自动直通键码"
                         )
                         RemoteRowDividerView()
                         peripheralStatusRow(
                             icon: "computermouse",
-                            title: "蓝牙鼠标",
-                            value: store.connectedMouseName == "无" ? "未连接" : store.connectedMouseName,
-                            hint: "连接蓝牙鼠标后自动直通指针"
+                            title: "外接鼠标",
+                            value: mouseConnected ? store.connectedMouseName : "未连接",
+                            hint: store.externalMouseRuntimeDetail.isEmpty
+                                ? "连接蓝牙鼠标或妙控板后自动零偏移直通，触控虚拟光标随时可用"
+                                : store.externalMouseRuntimeDetail
                         )
+                    }
+                    .remoteCard()
+
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text("外接鼠标模式")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(RemotePalette.textPrimary)
+                            RemoteSegmentedBarView(
+                                options: [
+                                    .init(0, IOSExternalMouseMode.autoDesktopAbsolute.label),
+                                    .init(1, IOSExternalMouseMode.gameRelativeLocked.label),
+                                    .init(2, IOSExternalMouseMode.disabled.label),
+                                ],
+                                selectedIndex: mouseModeIdx,
+                                height: 30
+                            ) { idx in
+                                let modes: [IOSExternalMouseMode] = [.autoDesktopAbsolute, .gameRelativeLocked, .disabled]
+                                store.externalMouseMode = modes[min(modes.count - 1, max(0, idx))]
+                                store.persist()
+                            }
+                            Text(store.externalMouseRuntimeDetail.isEmpty
+                                 ? store.externalMouseMode.description
+                                 : store.externalMouseRuntimeDetail)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(RemotePalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 9)
+
+                        RemoteRowDividerView()
+
+                        RemoteSwitchRowView(
+                            title: "外接键盘直通",
+                            icon: "keyboard.badge.ellipsis",
+                            subtitle: "关闭后仅使用虚拟键盘与系统输入法",
+                            isOn: $store.externalKeyboardEnabled
+                        ) { _ in store.persist() }
                     }
                     .remoteCard()
 
@@ -1229,12 +1285,14 @@ struct IOSRemoteActionDrawerHost: View {
                     .remoteCard()
                 }
                 .padding(12)
+                .padding(.bottom, Self.bottomSafeScrollPadding())
             }
         }
     }
 
     private func peripheralStatusRow(icon: String, title: String, value: String, hint: String) -> some View {
-        Button {
+        let isDisconnected = value.hasPrefix("未连接")
+        return Button {
             store.showTransientToast(hint)
         } label: {
             HStack(spacing: 9) {
@@ -1248,7 +1306,7 @@ struct IOSRemoteActionDrawerHost: View {
                 Spacer()
                 Text(value)
                     .font(.system(size: 12))
-                    .foregroundStyle(value == "未连接" ? RemotePalette.textSecondary : RemotePalette.onlineGreen)
+                    .foregroundStyle(isDisconnected ? RemotePalette.textSecondary : RemotePalette.onlineGreen)
                     .lineLimit(1)
             }
             .padding(.horizontal, 11)
@@ -1627,6 +1685,50 @@ struct IOSRemoteActionDrawerHost: View {
         }
     }
 
+    private var touchModeInfoPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("操控模式与手势说明")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    showTouchModeInfo = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+            }
+            RemoteRowDividerView()
+            VStack(alignment: .leading, spacing: 8) {
+                touchHelpRow("平板触控模式", "原生多点触控直通 Windows（最高支持 5 指触摸与原生滚动）。")
+                touchHelpRow("精准指针", "单指相对移动光标，轻点确认，按住拖动；三指轻点唤出或收起虚拟鼠标。")
+                touchHelpRow("屏幕直触手势", "单指长按按所选动作触发左键拖动或右键菜单；三指长按触发右键菜单；双指捏合缩放画面。")
+                touchHelpRow("鼠标指针模式", "整屏作为触控板操控指针，可配合悬浮鼠标按键与滚轮条进行精细操作。")
+            }
+        }
+        .padding(14)
+        .frame(width: 284)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(RemotePalette.drawerBg)
+        .preferredColorScheme(.dark)
+        .modifier(IOSCompactPopoverModifier())
+    }
+
+    private func touchHelpRow(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(RemotePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var autoHidePage: some View {
         VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "自动隐藏工具栏", onBack: pop)
@@ -1732,5 +1834,17 @@ struct IOSRemoteActionDrawerHost: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+    }
+}
+
+private struct IOSCompactPopoverModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(RemotePalette.drawerBg)
+        } else {
+            content
+        }
     }
 }

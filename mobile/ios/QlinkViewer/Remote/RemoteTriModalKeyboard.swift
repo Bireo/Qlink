@@ -71,44 +71,302 @@ private func iosOrderedChordVks(_ vks: [UInt32]) -> [UInt32] {
     return mods + normals
 }
 
-private struct IOSHandwritingSheet: View {
-    @Environment(\.dismiss) private var dismiss
+/// Compact non-blocking, freely draggable & resizable floating Apple Pencil handwriting panel
+/// (default 276x236pt docked at bottom-right above the keyboard shortcut bar, matching the
+/// ergonomic gray-square footprint without obscuring the remote desktop).
+struct IOSFloatingHandwritingPanel: View {
+    let containerSize: CGSize
+    let safeInsets: EdgeInsets
+    let bottomDockReserve: CGFloat
+    let onSend: (String) -> Int32
+    let onClose: () -> Void
+
+    static let defaultSize = CGSize(width: 276, height: 236)
+    private static let minSize = CGSize(width: 210, height: 170)
+    private static let maxSize = CGSize(width: 560, height: 440)
+
     @State private var draft = ""
-    @State private var errorMessage: String?
-    let send: (String) -> Int32
+    @State private var errorMessage: String? = nil
+    @State private var panelSize: CGSize = IOSFloatingHandwritingPanel.defaultSize
+    @State private var resizeStartSize: CGSize? = nil
+    @State private var resizeStartCenter: CGPoint? = nil
+    @State private var panelCenter: CGPoint? = nil
+    @State private var dragStartCenter: CGPoint? = nil
+
+    private func clampedSize(_ raw: CGSize) -> CGSize {
+        let maxW = min(Self.maxSize.width, max(Self.minSize.width, containerSize.width - safeInsets.leading - safeInsets.trailing - 24))
+        let maxH = min(Self.maxSize.height, max(Self.minSize.height, containerSize.height - safeInsets.top - safeInsets.bottom - 36))
+        return CGSize(
+            width: min(maxW, max(Self.minSize.width, raw.width)),
+            height: min(maxH, max(Self.minSize.height, raw.height))
+        )
+    }
+
+    private func defaultCenter(for size: CGSize) -> CGPoint {
+        let x = containerSize.width - safeInsets.trailing - size.width * 0.5 - 14
+        let y = containerSize.height - max(safeInsets.bottom + 54, bottomDockReserve + 48) - size.height * 0.5
+        return clampedCenter(CGPoint(x: x, y: y), for: size)
+    }
+
+    private func clampedCenter(_ raw: CGPoint, for size: CGSize) -> CGPoint {
+        let minX = safeInsets.leading + size.width * 0.5 + 8
+        let maxX = max(minX, containerSize.width - safeInsets.trailing - size.width * 0.5 - 8)
+        let minY = safeInsets.top + size.height * 0.5 + 8
+        let bottomClearance = max(safeInsets.bottom, bottomDockReserve)
+        let maxY = max(minY, containerSize.height - bottomClearance - size.height * 0.5 - 8)
+        return CGPoint(
+            x: min(maxX, max(minX, raw.x)),
+            y: min(maxY, max(minY, raw.y))
+        )
+    }
+
+    private func submitDraft() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        switch onSend(draft) {
+        case 1:
+            draft = ""
+            errorMessage = nil
+        case -1:
+            errorMessage = "文字超过 128 KB，请分段发送"
+        default:
+            errorMessage = "发送失败，请检查连接后重试"
+        }
+    }
 
     var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("请在 iPad 设置中开启 Apple Pencil「随手写」。在下方书写并核对文字，点发送后输入到远程电脑。")
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $draft)
-                    .font(.title3)
-                    .padding(8)
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.4)))
-                    .accessibilityLabel("手写文字")
-                if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
-            }
-            .padding()
-            .navigationTitle("手写输入")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+        let sz = clampedSize(panelSize)
+        let center = clampedCenter(panelCenter ?? defaultCenter(for: sz), for: sz)
+        let canSend = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        VStack(spacing: 0) {
+            // Draggable Header Bar (grab anywhere here to reposition freely)
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                    Text("手写")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("发送") {
-                        switch send(draft) {
-                        case 1: dismiss()
-                        case -1: errorMessage = "文字超过 128 KB，请分段发送"
-                        default: errorMessage = "发送失败，请检查连接后重试"
-                        }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+
+                Spacer(minLength: 4)
+
+                if !draft.isEmpty {
+                    Button {
+                        draft = ""
+                        errorMessage = nil
+                    } label: {
+                        Text("清空")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.10), in: Capsule())
                     }
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.plain)
                 }
+
+                Button(action: submitDraft) {
+                    Text("发送")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(canSend ? 1.0 : 0.42))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            (canSend ? RemotePalette.primaryBlue : Color.white.opacity(0.12)),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.10), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭手写面板")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.white.opacity(0.06))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .named("handwritingStage"))
+                    .onChanged { value in
+                        let start = dragStartCenter ?? center
+                        if dragStartCenter == nil { dragStartCenter = start }
+                        panelCenter = clampedCenter(
+                            CGPoint(x: start.x + value.translation.width, y: start.y + value.translation.height),
+                            for: sz
+                        )
+                    }
+                    .onEnded { _ in
+                        dragStartCenter = nil
+                    }
+            )
+
+            Rectangle()
+                .fill(Color.white.opacity(0.09))
+                .frame(height: 0.6)
+
+            // Dedicated Apple Pencil Scribble Writing Surface
+            ZStack(alignment: .bottomLeading) {
+                ZStack(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text("用 Apple Pencil 在此随手写…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.white.opacity(0.36))
+                            .padding(.horizontal, 13)
+                            .padding(.top, 12)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $draft)
+                        .font(.system(size: 17))
+                        .foregroundStyle(.white)
+                        .scrollContentBackground(.hidden)
+                        .background(Color.clear)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 4)
+                        .padding(.bottom, 22)
+                        .accessibilityLabel("手写文字")
+                }
+
+                // Bottom bar: error status + corner free-resize handle (double-tap resets default size)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.left.and.arrow.up.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                panelSize = Self.defaultSize
+                                panelCenter = clampedCenter(center, for: Self.defaultSize)
+                            }
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 2, coordinateSpace: .named("handwritingStage"))
+                                .onChanged { value in
+                                    let baseSize = resizeStartSize ?? sz
+                                    let baseCenter = resizeStartCenter ?? center
+                                    if resizeStartSize == nil {
+                                        resizeStartSize = baseSize
+                                        resizeStartCenter = baseCenter
+                                    }
+                                    let next = clampedSize(
+                                        CGSize(
+                                            width: baseSize.width - value.translation.width,
+                                            height: baseSize.height + value.translation.height
+                                        )
+                                    )
+                                    // Anchor top-right corner firmly while resizing from bottom-left handle
+                                    let anchorRight = baseCenter.x + baseSize.width * 0.5
+                                    let anchorTop = baseCenter.y - baseSize.height * 0.5
+                                    panelSize = next
+                                    panelCenter = clampedCenter(
+                                        CGPoint(x: anchorRight - next.width * 0.5, y: anchorTop + next.height * 0.5),
+                                        for: next
+                                    )
+                                }
+                                .onEnded { _ in
+                                    resizeStartSize = nil
+                                    resizeStartCenter = nil
+                                }
+                        )
+                        .accessibilityLabel("拖动调节大小，双击恢复默认")
+
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                    } else {
+                        Text("拖动顶栏移动 · 拖角调大小")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.white.opacity(0.35))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
             }
         }
+        .frame(width: sz.width, height: sz.height)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(red: 0.16, green: 0.17, blue: 0.19).opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+        .position(center)
         .preferredColorScheme(.dark)
+    }
+}
+
+/// System UIPasteControl wrapped to match the exact 28x28 monochrome circular style of sibling
+/// IME dock icons without triggering iOS 16+ "Allow Paste" permission banners.
+private struct IOSUnifiedPasteControl: UIViewRepresentable {
+    let iconOnly: Bool
+    let onPaste: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPaste: onPaste)
+    }
+
+    func makeUIView(context: Context) -> UIPasteControl {
+        let cfg = UIPasteControl.Configuration()
+        cfg.displayMode = iconOnly ? .iconOnly : .iconAndLabel
+        cfg.cornerStyle = .capsule
+        // Opaque high-contrast dark fill satisfies iOS 16+ backboardd UISlotView contrast checks
+        // while matching the monochrome dark-circle dock icons cleanly (zero "Allow Paste" banner).
+        cfg.baseBackgroundColor = UIColor(red: 0.20, green: 0.21, blue: 0.24, alpha: 1.0)
+        cfg.baseForegroundColor = .white
+        let control = UIPasteControl(configuration: cfg)
+        control.target = context.coordinator
+        return control
+    }
+
+    func updateUIView(_ uiView: UIPasteControl, context: Context) {
+        context.coordinator.onPaste = onPaste
+    }
+
+    final class Coordinator: NSObject, UIPasteConfigurationSupporting {
+        var onPaste: (String) -> Void
+        var pasteConfiguration: UIPasteConfiguration? = UIPasteConfiguration(forAccepting: NSString.self)
+
+        init(onPaste: @escaping (String) -> Void) {
+            self.onPaste = onPaste
+        }
+
+        func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+            itemProviders.contains { $0.canLoadObject(ofClass: NSString.self) }
+        }
+
+        func paste(itemProviders: [NSItemProvider]) {
+            for provider in itemProviders where provider.canLoadObject(ofClass: NSString.self) {
+                provider.loadObject(ofClass: NSString.self) { [weak self] obj, _ in
+                    guard let text = obj as? String, !text.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        self?.onPaste(text)
+                    }
+                }
+                break
+            }
+        }
     }
 }
 
@@ -125,7 +383,6 @@ struct IOSTriModalKeyboardPanel: View {
     @State private var imeFocusTrigger: Int = 0
     @State private var dockCollapsed = false
     @State private var showClipboardHistory = false
-    @State private var showHandwriting = false
     @State private var hasClipboardString = UIPasteboard.general.hasStrings
     @State private var editingShortcuts = false
     @State private var showAddShortcut = false
@@ -295,36 +552,18 @@ struct IOSTriModalKeyboardPanel: View {
     private func pasteButton(iconOnly: Bool, height: CGFloat) -> some View {
         if hasClipboardString {
             if iconOnly {
-                PasteButton(payloadType: String.self) { strings in
-                    Task { @MainActor in
-                        guard ensureControllable(), bridge.isConnected else { return }
-                        commitPastedText(strings.joined(separator: "\n"), fromNativePasteButton: true)
-                    }
+                IOSUnifiedPasteControl(iconOnly: true) { text in
+                    guard ensureControllable(), bridge.isConnected else { return }
+                    commitPastedText(text, fromNativePasteButton: true)
                 }
-                .labelStyle(.iconOnly)
-                .buttonBorderShape(.capsule)
-                .controlSize(.mini)
-                .tint(Color.white.opacity(0.20))
-                .foregroundStyle(.white)
-                .environment(\.colorScheme, .dark)
-                .frame(height: height)
-                .fixedSize()
+                .frame(width: max(34, height), height: max(34, height))
                 .accessibilityLabel("粘贴本机剪贴板文字")
             } else {
-                PasteButton(payloadType: String.self) { strings in
-                    Task { @MainActor in
-                        guard ensureControllable(), bridge.isConnected else { return }
-                        commitPastedText(strings.joined(separator: "\n"), fromNativePasteButton: true)
-                    }
+                IOSUnifiedPasteControl(iconOnly: false) { text in
+                    guard ensureControllable(), bridge.isConnected else { return }
+                    commitPastedText(text, fromNativePasteButton: true)
                 }
-                .labelStyle(.titleAndIcon)
-                .buttonBorderShape(.capsule)
-                .controlSize(.mini)
-                .tint(Color.white.opacity(0.20))
-                .foregroundStyle(.white)
-                .environment(\.colorScheme, .dark)
-                .frame(height: height)
-                .fixedSize()
+                .frame(width: 68, height: max(30, height))
                 .accessibilityLabel("粘贴本机剪贴板文字")
             }
         } else {
@@ -367,6 +606,47 @@ struct IOSTriModalKeyboardPanel: View {
                 // so iPadOS UIKit never rejects first-responder focus while leaving the viewport unobstructed.
                 let pillH: CGFloat = 28
                 VStack(alignment: .trailing, spacing: 6) {
+                    // Direct hardware VK_0..VK_9 PIN strip on Windows Lock Screen (bypasses third-party IME markedText issues)
+                    if bridge.hostSessionLocked && !dockCollapsed {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 3) {
+                                ForEach(0..<10, id: \.self) { digit in
+                                    let d = (digit + 1) % 10
+                                    Button {
+                                        tapKey(UInt32(0x30 + d))
+                                    } label: {
+                                        Text("\(d)")
+                                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(.white)
+                                            .frame(width: 24, height: 28)
+                                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Button { tapKey(0x08) } label: {
+                                    Image(systemName: "delete.left")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 26, height: 28)
+                                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                Button { tapKey(0x0D) } label: {
+                                    Image(systemName: "return")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 26, height: 28)
+                                        .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
+                    }
+
                     if showClipboardHistory {
                         IOSClipboardHistoryPanelView(
                             isLandscape: isLandscape,
@@ -383,7 +663,7 @@ struct IOSTriModalKeyboardPanel: View {
                     ZStack(alignment: .trailing) {
                         IOSLiveImeProxyView(
                             placeholder: "",
-                            shouldFocus: imeShouldFocus && !showHandwriting,
+                            shouldFocus: imeShouldFocus && !store.showFloatingHandwriting,
                             focusTrigger: imeFocusTrigger,
                             fontSize: 12,
                             onCommitText: { text in
@@ -402,7 +682,7 @@ struct IOSTriModalKeyboardPanel: View {
                             onSystemDismiss: {
                                 // User tapped the system keyboard's own dismiss button (`v`): sync state
                                 // immediately so SwiftUI never forces the keyboard back open!
-                                if activeTab == 0 && imeShouldFocus && !showHandwriting {
+                                if activeTab == 0 && imeShouldFocus && !store.showFloatingHandwriting {
                                     imeShouldFocus = false
                                     showClipboardHistory = false
                                     releaseSticky()
@@ -436,13 +716,18 @@ struct IOSTriModalKeyboardPanel: View {
                                         imeShouldFocus = false
                                         showClipboardHistory = false
                                         releaseSticky()
-                                        showHandwriting = true
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            store.showFloatingHandwriting.toggle()
+                                        }
                                     } label: {
                                         Image(systemName: "pencil.tip")
-                                            .font(.system(size: 14, weight: .medium))
-                                            .foregroundStyle(.white)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(store.showFloatingHandwriting ? RemotePalette.primaryBlue : .white)
                                             .frame(width: pillH, height: pillH)
-                                            .background(Color.white.opacity(0.10), in: Circle())
+                                            .background(
+                                                store.showFloatingHandwriting ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
+                                                in: Circle()
+                                            )
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("手写输入")
@@ -528,7 +813,7 @@ struct IOSTriModalKeyboardPanel: View {
                         )
                         .contentShape(Capsule())
                         .onTapGesture {
-                            guard !showHandwriting else { return }
+                            guard !store.showFloatingHandwriting else { return }
                             imeShouldFocus = true
                             imeFocusTrigger &+= 1
                         }
@@ -738,19 +1023,14 @@ struct IOSTriModalKeyboardPanel: View {
                 }
             }
         }
-        .sheet(isPresented: $showHandwriting, onDismiss: {
-            if activeTab == 0 && ensureControllable() && bridge.isConnected {
-                imeShouldFocus = true
-                imeFocusTrigger &+= 1
-            }
-        }) {
-            IOSHandwritingSheet { text in
-                guard ensureControllable(), bridge.isConnected else { return 0 }
-                return bridge.sendText(text)
-            }
-        }
         .onAppear {
             hasClipboardString = UIPasteboard.general.hasStrings
+            // On iPad, composite HID mice (e.g. ATK Nearlink) cause iPadOS to suppress the full
+            // system soft keyboard when focusing UITextView; default to the full PC keyboard tab
+            // so tapping "键盘" always presents an immediately usable keyboard.
+            if QlinkOrientationManager.isPad && store.externalKeyboardIsCompositeMouse && activeTab == 0 {
+                activeTab = 2
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
             hasClipboardString = UIPasteboard.general.hasStrings
@@ -758,8 +1038,8 @@ struct IOSTriModalKeyboardPanel: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             hasClipboardString = UIPasteboard.general.hasStrings
         }
-        .onChange(of: store.viewOnly) { if $0 { showHandwriting = false } }
-        .onChange(of: bridge.isConnected) { if !$0 { showHandwriting = false } }
+        .onChange(of: store.viewOnly) { if $0 { store.showFloatingHandwriting = false } }
+        .onChange(of: bridge.isConnected) { if !$0 { store.showFloatingHandwriting = false } }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 hasClipboardString = UIPasteboard.general.hasStrings
@@ -1003,90 +1283,6 @@ struct IOSTriModalKeyboardPanel: View {
                 .offset(x: 3, y: -3)
             }
         }
-    }
-
-    private var customShortcutPickerBar: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 5) {
-                Text("联动按键 (\(pickedKeys.count)/4)")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(RemotePalette.primaryBlue)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        if pickedKeys.isEmpty {
-                            Text("点选下方电脑键盘按键（最多 4 键同时联动）")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Color.white.opacity(0.55))
-                        } else {
-                            ForEach(Array(pickedKeys.enumerated()), id: \.element.id) { idx, item in
-                                Button {
-                                    pickedKeys.removeAll { $0.vk == item.vk }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text("\(idx + 1).\(item.label)")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 8, weight: .bold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3.5)
-                                    .background(RemotePalette.primaryBlue, in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-                if !pickedKeys.isEmpty {
-                    Button("清空") { pickedKeys.removeAll() }
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.75))
-                        .buttonStyle(.plain)
-                }
-            }
-
-            HStack(spacing: 6) {
-                TextField("按钮备注名（可选）", text: $customShortcutName)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                Button("取消") {
-                    pickedKeys.removeAll()
-                    customShortcutName = ""
-                    customPickMode = false
-                    activeTab = 1
-                }
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.8))
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(RemotePalette.cardSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .buttonStyle(.plain)
-
-                Button("保存到快捷键") {
-                    savePickedCustomShortcut()
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(
-                    pickedKeys.isEmpty ? RemotePalette.cardSurfaceAlt.opacity(0.6) : RemotePalette.primaryBlue,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
-                .disabled(pickedKeys.isEmpty)
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var pcKeyboardTabBody: some View {

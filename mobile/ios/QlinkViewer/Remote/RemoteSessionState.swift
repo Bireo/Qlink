@@ -100,6 +100,40 @@ func authenticateWithDeviceOwner(reason: String, completion: @escaping (Bool, St
 
 enum IOSControlInputMode: String { case touch, mousePointer }
 
+enum IOSExternalMouseMode: String, CaseIterable, Identifiable {
+    case autoDesktopAbsolute = "desktop_abs"
+    case gameRelativeLocked = "game_rel"
+    case disabled = "disabled"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .autoDesktopAbsolute: return "桌面绝对"
+        case .gameRelativeLocked: return "游戏锁定"
+        case .disabled: return "仅触控"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .autoDesktopAbsolute:
+            return "画布内隐藏系统圆点，零偏移绝对对齐，本地 120Hz 渲染虚拟光标（推荐办公）"
+        case .gameRelativeLocked:
+            return "启用系统指针锁定并直通原始相对位移，适合 FPS / 3D 视角游戏"
+        case .disabled:
+            return "停用外接鼠标直通，始终仅使用屏幕触控与虚拟光标"
+        }
+    }
+}
+
+enum IOSActivePointerSource: Equatable {
+    case touchVirtual
+    case indirectAbsolute
+    case gcMouseVirtualAbsolute
+    case hardwareRelativeLocked
+}
+
 enum IOSDirectTouchLongPressAction: String, CaseIterable {
     case leftDrag = "drag"
     case rightClick = "rightClick"
@@ -338,6 +372,7 @@ final class RemoteSessionStore: ObservableObject {
     // UI overlays & navigation
     @Published var showDrawer = false
     @Published var showKeyboard = false
+    @Published var showFloatingHandwriting = false
     @Published var showKeymapEditor = false
     @Published var showFileTransferModal = false
     @Published var showTerminalModal = false
@@ -417,6 +452,11 @@ final class RemoteSessionStore: ObservableObject {
     @Published var connectedGamepadCount = 0
     @Published var connectedKeyboardName = "无"
     @Published var connectedMouseName = "无"
+    @Published var externalMouseMode: IOSExternalMouseMode
+    @Published var externalKeyboardEnabled: Bool
+    @Published var externalKeyboardIsCompositeMouse = false
+    @Published var activePointerSource: IOSActivePointerSource = .touchVirtual
+    @Published var externalMouseRuntimeDetail: String = ""
 
     // Security
     @Published var autoUnlockEnabled: Bool
@@ -468,6 +508,8 @@ final class RemoteSessionStore: ObservableObject {
         quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
         adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
         micQuickBarVisible = defaults.bool(forKey: "qlink.mic.bar")
+        externalMouseMode = IOSExternalMouseMode(rawValue: defaults.string(forKey: "qlink.ext.mouse.mode") ?? "") ?? .autoDesktopAbsolute
+        externalKeyboardEnabled = defaults.object(forKey: "qlink.ext.kb.enabled") as? Bool ?? true
 
         autoUnlockEnabled = defaults.bool(forKey: "qlink.sec.autounlock")
         autoUnlockPassword = ""
@@ -712,6 +754,8 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
         defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
+        defaults.set(externalMouseMode.rawValue, forKey: "qlink.ext.mouse.mode")
+        defaults.set(externalKeyboardEnabled, forKey: "qlink.ext.kb.enabled")
         if !activeTargetDeviceId.isEmpty {
             defaults.set(autoUnlockEnabled, forKey: "qlink.sec.autounlock.\(activeTargetDeviceId)")
             saveUnlockPasswordToKeychain(autoUnlockPassword, deviceId: activeTargetDeviceId)
@@ -1108,7 +1152,17 @@ final class RemoteSessionStore: ObservableObject {
         "qlink.mouse.pos.\(isLandscape ? "land" : "port").\(id.rawValue)"
     }
 
-    func defaultMouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool) -> CGPoint {
+    func defaultMouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool, isPad: Bool = false) -> CGPoint {
+        if isLandscape && isPad {
+            // iPad 4:3 / 10:7 landscape: keep buttons tucked along bottom/right ergonomic edges
+            // so they never float directly over the center desktop editing area.
+            switch id {
+            case .left: return CGPoint(x: 0.36, y: 0.90)
+            case .right: return CGPoint(x: 0.45, y: 0.90)
+            case .middle: return CGPoint(x: 0.85, y: 0.56)
+            case .scroll: return CGPoint(x: 0.92, y: 0.56)
+            }
+        }
         switch (isLandscape, id) {
         // Portrait: symmetrically aligned inside the bottom black bar below the 16:9 remote desktop
         // and cleanly above the bottom action bar (never overlaps bottom-right desktop taskbar icons).
@@ -1116,7 +1170,7 @@ final class RemoteSessionStore: ObservableObject {
         case (false, .middle): return CGPoint(x: 0.40, y: 0.82)
         case (false, .right): return CGPoint(x: 0.60, y: 0.82)
         case (false, .scroll): return CGPoint(x: 0.80, y: 0.82)
-        // Landscape: right-thumb ergonomic cluster clear of the right action rail and trailing safe area.
+        // Landscape (iPhone): right-thumb ergonomic cluster clear of the right action rail and trailing safe area.
         case (true, .left): return CGPoint(x: 0.50, y: 0.82)
         case (true, .right): return CGPoint(x: 0.62, y: 0.82)
         case (true, .middle): return CGPoint(x: 0.72, y: 0.56)
@@ -1124,7 +1178,7 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
-    func mouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool) -> CGPoint {
+    func mouseControlPosition(for id: IOSMouseControlId, isLandscape: Bool, isPad: Bool = false) -> CGPoint {
         let key = mouseControlPosKey(id, isLandscape: isLandscape)
         if let arr = defaults.array(forKey: key) as? [Double], arr.count == 2 {
             return CGPoint(
@@ -1132,7 +1186,7 @@ final class RemoteSessionStore: ObservableObject {
                 y: min(0.96, max(0.06, arr[1]))
             )
         }
-        return defaultMouseControlPosition(for: id, isLandscape: isLandscape)
+        return defaultMouseControlPosition(for: id, isLandscape: isLandscape, isPad: isPad)
     }
 
     func setMouseControlPosition(_ pt: CGPoint, for id: IOSMouseControlId, isLandscape: Bool) {

@@ -1531,18 +1531,6 @@ impl DedicatedPresenter {
         None
     }
 
-    #[allow(dead_code)]
-    pub fn clear_video(&self) {
-        let (lock, cv) = &*self.shared;
-        if let Ok(mut st) = lock.lock() {
-            st.gpu_surface = None;
-            st.cpu_bgra = None;
-            st.has_cpu_uploaded = false;
-            st.frame_seq = st.frame_seq.wrapping_add(1);
-            cv.notify_one();
-        }
-    }
-
     pub fn set_scale_fill(&self, fill: bool) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {

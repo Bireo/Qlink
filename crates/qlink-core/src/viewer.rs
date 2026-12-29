@@ -677,11 +677,16 @@ impl ViewerSession {
             return Err(anyhow!("不能远程控制本机设备"));
         }
 
-        // Reconcile local policy with Hub's live grant (`assist_only = true` overrides stale local
-        // `allow_pure_relay = true` cache so we never stall 6s probing disabled WS/UDP pure relay).
+        // Reconcile local policy with Hub's live grant (`assist_only = true` blocks Aliyun
+        // paid UDP/MASQUE media relay, while still permitting zero-Aliyun CF-WS edge relay
+        // when Hub explicitly issued `relay_tls_addr` so double-symmetric NAT peers stay reachable).
         let effective_allow_pure_relay =
             allow_pure_relay && resp.relay_grant.as_ref().is_none_or(|g| !g.assist_only);
-        if !effective_allow_pure_relay {
+        let has_edge_free_relay = resp
+            .relay_grant
+            .as_ref()
+            .is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
+        if !effective_allow_pure_relay && !has_edge_free_relay {
             mux_handle.set_ws_relay(None);
         }
 
@@ -836,13 +841,15 @@ impl ViewerSession {
         // Skip blocking 500-900ms MASQUE/CF-WS pre-dial before P2P race ONLY when local & remote
         // actually share a plausible LAN subnet (never let a home PC's `192.168.x.x` trick a 4G/5G
         // phone into skipping relay pre-warm!).
-        if effective_allow_pure_relay && (opts.force_relay || !same_lan_possible) {
+        if (effective_allow_pure_relay || has_edge_free_relay)
+            && (opts.force_relay || !same_lan_possible)
+        {
             let prepared = prepare_relay_race(
                 &mux_handle,
                 resp.relay_grant.as_ref(),
                 sid16,
                 'v',
-                effective_allow_pure_relay,
+                effective_allow_pure_relay || has_edge_free_relay,
             )
             .await;
             if let Some(mh) = prepared.masque {
@@ -1657,11 +1664,12 @@ impl ViewerSession {
                 None => None,
             },
         };
-        let allow_full_relay_rescue = effective_allow_pure_relay;
-        let assist_bootstrap_only = won.route == RouteKind::RelayBackup && !allow_full_relay_rescue;
-        let need_session_relay =
-            won.route == RouteKind::RelayBackup || allow_full_relay_rescue || persistent_bgp_assist;
-        let armed_relay = if allow_full_relay_rescue {
+        let allow_edge_relay_session =
+            effective_allow_pure_relay || (has_edge_free_relay && cf_relay_connected);
+        let assist_bootstrap_only = won.route == RouteKind::RelayBackup && !allow_edge_relay_session;
+        let need_aliyun_udp_reg =
+            effective_allow_pure_relay || persistent_bgp_assist || (won.route == RouteKind::RelayBackup && !cf_relay_connected);
+        let armed_relay = if effective_allow_pure_relay {
             resolved_grant_relay.clone()
         } else if persistent_bgp_assist {
             // User explicitly opted into "中转辅助优化": keep `relay` populated for `0x06` BGP Assist only.
@@ -1670,14 +1678,14 @@ impl ViewerSession {
             }
             None
         } else {
-            // Default direct P2P with pure relay OFF and assist OFF: release connection-time relay assist
-            // immediately so ZERO relay packets or keepalives remain active after P2P wins!
-            if won.route != RouteKind::RelayBackup {
+            // Pure Aliyun relay OFF and assist OFF: release Aliyun UDP relay route immediately so
+            // ZERO Aliyun UDP packets or keepalives remain active (CF edge WS stays active if used).
+            if won.route != RouteKind::RelayBackup || cf_relay_connected {
                 mux_handle.set_relay_route(None);
             }
             None
         };
-        if won.route != RouteKind::LanDirect && need_session_relay {
+        if won.route != RouteKind::LanDirect && need_aliyun_udp_reg {
             if let Some(ref r) = resolved_grant_relay {
                 let reg_mux = mux_handle.clone();
                 let srv = r.server_addr;
@@ -3246,7 +3254,7 @@ impl ViewerSession {
             let dn_seen = seen_remote_direct.clone();
             let dn_cand_book = host_cand_book.clone();
             let dn_local = local_addrs_for_punch.clone();
-            let dn_allow_bridge = allow_full_relay_rescue;
+            let dn_allow_bridge = effective_allow_pure_relay;
             let dn_host_supports_relay_rollback = host_supports_relay_rollback.clone();
             let dn_target_id = opts.target_device_id.clone();
             let dn_same_lan = same_lan_possible;
@@ -3479,7 +3487,6 @@ impl ViewerSession {
                                     }
                                 }
                                 dn_nat_atomic.store(0, Ordering::Relaxed);
-                                qlink_net::netcheck::invalidate_netcheck_cache();
                                 clear_peer_birthday_cooldown(&dn_target_id);
                                 // Purge stale pre-handover direct peer addresses and rebind a fresh
                                 // UDP socket onto the newly active OS network interface (matching Host).

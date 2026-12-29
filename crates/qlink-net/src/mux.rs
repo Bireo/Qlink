@@ -1501,17 +1501,6 @@ fn rebind_plain_fallback_direct_slot(
     }
 }
 
-#[allow(dead_code)]
-fn bind_dual_stack_std(port: u16, buf_bytes: usize) -> io::Result<std::net::UdpSocket> {
-    #[cfg(windows)]
-    if !crate::win_rio::is_win_rio_disabled() {
-        if let Ok(std_sock) = try_bind_rio_dual_stack_std(port, buf_bytes) {
-            return Ok(std_sock);
-        }
-    }
-    bind_dual_stack_std_plain(port, buf_bytes)
-}
-
 fn bind_dual_stack_tokio(port: u16, buf_bytes: usize) -> io::Result<(UdpSocket, bool)> {
     #[cfg(windows)]
     if !crate::win_rio::is_win_rio_disabled() {

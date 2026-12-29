@@ -14,6 +14,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class ControlInputMode { TOUCH, MOUSE_POINTER }
+enum class ExternalMouseMode(val id: String, val label: String, val description: String) {
+    AUTO_DESKTOP_ABSOLUTE("desktop_abs", "桌面绝对", "画布内隐藏系统光标，零偏移绝对对齐，本地渲染虚拟光标（推荐办公）"),
+    GAME_RELATIVE_LOCKED("game_rel", "游戏锁定", "请求系统指针捕获并直通原始相对位移，适合 FPS / 3D 视角游戏"),
+    DISABLED("disabled", "仅触控", "停用外接鼠标直通，仅使用屏幕触控与虚拟光标"),
+}
 enum class QualityPreset(val label: String, val subLabel: String, val bitrateKbps: Int, val isAuto: Boolean) {
     AUTO("自动", "智能", 14000, true),
     SMOOTH("流畅", "6M", 6000, false),
@@ -130,12 +135,6 @@ data class ExtendedTelemetry(
         get() = if (frameDelayMs > 0.05f) frameDelayMs else additiveLatencyTotalMs
 }
 
-data class QuickLaunchApp(
-    val id: String,
-    val name: String,
-    val command: String,
-)
-
 data class ActivePortForward(
     val localPort: Int,
     val remoteHost: String,
@@ -240,6 +239,14 @@ class RemoteSessionController(
     var connectedGamepadCount by mutableIntStateOf(0)
     var connectedKeyboardName by mutableStateOf("无")
     var connectedMouseName by mutableStateOf("无")
+    var externalMouseMode by mutableStateOf(
+        ExternalMouseMode.entries.firstOrNull {
+            it.id == (prefs.getString("external_mouse_mode", "desktop_abs") ?: "desktop_abs")
+        } ?: ExternalMouseMode.AUTO_DESKTOP_ABSOLUTE,
+    )
+    var externalKeyboardEnabled by mutableStateOf(prefs.getBoolean("external_keyboard_enabled", true))
+    var externalMousePointerActive by mutableStateOf(false)
+    var externalMousePointerCaptured by mutableStateOf(false)
     var gamepadDriverReady by mutableStateOf(false)
 
     // Security settings (auto-unlock persisted per target device with legacy global fallback)
@@ -356,13 +363,6 @@ class RemoteSessionController(
     }
 
     /**
-     * Sets the active target device and silently loads its per-device quality & auto-unlock memory.
-     */
-    fun setActiveTargetDevice(targetDeviceId: String) {
-        loadDeviceQuality(targetDeviceId)
-    }
-
-    /**
      * Silently loads per-device quality & auto-unlock memory (completely isolated per targetDeviceId;
      * unseen devices cleanly default to AUTO / 60fps / 100%, with legacy global auto-unlock fallback on first load).
      */
@@ -459,6 +459,8 @@ class RemoteSessionController(
             .putBoolean("quick_switch_screen", quickSwitchScreenInTopBar)
             .putBoolean("adaptive_notch", adaptiveNotchAvoidance)
             .putBoolean("mic_quick_bar", micQuickBarVisible)
+            .putString("external_mouse_mode", externalMouseMode.id)
+            .putBoolean("external_keyboard_enabled", externalKeyboardEnabled)
             .putBoolean("lock_on_disconnect", lockOnDisconnect)
             .putBoolean("host_muted", hostMuted)
             .putBoolean("restore_host_sound", restoreHostSoundOnExit)
@@ -817,12 +819,29 @@ class RemoteSessionController(
         return true
     }
 
+    fun consumeFullscreenWindowToggle(nx: Float, ny: Float): Boolean {
+        if (!fullscreenWindowGuideActive || viewOnly) return false
+        fullscreenWindowGuideActive = false
+        val arg = if (nx < 0f && ny < 0f) {
+            "window:toggle_fullscreen:-1.0000,-1.0000"
+        } else {
+            String.format(
+                java.util.Locale.US,
+                "window:toggle_fullscreen:%.4f,%.4f",
+                nx.coerceIn(0f, 1f),
+                ny.coerceIn(0f, 1f),
+            )
+        }
+        nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_QUALITY, true, arg)
+        return true
+    }
+
     var cameraCapturing by mutableStateOf(false)
 
     fun syncHostCursorVisibility() {
-        // Hide Windows native cursor whenever virtual cursor is active (pointer mode, touch virtual mouse, or 2-finger precision arrow)
-        val useVirtualCursor = !viewOnly && !cameraCapturing &&
-            (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch || precisionPointerMode)
+        val lockedGameMouse = externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED && externalMousePointerCaptured
+        val useVirtualCursor = !viewOnly && !cameraCapturing && !lockedGameMouse &&
+            (inputMode == ControlInputMode.MOUSE_POINTER || virtualMouseInTouch || precisionPointerMode || externalMousePointerActive)
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_CURSOR_VISIBLE, !useVirtualCursor, "")
     }
 

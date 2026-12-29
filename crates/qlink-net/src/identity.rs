@@ -710,11 +710,6 @@ pub fn low_latency_transport_with_profile_and_bridge(
 /// Separate LEDBAT++ congestion-domain transport for `qlink-bulk/2` (files, terminal, port-forward).
 /// Targets < 10ms queuing delay with real-time `QLINK_DISABLE_BULK_LEDBAT` fallback to BBRv1,
 /// while `LinkCoordinator` enforces 10/20ms preemption and residual bandwidth budgeting.
-#[allow(dead_code)]
-fn bulk_transport_with_mtu(initial_mtu: u16) -> Result<quinn::TransportConfig> {
-    bulk_transport_with_mtu_and_bridge(initial_mtu, None)
-}
-
 pub fn bulk_transport_with_mtu_and_bridge(
     initial_mtu: u16,
     cc_bridge: Option<Arc<MediaCcBridge>>,

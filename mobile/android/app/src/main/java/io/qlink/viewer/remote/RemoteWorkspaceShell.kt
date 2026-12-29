@@ -18,6 +18,8 @@ import android.os.Vibrator
 import android.graphics.SurfaceTexture
 import android.util.Rational
 import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.Surface as AndroidSurface
 import android.view.TextureView
 import android.view.inputmethod.InputMethodManager
@@ -84,6 +86,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isBackPressed
+import androidx.compose.ui.input.pointer.isForwardPressed
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -307,6 +317,7 @@ fun RemoteWorkspaceShell(
                     kbName = dev.name
                 }
                 if (((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                        (src and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE ||
                         (src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) && mouseName == null
                 ) {
                     mouseName = dev.name
@@ -315,6 +326,10 @@ fun RemoteWorkspaceShell(
             controller.connectedGamepadCount = pads
             controller.connectedKeyboardName = kbName ?: "无"
             controller.connectedMouseName = mouseName ?: "无"
+            if (mouseName == null) {
+                controller.externalMousePointerActive = false
+                controller.externalMousePointerCaptured = false
+            }
         }
         scanInputDevices()
         val listener = object : InputManager.InputDeviceListener {
@@ -331,11 +346,7 @@ fun RemoteWorkspaceShell(
     // On-demand Foreground Service keep-alive for connected remote session & active microphone streaming
     LaunchedEffect(isConnected, controller.micActive, controller.viewOnly, micPermissionGranted, targetName) {
         val activeMic = isConnected && controller.micActive && !controller.viewOnly && micPermissionGranted
-        val waitingMicGrant = isConnected && controller.micActive && !controller.viewOnly && !micPermissionGranted
         if (isConnected) {
-            if (!waitingMicGrant) {
-                maybeRequestNotificationPermission()
-            }
             QlinkKeepAliveService.syncSessionState(
                 context = context,
                 sessionActive = true,
@@ -351,18 +362,22 @@ fun RemoteWorkspaceShell(
         }
     }
 
+    // Request POST_NOTIFICATIONS only after first frame stabilizes so the OS permission dialog never
+    // steals Activity focus during initial session handshake or races with KeepAlive service start.
+    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.authChallengeRequired, controller.micActive, micPermissionGranted) {
+        val waitingMicGrant = controller.micActive && !controller.viewOnly && !micPermissionGranted
+        if (isConnected && hasFirstVideoFrame && !controller.authChallengeRequired && !waitingMicGrant) {
+            delay(650L)
+            maybeRequestNotificationPermission()
+        }
+    }
+
     // Real 48kHz Stereo (with Mono-HAL auto-upmix fallback) Microphone Streaming -> `sendMicPcm`
     LaunchedEffect(isConnected, controller.micActive, controller.viewOnly, micPermissionGranted) {
         if (!isConnected || !controller.micActive || controller.viewOnly) return@LaunchedEffect
         if (!micPermissionGranted) {
-            val micState = permController.getMicrophoneState(activity)
-            if (micState == PermissionState.PERMANENTLY_DENIED) {
-                controller.micActive = false
-                showMicPermissionSettingsDialog = true
-            } else {
-                permController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO, controller)
-                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
+            permController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO, controller)
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return@LaunchedEffect
         }
         maybeRequestNotificationPermission()
@@ -749,6 +764,9 @@ fun RemoteWorkspaceShell(
         controller.inputMode,
         controller.virtualMouseInTouch,
         controller.precisionPointerMode,
+        controller.externalMouseMode,
+        controller.externalMousePointerActive,
+        controller.externalMousePointerCaptured,
         cameraActive,
     ) {
         controller.cameraCapturing = cameraActive
@@ -1353,6 +1371,7 @@ fun RemoteWorkspaceShell(
                     cursorY = y
                     controller.nativeClient.sendMouseButtonAt(x, y, 1, true)
                     controller.nativeClient.sendMouseButtonAt(x, y, 1, false)
+                    controller.consumeFullscreenWindowToggle(x, y)
                 },
                 onOpenKeyboard = {
                     controller.showDrawer = false
@@ -1399,6 +1418,9 @@ fun RemoteWorkspaceShell(
                 onButton = { btn, pressed ->
                     if (btn == 3) middleButtonHeld = pressed
                     controller.mouseButton(btn, pressed, cursorX, cursorY)
+                    if (btn == 1 && !pressed) {
+                        controller.consumeFullscreenWindowToggle(cursorX, cursorY)
+                    }
                 },
                 onScroll = { dy ->
                     if (!controller.viewOnly) controller.nativeClient.sendMouseWheel(0, dy)
@@ -2121,8 +2143,10 @@ private fun RemoteVideoTouchStage(
         }
     }
 
-    val showVirtualArrow = !controller.viewOnly && !controller.isPipMode && !controller.cameraCapturing &&
-        ((controller.inputMode == ControlInputMode.MOUSE_POINTER) || controller.virtualMouseInTouch || controller.precisionPointerMode)
+    val lockedGameMouse = controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED &&
+        controller.externalMousePointerCaptured
+    val showVirtualArrow = !controller.viewOnly && !controller.isPipMode && !controller.cameraCapturing && !lockedGameMouse &&
+        ((controller.inputMode == ControlInputMode.MOUSE_POINTER) || controller.virtualMouseInTouch || controller.precisionPointerMode || controller.externalMousePointerActive)
 
     val curCursorX by rememberUpdatedState(cursorX)
     val curCursorY by rememberUpdatedState(cursorY)
@@ -2389,6 +2413,13 @@ private fun RemoteVideoTouchStage(
     }
 
     val fitted = computeFittedVideoRect(localSize, videoAspect.coerceIn(0.3f, 4.0f))
+    val wantPointerCapture = isConnected && hasFirstVideoFrame && !controller.viewOnly &&
+        !controller.showDrawer && !controller.showKeyboard && !controller.showKeymapEditor &&
+        !controller.annotateMode && !controller.isPipMode && !controller.authChallengeRequired &&
+        controller.connectedMouseName != "无" &&
+        controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED
+    val curWantPointerCapture by rememberUpdatedState(wantPointerCapture)
+    val captureViewRef = remember { java.util.concurrent.atomic.AtomicReference<TextureView?>(null) }
 
     Box(
         modifier = Modifier
@@ -2412,6 +2443,145 @@ private fun RemoteVideoTouchStage(
                 val bandH = with(density) { 196.dp.toPx() }.coerceAtMost(h * 0.85f)
                 val top = ((h - bandH) * 0.62f).coerceIn(0f, (h - bandH).coerceAtLeast(0f))
                 Rect((w - edge).coerceAtLeast(0f), top, w, (top + bandH).coerceAtMost(h))
+            }
+            .pointerInput(
+                controller.externalMouseMode,
+                controller.externalMousePointerCaptured,
+                controller.viewOnly,
+                controller.showDrawer,
+                controller.showKeyboard,
+                controller.showKeymapEditor,
+                controller.annotateMode,
+                controller.isPipMode,
+                controller.authChallengeRequired,
+                isConnected,
+                hasFirstVideoFrame,
+            ) {
+                val desktopMouseEnabled = isConnected && hasFirstVideoFrame && !controller.viewOnly &&
+                    !controller.showDrawer && !controller.showKeyboard && !controller.showKeymapEditor &&
+                    !controller.annotateMode && !controller.isPipMode && !controller.authChallengeRequired &&
+                    controller.externalMouseMode != ExternalMouseMode.DISABLED &&
+                    !(controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED && controller.externalMousePointerCaptured)
+                var prevButtons = 0
+                var lastNx = 0.5f
+                var lastNy = 0.5f
+                val btnMapping = arrayOf(1 to 1, 2 to 2, 4 to 3, 8 to 4, 16 to 5)
+
+                fun syncButtons(b: androidx.compose.ui.input.pointer.PointerButtons, inside: Boolean, nx: Float, ny: Float) {
+                    var mask = 0
+                    if (b.isPrimaryPressed) mask = mask or 1
+                    if (b.isSecondaryPressed) mask = mask or 2
+                    if (b.isTertiaryPressed) mask = mask or 4
+                    if (b.isBackPressed) mask = mask or 8
+                    if (b.isForwardPressed) mask = mask or 16
+                    val diff = mask xor prevButtons
+                    if (diff == 0) return
+                    var nextHeld = prevButtons
+                    for ((bit, code) in btnMapping) {
+                        if ((diff and bit) != 0) {
+                            val pressed = (mask and bit) != 0
+                            if (pressed && !inside) continue
+                            if (pressed) {
+                                nextHeld = nextHeld or bit
+                            } else {
+                                nextHeld = nextHeld and bit.inv()
+                            }
+                            if (!controller.externalMousePointerActive) {
+                                controller.externalMousePointerActive = true
+                            }
+                            curOnInteraction()
+                            onCursorMoved(nx, ny)
+                            controller.nativeClient.sendMouseButtonAt(nx, ny, code, pressed)
+                            if (code == 1 && !pressed) {
+                                controller.consumeFullscreenWindowToggle(nx, ny)
+                            }
+                        }
+                    }
+                    prevButtons = nextHeld
+                }
+
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse }
+                            if (mouseChange == null) {
+                                if (event.type == PointerEventType.Press && controller.externalMousePointerActive) {
+                                    controller.externalMousePointerActive = false
+                                }
+                                continue
+                            }
+                            if (!desktopMouseEnabled) continue
+                            val pos = mouseChange.position
+                            val inside = isInsideVideoContent(pos)
+                            val (nx, ny) = mapTouchToDesktop(pos)
+                            lastNx = nx
+                            lastNy = ny
+                            when (event.type) {
+                                PointerEventType.Enter, PointerEventType.Move -> {
+                                    syncButtons(event.buttons, inside, nx, ny)
+                                    if (inside || prevButtons != 0) {
+                                        if (!controller.externalMousePointerActive) {
+                                            controller.externalMousePointerActive = true
+                                        }
+                                        onCursorMoved(nx, ny)
+                                        controller.nativeClient.sendMouseAbs(nx, ny)
+                                        if (prevButtons != 0) {
+                                            for (ch in event.changes) {
+                                                if (ch.type == PointerType.Mouse) ch.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                                PointerEventType.Scroll -> {
+                                    if (inside) {
+                                        var scrollX = 0f
+                                        var scrollY = 0f
+                                        for (ch in event.changes) {
+                                            if (ch.type == PointerType.Mouse) {
+                                                scrollX += ch.scrollDelta.x
+                                                scrollY += ch.scrollDelta.y
+                                                ch.consume()
+                                            }
+                                        }
+                                        val dx = (scrollX * 120f).roundToInt()
+                                        val dy = (-scrollY * 120f).roundToInt()
+                                        if (dx != 0 || dy != 0) {
+                                            curOnInteraction()
+                                            controller.nativeClient.sendMouseWheel(dx, dy)
+                                        }
+                                    }
+                                }
+                                PointerEventType.Press, PointerEventType.Release -> {
+                                    if (event.type == PointerEventType.Press && inside && curWantPointerCapture) {
+                                        captureViewRef.get()?.let { tv ->
+                                            if (!tv.hasPointerCapture() && tv.hasWindowFocus()) {
+                                                tv.requestFocus()
+                                                tv.requestPointerCapture()
+                                            }
+                                        }
+                                    }
+                                    syncButtons(event.buttons, inside, nx, ny)
+                                    if (inside || prevButtons != 0) {
+                                        for (ch in event.changes) {
+                                            if (ch.type == PointerType.Mouse) ch.consume()
+                                        }
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                } finally {
+                    if (prevButtons != 0) {
+                        for ((bit, code) in btnMapping) {
+                            if ((prevButtons and bit) != 0) {
+                                controller.nativeClient.sendMouseButtonAt(lastNx, lastNy, code, false)
+                            }
+                        }
+                        prevButtons = 0
+                    }
+                }
             }
             .pointerInput(
                 controller.inputMode,
@@ -2502,6 +2672,19 @@ private fun RemoteVideoTouchStage(
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    // External hardware mice are handled exclusively by the desktop/captured mouse pipeline;
+                    // never let mouse clicks double-fire or fight with touch/trackpad gestures (even in DISABLED mode).
+                    if (down.type == PointerType.Mouse) {
+                        return@awaitEachGesture
+                    }
+                    if (curWantPointerCapture && !controller.externalMousePointerCaptured) {
+                        captureViewRef.get()?.let { tv ->
+                            if (!tv.hasPointerCapture() && tv.hasWindowFocus()) {
+                                tv.requestFocus()
+                                tv.requestPointerCapture()
+                            }
+                        }
+                    }
                     curOnInteraction()
                     controller.canvasExtraTouchActive.value = true
                     fingerActiveOnStage = false
@@ -2645,7 +2828,10 @@ private fun RemoteVideoTouchStage(
                                             if (slot != null) {
                                                 val (nx, ny) = mapTouchToDesktop(ch.position)
                                                 lastCoords[slot] = nx to ny
-                                                if (nativeTap) curOnKeyboardAnchor(ny)
+                                                if (nativeTap) {
+                                                    curOnKeyboardAnchor(ny)
+                                                    controller.consumeFullscreenWindowToggle(nx, ny)
+                                                }
                                                 ids.add(slot); phases.add(3); xs.add(nx); ys.add(ny)
                                                 toRemove.add(pid)
                                             }
@@ -3416,10 +3602,7 @@ private fun RemoteVideoTouchStage(
                             lastTapUpMs = eventTime
                             lastTapTarget = Offset(cx, cy)
                             lastTapUpPos = if (isPotentialDoubleTapHold) Offset.Unspecified else downPos
-                            if (controller.fullscreenWindowGuideActive) {
-                                controller.sendChord(0x12, 0x0D)
-                                controller.fullscreenWindowGuideActive = false
-                            }
+                            controller.consumeFullscreenWindowToggle(cx, cy)
                         }
                     } finally {
                         controller.canvasExtraTouchActive.value = false
@@ -3463,10 +3646,112 @@ private fun RemoteVideoTouchStage(
             val fitW = if (availW / availH > curAspect) (availH * curAspect).dp else maxWidth
             val fitH = if (availW / availH > curAspect) maxHeight else (availW / curAspect).dp
 
+            val wantHideSystemPointer = isConnected && hasFirstVideoFrame && !controller.viewOnly &&
+                !controller.showDrawer && !controller.showKeyboard && !controller.showKeymapEditor &&
+                !controller.annotateMode && !controller.isPipMode && !controller.authChallengeRequired &&
+                (controller.externalMouseMode == ExternalMouseMode.AUTO_DESKTOP_ABSOLUTE ||
+                    (controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED && !controller.externalMousePointerCaptured))
+
             AndroidView(
                 factory = { ctx ->
-                    TextureView(ctx).apply {
+                    var relAccumX = 0f
+                    var relAccumY = 0f
+                    var capturedButtonsMask = 0
+                    val capturedBtnPairs = arrayOf(
+                        MotionEvent.BUTTON_PRIMARY to 1,
+                        MotionEvent.BUTTON_SECONDARY to 2,
+                        MotionEvent.BUTTON_TERTIARY to 3,
+                        MotionEvent.BUTTON_BACK to 4,
+                        MotionEvent.BUTTON_FORWARD to 5,
+                    )
+                    object : TextureView(ctx) {
+                        override fun onPointerCaptureChange(hasCapture: Boolean) {
+                            super.onPointerCaptureChange(hasCapture)
+                            controller.externalMousePointerCaptured = hasCapture
+                            if (!hasCapture) {
+                                if (capturedButtonsMask != 0) {
+                                    for ((bit, code) in capturedBtnPairs) {
+                                        if ((capturedButtonsMask and bit) != 0) {
+                                            controller.nativeClient.sendMouseButton(code, false)
+                                        }
+                                    }
+                                    capturedButtonsMask = 0
+                                }
+                                relAccumX = 0f
+                                relAccumY = 0f
+                            }
+                        }
+
+                        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                            super.onWindowFocusChanged(hasWindowFocus)
+                            if (hasWindowFocus && curWantPointerCapture && !hasPointerCapture()) {
+                                requestFocus()
+                                requestPointerCapture()
+                            }
+                        }
+                    }.apply {
+                        captureViewRef.set(this)
                         isOpaque = true
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        setOnCapturedPointerListener { _, ev ->
+                            if (controller.viewOnly) return@setOnCapturedPointerListener false
+                            val speed = controller.pointerSpeed.coerceIn(0.4f, 2.5f)
+                            when (ev.actionMasked) {
+                                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                                    val isMouseRel = (ev.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
+                                    var dx = 0f
+                                    var dy = 0f
+                                    if (isMouseRel) {
+                                        for (i in 0 until ev.historySize) {
+                                            dx += ev.getHistoricalX(i)
+                                            dy += ev.getHistoricalY(i)
+                                        }
+                                        dx += ev.x
+                                        dy += ev.y
+                                    }
+                                    if (!isMouseRel || (dx == 0f && dy == 0f)) {
+                                        dx = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                                        dy = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+                                    }
+                                    relAccumX += dx * speed * 1.2f
+                                    relAccumY += dy * speed * 1.2f
+                                    val ix = relAccumX.toInt()
+                                    val iy = relAccumY.toInt()
+                                    if (ix != 0 || iy != 0) {
+                                        relAccumX -= ix
+                                        relAccumY -= iy
+                                        controller.nativeClient.sendMouseRel(ix, iy)
+                                    }
+                                    true
+                                }
+                                MotionEvent.ACTION_SCROLL -> {
+                                    val vx = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).roundToInt()
+                                    val vy = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).roundToInt()
+                                    if (vx != 0 || vy != 0) {
+                                        controller.nativeClient.sendMouseWheel(vx, vy)
+                                    }
+                                    true
+                                }
+                                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE,
+                                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
+                                    val state = ev.buttonState
+                                    val diff = state xor capturedButtonsMask
+                                    for ((bit, code) in capturedBtnPairs) {
+                                        if ((diff and bit) != 0) {
+                                            val pressed = (state and bit) != 0
+                                            controller.nativeClient.sendMouseButton(code, pressed)
+                                            if (code == 1 && !pressed) {
+                                                controller.consumeFullscreenWindowToggle(-1f, -1f)
+                                            }
+                                        }
+                                    }
+                                    capturedButtonsMask = state
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
                         var boundSurface: AndroidSurface? = null
                         var boundTexture: SurfaceTexture? = null
                         var boundDecoder: H264SurfaceDecoder? = null
@@ -3534,6 +3819,31 @@ private fun RemoteVideoTouchStage(
                             attachTexture(existing)
                         }
                     }
+                },
+                update = { tv ->
+                    tv.pointerIcon = if (wantHideSystemPointer) {
+                        PointerIcon.getSystemIcon(tv.context, PointerIcon.TYPE_NULL)
+                    } else {
+                        null
+                    }
+                    if (wantPointerCapture) {
+                        if (!tv.hasPointerCapture() && tv.hasWindowFocus()) {
+                            tv.requestFocus()
+                            tv.requestPointerCapture()
+                        }
+                    } else if (tv.hasPointerCapture()) {
+                        tv.releasePointerCapture()
+                    }
+                    if (tv.hasPointerCapture() != controller.externalMousePointerCaptured) {
+                        controller.externalMousePointerCaptured = tv.hasPointerCapture()
+                    }
+                },
+                onRelease = { tv ->
+                    if (tv.hasPointerCapture()) {
+                        tv.releasePointerCapture()
+                    }
+                    captureViewRef.compareAndSet(tv, null)
+                    controller.externalMousePointerCaptured = false
                 },
                 modifier = Modifier.size(width = fitW, height = fitH),
             )

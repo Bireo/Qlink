@@ -83,10 +83,11 @@ object AppUpdater {
 
     internal val GITHUB_MIRROR_PREFIXES = listOf(
         "https://edgeone.gh-proxy.org/",
+        "https://ghproxy.net/",
         "https://gh-proxy.org/",
+        "https://v6.gh-proxy.org/",
         "https://gh-proxy.com/",
         "https://hk.gh-proxy.org/",
-        "https://ghproxy.net/",
     )
 
     private class SlowRouteException(message: String) : IllegalStateException(message)
@@ -253,9 +254,46 @@ object AppUpdater {
             }
             return@withContext UpdateManifest(version = "", notes = "当前无 Dev 通道新版本", mandatory = false, android = null)
         }
-        // Hard rule: production OTA races official GitHub Releases + verified public HTTPS mirrors (zero Aliyun traffic).
+        // Hard rule: production OTA races official GitHub Releases + verified public HTTPS mirrors
+        // + official GitHub Releases REST API fallback (zero Aliyun traffic).
         val candidates = buildMirrorCandidates(PROD_MANIFEST_URL)
         fetchProdManifestRaced(candidates, base)?.let { return@withContext it }
+        runCatching {
+            val apiText = httpGetText(
+                "https://api.github.com/repos/Bireo/Qlink/releases/latest",
+                connectTimeoutMs = 8_000,
+                readTimeoutMs = 10_000,
+            )
+            val obj = JSONObject(apiText)
+            val ver = obj.optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
+            if (ver.isNotEmpty()) {
+                val notes = obj.optString("body", "").trim().ifEmpty { "性能优化与体验升级" }
+                val assets = obj.optJSONArray("assets")
+                var apkUrl = ""
+                var apkSize = 0L
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "").lowercase(java.util.Locale.US)
+                        if (name.startsWith("qlink-android-") && name.endsWith(".apk")) {
+                            apkUrl = a.optString("browser_download_url", "").trim()
+                            apkSize = a.optLong("size", 0L).coerceAtLeast(0L)
+                            break
+                        }
+                    }
+                }
+                if (apkUrl.isNotEmpty() && isOfficialGitHubReleaseUrl(apkUrl)) {
+                    return@withContext UpdateManifest(
+                        version = ver,
+                        notes = notes,
+                        mandatory = false,
+                        android = UpdatePlatformAsset(url = apkUrl, sha256 = "", size = apkSize),
+                    )
+                }
+            }
+        }.onFailure {
+            if (it is CancellationException) throw it
+        }
         throw IllegalStateException("无法连接 GitHub 更新源，请检查网络后重试")
     }
 

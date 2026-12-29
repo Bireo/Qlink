@@ -531,7 +531,43 @@ fn flush_unicode_units(units: &mut Vec<u16>) -> bool {
 }
 
 #[cfg(windows)]
+/// Sends a printable ASCII character via real hardware virtual-key + scan-code events (`VkKeyScanExW`
+/// + `MapVirtualKeyW`), which Windows 11 `LogonUI` PIN/password fields and secure dialogs accept
+/// reliably (unlike `KEYEVENTF_UNICODE` / `VK_PACKET` which LogonUI silently ignores!).
+pub(crate) fn send_ascii_via_vk_scancode(ch: char) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, GetKeyboardLayout, VkKeyScanExW, VK_CAPITAL,
+    };
+    if !ch.is_ascii() || ch.is_ascii_control() {
+        return false;
+    }
+    let mapped = unsafe { VkKeyScanExW(ch as u16, GetKeyboardLayout(0)) };
+    if mapped == -1 {
+        return false;
+    }
+    let vk = (mapped as u16) & 0x00FF;
+    let shift_state = ((mapped as u16) >> 8) & 0x00FF;
+    // Skip exotic AltGr/Ctrl combinations (bits 1/2); let KEYEVENTF_UNICODE handle those.
+    if (shift_state & 0x06) != 0 || vk == 0 {
+        return false;
+    }
+    let caps_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+    let need_shift = ((shift_state & 0x01) != 0) ^ (ch.is_ascii_alphabetic() && caps_on);
+    let mut ok = true;
+    if need_shift {
+        ok &= send_vk(0x10, 0, false, true);
+    }
+    ok &= send_vk(vk, 0, false, true);
+    ok &= send_vk(vk, 0, false, false);
+    if need_shift {
+        ok &= send_vk(0x10, 0, false, false);
+    }
+    ok
+}
+
+#[cfg(windows)]
 fn send_unicode_text(text: &str) -> bool {
+    let locked = crate::system_ops::is_workstation_locked();
     let mut ok = true;
     let mut units = Vec::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -559,6 +595,18 @@ fn send_unicode_text(text: &str) -> bool {
                 ok &= flush_unicode_units(&mut units);
                 ok &= send_vk(0x08, 0, false, true);
                 ok &= send_vk(0x08, 0, false, false);
+            }
+            // On Win11 LogonUI (locked desktop), send ASCII via hardware VK+scancode because
+            // LogonUI silently drops KEYEVENTF_UNICODE (VK_PACKET). On the normal desktop, keep
+            // KEYEVENTF_UNICODE so active CJK IMEs (Pinyin/WeType) never hijack literal ASCII/URLs.
+            c if locked && c.is_ascii() && !c.is_ascii_control() => {
+                ok &= flush_unicode_units(&mut units);
+                if !send_ascii_via_vk_scancode(c) {
+                    let mut buf = [0u16; 2];
+                    for &u in c.encode_utf16(&mut buf).iter() {
+                        units.push(u);
+                    }
+                }
             }
             _ => {
                 let mut buf = [0u16; 2];

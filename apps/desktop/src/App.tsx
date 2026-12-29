@@ -31,6 +31,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shield,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -301,6 +302,9 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [dropHover, setDropHover] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const [startupServicePill, setStartupServicePill] = useState<string | null>(null);
+  const [startupServiceBusy, setStartupServiceBusy] = useState(false);
+  const startupReadinessCheckedRef = useRef(false);
 
   const pushNotice = useCallback(
     (title: string, detail: string, tone: ActivityNotice["tone"] = "info") => {
@@ -784,6 +788,33 @@ export default function App() {
       })
       .catch(() => {});
   }, []);
+
+  // One-shot startup readiness check: shows a compact dismissible capsule only on launch/upgrade
+  // when Windows Host Service or Firewall rule is missing (auto-hides, never stays persistent).
+  useEffect(() => {
+    if (!user?.id || !token || startupReadinessCheckedRef.current) return;
+    startupReadinessCheckedRef.current = true;
+    let cancelled = false;
+    let autoHideTimer: number | null = null;
+    void native
+      .getWindowsSystemReadiness()
+      .then((snap) => {
+        if (cancelled) return;
+        const missingSvc = !snap.host_service?.running;
+        const missingFw = !snap.firewall_rule_present;
+        if (missingSvc || missingFw) {
+          setStartupServicePill(missingSvc ? "后台系统服务未开启" : "缺少防火墙放行规则");
+          autoHideTimer = window.setTimeout(() => {
+            setStartupServicePill(null);
+          }, 14_000);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (autoHideTimer) window.clearTimeout(autoHideTimer);
+    };
+  }, [user?.id, token]);
 
   // Auto-start Host daemon independently of hubBindDevice so boot-time network hiccups never leave PC offline
   useEffect(() => {
@@ -3743,6 +3774,38 @@ export default function App() {
         />
       )}
 
+      {startupServicePill && !toast && !updateDialog && (
+        <div className="sys-readiness-pill">
+          <Shield size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          <span>{startupServicePill}</span>
+          <button
+            className="sys-readiness-pill-btn"
+            disabled={startupServiceBusy}
+            onClick={() => {
+              setStartupServiceBusy(true);
+              void native
+                .installHostService(null)
+                .then((st) => {
+                  setStartupServicePill(null);
+                  showToast(st.running ? "系统服务与防火墙已开启" : "已完成配置");
+                })
+                .catch((err: unknown) => {
+                  showToast(err instanceof Error ? err.message : "开启系统服务失败");
+                })
+                .finally(() => setStartupServiceBusy(false));
+            }}
+          >
+            {startupServiceBusy ? "开启中..." : "一键开启"}
+          </button>
+          <button
+            className="sys-readiness-pill-close"
+            title="忽略"
+            onClick={() => setStartupServicePill(null)}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
       {toast && <div className="toast">{toast}</div>}
       {LazyDevMonitorDrawer && (
         <Suspense fallback={null}>

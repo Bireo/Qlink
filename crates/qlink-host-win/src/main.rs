@@ -3585,6 +3585,11 @@ async fn serve_peer(
     let mut fast_touch_rx = peer.take_fast_touch_rx();
     let unlock_in_progress = Arc::new(AtomicBool::new(false));
     let (host_status_msg_tx, mut host_status_msg_rx) = mpsc::unbounded_channel::<String>();
+    let _ = host_status_msg_tx.send(if service_win::is_running_as_system() {
+        "sys_service:1".to_string()
+    } else {
+        "sys_service:0".to_string()
+    });
     let mut last_pushed_stream_dims: (u32, u32) = {
         let st = stream_state_rx.borrow();
         (st.width, st.height)
@@ -4020,6 +4025,18 @@ async fn serve_peer(
                         // to WinSta0\Default) and send fresh IDR so lock screen appears in <300ms!
                         reload_capture_flag.store(true, Ordering::Release);
                         force_idr_flag.store(true, Ordering::Release);
+                        if !now_locked {
+                            // Unlock transition (Winlogon -> Default): schedule a 280ms follow-up
+                            // reload once DWM finishes tearing down the Winlogon desktop so WGC
+                            // NEVER latches onto a zombie all-black #000000 surface!
+                            let rc_flag = reload_capture_flag.clone();
+                            let idr_flag = force_idr_flag.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(280)).await;
+                                rc_flag.store(true, Ordering::Release);
+                                idr_flag.store(true, Ordering::Release);
+                            });
+                        }
                         let st_now = stream_state_rx.borrow().clone();
                         let _ = peer
                             .send_control(qlink_proto::control::ControlMessage {
@@ -4324,6 +4341,13 @@ async fn serve_peer(
                                                 qlink_proto::capability::CAP_CTRL_ALT_DEL,
                                                 None,
                                                 "ctrl_alt_del_capability_denied",
+                                            )
+                                    } else if trimmed.starts_with("window:toggle_fullscreen:") {
+                                        session_perms.is_controller()
+                                            && session_perms.check_cap(
+                                                qlink_proto::capability::CAP_CONTROL,
+                                                None,
+                                                "window_fullscreen_input_denied",
                                             )
                                     } else {
                                         (cmd.arg.starts_with("quality:")
@@ -5007,6 +5031,16 @@ async fn serve_peer(
                                     video_paused.store(false, Ordering::Release);
                                     force_idr_flag.store(true, Ordering::Release);
                                     tracing::info!("Viewer returned to foreground: resumed video streaming + triggered IDR");
+                                    continue;
+                                }
+                                if let Some((nx, ny)) = system_ops::parse_fullscreen_window_arg(trimmed_u) {
+                                    let mon = active_monitor_rect
+                                        .lock()
+                                        .ok()
+                                        .map(|g| *g)
+                                        .filter(|r| r.2 > 0 && r.3 > 0);
+                                    let ok = system_ops::toggle_window_fullscreen_at(nx, ny, mon);
+                                    tracing::info!(nx, ny, ok, "Executed native Win32 window fullscreen/maximize toggle");
                                     continue;
                                 }
                                 // Dynamic quality/FPS/bitrate/auto/scale command from Viewer settings drawer:
@@ -6554,8 +6588,12 @@ async fn serve_peer(
                             telemetry_fps_cap,
                         ) {
                             let stepping_up = next_fps > cur_fps;
-                            // On LAN/Direct, never drop FPS below 30 unless link completely collapses (>=18% loss).
-                            let clamped_next_fps = if !stepping_up && live_route.is_lan() && t.loss_percent < 18.0 {
+                            // On LAN/Direct or clean lossless WAN (0% loss & no severe queue),
+                            // never crush FPS below 30 (prevents 220ms VPN from collapsing to 3-7fps).
+                            let clamped_next_fps = if !stepping_up
+                                && ((live_route.is_lan() && t.loss_percent < 18.0)
+                                    || (t.loss_percent < 0.5 && rtt_queue_ms < 80.0))
+                            {
                                 next_fps.max(30)
                             } else {
                                 next_fps
@@ -8781,6 +8819,7 @@ fn run_win_capture_encode_loop(
     let thermal_fps_cap = ctrl.thermal_fps_cap.clone();
     let link_clean_flag = ctrl.link_clean.clone();
     let delta_frame_bytes = ctrl.delta_frame_bytes.clone();
+    let last_idr_bytes = ctrl.last_idr_bytes.clone();
     let normalize_content = std::env::var("QLINK_NORMALIZE_CONTENT").is_ok_and(|v| v == "1");
     let quality_intent_mode = ctrl.quality_intent_mode.clone();
     let target_min_qp = ctrl.target_min_qp.clone();
@@ -9064,6 +9103,10 @@ fn run_win_capture_encode_loop(
     let mut last_gdi_res_check = Instant::now();
     let mut last_topo_check = Instant::now();
     let mut wgc_zero_frame_retries: u32 = 0;
+    let mut wgc_black_idr_since: Option<Instant> = None;
+    let mut wgc_black_recoveries: u32 = 0;
+    let mut force_dxgi_reload = false;
+    let mut wgc_low_delta_since: Option<Instant> = None;
 
     let rebuild_pipeline = |cap: &capture::WinCapturer,
                             sw: u32,
@@ -9325,12 +9368,23 @@ fn run_win_capture_encode_loop(
             // Always reopen capturer on explicit display/VDD/resolution reload so switching between
             // a 2560x1440 physical DXGI monitor and a 2560x1440 Solo Virtual Display (WGC) NEVER
             // gets skipped by identical `cur_rect` dimensions!
-            if let Ok(new_cap) = capture::WinCapturer::open(want_disp) {
+            let prefer_dxgi_now = std::mem::take(&mut force_dxgi_reload);
+            let reopened = if prefer_dxgi_now {
+                capture::DxgiCapturer::open(want_disp)
+                    .map(capture::WinCapturer::Dxgi)
+                    .or_else(|_| capture::WinCapturer::open(want_disp))
+            } else {
+                capture::WinCapturer::open(want_disp)
+            };
+            if let Ok(new_cap) = reopened {
                 active_disp = want_disp;
                 capturer = new_cap;
                 capturer_replaced = true;
             } else if explicit_reload {
                 // Never silently drop a failed explicit reload during DWM modeset: re-arm for next tick!
+                if prefer_dxgi_now {
+                    force_dxgi_reload = true;
+                }
                 reload_capture.store(true, Ordering::Release);
                 waiter.sleep_for(Duration::from_millis(80));
                 continue;
@@ -9366,16 +9420,20 @@ fn run_win_capture_encode_loop(
                 dxgi_retry_interval = Duration::from_secs(3);
                 capturer = capture::WinCapturer::Dxgi(new_dxgi);
                 capturer_replaced = true;
-            } else if let Ok(new_wgc) = capture::WgcCapturer::open(active_disp) {
-                tracing::info!(
-                    adapter = %new_wgc.adapter_name,
-                    width = new_wgc.width,
-                    height = new_wgc.height,
-                    "Upgraded capture from GDI to zero-copy WGC VRAM capture"
-                );
-                dxgi_retry_interval = Duration::from_secs(3);
-                capturer = capture::WinCapturer::Wgc(new_wgc);
-                capturer_replaced = true;
+            } else if !system_ops::is_workstation_locked() {
+                if let Ok(new_wgc) = capture::WgcCapturer::open(active_disp) {
+                    tracing::info!(
+                        adapter = %new_wgc.adapter_name,
+                        width = new_wgc.width,
+                        height = new_wgc.height,
+                        "Upgraded capture from GDI to zero-copy WGC VRAM capture"
+                    );
+                    dxgi_retry_interval = Duration::from_secs(3);
+                    capturer = capture::WinCapturer::Wgc(new_wgc);
+                    capturer_replaced = true;
+                } else {
+                    dxgi_retry_interval = (dxgi_retry_interval * 3).min(Duration::from_secs(60));
+                }
             } else {
                 dxgi_retry_interval = (dxgi_retry_interval * 3).min(Duration::from_secs(60));
             }
@@ -9396,6 +9454,9 @@ fn run_win_capture_encode_loop(
             capturer_opened_at = Instant::now();
             capturer_delivered_real_frame = false;
             wgc_zero_frame_retries = 0;
+            wgc_black_idr_since = None;
+            wgc_low_delta_since = None;
+            last_idr_bytes.store(0, Ordering::Release);
             headroom_fps_cap.store(0, Ordering::Release);
             user_fps_epoch.fetch_add(1, Ordering::Release);
             update_capture_label(&capturer);
@@ -9920,8 +9981,74 @@ fn run_win_capture_encode_loop(
                         qlink_vdd::VirtualDisplayManager::global(),
                         cur_gdi_name.as_deref(),
                     );
-                    let (damage_ratio, vdd_static_or_pointer_only) =
+                    let (mut damage_ratio, mut vdd_static_or_pointer_only) =
                         fuse_vdd_dirty_damage_ratio(capturer.last_damage_ratio(), vdd_dirty.as_ref());
+                    let cur_delta_bytes = delta_frame_bytes.load(Ordering::Acquire);
+                    let cur_idr_bytes = last_idr_bytes.load(Ordering::Acquire);
+
+                    // WGC All-Black Zombie Surface Watchdog (fixes 34s pitch-black screen after Winlogon unlock):
+                    // A real 900P/1440P desktop IDR compresses to >=15KB, whereas a zombie all-black #000000
+                    // WGC surface compresses its IDR to <=3.5KB. If this persists >=1.2s outside lock screen,
+                    // immediately refresh InputDesktop and reopen/fallback the capturer!
+                    if matches!(capturer, capture::WinCapturer::Wgc(_))
+                        && !system_ops::is_workstation_locked()
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(900)
+                        && cur_idr_bytes > 0
+                        && cur_idr_bytes <= 3_500
+                        && cur_delta_bytes <= 450
+                    {
+                        let since = *wgc_black_idr_since.get_or_insert(now);
+                        if since.elapsed() >= Duration::from_millis(1200) && wgc_black_recoveries < 3 {
+                            wgc_black_recoveries = wgc_black_recoveries.saturating_add(1);
+                            wgc_black_idr_since = None;
+                            tracing::warn!(
+                                idr_bytes = cur_idr_bytes,
+                                delta_bytes = cur_delta_bytes,
+                                recovery_attempt = wgc_black_recoveries,
+                                "WGC emitted sustained all-black zombie IDR (<=3.5KB); refreshing desktop and reopening capture"
+                            );
+                            if let Some(binding) = input_desktop.as_mut() {
+                                let _ = binding.refresh();
+                            } else {
+                                input_desktop = desktop::InputDesktop::new().ok();
+                            }
+                            if wgc_black_recoveries >= 2 {
+                                force_dxgi_reload = true;
+                            }
+                            reload_capture.store(true, Ordering::Release);
+                            force_idr.store(true, Ordering::Release);
+                            continue;
+                        }
+                    } else {
+                        wgc_black_idr_since = None;
+                        if cur_idr_bytes > 8_000 {
+                            wgc_black_recoveries = 0;
+                        }
+                    }
+
+                    // WGC Static-Desktop Throttle for third-party virtual displays (e.g. GameViewer / Parsec VDD)
+                    // that do not expose Qlink IOCTL 0x805 dirty rects: when encoded deltas stay tiny (<=2.8KB)
+                    // for >=600ms with a valid desktop IDR, mark as static so 5G static keepalive drops from
+                    // 11.2 Mbps @ 90fps down to <=250 Kbps @ 10-15fps!
+                    if matches!(capturer, capture::WinCapturer::Wgc(_)) && vdd_dirty.is_none() {
+                        if !was_first_frame
+                            && cur_idr_bytes >= 4_000
+                            && cur_delta_bytes > 0
+                            && cur_delta_bytes <= 2_800
+                            && !(cursor_changed && bake_cursor)
+                        {
+                            let since = *wgc_low_delta_since.get_or_insert(now);
+                            if since.elapsed() >= Duration::from_millis(600) {
+                                vdd_static_or_pointer_only = true;
+                                damage_ratio = 0.0;
+                            }
+                        } else if cur_delta_bytes > 4_000 {
+                            wgc_low_delta_since = None;
+                        }
+                    } else {
+                        wgc_low_delta_since = None;
+                    }
+
                     let keepalive_due = last_emit.elapsed() >= keepalive_iv;
                     let has_pending_ltr = pending_ltr_invalidate
                         .lock()
@@ -9929,7 +10056,22 @@ fn run_win_capture_encode_loop(
                     if was_first_frame || !vdd_static_or_pointer_only {
                         last_damage_at = now;
                     }
-                    // 若 0x805 确认当前虚拟屏为静态/仅指针且无光标/IDR/保活/LTR 刚需，
+                    // On third-party WGC static frames, pace emissions to `keepalive_iv` (10-15fps)
+                    // while waking instantaneously on any real pixel change (>2.4KB) or IDR/cursor bake.
+                    let pace_interval = if vdd_static_or_pointer_only
+                        && matches!(capturer, capture::WinCapturer::Wgc(_))
+                        && vdd_dirty.is_none()
+                        && !was_first_frame
+                        && !(cursor_changed && bake_cursor)
+                        && !cursor_vis_toggled
+                        && !want_idr
+                        && !has_pending_ltr
+                    {
+                        keepalive_iv
+                    } else {
+                        frame_interval
+                    };
+                    // 若 0x805 或 WGC 静态门控确认当前屏为静态/仅指针且无光标/IDR/保活/LTR 刚需，
                     // 以 0.0 与低字节基准喂给 ContentProbe，避免 WGC 固定 0.25 导致高活动误判
                     let observed_bytes = if !was_first_frame
                         && vdd_static_or_pointer_only
@@ -9941,7 +10083,7 @@ fn run_win_capture_encode_loop(
                     {
                         1_200
                     } else {
-                        delta_frame_bytes.load(Ordering::Acquire)
+                        cur_delta_bytes
                     };
                     observe_capture_content_probe(
                         &mut content_probe,
@@ -9949,12 +10091,12 @@ fn run_win_capture_encode_loop(
                         damage_ratio,
                         observed_bytes,
                         (enc_w, enc_h),
-                        frame_interval,
+                        pace_interval,
                         active_codec,
                         now,
                     );
-                    rate_limiter.record_emitted_with_interval(now, frame_interval);
-                    cadence.started(capture_started, frame_interval);
+                    rate_limiter.record_emitted_with_interval(now, pace_interval);
+                    cadence.started(capture_started, pace_interval);
                     last_emit = now;
                     continue;
                 }

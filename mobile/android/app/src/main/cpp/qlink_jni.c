@@ -54,13 +54,70 @@ static void clear_exception(JNIEnv *env) {
     }
 }
 
+/* Safely converts standard UTF-8 (including 4-byte emoji / supplementary Unicode) to a Java
+ * String via UTF-16 `NewString`, avoiding ART's fatal SIGABRT in `NewStringUTF` on 0xF0..0xF4! */
+static jstring new_jstring_from_utf8(JNIEnv *env, const char *s) {
+    if (!s) s = "";
+    size_t len = strlen(s);
+    if (len == 0) {
+        return (*env)->NewString(env, NULL, 0);
+    }
+    jchar *buf = (jchar *)malloc((len + 1) * sizeof(jchar));
+    if (!buf) {
+        return (*env)->NewString(env, NULL, 0);
+    }
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    size_t out = 0;
+    while (i < len) {
+        unsigned char c = p[i];
+        uint32_t cp = 0xFFFD;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < len && (p[i + 1] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[i + 1] & 0x3F);
+            cp = (v >= 0x80) ? v : 0xFFFD;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < len &&
+                   (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c & 0x0F) << 12) |
+                         ((uint32_t)(p[i + 1] & 0x3F) << 6) |
+                         (uint32_t)(p[i + 2] & 0x3F);
+            cp = (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) ? v : 0xFFFD;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < len &&
+                   (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 &&
+                   (p[i + 3] & 0xC0) == 0x80) {
+            uint32_t v = ((uint32_t)(c & 0x07) << 18) |
+                         ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+                         ((uint32_t)(p[i + 2] & 0x3F) << 6) |
+                         (uint32_t)(p[i + 3] & 0x3F);
+            cp = (v >= 0x10000 && v <= 0x10FFFF) ? v : 0xFFFD;
+            i += 4;
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            buf[out++] = (jchar)cp;
+        } else {
+            uint32_t u = cp - 0x10000;
+            buf[out++] = (jchar)(0xD800 | (u >> 10));
+            buf[out++] = (jchar)(0xDC00 | (u & 0x3FF));
+        }
+    }
+    jstring js = (*env)->NewString(env, buf, (jsize)out);
+    free(buf);
+    return js;
+}
+
 static void c_on_state(void *ud, int32_t code, const char *route, const char *detail) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
     if (!ctx || !ctx->listener_global || !ctx->on_state_mid) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
-    jstring jroute = (*env)->NewStringUTF(env, route ? route : "");
-    jstring jdetail = (*env)->NewStringUTF(env, detail ? detail : "");
+    jstring jroute = new_jstring_from_utf8(env, route ? route : "");
+    jstring jdetail = new_jstring_from_utf8(env, detail ? detail : "");
     (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_state_mid, code, jroute, jdetail);
     clear_exception(env);
     if (jroute) (*env)->DeleteLocalRef(env, jroute);
@@ -110,7 +167,7 @@ static void c_on_event_json(void *ud, const char *json) {
     if (!ctx || !ctx->listener_global || !ctx->on_event_json_mid || !json) return;
     JNIEnv *env = attach_env_cached(ctx->vm);
     if (!env) return;
-    jstring jjson = (*env)->NewStringUTF(env, json);
+    jstring jjson = new_jstring_from_utf8(env, json);
     if (jjson) {
         (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_event_json_mid, jjson);
         clear_exception(env);
@@ -487,7 +544,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStar
     } else {
         snprintf(out, sizeof(out), "ERR:%s", buf[0] ? buf : "port forward failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStop(JNIEnv *e, jobject t, jlong h, jint localPort) {
@@ -560,13 +617,13 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
             (QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap
         );
         if (rc >= 0) {
-            result = (*env)->NewStringUTF(env, buf);
+            result = new_jstring_from_utf8(env, buf);
         } else {
             char escaped[896];
             json_escape_string(buf[0] ? buf : "list failed", escaped, sizeof(escaped));
             char err[1024];
             snprintf(err, sizeof(err), "{\"error\":\"%s\"}", escaped);
-            result = (*env)->NewStringUTF(env, err);
+            result = new_jstring_from_utf8(env, err);
         }
         free(buf);
     } else {
@@ -610,7 +667,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "download failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
@@ -645,7 +702,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
     } else {
         snprintf(out, sizeof(out), "ERR:%s", err[0] ? err : "upload failed");
     }
-    return (*env)->NewStringUTF(env, out);
+    return new_jstring_from_utf8(env, out);
 }
 
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeFilePause(JNIEnv *env, jobject t, jlong h) {
@@ -751,7 +808,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePollDiagEvents(
     int32_t n = qlink_client_poll_diag_events(
         (QlinkClient *)(uintptr_t)h, (uint64_t)(sinceSeq < 0 ? 0 : sinceSeq), buf, cap
     );
-    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    jstring res = new_jstring_from_utf8(env, n > 0 ? buf : "{}");
     free(buf);
     return res;
 }
@@ -801,7 +858,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeAutoTestStatus(
     char *buf = (char *)calloc(1, cap);
     if (!buf) return (*env)->NewStringUTF(env, "{}");
     int32_t n = qlink_client_auto_test_status((QlinkClient *)(uintptr_t)h, buf, cap);
-    jstring res = (*env)->NewStringUTF(env, n > 0 ? buf : "{}");
+    jstring res = new_jstring_from_utf8(env, n > 0 ? buf : "{}");
     free(buf);
     return res;
 }

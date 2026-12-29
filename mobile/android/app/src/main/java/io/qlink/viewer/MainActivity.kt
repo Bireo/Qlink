@@ -528,6 +528,8 @@ class MainActivity : FragmentActivity() {
     @Volatile
     internal var remoteLocalInputBlocked: Boolean = false
     @Volatile
+    internal var remoteExternalKeyboardEnabled: Boolean = true
+    @Volatile
     internal var remoteImeTabActive: Boolean = false
     internal var isInPipModeState by mutableStateOf(false)
     private var gamepadButtonsMask: Int = 0
@@ -609,9 +611,14 @@ class MainActivity : FragmentActivity() {
                 }
             } else if (event.device?.isVirtual == false) {
                 val vk = androidKeyCodeToWinVk(event.keyCode)
-                if (vk != 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-                    nativeClient.sendKey(vk, 0, event.action == KeyEvent.ACTION_DOWN)
-                    return true
+                if (vk != 0) {
+                    if (event.action == KeyEvent.ACTION_DOWN && remoteExternalKeyboardEnabled) {
+                        nativeClient.sendKey(vk, 0, true)
+                        return true
+                    } else if (event.action == KeyEvent.ACTION_UP) {
+                        nativeClient.sendKey(vk, 0, false)
+                        if (remoteExternalKeyboardEnabled) return true
+                    }
                 }
             }
         }
@@ -1875,8 +1882,9 @@ private fun QlinkAndroidRoot(
         }
     }
 
-    LaunchedEffect(remoteController.viewOnly, activeRemoteTargetId) {
+    LaunchedEffect(remoteController.viewOnly, remoteController.externalKeyboardEnabled, activeRemoteTargetId) {
         (activity as? MainActivity)?.remoteInputPassthroughActive = (activeRemoteTargetId != null && !remoteController.viewOnly)
+        (activity as? MainActivity)?.remoteExternalKeyboardEnabled = remoteController.externalKeyboardEnabled
     }
 
     LaunchedEffect(
@@ -3732,112 +3740,6 @@ private fun DeviceSkeletonCard() {
 }
 
 @Composable
-private fun UuOrbitalLoader(
-    title: String,
-    subtitle: String,
-    logoSizeDp: Int = 34,
-) {
-    val inf = rememberInfiniteTransition(label = "uu_orbital")
-    val sweepAngle by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing), RepeatMode.Restart),
-        label = "orbital_spin"
-    )
-    val pulse by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2000, easing = FastOutSlowInEasing), RepeatMode.Restart),
-        label = "orbital_pulse"
-    )
-    val stageDp = (logoSizeDp + 30).dp
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Box(modifier = Modifier.size(stageDp), contentAlignment = Alignment.Center) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val rBase = size.minDimension * 0.36f
-                val pulseR = rBase + (size.minDimension * 0.13f) * pulse
-                drawCircle(
-                    color = BrandBlue.copy(alpha = (1f - pulse) * 0.40f),
-                    radius = pulseR,
-                    style = Stroke(width = 2.6f)
-                )
-                val arcR = size.minDimension * 0.43f
-                val topLeft = Offset((size.width - arcR * 2) / 2f, (size.height - arcR * 2) / 2f)
-                val arcSize = Size(arcR * 2, arcR * 2)
-                drawArc(
-                    color = Color.White.copy(alpha = 0.14f),
-                    startAngle = 0f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = 4.2f)
-                )
-                drawArc(
-                    brush = Brush.sweepGradient(listOf(BrandBlue, Color(0xFF38BDF8), BrandBlue)),
-                    startAngle = sweepAngle,
-                    sweepAngle = 105f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(width = 4.6f, cap = StrokeCap.Round)
-                )
-            }
-            AppLogoBadge(sizeDp = logoSizeDp, darkStyle = true)
-        }
-        if (title.isNotBlank()) {
-            Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        }
-        if (subtitle.isNotBlank()) {
-            Text(
-                subtitle,
-                color = Color(0xFFC4D0E5),
-                fontSize = 11.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 2
-            )
-        }
-    }
-}
-
-@Composable
-private fun NetworkSignalBars(connected: Boolean, rttMs: Float) {
-    val activeBars = when {
-        !connected -> 1
-        rttMs <= 0f || rttMs < 35f -> 4
-        rttMs < 85f -> 3
-        rttMs < 160f -> 2
-        else -> 1
-    }
-    val barColor = when {
-        !connected -> Color(0xFFFF9F0A)
-        activeBars == 4 -> Color(0xFF30D158)
-        activeBars == 3 -> Color(0xFF84CC16)
-        activeBars == 2 -> Color(0xFFFF9F0A)
-        else -> Color(0xFFFF453A)
-    }
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.Bottom,
-        modifier = Modifier.height(15.dp)
-    ) {
-        for (i in 1..4) {
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height((4 + i * 2.7f).dp)
-                    .clip(RoundedCornerShape(1.2.dp))
-                    .background(if (i <= activeBars) barColor else Color.White.copy(alpha = 0.26f))
-            )
-        }
-    }
-}
-
-@Composable
 private fun DeviceDetailScreen(
     device: AccountDevice,
     isSelf: Boolean,
@@ -5122,36 +5024,6 @@ private fun RemoteAssistTab(
 }
 
 @Composable
-private fun ProfileAccordionCard(
-    icon: ImageVector,
-    iconBg: Color,
-    title: String,
-    subtitle: String,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    inlineTrailingValue: String? = null,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = CardWhite),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        GroupedProfileAccordionRow(
-            icon = icon,
-            iconBg = iconBg,
-            title = title,
-            subtitle = subtitle,
-            expanded = expanded,
-            onToggle = onToggle,
-            inlineTrailingValue = inlineTrailingValue,
-            content = content,
-        )
-    }
-}
-
-@Composable
 private fun GroupedProfileAccordionRow(
     icon: ImageVector,
     iconBg: Color = Color(0xFFF0F2F6),
@@ -5333,8 +5205,8 @@ private fun ProfileTab(
     }
     val legacyStorageSettingsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { _ ->
-        val snap = permissionController.onMultiplePermissionsResult(hostActivity)
+    ) { results ->
+        val snap = permissionController.onMultiplePermissionsResult(hostActivity, results = results)
         if (!snap.isStorageGranted && snap.storage == PermissionState.PERMANENTLY_DENIED) {
             permSettingsDialog = "需要存储读写权限" to "存储权限已被拒绝，请前往系统设置手动开启。"
         }
@@ -5356,7 +5228,7 @@ private fun ProfileTab(
         runCatching {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "2.3.0" }
+        }.getOrNull().orEmpty().ifBlank { "2.3.1" }
     }
     val securityChecks = listOf(
         Triple("邮箱验证", user?.emailVerified == true, if (user?.emailVerified == true) "已验证" else "去绑定"),
@@ -5614,15 +5486,11 @@ private fun ProfileTab(
                             badgeTextColor = micFg,
                             badgeBgColor = micBg,
                             onClick = {
-                                when (permissionController.getMicrophoneState(hostActivity)) {
-                                    PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
-                                    PermissionState.PERMANENTLY_DENIED -> {
-                                        permSettingsDialog = "需要麦克风权限" to "麦克风权限已被拒绝，请前往系统设置手动开启。"
-                                    }
-                                    else -> {
-                                        permissionController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO)
-                                        micSettingsPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
+                                if (permissionController.getMicrophoneState(hostActivity) == PermissionState.GRANTED) {
+                                    permissionController.openAppDetailsSettings(context)
+                                } else {
+                                    permissionController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO)
+                                    micSettingsPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
                             },
                         )
@@ -5639,15 +5507,11 @@ private fun ProfileTab(
                             badgeTextColor = camFg,
                             badgeBgColor = camBg,
                             onClick = {
-                                when (permissionController.getCameraState(hostActivity)) {
-                                    PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
-                                    PermissionState.PERMANENTLY_DENIED -> {
-                                        permSettingsDialog = "需要相机权限" to "相机权限已被拒绝，请前往系统设置手动开启。"
-                                    }
-                                    else -> {
-                                        permissionController.preparePermissionRequest(Manifest.permission.CAMERA)
-                                        cameraSettingsPermLauncher.launch(Manifest.permission.CAMERA)
-                                    }
+                                if (permissionController.getCameraState(hostActivity) == PermissionState.GRANTED) {
+                                    permissionController.openAppDetailsSettings(context)
+                                } else {
+                                    permissionController.preparePermissionRequest(Manifest.permission.CAMERA)
+                                    cameraSettingsPermLauncher.launch(Manifest.permission.CAMERA)
                                 }
                             },
                         )
@@ -5667,19 +5531,15 @@ private fun ProfileTab(
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                     permissionController.openAllFilesAccessSettings(context)
                                 } else {
-                                    when (permissionController.getStorageState(hostActivity)) {
-                                        PermissionState.GRANTED -> permissionController.openAppDetailsSettings(context)
-                                        PermissionState.PERMANENTLY_DENIED -> {
-                                            permSettingsDialog = "需要存储读写权限" to "存储权限已被拒绝，请前往系统设置手动开启。"
-                                        }
-                                        else -> {
-                                            permissionController.preparePermissionRequests(
-                                                AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
-                                            )
-                                            legacyStorageSettingsLauncher.launch(
-                                                AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
-                                            )
-                                        }
+                                    if (permissionController.getStorageState(hostActivity) == PermissionState.GRANTED) {
+                                        permissionController.openAppDetailsSettings(context)
+                                    } else {
+                                        permissionController.preparePermissionRequests(
+                                            AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
+                                        )
+                                        legacyStorageSettingsLauncher.launch(
+                                            AndroidPermissionController.LEGACY_STORAGE_PERMISSIONS,
+                                        )
                                     }
                                 }
                             },
@@ -5693,15 +5553,11 @@ private fun ProfileTab(
                             badgeTextColor = notifFg,
                             badgeBgColor = notifBg,
                             onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    when (permissionController.getNotificationState(hostActivity)) {
-                                        PermissionState.NOT_REQUESTED,
-                                        PermissionState.DENIED_CAN_ASK -> {
-                                            permissionController.preparePermissionRequest(Manifest.permission.POST_NOTIFICATIONS)
-                                            notifSettingsPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                        }
-                                        else -> permissionController.openNotificationSettings(context)
-                                    }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    permissionController.getNotificationState(hostActivity) != PermissionState.GRANTED
+                                ) {
+                                    permissionController.preparePermissionRequest(Manifest.permission.POST_NOTIFICATIONS)
+                                    notifSettingsPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 } else {
                                     permissionController.openNotificationSettings(context)
                                 }
@@ -7321,122 +7177,6 @@ private fun ProfileNavRow(
             tint = Color(0xFFAEAEB2),
             modifier = Modifier.size(20.dp),
         )
-    }
-}
-
-@Composable
-private fun FloatingPillTabBar(
-    activeTab: Int,
-    onSelectTab: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tabs = listOf(
-        0 to "设备",
-        1 to "协助",
-        2 to "文件",
-        3 to "我的",
-    )
-    var dragIndex by remember { mutableStateOf<Int?>(null) }
-    val visualIdx = (dragIndex ?: activeTab).coerceIn(0, tabs.lastIndex)
-
-    Surface(
-        modifier = modifier.fillMaxWidth().height(64.dp),
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xEAF0F4FC),
-        shadowElevation = 12.dp,
-        border = androidx.compose.foundation.BorderStroke(1.2.dp, Color(0xEEFFFFFF))
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 5.dp, vertical = 5.dp)
-                .pointerInput(tabs.size) {
-                    detectHorizontalDragGestures(
-                        onDragEnd = {
-                            dragIndex?.let { chosen ->
-                                dragIndex = null
-                                onSelectTab(chosen)
-                            }
-                        },
-                        onDragCancel = { dragIndex = null },
-                        onHorizontalDrag = { change, _ ->
-                            val itemW = (size.width.toFloat() / tabs.size).coerceAtLeast(1f)
-                            val idx = (change.position.x / itemW).toInt().coerceIn(0, tabs.lastIndex)
-                            dragIndex = idx
-                        }
-                    )
-                }
-        ) {
-            val itemWidth = maxWidth / tabs.size
-            val thumbOffset by animateDpAsState(
-                targetValue = itemWidth * visualIdx,
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-                label = "tab_thumb_x"
-            )
-            val thumbScaleX by animateFloatAsState(
-                targetValue = if (dragIndex != null) 1.05f else 1f,
-                animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                label = "tab_thumb_sx"
-            )
-
-            // High-Contrast Sliding Frosted Glass Thumb ("滑块")
-            Surface(
-                modifier = Modifier
-                    .offset(x = thumbOffset)
-                    .width(itemWidth)
-                    .fillMaxHeight()
-                    .scale(scaleX = thumbScaleX, scaleY = 1f),
-                shape = RoundedCornerShape(999.dp),
-                color = Color(0xFAFFFFFF),
-                shadowElevation = 4.dp,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Color.White)
-            ) {}
-
-            Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-                tabs.forEach { (idx, label) ->
-                    val selected = visualIdx == idx
-                    val tint by animateColorAsState(
-                        if (selected) BrandBlue else TextPrimary.copy(alpha = 0.84f),
-                        animationSpec = tween(180),
-                        label = "tab_tint"
-                    )
-                    val iconScale by animateFloatAsState(
-                        if (selected) 1.07f else 1f,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                        label = "tab_scale"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onSelectTab(idx) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                            Box(modifier = Modifier.scale(iconScale)) {
-                                when (idx) {
-                                    0 -> QlinkTabDevicesIcon(tint = tint, size = 21.dp)
-                                    1 -> QlinkTabAssistIcon(tint = tint, size = 19.dp)
-                                    2 -> QlinkTabFolderIcon(tint = tint, size = 21.dp)
-                                    else -> QlinkTabProfileIcon(tint = tint, size = 21.dp)
-                                }
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                label,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = tint
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

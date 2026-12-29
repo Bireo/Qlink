@@ -550,7 +550,8 @@ struct IOSFloatingMouseOrbsView: View {
     var body: some View {
         let opacity = max(0.15, min(1.0, store.mouseButtonsOpacity))
         let _ = store.mouseControlPosVersion
-        let orbBtnSize: CGFloat = QlinkOrientationManager.isPad ? 48 : 40
+        let isPad = QlinkOrientationManager.isPad
+        let orbBtnSize: CGFloat = isPad ? 48 : 40
         GeometryReader { geo in
             let effectiveSafe = (safeInsets == EdgeInsets()) ? geo.safeAreaInsets : safeInsets
             ZStack {
@@ -563,6 +564,7 @@ struct IOSFloatingMouseOrbsView: View {
                         opacity: opacity,
                         store: store,
                         isLandscape: isLandscape,
+                        isPad: isPad,
                         stageSize: geo.size,
                         safeInsets: effectiveSafe,
                         rightReserve: rightReserve,
@@ -576,6 +578,7 @@ struct IOSFloatingMouseOrbsView: View {
                         opacity: opacity,
                         store: store,
                         isLandscape: isLandscape,
+                        isPad: isPad,
                         stageSize: geo.size,
                         safeInsets: effectiveSafe,
                         rightReserve: rightReserve,
@@ -593,6 +596,7 @@ struct IOSFloatingMouseOrbsView: View {
                         opacity: opacity,
                         store: store,
                         isLandscape: isLandscape,
+                        isPad: isPad,
                         stageSize: geo.size,
                         safeInsets: effectiveSafe,
                         rightReserve: rightReserve,
@@ -610,6 +614,7 @@ struct IOSFloatingMouseOrbsView: View {
                         opacity: opacity,
                         store: store,
                         isLandscape: isLandscape,
+                        isPad: isPad,
                         stageSize: geo.size,
                         safeInsets: effectiveSafe,
                         rightReserve: rightReserve,
@@ -632,6 +637,7 @@ private struct IOSFloatingMouseOrbButton: View {
     let opacity: Double
     @ObservedObject var store: RemoteSessionStore
     let isLandscape: Bool
+    let isPad: Bool
     let stageSize: CGSize
     let safeInsets: EdgeInsets
     let rightReserve: CGFloat
@@ -648,7 +654,7 @@ private struct IOSFloatingMouseOrbButton: View {
     @State private var repositionTask: Task<Void, Never>? = nil
 
     private var clampedRestingCenter: CGPoint {
-        let norm = store.mouseControlPosition(for: controlId, isLandscape: isLandscape)
+        let norm = store.mouseControlPosition(for: controlId, isLandscape: isLandscape, isPad: isPad)
         return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
     }
 
@@ -681,21 +687,25 @@ private struct IOSFloatingMouseOrbButton: View {
             Circle()
                 .fill(
                     repositionMode
-                        ? RemotePalette.primaryBlue.opacity(0.32)
-                        : (visualPressed ? Color(white: 0.28).opacity(0.88) : Color(white: 0.14).opacity(0.78))
+                        ? RemotePalette.primaryBlue.opacity(0.36)
+                        : (visualPressed ? Color(white: 0.34).opacity(0.92) : Color(white: 0.22).opacity(0.84))
                 )
                 .overlay(
                     Circle().strokeBorder(
-                        (repositionMode || visualPressed) ? RemotePalette.primaryBlue.opacity(0.92) : Color.white.opacity(0.14),
-                        lineWidth: repositionMode ? 1.6 : 0.9
+                        (repositionMode || visualPressed) ? RemotePalette.primaryBlue.opacity(0.95) : Color.white.opacity(0.38),
+                        lineWidth: repositionMode ? 1.8 : 1.15
                     )
                 )
-            UuMouseButtonIcon(zone: zone, size: size * 0.52)
+            UuMouseButtonIcon(zone: zone, size: size * 0.54)
         }
         .frame(width: max(44, size), height: max(44, size))
         .opacity(repositionMode ? 1.0 : opacity)
         .scaleEffect(repositionMode ? 1.14 : (visualPressed ? 0.95 : 1.0))
-        .shadow(color: repositionMode ? RemotePalette.primaryBlue.opacity(0.42) : .clear, radius: 8, y: 2)
+        .shadow(
+            color: repositionMode ? RemotePalette.primaryBlue.opacity(0.45) : Color.black.opacity(0.55),
+            radius: repositionMode ? 8 : 4,
+            y: 1.5
+        )
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("mouseOrbsStage"))
@@ -818,6 +828,7 @@ private struct IOSFloatingMouseScrollTrack: View {
     let opacity: Double
     @ObservedObject var store: RemoteSessionStore
     let isLandscape: Bool
+    let isPad: Bool
     let stageSize: CGSize
     let safeInsets: EdgeInsets
     let rightReserve: CGFloat
@@ -845,7 +856,7 @@ private struct IOSFloatingMouseScrollTrack: View {
     private let thumbH: CGFloat = 36
 
     private var clampedRestingCenter: CGPoint {
-        let norm = store.mouseControlPosition(for: .scroll, isLandscape: isLandscape)
+        let norm = store.mouseControlPosition(for: .scroll, isLandscape: isLandscape, isPad: isPad)
         return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
     }
 
@@ -907,12 +918,12 @@ private struct IOSFloatingMouseScrollTrack: View {
 
         ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(repositionMode ? RemotePalette.primaryBlue.opacity(0.28) : Color(white: 0.14).opacity(0.80))
+                .fill(repositionMode ? RemotePalette.primaryBlue.opacity(0.32) : Color(white: 0.22).opacity(0.86))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(
-                            repositionMode ? RemotePalette.primaryBlue.opacity(0.92) : Color.white.opacity(0.14),
-                            lineWidth: repositionMode ? 1.6 : 0.7
+                            repositionMode ? RemotePalette.primaryBlue.opacity(0.95) : Color.white.opacity(0.38),
+                            lineWidth: repositionMode ? 1.8 : 1.1
                         )
                 )
                 .frame(width: trackW, height: trackH)
@@ -929,13 +940,17 @@ private struct IOSFloatingMouseScrollTrack: View {
                     .foregroundStyle(RemotePalette.primaryBlue)
             }
             .frame(width: 22, height: thumbH)
-            .background(Color(white: 0.86), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .background(Color(white: 0.90), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .offset(y: wheelThumbOffset)
         }
         .frame(width: max(44, trackW), height: max(44, trackH))
         .opacity(repositionMode ? 1.0 : opacity)
         .scaleEffect(repositionMode ? 1.08 : 1.0)
-        .shadow(color: repositionMode ? RemotePalette.primaryBlue.opacity(0.42) : .clear, radius: 8, y: 2)
+        .shadow(
+            color: repositionMode ? RemotePalette.primaryBlue.opacity(0.45) : Color.black.opacity(0.55),
+            radius: repositionMode ? 8 : 4,
+            y: 1.5
+        )
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("mouseOrbsStage"))

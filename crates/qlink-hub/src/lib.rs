@@ -3396,7 +3396,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.3.0";
+pub const LATEST_CLIENT_VERSION: &str = "2.3.1";
 const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
 const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
 const GITHUB_ICON_URL: &str =
@@ -4294,7 +4294,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     .accounts
                     .are_same_account(&req.viewer_device_id, &req.target_device_id);
                 let allow_pure_relay = state.accounts.allow_pure_relay();
-                if req.force_relay && !allow_pure_relay {
+                let has_edge_free_relay = !state.cf_relay_ws_url.trim().is_empty();
+                if req.force_relay && !allow_pure_relay && !has_edge_free_relay {
                     let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
                         SignalBody::ConnectResponse(ConnectResponse {
                             session_id: req.session_id,
@@ -4315,7 +4316,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                 }
                 let now = Instant::now();
                 let mut token = [0u8; 16];
-                let issue_grant = allow_pure_relay || state.bgp_assist_enabled;
+                let issue_grant = allow_pure_relay || state.bgp_assist_enabled || has_edge_free_relay;
                 let grant = if issue_grant {
                     rand::thread_rng().fill_bytes(&mut token);
                     state
@@ -4326,18 +4327,21 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         .unwrap_or_default()
                         .as_secs()
                         + 1800;
-                    let cf_url = if allow_pure_relay {
-                        sign_cf_relay_url(
-                            &state.cf_relay_ws_url,
-                            &state.cf_relay_hmac_secret,
-                            &req.session_id,
-                            expires,
-                        )
-                    } else {
-                        String::new()
-                    };
+                    // Decouple zero-Aliyun-bandwidth CF Workers WS edge relay from `allow_pure_relay`
+                    // (which protects Aliyun paid UDP/MASQUE bandwidth). Self-hosted Aliyun MASQUE
+                    // remains gated on `allow_pure_relay` so clients never waste 500ms hitting HTTP 403.
+                    let cf_url = sign_cf_relay_url(
+                        &state.cf_relay_ws_url,
+                        &state.cf_relay_hmac_secret,
+                        &req.session_id,
+                        expires,
+                    );
                     RelayGrant {
-                        relay_udp_addr: state.public_relay_udp_addr.clone(),
+                        relay_udp_addr: if allow_pure_relay || state.bgp_assist_enabled {
+                            state.public_relay_udp_addr.clone()
+                        } else {
+                            String::new()
+                        },
                         relay_tls_addr: cf_url,
                         session_token: token.to_vec(),
                         expires_at_unix: expires,

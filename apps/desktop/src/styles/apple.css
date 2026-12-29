@@ -44,11 +44,10 @@
   --ease-snappy: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-bounce: cubic-bezier(0.34, 1.38, 0.64, 1);
 
-  --font-sans: "SF Pro Text", "SF Pro Display", "HarmonyOS Sans SC", "MiSans", "PingFang SC",
-    "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
-    system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-display: "SF Pro Display", "HarmonyOS Sans SC", "MiSans", "PingFang SC",
-    "Segoe UI Variable Display", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-sans: "SF Pro Text", "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "SF Pro Display", "Segoe UI Variable Display", "Microsoft YaHei UI", "PingFang SC",
+    "HarmonyOS Sans SC", "MiSans", system-ui, sans-serif;
   --font-mono: "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas,
     "Microsoft YaHei UI", monospace;
 }
@@ -108,16 +107,31 @@ body,
   overflow: hidden;
   font-family: var(--font-sans);
   font-size: 13.5px;
-  font-weight: 400;
+  font-weight: 450;
   line-height: 1.5;
-  letter-spacing: -0.005em;
+  letter-spacing: -0.004em;
   color: var(--text-primary);
   background: var(--bg-window);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-synthesis-weight: none;
+  -webkit-font-smoothing: auto;
   text-rendering: optimizeLegibility;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   user-select: none;
+}
+
+@media (min-resolution: 1.5dppx) {
+  html,
+  body,
+  #root {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.qsvg-icon,
+svg {
+  shape-rendering: geometricPrecision;
 }
 
 html[data-window="updater"],
@@ -2787,6 +2801,67 @@ select {
   box-shadow: var(--shadow-pop);
   animation: toastPop 0.28s var(--ease-spring);
   white-space: nowrap;
+}
+
+.sys-readiness-pill {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-card);
+  box-shadow: var(--shadow-pop), var(--glass-rim);
+  backdrop-filter: blur(18px);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  z-index: 960;
+  white-space: nowrap;
+  animation: toastPop 0.26s var(--ease-spring);
+}
+
+.sys-readiness-pill-btn {
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  padding: 4px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, transform 0.14s ease;
+}
+
+.sys-readiness-pill-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.sys-readiness-pill-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.sys-readiness-pill-close {
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sys-readiness-pill-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 @media (prefers-reduced-motion: reduce) {

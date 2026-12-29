@@ -1610,6 +1610,14 @@ private fun PeripheralsSubPage(
     scrollState: ScrollState,
     onBack: () -> Unit,
 ) {
+    val runtimeHint = when {
+        controller.connectedMouseName == "无" -> controller.externalMouseMode.description
+        controller.externalMouseMode == ExternalMouseMode.DISABLED -> "已停用外接鼠标直通（仅触控模式）"
+        controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED ->
+            if (controller.externalMousePointerCaptured) "指针捕获已激活 · 原始相对位移直通中"
+            else "等待系统指针捕获（轻点远程画面激活；未捕获时自动按桌面绝对模式兜底）"
+        else -> "桌面绝对零偏移模式 · 画布内隐藏系统指针并直通左右中侧键与滚轮"
+    }
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteDrawerHeader("外设", onBack)
         Column(
@@ -1630,6 +1638,64 @@ private fun PeripheralsSubPage(
                 PeripheralStatusRow(
                     label = "外接鼠标",
                     status = if (controller.connectedMouseName != "无") controller.connectedMouseName else "未连接",
+                )
+            }
+            RemoteCardGroup {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("外接鼠标模式", color = RemoteColors.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(RemoteColors.SegmentTrack)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        for (mode in ExternalMouseMode.entries) {
+                            val selected = controller.externalMouseMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (selected) RemoteColors.PrimaryBlue else Color.Transparent)
+                                    .clickable {
+                                        controller.externalMouseMode = mode
+                                        if (mode != ExternalMouseMode.GAME_RELATIVE_LOCKED) {
+                                            controller.externalMousePointerCaptured = false
+                                        }
+                                        if (mode == ExternalMouseMode.DISABLED) {
+                                            controller.externalMousePointerActive = false
+                                        }
+                                        controller.persist()
+                                    }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) Color.White else RemoteColors.TextSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                    Text(runtimeHint, color = RemoteColors.TextSecondary, fontSize = 11.5.sp, lineHeight = 16.sp)
+                }
+                RemoteRowDivider()
+                RemoteSwitchRow(
+                    title = "外接键盘直通",
+                    subtitle = "关闭后仅使用虚拟键盘与系统输入法",
+                    checked = controller.externalKeyboardEnabled,
+                    onCheckedChange = {
+                        controller.externalKeyboardEnabled = it
+                        controller.persist()
+                    },
                 )
             }
             RemoteCardGroup {

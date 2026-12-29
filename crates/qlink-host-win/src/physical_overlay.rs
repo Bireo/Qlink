@@ -463,13 +463,6 @@ impl OverlayCore {
         self.strokes.len() != s_before || self.visible_popups.len() != p_before
     }
 
-    #[allow(dead_code)]
-    pub fn clear_all(&mut self) {
-        self.strokes.clear();
-        self.visible_popups.clear();
-        self.deferred_popups.clear();
-    }
-
     pub fn prune_expired(&mut self, now: Instant) -> bool {
         let s_before = self.strokes.len();
         let p_before = self.visible_popups.len();
@@ -568,13 +561,6 @@ impl PhysicalOverlayManager {
         if changed {
             self.trigger_repaint();
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn stats(&self) -> OverlayStats {
-        let mut g = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        g.prune_expired(Instant::now());
-        g.stats()
     }
 
     #[cfg(windows)]

@@ -139,12 +139,6 @@ pub fn clear_peer_birthday_cooldown(peer_key: &str) {
     guard.remove(peer_key);
 }
 
-/// Clears all peer birthday cooldowns (e.g. on global interface / network change).
-pub fn clear_all_birthday_cooldowns() {
-    let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum BirthdayRole {

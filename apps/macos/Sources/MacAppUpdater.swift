@@ -334,10 +334,11 @@ final class MacAppUpdater: ObservableObject {
 
     static let githubMirrorPrefixes: [String] = [
         "https://edgeone.gh-proxy.org/",
+        "https://ghproxy.net/",
+        "https://v6.gh-proxy.org/",
         "https://gh-proxy.org/",
         "https://gh-proxy.com/",
         "https://hk.gh-proxy.org/",
-        "https://ghproxy.net/",
     ]
 
     private static let directFastThresholdSeconds: TimeInterval = 0.45
@@ -361,7 +362,7 @@ final class MacAppUpdater: ObservableObject {
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "2.3.0"
+            .nilIfEmpty ?? "2.3.1"
     }
 
     nonisolated static func isOfficialGitHubReleaseURL(_ raw: String) -> Bool {
@@ -549,7 +550,41 @@ final class MacAppUpdater: ObservableObject {
             return (nil, firstError)
         }
 
-        guard let manifest = matchedManifest else {
+        var resolvedManifest = matchedManifest
+        if resolvedManifest == nil, !isDev,
+           let apiURL = URL(string: "https://api.github.com/repos/Bireo/Qlink/releases/latest") {
+            var req = URLRequest(url: apiURL, timeoutInterval: 15)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let rawTag = obj["tag_name"] as? String {
+                let ver = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
+                let notes = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let assets = (obj["assets"] as? [[String: Any]]) ?? []
+                let dmgAsset = assets.first {
+                    let name = ($0["name"] as? String)?.lowercased() ?? ""
+                    return name.hasPrefix("qlink-macos-") && name.hasSuffix(".dmg")
+                }
+                let rawDmgURL = (dmgAsset?["browser_download_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let size = (dmgAsset?["size"] as? NSNumber)?.int64Value ?? 0
+                if !ver.isEmpty, !rawDmgURL.isEmpty, Self.isOfficialGitHubReleaseURL(rawDmgURL) {
+                    resolvedManifest = ParsedMacManifest(
+                        targetVersion: ver,
+                        rawMacURL: rawDmgURL,
+                        notes: notes.isEmpty ? "性能优化与稳定性提升" : notes,
+                        sha256: "",
+                        size: size,
+                        mandatory: false
+                    )
+                }
+            }
+        }
+        guard let manifest = resolvedManifest else {
             if manual {
                 let msg = "检查更新失败：\(lastError ?? "无法连接 GitHub 更新源")"
                 statusText = msg
@@ -632,11 +667,6 @@ final class MacAppUpdater: ObservableObject {
 
     func openInBrowser() {
         guard let url = availableUpdate?.downloadURL else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    func openReleasePage() {
-        guard let url = availableUpdate?.releasePageURL else { return }
         NSWorkspace.shared.open(url)
     }
 
