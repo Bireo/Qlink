@@ -194,27 +194,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const st = await native.installHostService(null);
       await refreshSystemReadiness();
-      onToast(
-        st.running
-          ? "QlinkHostService (LOCAL SYSTEM) 已安装并运行，锁屏与 UAC 操控已就绪"
-          : `系统服务已配置（当前状态：${st.state}）`
-      );
+      onToast(st.running ? "系统服务已修复" : `系统服务状态：${st.state}`);
     } catch (e: unknown) {
-      onToast(errText(e, "安装/修复系统服务失败"));
-    } finally {
-      setSysBusy(false);
-    }
-  };
-
-  const handleUninstallService = async () => {
-    if (sysBusy) return;
-    setSysBusy(true);
-    try {
-      await native.uninstallHostService();
-      await refreshSystemReadiness();
-      onToast("已卸载 QlinkHostService 系统服务");
-    } catch (e: unknown) {
-      onToast(errText(e, "卸载系统服务失败"));
+      onToast(errText(e, "修复系统服务失败"));
     } finally {
       setSysBusy(false);
     }
@@ -1115,80 +1097,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              {sysReadiness?.is_windows && (
+              {sysReadiness?.is_windows &&
+                !(
+                  sysReadiness.host_service.running &&
+                  sysReadiness.host_running_as_system &&
+                  sysReadiness.sas_policy_enabled &&
+                  sysReadiness.firewall_rule_present
+                ) && (
                 <div className="set-item">
-                  <div className="set-item-left" style={{ minWidth: 0, flex: 1 }}>
+                  <div className="set-item-left">
                     <span className="set-icon">
                       <ShieldCheck size={18} />
                     </span>
-                    <div className="set-meta" style={{ minWidth: 0, flex: 1 }}>
-                      <div className="set-title" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                        <span>Windows 系统服务与权限</span>
-                        <span
-                          className={`pill-status ${
-                            sysReadiness.host_service.running && sysReadiness.host_running_as_system
-                              ? "ok"
-                              : ""
-                          }`}
-                        >
-                          {sysReadiness.host_service.running
-                            ? sysReadiness.host_running_as_system
-                              ? "SYSTEM 运行中"
-                              : "服务运行中"
-                            : sysReadiness.host_service.installed
-                              ? `已安装 (${sysReadiness.host_service.state})`
-                              : "未安装"}
+                    <div className="set-meta">
+                      <div className="set-title">
+                        系统服务
+                        <span className="pill-status" style={{ marginLeft: 8 }}>
+                          待修复
                         </span>
                       </div>
-                      <div className="set-sub" style={{ marginTop: 4, lineHeight: 1.5 }}>
-                        锁屏解锁与 UAC 操控必需 ·{" "}
-                        {sysReadiness.sas_policy_enabled ? "SendSAS 已就绪" : "SendSAS 未启用"} ·{" "}
-                        {sysReadiness.firewall_rule_present ? "防火墙已放行" : "防火墙待配置"} ·{" "}
-                        {sysReadiness.is_elevated ? "管理员态" : "标准用户态"}
-                      </div>
+                      <div className="set-sub">锁屏与 UAC 操控默认服务</div>
                     </div>
                   </div>
-                  <div className="set-item-right" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <button
-                      className="btn-ghost"
-                      disabled={sysBusy}
-                      onClick={() => void refreshSystemReadiness()}
-                    >
-                      {sysBusy ? "检测中..." : "刷新"}
-                    </button>
+                  <div className="set-item-right">
                     <button
                       className="btn btn-primary btn-sm"
                       disabled={sysBusy}
                       onClick={() => void handleInstallOrRepairService()}
                     >
-                      {sysReadiness.host_service.running &&
-                      sysReadiness.host_running_as_system &&
-                      sysReadiness.sas_policy_enabled &&
-                      sysReadiness.firewall_rule_present
-                        ? "重新配置"
-                        : "一键开启 / 修复"}
-                    </button>
-                    {sysReadiness.host_service.installed && (
-                      <button
-                        className="btn-ghost"
-                        style={{ color: "var(--red)" }}
-                        disabled={sysBusy}
-                        onClick={() => void handleUninstallService()}
-                      >
-                        卸载
-                      </button>
-                    )}
-                    <button
-                      className="btn-ghost"
-                      onClick={() =>
-                        void native
-                          .openWindowsMicPrivacySettings()
-                          .catch((e: unknown) =>
-                            onToast(errText(e, "打开系统设置失败"))
-                          )
-                      }
-                    >
-                      麦克风隐私
+                      {sysBusy ? "修复中..." : "修复"}
                     </button>
                   </div>
                 </div>

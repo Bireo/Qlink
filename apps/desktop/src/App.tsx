@@ -803,7 +803,7 @@ export default function App() {
         const missingSvc = !snap.host_service?.running;
         const missingFw = !snap.firewall_rule_present;
         if (missingSvc || missingFw) {
-          setStartupServicePill(missingSvc ? "后台系统服务未开启" : "缺少防火墙放行规则");
+          setStartupServicePill("系统服务待修复");
           autoHideTimer = window.setTimeout(() => {
             setStartupServicePill(null);
           }, 14_000);
@@ -3787,15 +3787,15 @@ export default function App() {
                 .installHostService(null)
                 .then((st) => {
                   setStartupServicePill(null);
-                  showToast(st.running ? "系统服务与防火墙已开启" : "已完成配置");
+                  showToast(st.running ? "系统服务已修复" : "已完成修复");
                 })
                 .catch((err: unknown) => {
-                  showToast(err instanceof Error ? err.message : "开启系统服务失败");
+                  showToast(err instanceof Error ? err.message : "修复系统服务失败");
                 })
                 .finally(() => setStartupServiceBusy(false));
             }}
           >
-            {startupServiceBusy ? "开启中..." : "一键开启"}
+            {startupServiceBusy ? "修复中..." : "修复"}
           </button>
           <button
             className="sys-readiness-pill-close"

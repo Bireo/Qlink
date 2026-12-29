@@ -455,6 +455,16 @@ pub fn dir_requires_elevation(target: &Path) -> bool {
     if is_process_elevated() {
         return false;
     }
+    let probe_writable = |dir: &Path| -> bool {
+        let probe_file = dir.join(format!(".qlink_probe_{}.tmp", std::process::id()));
+        match fs::File::create(&probe_file) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe_file);
+                false
+            }
+            Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        }
+    };
     let mut probe_dir = target.to_path_buf();
     while !probe_dir.exists() {
         match probe_dir.parent() {
@@ -462,14 +472,14 @@ pub fn dir_requires_elevation(target: &Path) -> bool {
             _ => return false,
         }
     }
-    let probe_file = probe_dir.join(format!(".qlink_probe_{}.tmp", std::process::id()));
-    match fs::File::create(&probe_file) {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe_file);
-            false
-        }
-        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    if probe_writable(&probe_dir) {
+        return true;
     }
+    let bin_dir = target.join("bin");
+    if bin_dir.is_dir() && probe_writable(&bin_dir) {
+        return true;
+    }
+    false
 }
 
 pub fn get_disk_free_bytes(target: &Path) -> Option<u64> {
@@ -772,12 +782,17 @@ fn ensure_firewall_rules(install_dir: &Path) {
 /// Hardens the DACL on a service-executable directory or file so only `LOCAL SYSTEM` (`SY`) and
 /// `Administrators` (`BA`) have full access, while standard `Users` (`BU`) have read/execute only
 /// (preventing non-admin binary replacement or `sas.dll` sideloading).
+/// For directories, existing non-reparse children are also unprotected so they cleanly inherit the
+/// directory's ACEs (self-healing files left with an empty `D:PAI` DACL by v2.3.0).
 #[cfg(windows)]
 fn harden_service_path_dacl(path: &Path, is_dir: bool) -> bool {
+    use std::os::windows::fs::MetadataExt;
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const ERROR_SUCCESS: u32 = 0;
 
     #[link(name = "advapi32")]
@@ -809,10 +824,19 @@ fn harden_service_path_dacl(path: &Path, is_dir: bool) -> bool {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
 
+    let is_reparse = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .unwrap_or(false)
+    };
+    if is_reparse(path) {
+        return false;
+    }
+
     let sddl = if is_dir {
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)"
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)"
     } else {
-        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;BU)"
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)"
     };
     let sddl_w = to_wide(sddl);
     let mut path_w = to_wide_path(path);
@@ -857,6 +881,70 @@ fn harden_service_path_dacl(path: &Path, is_dir: bool) -> bool {
         }
     };
     if native_ok {
+        if is_dir {
+            let empty_w = to_wide("D:");
+            let mut empty_sd: *mut c_void = std::ptr::null_mut();
+            unsafe {
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    empty_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut empty_sd,
+                    std::ptr::null_mut(),
+                ) != 0
+                    && !empty_sd.is_null()
+                {
+                    let mut present: i32 = 0;
+                    let mut empty_dacl: *mut c_void = std::ptr::null_mut();
+                    let mut defaulted: i32 = 0;
+                    if GetSecurityDescriptorDacl(
+                        empty_sd,
+                        &mut present,
+                        &mut empty_dacl,
+                        &mut defaulted,
+                    ) != 0
+                        && present != 0
+                        && !empty_dacl.is_null()
+                    {
+                        let mut stack = vec![path.to_path_buf()];
+                        while let Some(curr) = stack.pop() {
+                            if let Ok(entries) = fs::read_dir(&curr) {
+                                for entry in entries.flatten() {
+                                    let child = entry.path();
+                                    if is_reparse(&child) {
+                                        continue;
+                                    }
+                                    let mut child_w = to_wide_path(&child);
+                                    let rc = SetNamedSecurityInfoW(
+                                        child_w.as_mut_ptr(),
+                                        SE_FILE_OBJECT,
+                                        DACL_SECURITY_INFORMATION
+                                            | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                        empty_dacl,
+                                        std::ptr::null_mut(),
+                                    );
+                                    if rc != ERROR_SUCCESS {
+                                        let _ = Command::new("icacls")
+                                            .arg(&child)
+                                            .args(["/reset", "/C"])
+                                            .creation_flags(CREATE_NO_WINDOW)
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null())
+                                            .status();
+                                    }
+                                    if child.is_dir() {
+                                        stack.push(child);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = LocalFree(empty_sd);
+                }
+            }
+        }
         return true;
     }
     let mut cmd = Command::new("icacls");
@@ -865,27 +953,76 @@ fn harden_service_path_dacl(path: &Path, is_dir: bool) -> bool {
         cmd.args([
             "/grant:r",
             "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F",
+            "/grant:r",
             "*S-1-5-32-545:(OI)(CI)RX",
-            "/T",
             "/C",
         ]);
     } else {
         cmd.args([
             "/grant:r",
             "*S-1-5-18:F",
+            "/grant:r",
             "*S-1-5-32-544:F",
+            "/grant:r",
             "*S-1-5-32-545:RX",
             "/C",
         ]);
     }
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    let ok = cmd
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if ok && is_dir {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if is_reparse(&child) {
+                    continue;
+                }
+                let _ = Command::new("icacls")
+                    .arg(&child)
+                    .args(["/reset", "/T", "/C"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    ok
+}
+
+/// Repairs broken empty-DACL (`D:PAI`) files in `<install_dir>\bin` and `%ProgramData%\Qlink` left
+/// behind by v2.3.0 installs so upgrades and uninstalls can overwrite or remove files without hitting
+/// `ERROR_ACCESS_DENIED (os error 5)`.
+pub fn repair_install_dir_acls(install_dir: &Path) {
+    #[cfg(windows)]
+    {
+        if !is_process_elevated() {
+            return;
+        }
+        let bin_dir = install_dir.join("bin");
+        if bin_dir.is_dir() {
+            let _ = harden_service_path_dacl(&bin_dir, true);
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            let pd_dir = PathBuf::from(program_data).join("Qlink");
+            if pd_dir.is_dir() {
+                let _ = harden_service_path_dacl(&pd_dir, true);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = install_dir;
+    }
 }
 
 /// Best-effort install & start `QlinkHostService` (`LOCAL SYSTEM`) for Winlogon lock-screen
@@ -924,11 +1061,12 @@ pub fn install_host_service(install_dir: &Path) -> bool {
             if !already_configured {
                 cmd.arg("--hub-url").arg("wss://8.156.41.13/ws");
                 if let Some(appdata) = std::env::var_os("APPDATA") {
-                    let id_path = std::path::PathBuf::from(appdata)
+                    let cfg_dir = std::path::PathBuf::from(appdata)
                         .join("qlink")
                         .join("Qlink")
-                        .join("config")
-                        .join("host-identity.json");
+                        .join("config");
+                    let _ = fs::create_dir_all(&cfg_dir);
+                    let id_path = cfg_dir.join("host-identity.json");
                     cmd.arg("--identity").arg(&id_path);
                 }
             }
@@ -1443,5 +1581,51 @@ mod autostart_xml_tests {
         assert_eq!(quote_win_arg(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(quote_win_arg(r"foo bar\\"), r#""foo bar\\\\""#);
         assert_eq!(quote_win_arg(r#"foo"bar"#), r#""foo\"bar""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_service_path_dacl_heals_corrupted_empty_child_dacl() {
+        let base = std::env::temp_dir().join(format!(
+            "qlink-setup-dacl-test-{}",
+            std::process::id()
+        ));
+        let _ = Command::new("icacls")
+            .arg(&base)
+            .args(["/reset", "/T", "/Q"])
+            .output();
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let hub_exe = bin_dir.join("qlink-hub.exe");
+        fs::write(&hub_exe, b"hub").unwrap();
+
+        // Simulate legacy v2.3.0 bug: child left with empty protected DACL (`D:PAI`).
+        let _ = Command::new("icacls")
+            .arg(&hub_exe)
+            .arg("/inheritance:r")
+            .output();
+        assert!(
+            fs::read(&hub_exe).is_err(),
+            "corrupted empty DACL child should fail access before repair"
+        );
+
+        assert!(
+            harden_service_path_dacl(&bin_dir, true),
+            "harden_service_path_dacl must succeed with valid FRFX SDDL"
+        );
+        assert_eq!(
+            fs::read(&hub_exe).expect("child must inherit readable ACEs after self-heal"),
+            b"hub"
+        );
+        if is_process_elevated() {
+            fs::write(&hub_exe, b"hub-updated").expect("elevated overwrite must succeed");
+        }
+
+        let _ = Command::new("icacls")
+            .arg(&base)
+            .args(["/reset", "/T", "/Q"])
+            .output();
+        let _ = fs::remove_dir_all(&base);
     }
 }

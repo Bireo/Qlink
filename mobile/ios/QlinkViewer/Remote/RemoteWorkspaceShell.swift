@@ -967,17 +967,23 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         if abs(imeKeyboardHeight - dock) > 0.5 { imeKeyboardHeight = dock }
-        let panel = store.showKeyboard ? customKeyboardHeight + 2 : 0
+        let panelPad: CGFloat = dock > 0 ? 8 : max(6, Self.currentWindowSafeInsets().bottom)
+        let panel = store.showKeyboard ? customKeyboardHeight + panelPad : 0
         let covered = min(bh, dock + panel)
         let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
         let center = bh * 0.5 + panOffset.y
         let visible = bh - covered
         let anchor = center + ((keyboardAnchorY ?? cursorModel.norm.y) - 0.5) * height
-        // Move just enough to expose the insertion point. Never lift the video bottom
-        // above the visible region or restore stale pan after a manual gesture.
+        // Expose the insertion point with comfortable clearance above keyboard/IME bar.
+        // In portrait (empty letterbox above video) or zoomed-in state, allow lifting into
+        // available top headroom + modest bottom clearance so bottom input boxes stay visible.
+        let margin: CGFloat = zoomScale > 1.05 ? 68 : 54
         let bottomSlack = max(0, center + height * 0.5 - visible)
-        let needed = max(0, anchor - max(0, visible - 36))
-        let shift = covered > 16 ? -min(bottomSlack, needed) : 0
+        let topRoom = max(0, center - height * 0.5 - 12)
+        let extraClearance: CGFloat = zoomScale > 1.05 ? min(margin, 48) : 0
+        let maxLift = max(bottomSlack + extraClearance, min(max(0, bh - covered - 48), topRoom))
+        let needed = max(0, anchor - max(24, visible - margin))
+        let shift = covered > 16 ? -min(maxLift, needed) : 0
         if shift == 0 || abs(shift - keyboardPanY) > 0.5 { keyboardPanY = shift }
     }
 
@@ -985,11 +991,19 @@ struct IOSRemoteWorkspaceShell: View {
     // when the keyboard frame is unchanged. Do not pull the viewport back to the cursor.
     private func clampKeyboardShift() {
         guard keyboardPanY < 0 else { return }
-        let height = min(stageSize.height, stageSize.width / max(0.3, min(4, liveAspect))) * zoomScale
-        let panel = store.showKeyboard ? customKeyboardHeight + 2 : 0
-        let covered = min(stageSize.height, imeKeyboardHeight + panel)
-        let slack = (height - stageSize.height) * 0.5 + panOffset.y + covered
-        if -keyboardPanY > max(0, slack) { keyboardPanY = -max(0, slack) }
+        let bh = stageSize.height
+        let bw = stageSize.width
+        let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
+        let panelPad: CGFloat = imeKeyboardHeight > 0 ? 8 : max(6, Self.currentWindowSafeInsets().bottom)
+        let panel = store.showKeyboard ? customKeyboardHeight + panelPad : 0
+        let covered = min(bh, imeKeyboardHeight + panel)
+        let center = bh * 0.5 + panOffset.y
+        let visible = bh - covered
+        let bottomSlack = max(0, center + height * 0.5 - visible)
+        let topRoom = max(0, center - height * 0.5 - 12)
+        let extraClearance: CGFloat = zoomScale > 1.05 ? 48 : 0
+        let maxLift = max(bottomSlack + extraClearance, min(max(0, bh - covered - 48), topRoom))
+        if -keyboardPanY > max(0, maxLift) { keyboardPanY = -max(0, maxLift) }
     }
 
     /// Smooth frame-rate-independent damped linear edge-panning when zoomed in (`zoomScale > 1.01`).
@@ -2379,6 +2393,7 @@ struct IOSRemoteWorkspaceShell: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     .ignoresSafeArea(.keyboard)
+                    .zIndex(40)
                 }
 
                 // Portrait Bottom Action Bar (only after first video frame — never leak over black connecting screen!)
@@ -3077,7 +3092,11 @@ struct IOSRemoteWorkspaceShell: View {
         }
         .onChange(of: zoomScale) { z in
             edgePanDriver.syncExternalPan(panOffset, zoom: z)
-            if z == 1 && store.showKeyboard { updateKeyboardViewportPan() } else { clampKeyboardShift() }
+            if store.showKeyboard || imeKeyboardHeight > 16 {
+                updateKeyboardViewportPan()
+            } else {
+                clampKeyboardShift()
+            }
             if z > 1.03 {
                 zoomPillDimmed = false
                 zoomPillIdleTick &+= 1
@@ -3086,7 +3105,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .onChange(of: liveAspect) { _ in
-            if store.showKeyboard { updateKeyboardViewportPan() }
+            if store.showKeyboard || imeKeyboardHeight > 16 { updateKeyboardViewportPan() }
         }
         .onChange(of: panOffset) { p in
             if !edgePanDriver.isDriving {

@@ -1451,77 +1451,99 @@ private struct IOSClipboardHistoryPanelView: View {
 
     var body: some View {
         let isPad = QlinkOrientationManager.isPad
-        let panelW: CGFloat = isPad ? (isLandscape ? 360 : 340) : (isLandscape ? 320 : 286)
-        let listMaxH: CGFloat = isPad ? (isLandscape ? 190 : 210) : (isLandscape ? 128 : 172)
+        let panelW: CGFloat = isPad ? (isLandscape ? 380 : 356) : (isLandscape ? 336 : 316)
+        let listMaxH: CGFloat = isPad ? (isLandscape ? 210 : 240) : (isLandscape ? 160 : 220)
+        let estimatedListH = min(listMaxH, max(50, CGFloat(history.items.count) * 48))
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("剪贴板历史")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(RemotePalette.primaryBlue)
+                    Text("剪贴板历史")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
                 Spacer()
                 if !history.items.isEmpty {
                     Button("清空") {
                         history.clearAll()
                     }
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(RemotePalette.warningOrange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
                     .buttonStyle(.plain)
                 }
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .frame(width: 20, height: 20)
-                        .background(Color.white.opacity(0.12), in: Circle())
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 24, height: 24)
+                        .background(Color.white.opacity(0.14), in: Circle())
                 }
                 .buttonStyle(.plain)
             }
 
             if history.items.isEmpty {
                 Text("暂无剪贴板记录")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.white.opacity(0.5))
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.55))
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 18)
             } else {
                 ScrollView(showsIndicators: true) {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 6) {
                         ForEach(history.items) { item in
-                            HStack(spacing: 6) {
-                                Text(item.text.replacingOccurrences(of: "\n", with: " "))
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .lineLimit(2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        onSelectItem(item)
+                            HStack(spacing: 8) {
+                                Button {
+                                    onSelectItem(item)
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: "doc.on.clipboard")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(RemotePalette.primaryBlue.opacity(0.9))
+                                        Text(item.text.replacingOccurrences(of: "\n", with: " "))
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.94))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
+                                    .frame(minHeight: 34)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
 
                                 Button {
                                     history.remove(id: item.id)
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                        .frame(width: 20, height: 20)
-                                        .background(Color.white.opacity(0.08), in: Circle())
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .frame(width: 26, height: 26)
+                                        .background(Color.white.opacity(0.10), in: Circle())
                                 }
                                 .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
                 }
-                .frame(maxHeight: listMaxH)
+                .frame(height: estimatedListH)
             }
         }
-        .padding(10)
+        .padding(12)
         .frame(width: panelW)
-        .darkLiquidGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), interactive: false)
+        .background(RemotePalette.drawerBg.opacity(0.96), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+        )
+        .shadow(color: Color.black.opacity(0.45), radius: 14, y: 6)
     }
 }
 

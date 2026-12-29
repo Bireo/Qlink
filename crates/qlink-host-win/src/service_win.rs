@@ -662,14 +662,17 @@ pub(crate) fn validate_service_proxy_url(raw: &str) -> Result<String> {
 }
 
 /// Applies a protected admin-only-write DACL to `dir`:
-/// `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)`
-/// (SYSTEM & Builtin Administrators: Full Access; Builtin Users: Read+Execute only; inheritance blocked).
+/// `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)`
+/// (SYSTEM & Builtin Administrators: Full Access; Builtin Users: Read+Execute only; inheritance blocked),
+/// and resets existing non-reparse children to inherit so files left with an empty `D:PAI` DACL by
+/// older v2.3.0 installs self-heal cleanly.
 #[cfg(windows)]
 pub fn harden_directory_admin_only_write_dacl(dir: &std::path::Path) -> Result<()> {
     use std::ffi::c_void;
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
     #[link(name = "advapi32")]
@@ -726,7 +729,7 @@ pub fn harden_directory_admin_only_write_dacl(dir: &std::path::Path) -> Result<(
         ));
     }
 
-    let sddl_w = to_wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)");
+    let sddl_w = to_wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
     let mut path_w = to_wide_null(&dir.to_string_lossy());
     unsafe {
         let mut sd: *mut c_void = std::ptr::null_mut();
@@ -772,6 +775,58 @@ pub fn harden_directory_admin_only_write_dacl(dir: &std::path::Path) -> Result<(
                 "SetNamedSecurityInfoW('{}') failed: Win32 error {rc}",
                 dir.display()
             ));
+        }
+
+        // Unprotect existing non-reparse children so any child previously corrupted to an empty
+        // `D:PAI` DACL inherits the parent's `SY:FA / BA:FA / BU:FRFX` ACEs.
+        let empty_sddl_w = to_wide_null("D:");
+        let mut empty_sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            empty_sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut empty_sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !empty_sd.is_null()
+        {
+            let _empty_guard = LocalFreeGuard(empty_sd);
+            let mut empty_present: i32 = 0;
+            let mut empty_dacl: *mut c_void = std::ptr::null_mut();
+            let mut empty_defaulted: i32 = 0;
+            if GetSecurityDescriptorDacl(
+                empty_sd,
+                &mut empty_present,
+                &mut empty_dacl,
+                &mut empty_defaulted,
+            ) != 0
+                && empty_present != 0
+                && !empty_dacl.is_null()
+            {
+                let mut stack = vec![dir.to_path_buf()];
+                while let Some(curr) = stack.pop() {
+                    if let Ok(entries) = std::fs::read_dir(&curr) {
+                        for entry in entries.flatten() {
+                            let child = entry.path();
+                            if path_is_reparse_point(&child) {
+                                continue;
+                            }
+                            let mut child_w = to_wide_null(&child.to_string_lossy());
+                            let _ = SetNamedSecurityInfoW(
+                                child_w.as_mut_ptr(),
+                                SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                empty_dacl,
+                                std::ptr::null_mut(),
+                            );
+                            if child.is_dir() {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -2182,5 +2237,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_directory_admin_only_write_dacl_succeeds_and_heals_empty_child_dacl() {
+        let dir = std::env::temp_dir().join(format!(
+            "qlink-service-dacl-test-{}",
+            std::process::id()
+        ));
+        let _ = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/reset", "/T", "/Q"])
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("qlink-hub.exe");
+        std::fs::write(&child, b"stub").unwrap();
+
+        // Simulate legacy v2.3.0 icacls bug leaving child with an empty protected DACL (`D:PAI`).
+        let _ = std::process::Command::new("icacls")
+            .arg(&child)
+            .arg("/inheritance:r")
+            .output();
+        assert!(
+            std::fs::read(&child).is_err(),
+            "corrupted empty DACL child should be unreadable before self-heal"
+        );
+
+        harden_directory_admin_only_write_dacl(&dir)
+            .expect("valid FRFX SDDL must succeed on directory");
+        assert_eq!(
+            std::fs::read(&child).expect("child must inherit readable ACEs after hardening"),
+            b"stub"
+        );
+
+        let _ = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/reset", "/T", "/Q"])
+            .output();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

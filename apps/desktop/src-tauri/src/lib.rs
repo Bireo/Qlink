@@ -3186,14 +3186,17 @@ fn host_service_program_data_dir() -> PathBuf {
 
 /// Hardens the DACL on a protected directory (such as `%ProgramData%\Qlink`) so only
 /// `LOCAL SYSTEM` (`SY`) and `Administrators` (`BA`) can modify files while standard `Users` (`BU`)
-/// have read/execute only.
+/// have read/execute only, and resets non-reparse children to inherit cleanly.
 #[cfg(windows)]
 fn harden_protected_dir_dacl(dir: &Path) -> bool {
     use std::ffi::c_void;
+    use std::os::windows::fs::MetadataExt;
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const ERROR_SUCCESS: u32 = 0;
 
     #[link(name = "advapi32")]
@@ -3225,7 +3228,16 @@ fn harden_protected_dir_dacl(dir: &Path) -> bool {
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
 
-    let sddl_w = win_to_wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;BU)");
+    let is_reparse = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .unwrap_or(false)
+    };
+    if is_reparse(dir) {
+        return false;
+    }
+
+    let sddl_w = win_to_wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
     let mut path_w = win_to_wide_null(&dir.to_string_lossy());
     let mut sd: *mut c_void = std::ptr::null_mut();
     let native_ok = unsafe {
@@ -3268,18 +3280,68 @@ fn harden_protected_dir_dacl(dir: &Path) -> bool {
         }
     };
     if native_ok {
+        // Unprotect existing children so files left with empty `D:PAI` by v2.3.0 re-inherit cleanly.
+        let empty_w = win_to_wide_null("D:");
+        let mut empty_sd: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                empty_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut empty_sd,
+                std::ptr::null_mut(),
+            ) != 0
+                && !empty_sd.is_null()
+            {
+                let mut present: i32 = 0;
+                let mut empty_dacl: *mut c_void = std::ptr::null_mut();
+                let mut defaulted: i32 = 0;
+                if GetSecurityDescriptorDacl(empty_sd, &mut present, &mut empty_dacl, &mut defaulted)
+                    != 0
+                    && present != 0
+                    && !empty_dacl.is_null()
+                {
+                    let mut stack = vec![dir.to_path_buf()];
+                    while let Some(curr) = stack.pop() {
+                        if let Ok(entries) = std::fs::read_dir(&curr) {
+                            for entry in entries.flatten() {
+                                let child = entry.path();
+                                if is_reparse(&child) {
+                                    continue;
+                                }
+                                let mut child_w = win_to_wide_null(&child.to_string_lossy());
+                                let _ = SetNamedSecurityInfoW(
+                                    child_w.as_mut_ptr(),
+                                    SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION
+                                        | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    empty_dacl,
+                                    std::ptr::null_mut(),
+                                );
+                                if child.is_dir() {
+                                    stack.push(child);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = LocalFree(empty_sd);
+            }
+        }
         return true;
     }
-    Command::new("icacls")
+    let dir_ok = Command::new("icacls")
         .creation_flags(CREATE_NO_WINDOW)
         .arg(dir)
         .args([
             "/inheritance:r",
             "/grant:r",
             "*S-1-5-18:(OI)(CI)F",
+            "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F",
+            "/grant:r",
             "*S-1-5-32-545:(OI)(CI)RX",
-            "/T",
             "/C",
         ])
         .stdin(Stdio::null())
@@ -3287,7 +3349,26 @@ fn harden_protected_dir_dacl(dir: &Path) -> bool {
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if dir_ok {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                if is_reparse(&child) {
+                    continue;
+                }
+                let _ = Command::new("icacls")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .arg(&child)
+                    .args(["/reset", "/T", "/C"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    dir_ok
 }
 
 fn build_host_service_env_payload(

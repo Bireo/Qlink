@@ -91,6 +91,7 @@ struct IOSRemoteActionDrawerHost: View {
     @State private var pwdDraft = ""
     @State private var showCreateProfileAlert = false
     @State private var newProfileNameDraft = ""
+    @State private var mouseSliderMode: Int = 0
     @State private var showTouchModeInfo = false
     @State private var customBitrateDebounceTask: Task<Void, Never>? = nil
 
@@ -396,7 +397,7 @@ struct IOSRemoteActionDrawerHost: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("操控模式说明")
-                            .popover(isPresented: $showTouchModeInfo, arrowEdge: .top) {
+                            .popover(isPresented: $showTouchModeInfo) {
                                 touchModeInfoPopover
                             }
                         }
@@ -407,39 +408,46 @@ struct IOSRemoteActionDrawerHost: View {
                         if store.inputMode == .mousePointer {
                             RemoteSwitchRowView(title: "显示鼠标按键", isOn: $store.showMouseButtons) { _ in store.persist() }
                             RemoteRowDividerView()
+                            let isOpacityMode = store.showMouseButtons && mouseSliderMode == 0
                             VStack(spacing: 8) {
                                 HStack(spacing: 8) {
-                                    Text("指针移动速度")
+                                    Text(isOpacityMode ? "按键透明度" : "指针移动速度")
                                         .font(.system(size: 13.5, weight: .medium))
                                         .foregroundStyle(RemotePalette.textPrimary)
+                                    if store.showMouseButtons {
+                                        Button {
+                                            mouseSliderMode = mouseSliderMode == 0 ? 1 : 0
+                                            store.triggerHapticSelection()
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "arrow.left.arrow.right")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                Text(isOpacityMode ? "指针速度" : "透明度")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                            }
+                                            .foregroundStyle(RemotePalette.primaryBlue)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3.5)
+                                            .background(RemotePalette.primaryBlue.opacity(0.16), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                     Spacer()
-                                    Text(String(format: "%.1fx", store.pointerSpeed))
+                                    Text(isOpacityMode ? "\(Int(round(store.mouseButtonsOpacity * 100)))%" : String(format: "%.1fx", store.pointerSpeed))
                                         .font(.system(size: 12.5, weight: .medium).monospacedDigit())
                                         .foregroundStyle(RemotePalette.textSecondary)
                                 }
-                                Slider(value: $store.pointerSpeed, in: 0.4...2.5)
-                                    .tint(RemotePalette.primaryBlue)
-                                    .onChange(of: store.pointerSpeed) { _ in store.persist() }
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-
-                            if store.showMouseButtons {
-                                RemoteRowDividerView()
-                                VStack(spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        Text("按键透明度")
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(RemotePalette.textPrimary)
-                                        Spacer()
-                                        Text("\(Int(round(store.mouseButtonsOpacity * 100)))%")
-                                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                                            .foregroundStyle(RemotePalette.textSecondary)
-                                    }
-                                    HStack(spacing: 10) {
+                                HStack(spacing: 10) {
+                                    if isOpacityMode {
                                         Slider(value: $store.mouseButtonsOpacity, in: 0.15...1.0)
                                             .tint(RemotePalette.primaryBlue)
                                             .onChange(of: store.mouseButtonsOpacity) { _ in store.persist() }
+                                    } else {
+                                        Slider(value: $store.pointerSpeed, in: 0.4...2.5)
+                                            .tint(RemotePalette.primaryBlue)
+                                            .onChange(of: store.pointerSpeed) { _ in store.persist() }
+                                    }
+                                    if store.showMouseButtons {
                                         Button {
                                             store.resetMouseButtonPositions()
                                             store.triggerHapticSelection()
@@ -459,9 +467,9 @@ struct IOSRemoteActionDrawerHost: View {
                                         .buttonStyle(.plain)
                                     }
                                 }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 9)
                             }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
                         } else {
                             RemoteSwitchRowView(
                                 title: "平板触控模式",
@@ -1686,44 +1694,46 @@ struct IOSRemoteActionDrawerHost: View {
     }
 
     private var touchModeInfoPopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("操控模式与手势说明")
-                    .font(.system(size: 14, weight: .semibold))
+                Text("操控模式说明")
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                 Spacer()
                 Button {
                     showTouchModeInfo = false
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
+                        .font(.system(size: 15))
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 .buttonStyle(.plain)
             }
             RemoteRowDividerView()
-            VStack(alignment: .leading, spacing: 8) {
-                touchHelpRow("平板触控模式", "原生多点触控直通 Windows（最高支持 5 指触摸与原生滚动）。")
-                touchHelpRow("精准指针", "单指相对移动光标，轻点确认，按住拖动；三指轻点唤出或收起虚拟鼠标。")
-                touchHelpRow("屏幕直触手势", "单指长按按所选动作触发左键拖动或右键菜单；三指长按触发右键菜单；双指捏合缩放画面。")
-                touchHelpRow("鼠标指针模式", "整屏作为触控板操控指针，可配合悬浮鼠标按键与滚轮条进行精细操作。")
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 7) {
+                    touchHelpRow("平板触控模式", "原生多点触控直通 Windows（最高 5 指与滚动）。")
+                    touchHelpRow("精准指针", "单指移动光标，轻点确认，按住拖动；三指轻点显隐虚拟鼠标。")
+                    touchHelpRow("屏幕直触手势", "单指长按拖动或右键；三指长按右键；双指捏合缩放。")
+                    touchHelpRow("鼠标指针模式", "整屏触控板移动光标，可搭配悬浮鼠标按键与滚轮。")
+                }
             }
+            .frame(maxHeight: 204)
         }
-        .padding(14)
-        .frame(width: 284)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .frame(width: 272)
         .background(RemotePalette.drawerBg)
         .preferredColorScheme(.dark)
         .modifier(IOSCompactPopoverModifier())
     }
 
     private func touchHelpRow(_ title: String, _ detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 2.5) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.white)
             Text(detail)
-                .font(.system(size: 11.5))
+                .font(.system(size: 11))
                 .foregroundStyle(RemotePalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }

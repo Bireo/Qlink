@@ -462,6 +462,7 @@ fn start_install(
             }
             win_sys::stop_qlink_processes();
             std::thread::sleep(std::time::Duration::from_millis(240));
+            win_sys::repair_install_dir_acls(&target_dir);
 
             let (footer, meta) = read_footer_and_meta(&payload_exe)?;
             if footer.app_len == 0 {
@@ -663,6 +664,7 @@ fn start_uninstall(
         win_sys::uninstall_host_service(Some(&target_dir));
         win_sys::stop_qlink_processes();
         std::thread::sleep(std::time::Duration::from_millis(320));
+        win_sys::repair_install_dir_acls(&target_dir);
 
         emit_progress(
             &app_handle,
