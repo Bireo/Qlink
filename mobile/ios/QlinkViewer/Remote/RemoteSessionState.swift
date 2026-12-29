@@ -448,11 +448,13 @@ final class RemoteSessionStore: ObservableObject {
 
     init() {
         keymapEnabled = defaults.bool(forKey: "qlink.km.enabled")
-        inputMode = defaults.string(forKey: "qlink.input.mode") == "touch" ? .touch : .mousePointer
+        let savedInputMode: IOSControlInputMode =
+            defaults.string(forKey: "qlink.input.mode") == "touch" ? .touch : .mousePointer
+        inputMode = savedInputMode
         showMouseButtons = defaults.object(forKey: "qlink.mouse.btns") as? Bool ?? true
         let mop = defaults.object(forKey: "qlink.mouse.opacity") as? Double ?? 0.78
         mouseButtonsOpacity = min(1.0, max(0.15, mop))
-        tabletTouchMode = (inputMode == .touch) && defaults.bool(forKey: "qlink.tablet.touch")
+        tabletTouchMode = (savedInputMode == .touch) && defaults.bool(forKey: "qlink.tablet.touch")
         virtualMouseInTouch = defaults.bool(forKey: "qlink.virtual.mouse")
         directTouchLongPressAction = IOSDirectTouchLongPressAction(rawValue: defaults.string(forKey: "qlink.touch.longpress") ?? "") ?? .leftDrag
 
