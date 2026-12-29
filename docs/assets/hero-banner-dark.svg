@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Qlink Cross-Platform Remote Desktop Hero Banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050914"/>
+      <stop offset="55%" stop-color="#0B1426"/>
+      <stop offset="100%" stop-color="#07121E"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.04"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="340" rx="16" fill="url(#bg)"/>
+  <rect width="1200" height="340" rx="16" fill="url(#grid)"/>
+  <rect x="14" y="14" width="1172" height="312" rx="10" fill="none" stroke="#22D3EE" stroke-opacity="0.24" stroke-width="1.2"/>
+
+  <!-- Top Telemetry Bar -->
+  <text x="40" y="42" fill="#64748B" font-family="Consolas, 'SFMono-Regular', monospace" font-size="11" letter-spacing="1.5">
+    RUST + QUIC (RFC 9221)  //  ADAPTIVE RS-FEC  //  ED25519 MUTUAL PINNING E2EE
+  </text>
+  <text x="1160" y="42" text-anchor="end" fill="#22D3EE" font-family="Consolas, 'SFMono-Regular', monospace" font-size="11" letter-spacing="1.2">
+    WINDOWS · MACOS · ANDROID · IOS
+  </text>
+  <line x1="36" y1="54" x2="1164" y2="54" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Left Brand Block -->
+  <g transform="translate(46, 94)">
+    <rect x="0" y="-20" width="248" height="24" rx="12" fill="#0B1B2E" stroke="#22D3EE" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="14" cy="-8" r="4" fill="#34D399"/>
+    <text x="26" y="-4" fill="#67E8F9" font-family="Consolas, monospace" font-size="11" font-weight="700">
+      FREE P2P-FIRST · ZERO ADS · MIT
+    </text>
+
+    <text x="0" y="48" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="46" font-weight="800" letter-spacing="-0.8">
+      Qlink <tspan fill="#38BDF8" font-weight="600" font-size="34">· 轻连</tspan>
+    </text>
+    <rect x="0" y="62" width="276" height="3.5" rx="2" fill="url(#accent)"/>
+
+    <text x="0" y="96" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, sans-serif" font-size="16.5" font-weight="500">
+      Ultra-Low-Latency Cross-Platform Remote Desktop Engine
+    </text>
+    <text x="0" y="121" fill="#94A3B8" font-family="'Segoe UI', -apple-system, sans-serif" font-size="13.5">
+      Zero-Copy GPU Encode · 144Hz Pipeline · 0-RTT Mouse Datagram · Self-Hostable Hub
+    </text>
+
+    <!-- 4 Real Measured Metric Pills -->
+    <g transform="translate(0, 148)">
+      <rect x="0" y="0" width="154" height="46" rx="8" fill="#0A1526" stroke="#1E3A5F" stroke-width="1"/>
+      <text x="14" y="19" fill="#22D3EE" font-family="Consolas, monospace" font-size="14" font-weight="700">3.29 ms</text>
+      <text x="14" y="36" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11">1080p GPU Encode</text>
+
+      <rect x="168" y="0" width="154" height="46" rx="8" fill="#0A1526" stroke="#1E3A5F" stroke-width="1"/>
+      <text x="182" y="19" fill="#34D399" font-family="Consolas, monospace" font-size="14" font-weight="700">0-RTT 13B</text>
+      <text x="182" y="36" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11">Mouse Datagram</text>
+
+      <rect x="336" y="0" width="164" height="46" rx="8" fill="#0A1526" stroke="#1E3A5F" stroke-width="1"/>
+      <text x="350" y="19" fill="#60A5FA" font-family="Consolas, monospace" font-size="14" font-weight="700">4-TIER P2P</text>
+      <text x="350" y="36" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11">LAN &gt; IPv6 &gt; NAT</text>
+
+      <rect x="514" y="0" width="164" height="46" rx="8" fill="#0A1526" stroke="#1E3A5F" stroke-width="1"/>
+      <text x="528" y="19" fill="#A78BFA" font-family="Consolas, monospace" font-size="14" font-weight="700">4K 144Hz</text>
+      <text x="528" y="36" fill="#94A3B8" font-family="'Segoe UI', sans-serif" font-size="11">RS-FEC Anti-Artifact</text>
+    </g>
+  </g>
+
+  <!-- Right P2P Tunnel Topology Graphic -->
+  <g transform="translate(800, 82)">
+    <rect x="0" y="0" width="354" height="218" rx="10" fill="#07101F" stroke="#1E3A5F" stroke-width="1.2"/>
+    <text x="14" y="21" fill="#64748B" font-family="Consolas, monospace" font-size="10">SYMMETRIC CONVERGENCE // SINGLE UDP SOCKET</text>
+    <line x1="12" y1="30" x2="342" y2="30" stroke="#1E293B" stroke-width="0.9"/>
+
+    <!-- Host Node -->
+    <rect x="20" y="54" width="106" height="68" rx="8" fill="url(#glow)" stroke="#22D3EE" stroke-width="1.4"/>
+    <text x="73" y="77" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">HOST (WIN)</text>
+    <text x="73" y="95" text-anchor="middle" fill="#67E8F9" font-family="Consolas, monospace" font-size="10">DXGI + NVENC</text>
+    <text x="73" y="111" text-anchor="middle" fill="#94A3B8" font-family="Consolas, monospace" font-size="9.5">QL-XXXX-XXXX</text>
+
+    <!-- Viewer Node -->
+    <rect x="228" y="54" width="106" height="68" rx="8" fill="url(#glow)" stroke="#34D399" stroke-width="1.4"/>
+    <text x="281" y="77" text-anchor="middle" fill="#F8FAFC" font-family="'Segoe UI', sans-serif" font-size="12" font-weight="700">VIEWER</text>
+    <text x="281" y="95" text-anchor="middle" fill="#6EE7B7" font-family="Consolas, monospace" font-size="10">Win/Mac/iOS/And</text>
+    <text x="281" y="111" text-anchor="middle" fill="#94A3B8" font-family="Consolas, monospace" font-size="9.5">DXVA / Metal</text>
+
+    <!-- Direct QUIC Tunnel -->
+    <line x1="126" y1="80" x2="228" y2="80" stroke="url(#accent)" stroke-width="2.6"/>
+    <polygon points="228,80 220,76 220,84" fill="#34D399"/>
+    <line x1="228" y1="96" x2="126" y2="96" stroke="#38BDF8" stroke-width="1.6" stroke-dasharray="4,3"/>
+    <polygon points="126,96 134,92 134,100" fill="#38BDF8"/>
+
+    <rect x="142" y="46" width="70" height="19" rx="4" fill="#0C223A" stroke="#22D3EE" stroke-opacity="0.6" stroke-width="0.9"/>
+    <text x="177" y="59" text-anchor="middle" fill="#67E8F9" font-family="Consolas, monospace" font-size="9.5" font-weight="700">E2EE QUIC</text>
+    <text x="177" y="115" text-anchor="middle" fill="#94A3B8" font-family="Consolas, monospace" font-size="9">0x23 Mouse / FEC</text>
+
+    <!-- 4-Tier Cascade Pills -->
+    <g transform="translate(18, 144)">
+      <rect x="0" y="0" width="74" height="54" rx="6" fill="#0B1A2E" stroke="#34D399" stroke-width="1.1"/>
+      <text x="37" y="20" text-anchor="middle" fill="#34D399" font-family="Consolas, monospace" font-size="10.5" font-weight="700">TIER 0</text>
+      <text x="37" y="35" text-anchor="middle" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="10">LAN Direct</text>
+      <text x="37" y="48" text-anchor="middle" fill="#64748B" font-family="Consolas, monospace" font-size="9">&lt; 1 ms</text>
+
+      <rect x="82" y="0" width="74" height="54" rx="6" fill="#0B1A2E" stroke="#22D3EE" stroke-width="1"/>
+      <text x="119" y="20" text-anchor="middle" fill="#22D3EE" font-family="Consolas, monospace" font-size="10.5" font-weight="700">TIER 1</text>
+      <text x="119" y="35" text-anchor="middle" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="10">Public IPv6</text>
+      <text x="119" y="48" text-anchor="middle" fill="#64748B" font-family="Consolas, monospace" font-size="9">No CGNAT</text>
+
+      <rect x="164" y="0" width="74" height="54" rx="6" fill="#0B1A2E" stroke="#60A5FA" stroke-width="1"/>
+      <text x="201" y="20" text-anchor="middle" fill="#60A5FA" font-family="Consolas, monospace" font-size="10.5" font-weight="700">TIER 2</text>
+      <text x="201" y="35" text-anchor="middle" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="10">NAT Punch</text>
+      <text x="201" y="48" text-anchor="middle" fill="#64748B" font-family="Consolas, monospace" font-size="9">STUN/UPnP</text>
+
+      <rect x="246" y="0" width="74" height="54" rx="6" fill="#0B1A2E" stroke="#475569" stroke-width="1"/>
+      <text x="283" y="20" text-anchor="middle" fill="#94A3B8" font-family="Consolas, monospace" font-size="10.5" font-weight="700">TIER 3</text>
+      <text x="283" y="35" text-anchor="middle" fill="#CBD5E1" font-family="'Segoe UI', sans-serif" font-size="10">E2EE Relay</text>
+      <text x="283" y="48" text-anchor="middle" fill="#64748B" font-family="Consolas, monospace" font-size="9">3.2s Hot</text>
+    </g>
+  </g>
+</svg>

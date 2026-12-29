@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a crash, connection failure, decode/render issue, or input bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      options:
+        - Windows Host
+        - Windows Viewer
+        - macOS
+        - Android
+        - iOS
+        - qlink-hub
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Qlink Version
+      description: Installed version from GitHub Releases or commit hash
+      placeholder: "e.g. v2.3.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: connection_tier
+    attributes:
+      label: Connection Tier
+      description: Active transport path shown in session diagnostics
+      options:
+        - Tier 0 (Physical LAN Direct)
+        - Tier 1 (Public IPv6 Direct)
+        - Tier 2 (IPv4 STUN / UPnP / NAT Punch)
+        - Tier 3 (Fallback Relay)
+        - Failed before connection established
+        - Unknown / N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description
+      description: Describe what happened and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to reproduce the issue.
+      placeholder: |
+        1. Launch ...
+        2. Connect to ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS version, GPU model/driver, active VPN/proxy adapters (Clash, Tailscale, WSL, etc.).
+      placeholder: "Windows 11 24H2, RTX 3060 (driver 566.x), Clash TUN enabled"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Diagnostics
+      description: Paste relevant logs or session telemetry. Redact private IPs, tokens, or personal data.
+      render: shell

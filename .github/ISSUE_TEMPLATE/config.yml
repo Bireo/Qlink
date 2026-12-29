@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Official Website
+    url: https://qlinkapp.top
+    about: Product overview, platform guides, and links to official downloads
+  - name: Official Releases
+    url: https://github.com/Bireo/Qlink/releases
+    about: Download official Windows, macOS, Android, iOS, and qlink-hub builds
+  - name: GitHub Discussions
+    url: https://github.com/Bireo/Qlink/discussions
+    about: Ask questions, share self-hosting setups, or discuss ideas

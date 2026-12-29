@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new capability, protocol improvement, or platform enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Transport / P2P / NAT Traversal
+        - Video Capture / Codec / Rendering
+        - Input / Audio / Gamepad
+        - Productivity Tools (File, Clipboard, Shell, Port Forward)
+        - Desktop / Mobile UI
+        - Self-Hosted Hub (qlink-hub / CF Workers)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What limitation or workflow problem does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, CLI flag, or UI flow you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional workarounds or trade-offs you considered.
