@@ -16,6 +16,8 @@ typedef struct QlinkClient QlinkClient;
 #define QLINK_STATE_CONNECTED    1
 #define QLINK_STATE_DISCONNECTED 2
 #define QLINK_STATE_ERROR        3
+/* Stage text only; no session/media reset. */
+#define QLINK_STATE_CONNECTING_PROGRESS 4
 
 /* Route codes passed to `on_telemetry` */
 #define QLINK_ROUTE_LAN_DIRECT   0
@@ -112,8 +114,18 @@ void qlink_client_set_sender_name(QlinkClient *client, const char *name_utf8);
 
 /* Submits an assistance code interactively in response to an `auth_challenge` JSON event. Returns 0 if sent immediately. */
 int32_t qlink_client_submit_assist_code(QlinkClient *client, const char *code_utf8);
+/* Submit only the code for the original auth_challenge event. 1 = stale/no pending. */
+int32_t qlink_client_submit_assist_code_for_transport(
+    QlinkClient *client, const char *code_utf8,
+    uint64_t connection_epoch, uint64_t transport_attempt, uint64_t challenge_generation
+);
 
 /* Connects asynchronously to `target_device_id` via `hub_ws_url` using Free-First 4-Tier routing. Returns 0 on launch. */
+/* Monotonic desktop request generation; 0 before first request. */
+uint64_t qlink_client_connection_epoch(QlinkClient *client);
+/* Active transport attempt for this original connection epoch; 0 if stale/not ready. */
+uint64_t qlink_client_transport_attempt(QlinkClient *client, uint64_t connection_epoch);
+
 int32_t qlink_client_connect(
     QlinkClient *client,
     const char *hub_ws_url,
@@ -166,6 +178,9 @@ void qlink_client_send_gamepad(
     int32_t right_y
 );
 void qlink_client_request_idr(QlinkClient *client);
+void qlink_client_request_idr_for_transport(
+    QlinkClient *client, uint64_t connection_epoch, uint64_t transport_attempt
+);
 
 /* Bidirectional clipboard & microphone PCM (48kHz stereo i16 -> IMA-ADPCM) */
 void qlink_client_send_clipboard(QlinkClient *client, const char *utf8_text);
@@ -251,8 +266,33 @@ int64_t qlink_client_file_upload(
     size_t err_cap
 );
 
+/* Capture the full-account tools generation before scheduling asynchronous work.
+ * Initial generation zero is valid; a NULL client returns UINT64_MAX.
+ * Scoped APIs reject a stale caller rather than using the account at execution time. */
+uint64_t qlink_client_tools_generation(QlinkClient *client);
+int32_t qlink_client_file_list_for_tools_generation(
+    QlinkClient *client, const char *hub_ws_url, const char *target_device_id,
+    const char *remote_path, bool force_relay, char *out_buf, size_t out_cap,
+    uint64_t tools_generation
+);
+char *qlink_client_list_dir_page_for_tools_generation(
+    QlinkClient *client, const char *hub_ws_url, const char *target_device_id,
+    const char *remote_path, uint32_t cursor, uint32_t limit,
+    const char *query_utf8, bool force_relay, uint64_t tools_generation
+);
+int64_t qlink_client_file_download_for_tools_generation(
+    QlinkClient *client, const char *hub_ws_url, const char *target_device_id,
+    const char *remote_path, const char *local_path, bool force_relay,
+    char *err_buf, size_t err_cap, uint64_t tools_generation
+);
+int64_t qlink_client_file_upload_for_tools_generation(
+    QlinkClient *client, const char *hub_ws_url, const char *target_device_id,
+    const char *local_path, const char *remote_path, bool force_relay,
+    char *err_buf, size_t err_cap, uint64_t tools_generation
+);
 /* Cooperatively pauses any active file download/upload while flushing partial progress to disk. */
 void qlink_client_file_pause(QlinkClient *client);
+int32_t qlink_client_file_pause_for_tools_generation(QlinkClient *client, uint64_t tools_generation);
 
 /* Starts/stops a lightweight pure-file P2P QUIC host strictly sandboxed to `file_root` (0 video/audio/input, 0 Aliyun file-body relay). */
 int32_t qlink_client_enable_file_host(
@@ -273,9 +313,30 @@ int32_t qlink_client_pty_open(
     uint16_t rows,
     bool force_relay
 );
+/* Every resulting PTY event echoes request_ticket. Allocate increasing nonzero tickets
+ * on each open/close before scheduling IO. Legacy zero is accepted only by legacy-only clients. */
+int32_t qlink_client_pty_open_with_ticket(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *session_id,
+    uint16_t cols,
+    uint16_t rows,
+    bool force_relay,
+    uint64_t request_ticket
+);
 int32_t qlink_client_pty_write(QlinkClient *client, const char *utf8_data);
 int32_t qlink_client_pty_resize(QlinkClient *client, uint16_t cols, uint16_t rows);
+/* Input and resize must carry the original open ticket, captured at user action time. */
+int32_t qlink_client_pty_write_with_ticket(
+    QlinkClient *client, const char *utf8_data, uint64_t request_ticket
+);
+int32_t qlink_client_pty_resize_with_ticket(
+    QlinkClient *client, uint16_t cols, uint16_t rows, uint64_t request_ticket
+);
 void qlink_client_pty_close(QlinkClient *client);
+/* Supply a newly allocated ticket; older/duplicate closes are no-ops. */
+void qlink_client_pty_close_with_ticket(QlinkClient *client, uint64_t request_ticket);
 
 /* Local TCP Port Forward over QUIC Bi-Stream (0x01). Returns bound local port (>0) or negative error. */
 int32_t qlink_client_port_forward_start(
@@ -290,6 +351,14 @@ int32_t qlink_client_port_forward_start(
     size_t out_cap
 );
 int32_t qlink_client_port_forward_stop(QlinkClient *client, uint16_t local_port);
+int32_t qlink_client_port_forward_start_for_tools_generation(
+    QlinkClient *client, const char *hub_ws_url, const char *target_device_id,
+    uint16_t local_port, const char *remote_host, uint16_t remote_port,
+    bool force_relay, char *out_buf, size_t out_cap, uint64_t tools_generation
+);
+int32_t qlink_client_port_forward_stop_for_tools_generation(
+    QlinkClient *client, uint16_t local_port, uint64_t tools_generation
+);
 
 /* v2.0 Video Codec bitmask flags for `qlink_client_set_video_caps` */
 #define QLINK_CODEC_MASK_H264    (1u << 0)
@@ -368,14 +437,30 @@ void qlink_client_request_codec_fallback(
     uint8_t to_codec,
     const char *reason_utf8
 );
+void qlink_client_request_codec_fallback_for_transport(
+    QlinkClient *client,
+    uint8_t from_codec,
+    uint8_t to_codec,
+    const char *reason_utf8,
+    uint64_t connection_epoch,
+    uint64_t transport_attempt
+);
 
 /* Reports measured mobile hardware decode (`dec_ms`) and VSync/layer present (`present_ms`) latency. */
 void qlink_client_record_output(QlinkClient *client, uint32_t event, uint64_t age_ns);
+void qlink_client_record_output_for_transport(
+    QlinkClient *client, uint32_t event, uint64_t age_ns,
+    uint64_t connection_epoch, uint64_t transport_attempt
+);
 /* submit_ms measures the surface handoff. */
 void qlink_client_record_decode_present(
     QlinkClient *client,
     float dec_ms,
     float submit_ms
+);
+void qlink_client_record_decode_present_for_transport(
+    QlinkClient *client, float dec_ms, float submit_ms,
+    uint64_t connection_epoch, uint64_t transport_attempt
 );
 
 /* Reports a local mobile decoder/displayLayer queue drop into 3-domain telemetry (`local_drop_frames`). */
@@ -383,11 +468,17 @@ void qlink_client_record_local_drop(
     QlinkClient *client,
     uint32_t count
 );
+void qlink_client_record_local_drop_for_transport(
+    QlinkClient *client, uint32_t count, uint64_t connection_epoch, uint64_t transport_attempt
+);
 
 /* Notifies Rust `netmon` of an OS network interface/route change (Wi-Fi <-> 5G roaming). */
 void qlink_client_notify_network_changed(void);
 
 /* Disconnects the active session (keeps `QlinkClient` reusable). */
+/* Desktop-only disconnect retires its bound tool grants, not independently authenticated tools.
+ * Use full disconnect for explicit logout/dispose. */
+void qlink_client_disconnect_desktop(QlinkClient *client);
 void qlink_client_disconnect(QlinkClient *client);
 
 /* Disconnects and frees all resources owned by `QlinkClient`. */

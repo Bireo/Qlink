@@ -2087,7 +2087,7 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, scrollStat
                         Text("网络延时：${t.rttMs.toInt()} ms", color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(4.dp))
-                    NetKv("帧延时", "${t.effectiveFrameDelayMs.toInt()} ms")
+                    NetKv("帧延时", t.estimatedFrameDelayText)
                     if (t.hasLatencyBreakdown) {
                         NetKv(
                             "延迟分段",
@@ -2101,7 +2101,7 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, scrollStat
                             ),
                         )
                     }
-                    NetKv("帧率", "${t.displayFps.toInt()} fps")
+                    NetKv("帧率", "${t.displayFpsText} fps")
                     NetKv("带宽占用", String.format("%.1f Mbps", t.kbps / 1000f))
                     NetKv("丢包率", String.format("%.1f%%", t.lossPct))
                     RemoteRowDivider()

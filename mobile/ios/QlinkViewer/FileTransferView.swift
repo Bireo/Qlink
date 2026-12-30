@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -6,6 +7,7 @@ import UIKit
 struct IOSFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
+    @State private var viewToolsReceipt: ToolRequestReceipt
     let hubHttp: String
     var authToken: String = ""
     let devices: [AccountDevice]
@@ -28,6 +30,7 @@ struct IOSFileTransferView: View {
     ) {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
         self.hubHttp = hubHttp
         self.authToken = authToken
         self.devices = devices
@@ -44,6 +47,7 @@ struct IOSFileTransferView: View {
     @State private var searchQuery: String = ""
     @State private var entries: [RemoteDirEntry] = []
     @State private var loading = false
+    @State private var hasListedDirectory = false
     @State private var loadingMore = false
     @State private var nextCursor: UInt32 = 0
     @State private var hasMorePages = false
@@ -56,7 +60,18 @@ struct IOSFileTransferView: View {
     @State private var permissionHint: String? = nil
     @State private var showCreateFolderAlert = false
     @State private var newFolderName: String = ""
-    @State private var pendingDeleteEntry: RemoteDirEntry? = nil
+    private struct FileActionOwner: Equatable {
+        let target: String
+        let path: String
+    }
+    private struct PendingDelete {
+        let owner: FileActionOwner
+        let entry: RemoteDirEntry
+    }
+    private var actionOwner: FileActionOwner { FileActionOwner(target: activeDeviceId, path: resolvedPath) }
+    @State private var pendingDeleteEntry: PendingDelete? = nil
+    @State private var pendingCreateOwner: FileActionOwner?
+    @State private var pendingUploadOwner: FileActionOwner?
 
     private struct PausedIOSTransfer: Equatable {
         let direction: String // "download" | "upload"
@@ -150,6 +165,7 @@ struct IOSFileTransferView: View {
                                 if isActiveTargetMobile {
                                     Button {
                                         newFolderName = ""
+                                        pendingCreateOwner = actionOwner
                                         showCreateFolderAlert = true
                                     } label: {
                                         Image(systemName: "folder.badge.plus")
@@ -162,6 +178,7 @@ struct IOSFileTransferView: View {
                                     .disabled(busyText != nil)
                                 }
                                 Button {
+                                    pendingUploadOwner = actionOwner
                                     showFileImporter = true
                                 } label: {
                                     Label("上传", systemImage: "arrow.up.doc")
@@ -224,7 +241,7 @@ struct IOSFileTransferView: View {
                     .padding(.bottom, 10)
                 }
 
-            if let prog = telemetryStore.activeFileTransfer, (prog.state == "running" || busyText != nil) {
+            if bridge.isToolsRequestCurrent(viewToolsReceipt), let prog = telemetryStore.activeFileTransfer, (prog.state == "running" || busyText != nil) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.8)
@@ -234,7 +251,7 @@ struct IOSFileTransferView: View {
                             .lineLimit(1)
                         Spacer()
                         Button {
-                            bridge.pauseFileTransfer()
+                            bridge.pauseFileTransfer(prog)
                         } label: {
                             Label("暂停", systemImage: "pause.fill")
                                 .font(.caption.weight(.semibold))
@@ -244,6 +261,7 @@ struct IOSFileTransferView: View {
                                 .background(Color.orange, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(prog.toolsGeneration == nil || prog.state != "running")
                     }
                     ProgressView(value: prog.fraction)
                         .tint(brandBlue)
@@ -269,7 +287,7 @@ struct IOSFileTransferView: View {
                 )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
-            } else if let paused = pausedTransfer {
+            } else if let paused = pausedTransfer, paused.targetId == activeDeviceId {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: "pause.circle.fill")
@@ -386,6 +404,8 @@ struct IOSFileTransferView: View {
         }
         .onChange(of: devices.count) { _ in
             if !selectedTargetId.isEmpty && !onlineComputers.contains(where: { $0.device_id == selectedTargetId }) {
+                loadSeq += 1
+                hasListedDirectory = false
                 selectedTargetId = ""
                 entries = []
                 resolvedPath = ""
@@ -400,7 +420,8 @@ struct IOSFileTransferView: View {
             Button("创建") {
                 let name = newFolderName
                 newFolderName = ""
-                Task { await createRemoteMobileFolder(name) }
+                let owner = pendingCreateOwner
+                Task { guard owner == actionOwner else { return }; await createRemoteMobileFolder(name) }
             }
         } message: {
             Text("将在「\(resolvedPath.isEmpty ? "/" : resolvedPath)」下创建新文件夹")
@@ -412,14 +433,14 @@ struct IOSFileTransferView: View {
                 set: { if !$0 { pendingDeleteEntry = nil } }
             ),
             presenting: pendingDeleteEntry
-        ) { entry in
+        ) { request in
             Button("取消", role: .cancel) { pendingDeleteEntry = nil }
             Button("删除", role: .destructive) {
                 pendingDeleteEntry = nil
-                Task { await deleteRemoteMobileEntry(entry) }
+                Task { guard request.owner == actionOwner else { return }; await deleteRemoteMobileEntry(request.entry) }
             }
-        } message: { entry in
-            Text("确定删除远程设备上的「\(entry.name)」吗？此操作不可撤销。")
+        } message: { request in
+            Text("确定删除远程设备上的「\(request.entry.name)」吗？此操作不可撤销。")
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -429,7 +450,8 @@ struct IOSFileTransferView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                Task { await uploadFile(url) }
+                let owner = pendingUploadOwner
+                Task { guard owner == actionOwner else { return }; await uploadFile(url) }
             case .failure(let err):
                 onToast("选择文件失败: \(err.localizedDescription)")
             }
@@ -476,6 +498,7 @@ struct IOSFileTransferView: View {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 if sel {
                                     loadSeq += 1
+                                    hasListedDirectory = false
                                     selectedTargetId = ""
                                     searchQuery = ""
                                     entries = []
@@ -484,6 +507,7 @@ struct IOSFileTransferView: View {
                                     permissionHint = nil
                                     loading = false
                                 } else {
+                                    hasListedDirectory = false
                                     let initialPath = devIsMobile ? "/" : "DESKTOP"
                                     selectedTargetId = dev.device_id
                                     currentPath = initialPath
@@ -652,14 +676,12 @@ struct IOSFileTransferView: View {
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
-                }
-
-                if loading && entries.isEmpty {
+                } else if loading && entries.isEmpty {
                     Spacer()
                     ProgressView("正在读取 \(activeDeviceName)...")
                         .font(.footnote)
                     Spacer()
-                } else if let err = errorMsg, entries.isEmpty {
+                } else if let err = errorMsg {
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 12) {
                             Image(systemName: errorKind == "permission_denied" ? "lock.shield" : (errorKind == "timeout" ? "wifi.exclamationmark" : "exclamationmark.triangle"))
@@ -686,7 +708,7 @@ struct IOSFileTransferView: View {
                 } else {
                     ScrollView(showsIndicators: false) {
                         LazyVStack(spacing: 0) {
-                            if filteredEntries.isEmpty {
+                            if hasListedDirectory && filteredEntries.isEmpty {
                                 VStack(spacing: 8) {
                                     Text(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "此文件夹为空" : "未找到匹配「\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))」的文件")
                                         .font(.footnote)
@@ -747,7 +769,7 @@ struct IOSFileTransferView: View {
 
                                         if isActiveTargetMobile {
                                             Button {
-                                                pendingDeleteEntry = entry
+                                                pendingDeleteEntry = PendingDelete(owner: actionOwner, entry: entry)
                                             } label: {
                                                 Image(systemName: "trash")
                                                     .font(.system(size: 13, weight: .medium))
@@ -778,7 +800,7 @@ struct IOSFileTransferView: View {
                                         }
                                         if isActiveTargetMobile {
                                             Button(role: .destructive) {
-                                                pendingDeleteEntry = entry
+                                                pendingDeleteEntry = PendingDelete(owner: actionOwner, entry: entry)
                                             } label: {
                                                 Label("删除", systemImage: "trash")
                                             }
@@ -1004,12 +1026,14 @@ struct IOSFileTransferView: View {
     @MainActor
     private func loadRemoteDir(_ path: String, clearExisting: Bool = false, overrideTargetId: String? = nil) async {
         let targetId = overrideTargetId ?? activeDeviceId
-        guard !targetId.isEmpty else { return }
+        let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard !targetId.isEmpty, bridge.isToolsRequestCurrent(receipt) else { return }
         loadSeq += 1
         let reqSeq = loadSeq
         if clearExisting {
             entries = []
         }
+        hasListedDirectory = false
         loading = true
         loadingMore = false
         nextCursor = 0
@@ -1032,14 +1056,15 @@ struct IOSFileTransferView: View {
                 cursor: 0,
                 limit: 500,
                 query: "",
-                forceRelay: false
+                forceRelay: false, receipt: receipt
             )
             guard loadSeq == reqSeq, activeDeviceId == targetId else {
                 return
             }
-            if let err = page.error, !err.isEmpty, page.entries.isEmpty {
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
+            if page.error_kind == "permission_denied" || (page.error?.isEmpty == false && page.entries.isEmpty) {
                 p2pErrKind = page.error_kind
-                p2pErrMsg = friendlyErrorMessage(kind: page.error_kind, raw: err)
+                p2pErrMsg = friendlyErrorMessage(kind: page.error_kind, raw: page.error ?? "")
             } else {
                 resolvedPath = page.path.isEmpty ? reqPath : page.path
                 if isMobile {
@@ -1050,20 +1075,27 @@ struct IOSFileTransferView: View {
                 hasMorePages = page.has_more
                 skippedCount = page.skipped_count
                 errorKind = page.error_kind
+                hasListedDirectory = true
                 p2pOk = true
             }
         } catch {
             guard loadSeq == reqSeq, activeDeviceId == targetId else {
                 return
             }
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
+            if error is CancellationError {
+                loading = false
+                return
+            }
             p2pErrKind = "io_error"
             p2pErrMsg = error.localizedDescription
         }
 
+        guard bridge.isToolsRequestCurrent(receipt) else { return }
         if !p2pOk {
             // For legacy mobile peers that have not yet enabled native P2P file_host, fall back
             // to lightweight metadata-only directory listing (file bodies still stay pure P2P).
-            if isMobile && !authToken.isEmpty {
+            if p2pErrKind != "permission_denied" && isMobile && !authToken.isEmpty {
                 do {
                     let listing = try await MobileFileAgent.listRemoteMobileDir(
                         hubHttp: hubHttp,
@@ -1072,18 +1104,27 @@ struct IOSFileTransferView: View {
                         path: reqPath
                     )
                     guard loadSeq == reqSeq, activeDeviceId == targetId else { return }
+                    guard bridge.isToolsRequestCurrent(receipt) else { return }
                     resolvedPath = listing.path
                     currentPath = listing.path
-                    entries = listing.entries
                     if listing.permissionNeeded {
+                        entries = []
                         permissionHint = "对方手机尚未授予存储访问权限，请在对方手机上打开 Qlink 并授权文件访问"
+                    } else {
+                        entries = listing.entries
+                        hasListedDirectory = true
                     }
-                    p2pOk = true
-                } catch {}
+                    p2pOk = true // Handled, including authoritative permission denial.
+                } catch {
+                    guard loadSeq == reqSeq, activeDeviceId == targetId else { return }
+                    guard bridge.isToolsRequestCurrent(receipt) else { return }
+                    if p2pErrMsg == nil { p2pErrMsg = error.localizedDescription }
+                }
             }
             if !p2pOk, loadSeq == reqSeq, activeDeviceId == targetId {
+                entries = []
                 errorKind = p2pErrKind
-                errorMsg = p2pErrMsg
+                errorMsg = p2pErrMsg ?? "目录读取失败"
             }
         }
         if loadSeq == reqSeq {
@@ -1093,7 +1134,8 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func loadNextRemotePage() async {
-        guard hasMorePages, !loading, !loadingMore, !activeDeviceId.isEmpty else { return }
+        let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard hasMorePages, !loading, !loadingMore, !activeDeviceId.isEmpty, bridge.isToolsRequestCurrent(receipt) else { return }
         let targetId = activeDeviceId
         let reqSeq = loadSeq
         let reqPath = resolvedPath.isEmpty ? currentPath : resolvedPath
@@ -1108,10 +1150,24 @@ struct IOSFileTransferView: View {
                 cursor: cursor,
                 limit: 500,
                 query: "",
-                forceRelay: false
+                forceRelay: false, receipt: receipt
             )
             guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                return
+            }
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
+            if page.error_kind == "permission_denied" || (page.error?.isEmpty == false && page.entries.isEmpty) {
+                hasMorePages = false
                 loadingMore = false
+                guard bridge.isToolsRequestCurrent(receipt) else { return }
+            if page.error_kind == "permission_denied" {
+                    entries = []
+                    hasListedDirectory = false
+                    errorKind = page.error_kind
+                    errorMsg = friendlyErrorMessage(kind: page.error_kind, raw: page.error ?? "")
+                } else {
+                    onToast(friendlyErrorMessage(kind: page.error_kind, raw: page.error ?? ""))
+                }
                 return
             }
             var seen = Set(entries.map(\.id))
@@ -1122,7 +1178,11 @@ struct IOSFileTransferView: View {
             hasMorePages = page.has_more
             skippedCount = max(skippedCount, page.skipped_count)
         } catch {
+            guard loadSeq == reqSeq, activeDeviceId == targetId else { return }
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
+            if error is CancellationError { loadingMore = false; return }
             hasMorePages = false
+            onToast(error.localizedDescription)
         }
         if loadSeq == reqSeq {
             loadingMore = false
@@ -1142,14 +1202,19 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func downloadEntry(_ entry: RemoteDirEntry) async {
-        guard !activeDeviceId.isEmpty else { return }
+        guard !activeDeviceId.isEmpty, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         let safeName = (entry.name as NSString).lastPathComponent
         let cleanName = safeName.isEmpty ? "download.bin" : safeName
         let finalTarget = downloadsDir.appendingPathComponent(cleanName)
         let remotePath = isActiveTargetMobile
             ? joinRemotePath(base: resolvedPath.isEmpty ? "/" : resolvedPath, name: entry.name, isMobile: true)
             : joinWinPath(base: resolvedPath, name: entry.name)
-        let partTarget = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
+        // Resume only this peer, remote path and listed revision. Old ambiguous .name.qlinkpart
+        // files are not deleted or silently appended to some other peer's same-named file.
+        let identity = [activeDeviceId, remotePath, String(entry.size), String(entry.modified_unix_s)]
+        guard let encoded = try? JSONEncoder().encode(identity) else { return }
+        let key = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+        let partTarget = downloadsDir.appendingPathComponent(".\(key).qlinkpart")
         await runDownload(
             targetId: activeDeviceId,
             name: entry.name,
@@ -1168,6 +1233,8 @@ struct IOSFileTransferView: View {
         finalURL: URL,
         expectedSize: UInt64
     ) async {
+        let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard bridge.isToolsRequestCurrent(receipt) else { return }
         pausedTransfer = nil
         busyText = "正在下载 \(name)..."
         bridge.activeFileTransfer = FileTransferProgress(
@@ -1188,8 +1255,9 @@ struct IOSFileTransferView: View {
                 targetId: targetId,
                 remotePath: remotePath,
                 localPath: partPath,
-                forceRelay: false
+                forceRelay: false, receipt: receipt
             )
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
             if rc == -2 {
                 let doneNow = bridge.activeFileTransfer?.doneBytes
                     ?? ((try? FileManager.default.attributesOfItem(atPath: partPath)[.size] as? UInt64) ?? 0)
@@ -1207,14 +1275,19 @@ struct IOSFileTransferView: View {
                 )
                 onToast("已暂停下载，已保留进度（可随时继续）")
             } else {
-                try? FileManager.default.removeItem(at: finalURL)
-                try FileManager.default.moveItem(at: URL(fileURLWithPath: partPath), to: finalURL)
+                let partURL = URL(fileURLWithPath: partPath)
+                if FileManager.default.fileExists(atPath: finalURL.path) {
+                    _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: partURL)
+                } else {
+                    try FileManager.default.moveItem(at: partURL, to: finalURL)
+                }
                 bridge.activeFileTransfer = nil
                 refreshLocalFiles()
                 onToast("已下载 \(name)")
                 shareURL = finalURL
             }
         } catch {
+            guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
             let doneNow = (try? FileManager.default.attributesOfItem(atPath: partPath)[.size] as? UInt64) ?? 0
             if doneNow > 0 {
                 pausedTransfer = PausedIOSTransfer(
@@ -1235,6 +1308,7 @@ struct IOSFileTransferView: View {
     }
 
     private func resumePausedTransfer(_ task: PausedIOSTransfer) async {
+        guard activeDeviceId == task.targetId, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         if task.direction == "download", let finalURL = task.finalLocalURL {
             await runDownload(
                 targetId: task.targetId,
@@ -1257,7 +1331,7 @@ struct IOSFileTransferView: View {
     }
 
     private func uploadFile(_ pickedUrl: URL) async {
-        guard !activeDeviceId.isEmpty else { return }
+        guard !activeDeviceId.isEmpty, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         let granted = pickedUrl.startAccessingSecurityScopedResource()
         defer { if granted { pickedUrl.stopAccessingSecurityScopedResource() } }
 
@@ -1291,7 +1365,7 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func uploadLocalDocumentFile(_ localUrl: URL) async {
-        guard !activeDeviceId.isEmpty else { return }
+        guard !activeDeviceId.isEmpty, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         let name = localUrl.lastPathComponent
         if isActiveTargetMobile {
             await runMobileUpload(localFileURL: localUrl, fileName: name, removeAfter: false)
@@ -1319,6 +1393,7 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func runMobileUpload(localFileURL: URL, fileName: String, removeAfter: Bool) async {
+        guard bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
         let remoteTarget = joinRemotePath(base: targetDir, name: fileName, isMobile: true)
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? UInt64) ?? 0
@@ -1334,7 +1409,7 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func createRemoteMobileFolder(_ rawName: String) async {
-        guard !activeDeviceId.isEmpty, isActiveTargetMobile else { return }
+        guard !activeDeviceId.isEmpty, isActiveTargetMobile, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         guard !authToken.isEmpty else {
             onToast("未登录，无法创建文件夹")
             return
@@ -1345,6 +1420,7 @@ struct IOSFileTransferView: View {
             return
         }
         let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
+        let owner = actionOwner
         let newPath = joinRemotePath(base: targetDir, name: trimmed, isMobile: true)
         busyText = "正在创建文件夹..."
         do {
@@ -1354,8 +1430,9 @@ struct IOSFileTransferView: View {
                 targetDeviceId: activeDeviceId,
                 path: newPath
             )
+            guard bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
             onToast("已创建文件夹 \(trimmed)")
-            await loadRemoteDir(targetDir)
+            if actionOwner == owner { await loadRemoteDir(targetDir) }
         } catch {
             onToast("创建失败: \(error.localizedDescription)")
         }
@@ -1364,12 +1441,13 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func deleteRemoteMobileEntry(_ entry: RemoteDirEntry) async {
-        guard !activeDeviceId.isEmpty, isActiveTargetMobile else { return }
+        guard !activeDeviceId.isEmpty, isActiveTargetMobile, bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
         guard !authToken.isEmpty else {
             onToast("未登录，无法删除")
             return
         }
         let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
+        let owner = actionOwner
         let targetPath = joinRemotePath(base: targetDir, name: entry.name, isMobile: true)
         busyText = "正在删除 \(entry.name)..."
         do {
@@ -1379,8 +1457,9 @@ struct IOSFileTransferView: View {
                 targetDeviceId: activeDeviceId,
                 path: targetPath
             )
+            guard bridge.isToolsRequestCurrent(viewToolsReceipt) else { return }
             onToast("已删除 \(entry.name)")
-            await loadRemoteDir(targetDir)
+            if actionOwner == owner { await loadRemoteDir(targetDir) }
         } catch {
             onToast("删除失败: \(error.localizedDescription)")
         }
@@ -1395,6 +1474,8 @@ struct IOSFileTransferView: View {
         expectedSize: UInt64,
         deleteLocalOnSuccess: Bool = true
     ) async {
+        let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard bridge.isToolsRequestCurrent(receipt) else { return }
         pausedTransfer = nil
         busyText = "正在上传 \(name)..."
         bridge.activeFileTransfer = FileTransferProgress(
@@ -1415,8 +1496,9 @@ struct IOSFileTransferView: View {
                 targetId: targetId,
                 localPath: localPath,
                 remotePath: remoteTarget,
-                forceRelay: false
+                forceRelay: false, receipt: receipt
             )
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
             if rc == -2 {
                 pausedTransfer = PausedIOSTransfer(
                     direction: "upload",
@@ -1436,9 +1518,10 @@ struct IOSFileTransferView: View {
                 }
                 bridge.activeFileTransfer = nil
                 onToast("已上传 \(name)")
-                await loadRemoteDir(currentPath)
+                if targetId == activeDeviceId { await loadRemoteDir(currentPath) }
             }
         } catch {
+            guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
             pausedTransfer = PausedIOSTransfer(
                 direction: "upload",
                 targetId: targetId,

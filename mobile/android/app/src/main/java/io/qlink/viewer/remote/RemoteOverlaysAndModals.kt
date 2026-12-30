@@ -107,16 +107,19 @@ fun BlackConnectingOverlay(
     modifier: Modifier = Modifier,
     awaitingSurfaceFrame: Boolean = false,
 ) {
-    val inf = rememberInfiniteTransition(label = "connect_spin")
-    val angle by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "connect_angle",
-    )
+    val angle = if (showReconnect) 0f else {
+        val inf = rememberInfiniteTransition(label = "connect_spin")
+        val value by inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "connect_angle",
+        )
+        value
+    }
 
     Box(
         modifier = modifier
@@ -468,8 +471,10 @@ fun RemoteNetworkHudOverlay(
     }
     val isRecovering = streamState == HudStreamState.RECOVERING
     val isStaticIdle = streamState == HudStreamState.STATIC_IDLE
-    val shownFps = t.displayFps.toInt()
-    val rttCompact = if (isRecovering || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()}ms"
+    val netFresh = isConnected && controller.lastTelemetryAtMs > 0 &&
+        System.currentTimeMillis() - controller.lastTelemetryAtMs in 0L..3000L
+    val shownFps = if (netFresh) t.displayFpsText else "--"
+    val rttCompact = if (!netFresh || !t.rttMs.isFinite() || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()}ms"
 
     Surface(
         onClick = { compact = !compact },
@@ -497,6 +502,7 @@ fun RemoteNetworkHudOverlay(
                             when {
                                 relayWarn -> Color(0xFFFF453A)
                                 isRecovering -> RemoteColors.WarningOrange
+                                streamState == HudStreamState.UNKNOWN || t.rttMs <= 0f -> Color.Gray
                                 t.rttMs < 60f -> RemoteColors.OnlineGreen
                                 else -> RemoteColors.WarningOrange
                             }
@@ -532,7 +538,7 @@ fun RemoteNetworkHudOverlay(
         } else {
             val bwText = if (t.kbps >= 1000f) String.format("%.1f Mbps", t.kbps / 1000f) else String.format("%.1f Kbps", t.kbps)
             val fpsText = when {
-                isRecovering -> "0 fps (恢复中)"
+                isRecovering -> "$shownFps fps (恢复中)"
                 isStaticIdle -> "${shownFps} fps (静止)"
                 else -> "$shownFps fps"
             }
@@ -540,9 +546,9 @@ fun RemoteNetworkHudOverlay(
                 add(controller.formattedDuration)
                 add(t.routeName)
                 add(fpsText)
-                add(if (isRecovering) "-- Kbps" else bwText)
-                add(if (isRecovering || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()} ms")
-                add(if (isRecovering) "-- ms frm." else "${t.effectiveFrameDelayMs.toInt()} ms frm.")
+                add(if (!netFresh || !t.kbps.isFinite()) "-- Kbps" else bwText)
+                add(if (!netFresh || !t.rttMs.isFinite() || t.rttMs <= 0f) "-- ms" else "${t.rttMs.toInt()} ms")
+                add(if (isRecovering) "-- ms frm." else "${t.estimatedFrameDelayText} frm.")
                 if (!isRecovering && t.hasLatencyBreakdown) {
                     add(
                         String.format(
@@ -1823,6 +1829,10 @@ fun LightFileTransferModal(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val fileTicket = remember(controller, hubWsUrl, targetId) { controller.toolAccount.capture() }
+    val nativeToolsGeneration = remember(controller, fileTicket) { controller.toolAccount.bindNative(fileTicket, controller.nativeClient::toolsGeneration) }
+    val accountKey = remember(controller, hubWsUrl, targetId) { controller.transferAccountKey }
+    fun allowed() = controller.toolAccount.current(fileTicket) && scope.coroutineContext[kotlinx.coroutines.Job]?.isActive != false
     var showRemoteBrowser by remember { mutableStateOf(false) }
     var remotePath by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
@@ -1858,8 +1868,9 @@ fun LightFileTransferModal(
             loading = true
             statusBanner = null
             val json = withContext(Dispatchers.IO) {
-                controller.nativeClient.fileList(hubWsUrl, targetId, path, forceRelay)
+                if (allowed()) controller.nativeClient.fileList(hubWsUrl, targetId, path, forceRelay, nativeToolsGeneration) else ""
             }
+            if (!allowed()) return@launch
             loading = false
             val obj = runCatching { JSONObject(json) }.getOrNull()
             if (obj == null || obj.has("error")) {
@@ -1908,26 +1919,35 @@ fun LightFileTransferModal(
         if (showRemoteBrowser) showRemoteBrowser = false else onDismiss()
     }
 
+    val uploadPickerFence = remember { io.qlink.viewer.UploadPickerFence() }
+    fun uploadSelection() = io.qlink.viewer.UploadSelection(fileTicket, hubWsUrl, targetId, remotePath, false)
     val pickUploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        val selection = uploadPickerFence.take(uploadSelection())
+        if (selection == null) {
+            if (uri != null) statusBanner = "上传位置已变更，请重新选文件"
+            return@rememberLauncherForActivityResult
+        }
+        if (uri == null || !allowed()) return@rememberLauncherForActivityResult
+        val destinationDirectory = selection.directory
         scope.launch {
-            val resolvedName = runCatching {
+            val resolvedName = withContext(Dispatchers.IO) { runCatching {
                 context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                     if (c.moveToFirst()) c.getString(0) else null
                 }
-            }.getOrNull()
+            }.getOrNull() }
             val safeName = (resolvedName ?: "upload_${System.currentTimeMillis()}.bin")
                 .replace('\\', '_')
                 .replace('/', '_')
-                .ifBlank { "upload_${System.currentTimeMillis()}.bin" }
+                .let(io.qlink.viewer.IsolatedTransferFiles::leaf)
             inProgress.add("上传中：$safeName")
+            val canPutHere = destinationDirectory.isNotBlank() && destinationDirectory != "DRIVES" && destinationDirectory != "此电脑"
+            val remoteDest = if (canPutHere) joinRemotePath(destinationDirectory, safeName) else safeName
             val res = withContext(Dispatchers.IO) {
-                val tmp = File(context.cacheDir, safeName)
-                context.contentResolver.openInputStream(uri)?.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
-                val canPutHere = remotePath.isNotBlank() && remotePath != "DRIVES" && remotePath != "此电脑"
-                val remoteDest = if (canPutHere) joinRemotePath(remotePath, safeName) else safeName
-                controller.nativeClient.fileUpload(hubWsUrl, targetId, tmp.absolutePath, remoteDest, forceRelay)
+                io.qlink.viewer.IsolatedTransferFiles.upload(
+                    context.cacheDir, ::allowed, { context.contentResolver.openInputStream(uri) }, io.qlink.viewer.providerLength(context, uri)
+                ) { tmp -> controller.nativeClient.fileUpload(hubWsUrl, targetId, tmp.absolutePath, remoteDest, forceRelay, nativeToolsGeneration) }
             }
+            if (!allowed()) return@launch
             inProgress.remove("上传中：$safeName")
             res.onSuccess { bytes ->
                 if (bytes == -2L) {
@@ -2004,7 +2024,7 @@ fun LightFileTransferModal(
                                 modifier = Modifier.weight(1f),
                             )
                             Surface(
-                                onClick = { controller.nativeClient.pauseFileTransfer() },
+                                onClick = { if (allowed()) controller.nativeClient.pauseFileTransfer(nativeToolsGeneration) },
                                 shape = CircleShape,
                                 color = Color(0xFFFF9500),
                             ) {
@@ -2058,13 +2078,17 @@ fun LightFileTransferModal(
                         icon = Icons.Rounded.PhotoLibrary,
                         iconTint = Color(0xFFF97316),
                         label = "发送照片 & 视频",
-                    ) { pickUploadLauncher.launch("image/*") }
+                    ) { if (allowed() && uploadPickerFence.begin(uploadSelection())) {
+                        runCatching { pickUploadLauncher.launch("image/*") }.onFailure { uploadPickerFence.cancel(); statusBanner = "无法打开文件选择器" }
+                    } }
 
                     FileBigCircleAction(
                         icon = Icons.Rounded.Folder,
                         iconTint = RemoteColors.PrimaryBlue,
                         label = "发送文件",
-                    ) { pickUploadLauncher.launch("*/*") }
+                    ) { if (allowed() && uploadPickerFence.begin(uploadSelection())) {
+                        runCatching { pickUploadLauncher.launch("*/*") }.onFailure { uploadPickerFence.cancel(); statusBanner = "无法打开文件选择器" }
+                    } }
 
                     FileBigCircleAction(
                         icon = Icons.Rounded.DesktopWindows,
@@ -2150,27 +2174,42 @@ fun LightFileTransferModal(
                                                 inProgress.add("下载中：$name")
                                                 val partials = File(context.cacheDir, "qlink_partials").apply { mkdirs() }
                                                 val safeName = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
-                                                val partFile = File(partials, "$safeName.qlinkpart")
+                                                if (!allowed()) return@launch
+                                                val partFile = io.qlink.viewer.IsolatedTransferFiles.partial(partials, accountKey, hubWsUrl, targetId, nextPath)
+                                                val writer = io.qlink.viewer.IsolatedTransferFiles.acquire(partFile)
+                                                if (writer == null) {
+                                                    inProgress.remove("下载中：$name")
+                                                    statusBanner = "正在下载此文件"
+                                                    return@launch
+                                                }
+                                                try {
                                                 val fallbackDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "QlinkDownloads").apply { mkdirs() }
                                                 val res = withContext(Dispatchers.IO) {
-                                                    controller.nativeClient.fileDownload(hubWsUrl, targetId, nextPath, partFile.absolutePath, forceRelay)
+                                                    if (!allowed()) Result.failure(IllegalStateException("传输已取消"))
+                                                    else controller.nativeClient.fileDownload(hubWsUrl, targetId, nextPath, partFile.absolutePath, forceRelay, nativeToolsGeneration)
                                                 }
+                                                if (!allowed()) return@launch
                                                 inProgress.remove("下载中：$name")
                                                 res.onSuccess { b ->
                                                     if (b == -2L) {
                                                         statusBanner = "已暂停下载：$name（再次点击自动断点续传）"
                                                     } else {
-                                                        withContext(Dispatchers.IO) {
+                                                        val saved = withContext(Dispatchers.IO) { runCatching {
+                                                            check(allowed()) { "传输已取消" }
                                                             io.qlink.viewer.publishFileToPublicDownloads(context, partFile, safeName, fallbackDir)
-                                                        }
+                                                        } }
+                                                        if (!allowed()) return@launch
                                                         controller.activeFileTransfer = null
-                                                        received.add(0, "$name (${RemoteSessionController.formatTrafficBytes(b)})")
-                                                        statusBanner = "已保存到 Download/Qlink/$safeName"
-                                                        showRemoteBrowser = false
+                                                        saved.onSuccess { item ->
+                                                            received.add(0, "${item.name} (${RemoteSessionController.formatTrafficBytes(b)})")
+                                                            statusBanner = "已保存到 ${item.location}"
+                                                            showRemoteBrowser = false
+                                                        }.onFailure { statusBanner = "保存失败，已保留断点" }
                                                     }
                                                 }.onFailure {
                                                     statusBanner = "下载失败（已保留断点）：${it.message}"
                                                 }
+                                                } finally { writer.close() }
                                             }
                                         }
                                     }
@@ -2266,20 +2305,24 @@ fun RemoteTerminalModal(
     }
 
     var connectNonce by remember { mutableStateOf(0) }
-    BackHandler {
-        controller.nativeClient.ptyClose()
-        controller.ptyConnected = false
-        controller.ptyError = null
-        onDismiss()
-    }
-    LaunchedEffect(connectNonce) {
-        controller.ptyConnected = false
-        controller.ptyError = null
-        controller.ptyOutput = ""
-        val rc = withContext(Dispatchers.IO) {
-            controller.nativeClient.ptyOpen(hubWsUrl, targetId, "android-main", 90, 28, forceRelay)
+    var ownerTicket by remember(controller, targetId) { mutableLongStateOf(0L) }
+    // Captured by the UI that displays this terminal, never read from a later async callback.
+    val actionTicket = ownerTicket
+    DisposableEffect(controller, targetId) {
+        onDispose {
+            controller.endPtyEvents(ownerTicket)
         }
-        if (rc != 0 && controller.ptyError == null) {
+    }
+    BackHandler { onDismiss() }
+    LaunchedEffect(targetId, connectNonce) {
+        val ticket = controller.beginPtyEvents()
+        ownerTicket = ticket
+        val rc = withContext(Dispatchers.IO) {
+            if (!controller.currentPtyTicket(ticket)) -6
+            else controller.nativeClient.ptyOpen(hubWsUrl, targetId, "android-main", 90, 28, forceRelay, ticket)
+        }
+        if (controller.currentPtyTicket(ticket) && rc != 0 && rc != -6 && controller.ptyError == null) {
+            controller.endPtyEvents(ticket)
             controller.ptyError = "连接远程终端失败 (code=$rc)"
         }
     }
@@ -2293,14 +2336,10 @@ fun RemoteTerminalModal(
                 title = when {
                     controller.ptyConnected -> "远程终端 (已连接)"
                     controller.ptyError != null -> "远程终端 (连接失败)"
+                    controller.ptyEnded -> "远程终端 (已退出)"
                     else -> "远程终端 (连接中...)"
                 },
-                onBack = {
-                    controller.nativeClient.ptyClose()
-                    controller.ptyConnected = false
-                    controller.ptyError = null
-                    onDismiss()
-                },
+                onBack = onDismiss,
             )
             controller.ptyError?.let { err ->
                 Row(
@@ -2341,7 +2380,9 @@ fun RemoteTerminalModal(
                     .padding(12.dp),
             ) {
                 Text(
-                    text = controller.ptyOutput.ifEmpty { "正在连接远程终端..." },
+                    text = controller.ptyOutput.ifEmpty {
+                        if (controller.ptyConnected || controller.ptyEnded || controller.ptyError != null) "" else "正在连接远程终端..."
+                    },
                     color = Color(0xFFE6EDF3),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
@@ -2354,7 +2395,8 @@ fun RemoteTerminalModal(
             ) {
                 listOf("Ctrl+C" to "\u0003", "Tab" to "\t", "Esc" to "\u001B", "Clear" to "cls\r\n").forEach { (lbl, seq) ->
                     Surface(
-                        onClick = { controller.nativeClient.ptyWrite(seq) },
+                        onClick = { if (controller.ptyCommandsReady(actionTicket)) controller.nativeClient.ptyWrite(seq, actionTicket) },
+                        enabled = controller.ptyCommandsReady(actionTicket),
                         shape = RoundedCornerShape(6.dp),
                         color = Color(0xFF21262D),
                     ) {
@@ -2376,10 +2418,13 @@ fun RemoteTerminalModal(
                 )
                 AppleCapsuleButton(
                     text = "执行",
+                    enabled = controller.ptyCommandsReady(actionTicket),
                     onClick = {
-                        val line = "$cmdInput\r\n"
-                        cmdInput = ""
-                        scope.launch(Dispatchers.IO) { controller.nativeClient.ptyWrite(line) }
+                        if (controller.ptyCommandsReady(actionTicket)) {
+                            val line = "$cmdInput\r\n"
+                            cmdInput = ""
+                            scope.launch(Dispatchers.IO) { controller.nativeClient.ptyWrite(line, actionTicket) }
+                        }
                     },
                     containerColor = RemoteColors.PrimaryBlue,
                     height = 44.dp,
@@ -2402,6 +2447,9 @@ fun PortForwardModal(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val tunnelTicket = remember(controller, hubWsUrl, targetId) { controller.toolAccount.capture() }
+    val tunnelGeneration = remember(controller, tunnelTicket) { controller.toolAccount.bindNative(tunnelTicket, controller.nativeClient::toolsGeneration) }
+    fun ownsTunnel() = controller.toolAccount.current(tunnelTicket)
     var localPortStr by remember { mutableStateOf("18080") }
     var remoteHost by remember { mutableStateOf("127.0.0.1") }
     var remotePortStr by remember { mutableStateOf("8080") }
@@ -2458,8 +2506,10 @@ fun PortForwardModal(
                                 }
                                 scope.launch {
                                     val res = withContext(Dispatchers.IO) {
-                                        controller.nativeClient.portForwardStart(hubWsUrl, targetId, lp, remoteHost, rp, forceRelay)
+                                        if (ownsTunnel()) controller.nativeClient.portForwardStart(hubWsUrl, targetId, lp, remoteHost, rp, forceRelay, tunnelGeneration)
+                                        else Result.failure(IllegalStateException("操作已取消"))
                                     }
+                                    if (!ownsTunnel()) return@launch
                                     res.onSuccess { (boundPort, summary) ->
                                         controller.portForwards.add(ActivePortForward(boundPort, remoteHost, rp, summary))
                                         feedback = "隧道已建立：$summary"
@@ -2490,8 +2540,9 @@ fun PortForwardModal(
                                     Text("本地浏览器访问 http://127.0.0.1:${pf.localPort}", color = RemoteColors.TextSecondary, fontSize = 11.5.sp)
                                 }
                                 TextButton(onClick = {
-                                    controller.nativeClient.portForwardStop(pf.localPort)
-                                    controller.portForwards.remove(pf)
+                                    if (!ownsTunnel()) return@TextButton
+                                    if (controller.nativeClient.portForwardStop(pf.localPort, tunnelGeneration)) controller.portForwards.remove(pf)
+                                    else feedback = "未确认停止，请重试"
                                 }) { Text("停止", color = RemoteColors.DangerRed) }
                             }
                             if (idx < controller.portForwards.lastIndex) RemoteRowDivider()

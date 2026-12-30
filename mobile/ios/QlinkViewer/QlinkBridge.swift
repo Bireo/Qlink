@@ -132,7 +132,7 @@ struct RemoteDirPage: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         path = (try? c.decode(String.self, forKey: .path)) ?? ""
-        entries = (try? c.decode([RemoteDirEntry].self, forKey: .entries)) ?? []
+        entries = try c.decode([RemoteDirEntry].self, forKey: .entries)
         total_count = (try? c.decode(UInt32.self, forKey: .total_count)) ?? UInt32(entries.count)
         next_cursor = (try? c.decode(UInt32.self, forKey: .next_cursor)) ?? 0
         has_more = (try? c.decode(Bool.self, forKey: .has_more)) ?? false
@@ -158,10 +158,38 @@ struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
     var id: UInt32 { index }
 }
 
+/// One complete, current-ticket raw HostStatus. Network telemetry may refresh
+/// separately; it cannot manufacture a new encoder or display-topology receipt.
+struct HostResolutionReceipt: Equatable {
+    let observedAt: Date
+    let width: UInt32
+    let height: UInt32
+    let displayIndex: UInt32
+    let encoderName: String
+    let displays: [RemoteDisplayInfo]
+
+    static func read(_ event: [String: Any], displays: [RemoteDisplayInfo], observedAt: Date) -> Self? {
+        func u32(_ key: String) -> UInt32? {
+            guard let n = event[key] as? NSNumber, let v = UInt32(exactly: n.int64Value),
+                  n.doubleValue == Double(v) else { return nil }
+            return v
+        }
+        guard event["auth_accepted"] as? Bool == true,
+              let w = u32("host_reported_active_width"), w >= 320,
+              let h = u32("host_reported_active_height"), h >= 240,
+              let i = u32("host_reported_active_display"),
+              let encoder = event["host_reported_encoder_name"] as? String,
+              !encoder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              displays.filter({ $0.index == i }).count == 1 else { return nil }
+        return Self(observedAt: observedAt, width: w, height: h, displayIndex: i,
+                    encoderName: encoder, displays: displays)
+    }
+}
+
 struct RemoteTelemetry: Equatable {
     var routeName: String = "智能选路中"
     var isRelayOnly: Bool = false
-    var fps: Float = 0
+    var fps: Float = 0 // Received compressed frames, not displayed frames.
     var submittedFps: Float = 0
     var renderedFps: Float? = nil
     var kbps: Float = 0
@@ -187,9 +215,8 @@ struct RemoteTelemetry: Equatable {
     var encoderName: String = ""
 
     var displayFps: Float {
-        if let r = renderedFps, r > 0 { return r }
-        if submittedFps > 0 { return submittedFps }
-        return fps
+        // Numeric compatibility only: display labels use the optional for unknown vs. zero.
+        renderedFps ?? 0
     }
 
     var segmentedSumMs: Float {
@@ -202,11 +229,36 @@ struct RemoteTelemetry: Equatable {
     }
 }
 
+/// One challenge from a particular native desktop request and transport; the UI must
+/// retain the receipt associated with the displayed prompt rather than fetch a newer one.
+struct AssistChallengeReceipt: Hashable {
+    let connectionEpoch: UInt64
+    let transportAttempt: UInt64
+    let challengeGeneration: UInt64
+
+    static func read(_ event: [String: Any]) -> Self? {
+        func positive(_ key: String) -> UInt64? {
+            guard let n = event[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue > 0,
+                  n.uint64Value > 0, n.doubleValue == Double(n.uint64Value) else { return nil }
+            return n.uint64Value
+        }
+        guard let epoch = positive("connection_epoch"), let attempt = positive("transport_attempt"),
+              let challenge = positive("challenge_generation") else { return nil }
+        return Self(connectionEpoch: epoch, transportAttempt: attempt, challengeGeneration: challenge)
+    }
+}
+
+enum PtySessionPhase: Equatable {
+    case idle, opening, ready, failed, exited
+}
+
 struct PortForwardEntry: Identifiable, Equatable {
     let localPort: UInt16
     let remoteHost: String
     let remotePort: UInt16
     let summary: String
+    let toolsGeneration: UInt64?
+    let operationID = UUID()
     var id: UInt16 { localPort }
 }
 
@@ -221,6 +273,8 @@ struct FileTransferProgress: Equatable {
     var resumedFrom: UInt64
     var state: String // "running" | "paused" | "done" | "error"
     var error: String? = nil
+    // Legacy/optimistic rows are explicitly unconfirmed until native reports their generation.
+    var toolsGeneration: UInt64? = nil
 
     var fraction: Double {
         guard totalBytes > 0 else { return 0 }
@@ -276,11 +330,272 @@ enum QlinkHostClipboardMode {
     static let disabled = UInt32(QLINK_CLIPBOARD_DISABLED)
 }
 
+/// Delta interval on one AVFoundation renderer only. Missing samples, first observation,
+/// counter regressions, and long suspension gaps are unknown, not zero frames per second.
+private struct RendererCadence {
+    private var last: (layer: ObjectIdentifier, count: Int, time: TimeInterval)?
+    mutating func reset() { last = nil }
+    mutating func observe(layer: ObjectIdentifier, count: Int?, at: TimeInterval) -> Float? {
+        guard let count, count >= 0, at.isFinite else { reset(); return nil }
+        let previous = last
+        last = (layer, count, at)
+        guard let previous, previous.layer == layer, count >= previous.count,
+              at - previous.time >= 0.25, at - previous.time <= 2.5 else { return nil }
+        let fps = Double(count - previous.count) / (at - previous.time)
+        return fps.isFinite && fps <= 1000 ? Float(fps) : nil
+    }
+}
+
+/// Desktop diagnostics arrive on the client's event channel, also used by independent tools.
+private struct DesktopEventFence {
+    struct Stamp {
+        let epoch: UInt64
+        let attempt: UInt64
+        let phase: Int // connecting -> connected -> closed
+        let sid: String?
+        init?(_ event: [String: Any]) {
+            guard let ep = (event["connection_epoch"] as? NSNumber)?.uint64Value, ep > 0,
+                  let attempt = (event["transport_attempt"] as? NSNumber)?.uint64Value,
+                  let name = event["phase"] as? String else { return nil }
+            switch name {
+            case "connecting": phase = 0
+            case "connected": phase = 1
+            case "closed": phase = 2
+            default: return nil
+            }
+            epoch = ep; self.attempt = attempt; sid = event["session_id"] as? String
+            if phase == 1 && (sid?.isEmpty != false) { return nil }
+        }
+        func follows(_ previous: Stamp?) -> Bool {
+            guard let previous else { return true }
+            if epoch != previous.epoch { return epoch > previous.epoch }
+            if attempt != previous.attempt { return attempt > previous.attempt }
+            return phase >= previous.phase
+        }
+    }
+    private var expected: UInt64?
+    private var stamp: Stamp?
+    var isBound: Bool { expected != nil }
+    var isClosed: Bool { isBound && stamp?.epoch == expected && stamp?.phase == 2 }
+    mutating func bind(_ epoch: UInt64) {
+        expected = epoch
+        if stamp?.epoch != epoch { stamp = nil }
+    }
+    @discardableResult mutating func update(_ value: Stamp) -> Bool {
+        guard (expected == nil || expected == value.epoch), value.follows(stamp) else { return false }
+        stamp = value
+        return true
+    }
+    func accepts(_ event: [String: Any]) -> Bool {
+        guard let expected, let stamp, stamp.phase == 1, stamp.epoch == expected,
+              let ep = (event["connection_epoch"] as? NSNumber)?.uint64Value,
+              let attempt = (event["transport_attempt"] as? NSNumber)?.uint64Value,
+              let sid = event["session_id"] as? String else { return false }
+        return ep == expected && attempt == stamp.attempt && sid == stamp.sid
+    }
+}
+
+/// Native PTY epochs guard transport work; the caller ticket additionally fences events
+/// already queued for MainActor delivery before close or a new device selection. This is
+/// local correlation only, not authorization, and never changes the Host session id.
+private struct PtyEventFence {
+    private(set) var requestTicket: UInt64 = 0
+    private(set) var sessionId: String?
+    private var acceptedEpoch: UInt64?
+    private var latestEpoch: UInt64 = 0
+
+    mutating func begin(ticket: UInt64, sessionId: String) {
+        precondition(ticket != 0)
+        requestTicket = ticket
+        self.sessionId = sessionId
+        acceptedEpoch = nil
+    }
+
+    mutating func invalidate() {
+        requestTicket = 0
+        sessionId = nil
+        acceptedEpoch = nil
+    }
+
+    mutating func accepts(kind: String, event: [String: Any]) -> Bool {
+        func positive(_ key: String) -> UInt64? {
+            guard let n = event[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue > 0,
+                  n.uint64Value > 0, n.doubleValue == Double(n.uint64Value) else { return nil }
+            return n.uint64Value
+        }
+        guard requestTicket != 0, let sessionId,
+              let sid = event["session_id"] as? String, sid == sessionId,
+              let ticket = positive("request_ticket"), ticket == requestTicket,
+              let epoch = positive("pty_epoch") else { return false }
+        if kind == "pty_opening" {
+            guard acceptedEpoch == nil, epoch > latestEpoch else { return false }
+            acceptedEpoch = epoch
+            latestEpoch = epoch
+            return true
+        }
+        guard epoch == acceptedEpoch else { return false }
+        switch kind {
+        case "pty_ready", "pty_output": return true
+        case "pty_error", "pty_exit":
+            invalidate()
+            return true
+        default: return false
+        }
+    }
+}
+
+/// A local terminal view can disappear after a replacement with the same Host session id
+/// attaches. Match the view identity as well as the native caller request, without changing
+/// persistent terminal semantics on the Host.
+private struct PtyViewIdentity {
+    let targetId: String
+    let sessionId: String
+    let owner: UUID?
+    let requestTicket: UInt64
+
+    func matches(targetId: String?, sessionId: String?, owner: UUID?, requestTicket: UInt64?) -> Bool {
+        if let targetId, self.targetId != targetId { return false }
+        if let sessionId, self.sessionId != sessionId { return false }
+        if let owner, self.owner != owner { return false }
+        if let requestTicket, requestTicket == 0 || self.requestTicket != requestTicket { return false }
+        return true
+    }
+}
+
+/// One native desktop transport captured at CONNECTED, never looked up from a later
+/// bridge state. Revocation fences outstanding feedback before client destruction;
+/// native scoped APIs also compare the immutable request epoch and transport attempt.
+final class DesktopMediaLane: @unchecked Sendable {
+    let connectionEpoch: UInt64
+    let transportAttempt: UInt64
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+
+    init(handle: OpaquePointer, connectionEpoch: UInt64, transportAttempt: UInt64) {
+        self.handle = handle
+        self.connectionEpoch = connectionEpoch
+        self.transportAttempt = transportAttempt
+    }
+
+    var isActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return handle != nil
+    }
+
+    func withHandle(_ body: (OpaquePointer, UInt64, UInt64) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle, connectionEpoch != 0, transportAttempt != 0 else { return }
+        body(handle, connectionEpoch, transportAttempt)
+    }
+
+    func revoke() {
+        lock.lock(); handle = nil; lock.unlock()
+    }
+}
+
+/// C stores this opaque integer but never dereferences it. Old asynchronous callbacks can
+/// safely look up a revoked ticket without touching a freed Swift object or a newer desktop.
+private final class DesktopCallbackTicket: @unchecked Sendable {
+    private static let registryLock = NSLock()
+    private static var sequence: UInt = 0
+    private static var registry: [UInt: DesktopCallbackTicket] = [:]
+    let id: UInt
+    weak var bridge: QlinkBridge?
+    private let deliveryLock = NSLock()
+    private var active = true
+    private var transportUp = false
+    private let mediaHandle: OpaquePointer?
+    private var mediaLane: DesktopMediaLane?
+
+    private init(_ id: UInt, _ bridge: QlinkBridge, mediaHandle: OpaquePointer?) {
+        self.id = id; self.bridge = bridge; self.mediaHandle = mediaHandle
+    }
+    static func make(_ bridge: QlinkBridge, mediaHandle: OpaquePointer? = nil) -> DesktopCallbackTicket {
+        registryLock.lock(); defer { registryLock.unlock() }
+        sequence += 1
+        let ticket = DesktopCallbackTicket(sequence, bridge, mediaHandle: mediaHandle)
+        registry[sequence] = ticket
+        return ticket
+    }
+    static func lookup(_ opaque: UnsafeMutableRawPointer?) -> DesktopCallbackTicket? {
+        guard let opaque else { return nil }
+        registryLock.lock(); defer { registryLock.unlock() }
+        return registry[UInt(bitPattern: opaque)]
+    }
+    @discardableResult
+    func transition(up: Bool, makeLane: ((OpaquePointer) -> DesktopMediaLane)? = nil,
+                    resetIfNeeded: () -> Void) -> DesktopMediaLane? {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        guard active else { return nil }
+        guard transportUp != up else { return mediaLane }
+        transportUp = up
+        if up {
+            if let mediaHandle, let makeLane { mediaLane = makeLane(mediaHandle) }
+        } else {
+            mediaLane?.revoke()
+            mediaLane = nil
+            resetIfNeeded()
+        }
+        return mediaLane
+    }
+    func withMedia(_ deliver: (QlinkBridge) -> Void) {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        if active && transportUp, let bridge { deliver(bridge) }
+    }
+    func withMediaLane(_ deliver: (QlinkBridge, DesktopMediaLane) -> Void) {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        if active && transportUp, let bridge, let mediaLane { deliver(bridge, mediaLane) }
+    }
+    func revoke() {
+        Self.registryLock.lock()
+        Self.registry[id] = nil
+        Self.registryLock.unlock()
+        // Wait only for an already admitted media handoff; socket shutdown is not involved.
+        deliveryLock.lock()
+        active = false
+        mediaLane?.revoke()
+        mediaLane = nil
+        deliveryLock.unlock()
+    }
+}
+
+/// Full account logout revokes queued standalone-tool work without waiting for a transfer.
+/// A desktop-only disconnect intentionally leaves this scope intact.
+fileprivate final class ToolAccountScope: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    private var pinnedGeneration: UInt64?
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
+    var nativeGeneration: UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        return active ? pinnedGeneration : nil
+    }
+    @discardableResult func bind(_ generation: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        // 0 is the initial valid native generation. UInt64.max is a null-handle sentinel.
+        guard active, generation != UInt64.max else { return false }
+        if let pinnedGeneration { return pinnedGeneration == generation }
+        pinnedGeneration = generation
+        return true
+    }
+    func revoke() { lock.lock(); active = false; lock.unlock() }
+}
+
+/// Captured at the user's action/batch, before its Task or file picker can be delayed.
+/// Its account scope is immutable; an initially unbound new-login receipt can bind only
+/// to that same scope after the native logout barrier, never to a replacement account.
+struct ToolRequestReceipt: Sendable {
+    fileprivate let scope: ToolAccountScope
+    fileprivate let nativeGenerationAtCapture: UInt64?
+}
+
 /// Thread-safe holder for high-frequency media callbacks invoked directly from Rust Tokio threads.
 private final class MediaCallbackBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var _onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)?
+    private var _onVideoFrame: ((_ lane: DesktopMediaLane, _ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)?
     private var _onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)?
+    private var _onTransportStarted: ((DesktopMediaLane) -> Void)?
+    private var _onTransportEnded: (() -> Void)?
     private var _audioOutputMuted: Bool = false
     private var _lastVideoFrameAt: Date = .distantPast
     private var _rawHandle: OpaquePointer?
@@ -295,7 +610,7 @@ private final class MediaCallbackBox: @unchecked Sendable {
         return changed
     }
 
-    var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
+    var onVideoFrame: ((_ lane: DesktopMediaLane, _ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onVideoFrame }
         set { lock.lock(); defer { lock.unlock() }; _onVideoFrame = newValue }
     }
@@ -303,6 +618,16 @@ private final class MediaCallbackBox: @unchecked Sendable {
     var onAudioPcm: ((_ sampleRate: UInt32, _ channels: UInt16, _ pcm: [Int16]) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _onAudioPcm }
         set { lock.lock(); defer { lock.unlock() }; _onAudioPcm = newValue }
+    }
+
+    var onTransportStarted: ((DesktopMediaLane) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onTransportStarted }
+        set { lock.lock(); defer { lock.unlock() }; _onTransportStarted = newValue }
+    }
+
+    var onTransportEnded: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onTransportEnded }
+        set { lock.lock(); defer { lock.unlock() }; _onTransportEnded = newValue }
     }
 
     var audioOutputMuted: Bool {
@@ -361,12 +686,20 @@ private final class MicPcmChunker: @unchecked Sendable {
 final class QlinkTelemetryStore: ObservableObject {
     @Published var telemetry = RemoteTelemetry()
     @Published var activeFileTransfer: FileTransferProgress? = nil
+    @Published private(set) var hostResolutionReceipt: HostResolutionReceipt? = nil
+
+    func updateHostResolutionReceipt(_ receipt: HostResolutionReceipt?) {
+        if hostResolutionReceipt != receipt { hostResolutionReceipt = receipt }
+    }
 }
 
 /// Swift bridge wrapping the Rust `qlink-mobile-ffi` C ABI.
 @MainActor
 final class QlinkBridge: ObservableObject {
     @Published var isConnected = false
+    // The Rust request owns its retry/backoff budget. UI polling must not replace an
+    // active request merely because the old transport or first picture is unavailable.
+    @Published private(set) var connectionAttemptActive = false
     /// Flips to true as soon as the Rust FFI client and video caps finish initializing.
     @Published private(set) var isCoreReady = false
     // Apple surfaces use a successful submission as their readiness signal.
@@ -389,17 +722,19 @@ final class QlinkBridge: ObservableObject {
     @Published var hostMuted = false
     @Published var hostSessionLocked = false
     @Published var hostRunningAsSystem = true
-    @Published var hostAppVersion: String = ""
+    @Published private(set) var hostAppVersion: String = ""
     @Published var hostOsPlatform: String = ""
-    @Published var lastUpdateResult: String = ""
+    @Published private(set) var lastUpdateResult: String = ""
     @Published var captureBlockedReason: String = ""
     @Published var gamepadDriverReady = false
 
     @Published var ptyOutput = ""
     @Published var ptyConnected = false
+    @Published private(set) var ptyPhase: PtySessionPhase = .idle
     @Published var ptyError: String? = nil
     @Published var portForwards: [PortForwardEntry] = []
     @Published var authChallengeRequired = false
+    @Published private(set) var assistChallengeReceipt: AssistChallengeReceipt? = nil
     @Published var authRejectedMessage: String? = nil
     @Published var lastHostStatusMessage: String = ""
     @Published var hostStatusMessageSeq: UInt64 = 0
@@ -438,6 +773,26 @@ final class QlinkBridge: ObservableObject {
         let allowCfRelay: Bool
     }
 
+    private var desktopDeferredStatus: [String] = []
+    private var desktopEventFence = DesktopEventFence()
+    private var desktopTicket: DesktopCallbackTicket?
+    private var eventTicket: DesktopCallbackTicket?
+    private var toolAccountScope = ToolAccountScope()
+    private var rendererSampleGeneration: UInt = 0
+    private var rendererSamplePending = false
+    private var rendererSampleStarted: TimeInterval = 0
+    private var rendererCadence = RendererCadence()
+    private var rendererIdentity: ObjectIdentifier?
+    private var rendererRate: Float?
+    private var ptyRequestGeneration: UInt64 = 0
+    private var ptyEventFence = PtyEventFence()
+    private var ptyExpectedId: String? { ptyEventFence.sessionId }
+    private var ptyLaunchTicket: DesktopCallbackTicket?
+    private var ptyOpenInFlight = false
+    private var ptyViewIdentity: PtyViewIdentity?
+    private var ptyTarget: String? { ptyViewIdentity?.targetId }
+    private var ptyViewOwner: UUID? { ptyViewIdentity?.owner }
+    private let ptyQueue = DispatchQueue(label: "io.qlink.apple.pty.lifecycle", qos: .userInitiated)
     private var handle: OpaquePointer?
     private var pendingAllowPureRelay: Bool? = nil
     private var pendingAllowCfRelay: Bool? = nil
@@ -449,12 +804,14 @@ final class QlinkBridge: ObservableObject {
     private var lastTelemetryExAt: Date = .distantPast
     private(set) var lastTelemetryAt: Date = .distantPast
     var lastSubmittedFrameAt: Date? { videoController.lastSubmittedFrameAt }
+    var submittedVideoReceipt: SubmittedVideoReceipt? { videoController.submittedVideoReceipt }
+    var hostResolutionReceipt: HostResolutionReceipt? { telemetryStore.hostResolutionReceipt }
     var submittedFps: Float { videoController.submittedFps }
     private let ffiControlQueue = DispatchQueue(label: "io.qlink.ios.ffi.lifecycle", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "io.qlink.ios.netmon", qos: .utility)
 
-    nonisolated var onVideoFrame: ((_ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
+    nonisolated var onVideoFrame: ((_ lane: DesktopMediaLane, _ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
         get { mediaCallbacks.onVideoFrame }
         set { mediaCallbacks.onVideoFrame = newValue }
     }
@@ -474,39 +831,48 @@ final class QlinkBridge: ObservableObject {
     init() {
         let cbBox = self.mediaCallbacks
         let video = videoController
-        onVideoFrame = { codec, keyframe, ts90k, data in
-            video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
+        onVideoFrame = { lane, codec, keyframe, ts90k, data in
+            video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec, lane: lane)
         }
         let audio = audioEngine
+        cbBox.onTransportStarted = { lane in video.activateMediaLane(lane) }
+        cbBox.onTransportEnded = { [weak cbBox] in
+            cbBox?.lastVideoFrameAt = .distantPast
+            audio.resetForNewSession()
+            video.resetForNewSession()
+        }
         onAudioPcm = { [weak cbBox] sr, ch, samples in
             guard let cbBox, !cbBox.audioOutputMuted else { return }
             audio.writePcm(sampleRate: sr, channels: ch, samples: samples)
         }
-        video.onNeedIdr = { [weak self] in
-            Task { @MainActor in self?.requestIdr() }
-        }
-        video.onRequestCodecFallback = { [weak self] fromCodec, toCodec, reason in
-            Task { @MainActor in
-                self?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason)
+        video.onNeedIdr = { lane in
+            lane.withHandle { h, epoch, attempt in
+                qlink_client_request_idr_for_transport(h, epoch, attempt)
             }
         }
-        video.onFirstFrameSubmitted = { [weak self] in
+        video.onRequestCodecFallback = { lane, fromCodec, toCodec, reason in
+            lane.withHandle { h, epoch, attempt in
+                reason.withCString { qlink_client_request_codec_fallback_for_transport(h, fromCodec, toCodec, $0, epoch, attempt) }
+            }
+        }
+        video.onFirstFrameSubmitted = { [weak self] lane in
             Task { @MainActor in
-                guard let self, self.isConnected, self.lastSubmittedFrameAt != nil else { return }
+                guard let self, self.isConnected, lane.isActive,
+                      self.videoController.hasSubmittedFrame(on: lane) else { return }
                 self.hasFirstVideoFrame = true
             }
         }
         self.audioEngine.isMicActiveProvider = { [weak self] in
             self?.micCaptureEngine != nil
         }
-        self.videoController.onDecodeSubmit = { [weak self] decMs, submitMs in
-            if let rawH = self?.mediaCallbacks.rawHandle {
-                qlink_client_record_decode_present(rawH, decMs, submitMs)
+        self.videoController.onDecodeSubmit = { lane, decMs, submitMs in
+            lane.withHandle { h, epoch, attempt in
+                qlink_client_record_decode_present_for_transport(h, decMs, submitMs, epoch, attempt)
             }
         }
-        self.videoController.onLocalFrameDropped = { [weak self] count in
-            if let rawH = self?.mediaCallbacks.rawHandle {
-                qlink_client_record_local_drop(rawH, count)
+        self.videoController.onLocalFrameDropped = { lane, count in
+            lane.withHandle { h, epoch, attempt in
+                qlink_client_record_local_drop_for_transport(h, count, epoch, attempt)
             }
         }
 
@@ -581,6 +947,7 @@ final class QlinkBridge: ObservableObject {
                     DevTelemetry.start()
                     self.handle = h
                     cbBox.rawHandle = h
+                    self.toolAccountScope.bind(qlink_client_tools_generation(h))
                     if !devId.isEmpty {
                         self.localDeviceId = devId
                         if self.pendingConnectRequest == nil {
@@ -638,6 +1005,7 @@ final class QlinkBridge: ObservableObject {
                     self.isCoreReady = true
                     if self.pendingConnectRequest != nil {
                         self.pendingConnectRequest = nil
+                        self.setConnectionAttemptActive(false)
                         self.statusText = "核心初始化失败，请重试"
                     }
                 }
@@ -656,6 +1024,7 @@ final class QlinkBridge: ObservableObject {
         }
         if let h = self.handle {
             cbBox.rawHandle = h
+            toolAccountScope.bind(qlink_client_tools_generation(h))
             var buf = [CChar](repeating: 0, count: 64)
             let len = qlink_client_device_id(h, &buf, buf.count)
             if len > 0 {
@@ -701,13 +1070,101 @@ final class QlinkBridge: ObservableObject {
         #endif
     }
 
+    private func setConnectionAttemptActive(_ active: Bool) {
+        if connectionAttemptActive != active { connectionAttemptActive = active }
+    }
+
+    // Host version/update evidence is specific to one desktop transport, not just its
+    // device. hostStatusMessageSeq remains monotonic for the message observers.
+    private func clearDesktopHostStatus() {
+        if hostSessionLocked { hostSessionLocked = false }
+        if !hostRunningAsSystem { hostRunningAsSystem = true }
+        if !hostAppVersion.isEmpty { hostAppVersion = "" }
+        if !hostOsPlatform.isEmpty { hostOsPlatform = "" }
+        if !lastUpdateResult.isEmpty { lastUpdateResult = "" }
+        if !captureBlockedReason.isEmpty { captureBlockedReason = "" }
+        if !lastHostStatusMessage.isEmpty { lastHostStatusMessage = "" }
+        telemetryStore.updateHostResolutionReceipt(nil)
+        if assistChallengeReceipt != nil { assistChallengeReceipt = nil }
+        if authChallengeRequired { authChallengeRequired = false }
+        if !displays.isEmpty { displays = [] }
+        if activeDisplayIndex != 0 { activeDisplayIndex = 0 }
+        if lastFrameCursorOmitted { lastFrameCursorOmitted = false }
+        hasVideoFrameCursorOmittedState = false
+        if lastAutoUnlockFeedback != nil { lastAutoUnlockFeedback = nil }
+    }
+
+    private func desktopTransportUnavailable() {
+        let wasConnected = isConnected
+        if isConnected { isConnected = false }
+        if hasFirstVideoFrame { hasFirstVideoFrame = false }
+        clearDesktopHostStatus()
+        lastTelemetryExAt = .distantPast
+        lastTelemetryAt = .distantPast
+        if wasConnected {
+            resetRendererRate()
+            setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
+        }
+    }
+
+    private func resetRendererRate() {
+        rendererSampleGeneration &+= 1
+        rendererSamplePending = false
+        rendererSampleStarted = 0
+        rendererCadence.reset()
+        rendererIdentity = nil
+        rendererRate = nil
+        if telemetry.renderedFps != nil { telemetry.renderedFps = nil }
+    }
+
+    /// One asynchronous snapshot per telemetry interval, never per video frame. Apple counts
+    /// candidate frames and frames dropped before presentation; this is not photon latency.
+    private func sampleRendererRate() {
+        guard isConnected, hasFirstVideoFrame,
+              #available(iOS 17.4, macOS 14.4, *) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if rendererSamplePending {
+            if now - rendererSampleStarted < 2 { return }
+            rendererCadence.reset(); rendererRate = nil
+        }
+        guard now - rendererSampleStarted >= 0.48 else { return }
+        rendererSamplePending = true
+        rendererSampleStarted = now
+        rendererSampleGeneration &+= 1
+        let generation = rendererSampleGeneration
+        let layer = videoController.displayLayer
+        let identity = ObjectIdentifier(layer)
+        if rendererIdentity != identity {
+            rendererCadence.reset(); rendererRate = nil; rendererIdentity = identity
+        }
+        layer.sampleBufferRenderer.loadVideoPerformanceMetrics { [weak self] metrics in
+            let at = ProcessInfo.processInfo.systemUptime
+            let count = metrics.flatMap { m -> Int? in
+                guard m.totalNumberOfFrames >= m.numberOfDroppedFrames else { return nil }
+                return m.totalNumberOfFrames - m.numberOfDroppedFrames
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.rendererSampleGeneration == generation else { return }
+                self.rendererSamplePending = false
+                guard self.isConnected, ObjectIdentifier(self.videoController.displayLayer) == identity else {
+                    self.rendererCadence.reset(); self.rendererRate = nil
+                    return
+                }
+                self.rendererRate = self.rendererCadence.observe(layer: identity, count: count, at: at)
+            }
+        }
+    }
+
     private func registerEventCallback(_ h: OpaquePointer) {
-        let ud = Unmanaged.passUnretained(self).toOpaque()
-        qlink_client_set_event_callback(h, ud) { ud, jsonPtr in
-            guard let ud, let jsonPtr else { return }
-            let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+        guard eventTicket == nil else { return }
+        let token = DesktopCallbackTicket.make(self)
+        eventTicket = token
+        qlink_client_set_event_callback(h, UnsafeMutableRawPointer(bitPattern: token.id)) { ud, jsonPtr in
+            guard let token = DesktopCallbackTicket.lookup(ud), let bridge = token.bridge, let jsonPtr else { return }
             let raw = String(cString: jsonPtr)
-            Task { @MainActor in
+            DispatchQueue.main.async {
+                // Full logout revokes the old callback even if an event was already queued.
+                guard bridge.eventTicket === token else { return }
                 bridge.handleEventJson(raw)
             }
         }
@@ -719,7 +1176,36 @@ final class QlinkBridge: ObservableObject {
               let kind = obj["type"] as? String else { return }
 
         switch kind {
+        case "auth_challenge", "auth_rejected", "host_status", "clipboard", "rumble", "cursor_shape", "cursor_omitted_state":
+            guard desktopTicket != nil else { return }
+            if !desktopEventFence.isBound {
+                // Preserve only essential early prompts while connect_ex returns its own epoch.
+                // Never replay clipboard/input/rumble across a switch.
+                if ["auth_challenge", "auth_rejected", "host_status"].contains(kind),
+                   desktopDeferredStatus.count < 8 { desktopDeferredStatus.append(raw) }
+                return
+            }
+            guard desktopEventFence.accepts(obj) else { return }
+        default: break
+        }
+        if kind.hasPrefix("pty_") {
+            guard ptyEventFence.accepts(kind: kind, event: obj) else { return }
+        }
+
+        switch kind {
+        case "connection_lifecycle":
+            guard desktopTicket != nil, let stamp = DesktopEventFence.Stamp(obj),
+                  desktopEventFence.update(stamp) else { return }
+            // A transport closure precedes both the core's bounded retry delay and a
+            // terminal state. Keep ownership active during that interval; the typed
+            // terminal callback alone ends the request. Unbound lifecycles affect only
+            // the event fence until the native epoch has been read on the FFI queue.
+            if desktopEventFence.isClosed {
+                setConnectionAttemptActive(true)
+                desktopTransportUnavailable()
+            }
         case "telemetry_ex":
+            guard desktopTicket != nil, isConnected, desktopEventFence.accepts(obj) else { return }
             let now = Date()
             lastTelemetryExAt = now
             lastTelemetryAt = now
@@ -731,13 +1217,10 @@ final class QlinkBridge: ObservableObject {
             if let v = obj["net_fec_p50_ms"] as? NSNumber { t.netFecP50Ms = v.floatValue }
             if let v = obj["dec_p50_ms"] as? NSNumber { t.decP50Ms = v.floatValue }
             if let v = obj["present_p50_ms"] as? NSNumber { t.presentP50Ms = v.floatValue }
-            if let v = obj["fps"] as? NSNumber { t.fps = v.floatValue }
+            if let v = (obj["rx_fps"] ?? obj["fps"]) as? NSNumber { t.fps = v.floatValue }
             if let v = obj["submitted_fps"] as? NSNumber { t.submittedFps = v.floatValue }
-            if let v = obj["rendered_fps"] as? NSNumber {
-                t.renderedFps = v.floatValue > 0 ? v.floatValue : nil
-            } else if obj["rendered_fps"] is NSNull {
-                t.renderedFps = nil
-            }
+            sampleRendererRate()
+            t.renderedFps = rendererRate
             if let v = obj["kbps"] as? NSNumber { t.kbps = v.floatValue }
             if let v = obj["loss_pct"] as? NSNumber { t.lossPct = v.floatValue }
             if let v = obj["fec_unrec_frames"] as? NSNumber { t.fecUnrecFrames = v.uint32Value }
@@ -764,6 +1247,7 @@ final class QlinkBridge: ObservableObject {
         case "host_status":
             if let accepted = obj["auth_accepted"] as? Bool, accepted {
                 if authChallengeRequired { authChallengeRequired = false }
+                if assistChallengeReceipt != nil { assistChallengeReceipt = nil }
                 if authRejectedMessage != nil { authRejectedMessage = nil }
             }
             if let authMsg = obj["auth_message"] as? String, !authMsg.isEmpty, authMsg != "ok" {
@@ -796,13 +1280,15 @@ final class QlinkBridge: ObservableObject {
                hostRunningAsSystem != asSys {
                 hostRunningAsSystem = asSys
             }
-            if let appVer = obj["host_app_version"] as? String, hostAppVersion != appVer {
+            if let appVer = obj["host_app_version"] as? String,
+               !appVer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, hostAppVersion != appVer {
                 hostAppVersion = appVer
             }
-            if let osPlat = obj["host_os_platform"] as? String, hostOsPlatform != osPlat {
+            if let osPlat = obj["host_os_platform"] as? String, !osPlat.isEmpty, hostOsPlatform != osPlat {
                 hostOsPlatform = osPlat
             }
-            if let updRes = obj["last_update_result"] as? String, lastUpdateResult != updRes {
+            if let updRes = obj["last_update_result"] as? String, (hasStructuredHostMeta || !updRes.isEmpty),
+               lastUpdateResult != updRes {
                 lastUpdateResult = updRes
             }
             if let blocked = obj["capture_blocked_reason"] as? String, captureBlockedReason != blocked {
@@ -814,7 +1300,6 @@ final class QlinkBridge: ObservableObject {
                 lastFrameCursorOmitted = omitted
             }
             if let g = obj["gamepad_driver_ready"] as? Bool, gamepadDriverReady != g { gamepadDriverReady = g }
-            if let d = obj["active_display"] as? NSNumber, activeDisplayIndex != d.uint32Value { activeDisplayIndex = d.uint32Value }
             var nextTel = telemetry
             if let cap = obj["capture_mode"] as? String, !cap.isEmpty { nextTel.captureMode = cap }
             if let cod = obj["codec_name"] as? String, !cod.isEmpty { nextTel.codecName = cod }
@@ -825,15 +1310,27 @@ final class QlinkBridge: ObservableObject {
             if telemetry != nextTel {
                 telemetry = nextTel
             }
+            // Auth/control notices may carry the default empty topology and cached
+            // compatibility metrics. Do not replace valid current display state with those.
             if let dispArr = obj["displays"],
                let dispData = try? JSONSerialization.data(withJSONObject: dispArr),
                let parsed = try? JSONDecoder().decode([RemoteDisplayInfo].self, from: dispData),
-               displays != parsed {
-                displays = parsed
+               !parsed.isEmpty {
+                if displays != parsed { displays = parsed }
+                if let d = obj["active_display"] as? NSNumber,
+                   parsed.contains(where: { $0.index == d.uint32Value }), activeDisplayIndex != d.uint32Value {
+                    activeDisplayIndex = d.uint32Value
+                }
+                telemetryStore.updateHostResolutionReceipt(HostResolutionReceipt.read(obj, displays: parsed, observedAt: Date()))
+            }
+            if let blocked = obj["capture_blocked_reason"] as? String, !blocked.isEmpty {
+                telemetryStore.updateHostResolutionReceipt(nil)
             }
 
         case "auth_challenge":
-            authChallengeRequired = true
+            guard let receipt = AssistChallengeReceipt.read(obj) else { return }
+            if assistChallengeReceipt != receipt { assistChallengeReceipt = receipt }
+            if !authChallengeRequired { authChallengeRequired = true }
 
         case "auth_rejected":
             let msg = (obj["message"] as? String) ?? "验证码校验失败"
@@ -844,9 +1341,11 @@ final class QlinkBridge: ObservableObject {
                 || msg.contains("断开")
                 || msg.contains("本机")
                 || msg.contains("disabled remote assistance")
-            if !nonAssistReject {
-                authChallengeRequired = true
+            if !nonAssistReject, let receipt = AssistChallengeReceipt.read(obj) {
+                if assistChallengeReceipt != receipt { assistChallengeReceipt = receipt }
+                if !authChallengeRequired { authChallengeRequired = true }
             } else {
+                assistChallengeReceipt = nil
                 authChallengeRequired = false
                 statusText = msg
             }
@@ -876,12 +1375,21 @@ final class QlinkBridge: ObservableObject {
                 lastFrameCursorOmitted = omitted
             }
 
+        case "pty_opening":
+            ptyConnected = false
+            ptyPhase = .opening
+            ptyError = nil
+
         case "pty_ready":
             ptyConnected = true
+            ptyPhase = .ready
             ptyError = nil
 
         case "pty_output":
-            if let chunk = obj["data"] as? String {
+            if let chunk = obj["data"] as? String, !chunk.isEmpty {
+                if !ptyConnected { ptyConnected = true }
+                if ptyPhase != .ready { ptyPhase = .ready }
+                if ptyError != nil { ptyError = nil }
                 ptyOutput.append(chunk)
                 if ptyOutput.count > 64_000 {
                     ptyOutput = String(ptyOutput.suffix(48_000))
@@ -889,13 +1397,27 @@ final class QlinkBridge: ObservableObject {
             }
 
         case "pty_error":
+            // Keep this view's error/output readable, but the event fence already
+            // invalidated the caller ticket: no later command or output can revive it.
+            ptyOpenInFlight = false
             ptyConnected = false
+            ptyPhase = .failed
             if let err = obj["error"] as? String {
                 ptyError = err
                 ptyOutput.append("\n[错误] \(err)\n")
             }
 
         case "file_progress":
+            let toolsGeneration: UInt64?
+            if let number = obj["tools_generation"] as? NSNumber {
+                let generation = number.uint64Value
+                guard number.doubleValue.isFinite, number.doubleValue >= 0,
+                      number.doubleValue == Double(generation), generation != UInt64.max,
+                      toolAccountScope.nativeGeneration == generation else { return }
+                toolsGeneration = generation
+            } else {
+                toolsGeneration = nil
+            }
             let prog = FileTransferProgress(
                 direction: (obj["direction"] as? String) ?? "download",
                 name: (obj["name"] as? String) ?? "",
@@ -906,12 +1428,17 @@ final class QlinkBridge: ObservableObject {
                 speedBps: (obj["speed_bps"] as? NSNumber)?.uint64Value ?? 0,
                 resumedFrom: (obj["resumed_from"] as? NSNumber)?.uint64Value ?? 0,
                 state: (obj["state"] as? String) ?? "running",
-                error: obj["error"] as? String
+                error: obj["error"] as? String,
+                toolsGeneration: toolsGeneration
             )
             activeFileTransfer = prog
 
         case "pty_exit":
+            // Keep this view's error/output readable, but the event fence already
+            // invalidated the caller ticket: no later command or output can revive it.
+            ptyOpenInFlight = false
             ptyConnected = false
+            ptyPhase = .exited
             let code = (obj["code"] as? NSNumber)?.intValue ?? 0
             ptyOutput.append("\n[终端已退出，返回码 \(code)]\n")
 
@@ -993,6 +1520,15 @@ final class QlinkBridge: ObservableObject {
 
     func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = false, allowCfRelay: Bool = false) {
         guard let h = handle else {
+            if isCoreReady {
+                // Initialization has already completed unsuccessfully; there is no
+                // pending core operation that could consume a future connect request.
+                pendingConnectRequest = nil
+                setConnectionAttemptActive(false)
+                self.statusText = "核心初始化失败，请重试"
+                return
+            }
+            setConnectionAttemptActive(true)
             pendingConnectRequest = PendingConnectRequest(
                 hubUrl: hubUrl,
                 targetId: targetId,
@@ -1009,6 +1545,7 @@ final class QlinkBridge: ObservableObject {
             return
         }
         pendingConnectRequest = nil
+        setConnectionAttemptActive(true)
         DevTelemetry.log(
             level: "INFO",
             domain: "ffi.session",
@@ -1022,18 +1559,18 @@ final class QlinkBridge: ObservableObject {
         setCellularNetwork(isCellular)
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
         qlink_client_set_allow_cf_relay(h, allowCfRelay)
+        desktopTicket?.revoke()
+        let ticket = DesktopCallbackTicket.make(self, mediaHandle: h)
+        desktopTicket = ticket
+        desktopEventFence = DesktopEventFence()
+        desktopDeferredStatus.removeAll(keepingCapacity: true)
+        if authChallengeRequired { authChallengeRequired = false }
+        if authRejectedMessage != nil { authRejectedMessage = nil }
+        resetRendererRate()
         setMicCaptureEnabled(false, deactivateOnStop: false)
         isConnected = false
         hasFirstVideoFrame = false
-        hostSessionLocked = false
-        hostRunningAsSystem = true
-        hostAppVersion = ""
-        hostOsPlatform = ""
-        lastUpdateResult = ""
-        captureBlockedReason = ""
-        lastFrameCursorOmitted = false
-        hasVideoFrameCursorOmittedState = false
-        lastAutoUnlockFeedback = nil
+        clearDesktopHostStatus()
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
         lastTelemetryAt = .distantPast
@@ -1041,70 +1578,76 @@ final class QlinkBridge: ObservableObject {
         statusText = "连接信令服务..."
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()
-        let ud = Unmanaged.passUnretained(self).toOpaque()
+        let ud = UnsafeMutableRawPointer(bitPattern: ticket.id)
         let cbs = QlinkCallbacks(
             user_data: ud,
             on_state: { ud, code, routePtr, detailPtr in
-                guard let ud else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                guard let ticket = DesktopCallbackTicket.lookup(ud), let bridge = ticket.bridge else { return }
                 let route = routePtr.map { String(cString: $0) } ?? ""
                 let detail = detailPtr.map { String(cString: $0) } ?? ""
-                if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
-                    bridge.audioEngine.resetForNewSession()
-                    if code == QLINK_STATE_CONNECTING {
-                        bridge.lastVideoFrameAt = .distantPast
-                        bridge.videoController.resetForNewSession()
+                // Advance the media boundary before returning to Rust; a delayed MainActor
+                // callback must never erase the replacement transport's first IDR/audio block.
+                let connectedLane: DesktopMediaLane?
+                if code == QLINK_STATE_CONNECTED {
+                    connectedLane = ticket.transition(up: true, makeLane: { h in
+                        let epoch = qlink_client_connection_epoch(h)
+                        let attempt = qlink_client_transport_attempt(h, epoch)
+                        return DesktopMediaLane(handle: h, connectionEpoch: epoch, transportAttempt: attempt)
+                    }) {}
+                    // Activate the exact lane before Rust can deliver its first media unit.
+                    ticket.withMediaLane { bridge, lane in bridge.mediaCallbacks.onTransportStarted?(lane) }
+                } else {
+                    connectedLane = nil
+                }
+                if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_ERROR || code == QLINK_STATE_DISCONNECTED {
+                    ticket.transition(up: false) {
+                        bridge.mediaCallbacks.onTransportEnded?()
                     }
                 }
-                Task { @MainActor in
+                DispatchQueue.main.async {
+                    guard bridge.desktopTicket === ticket else { return }
                     switch code {
+                    case QLINK_STATE_CONNECTING_PROGRESS:
+                        if !bridge.isConnected {
+                            bridge.setConnectionAttemptActive(true)
+                            bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
+                        }
                     case QLINK_STATE_CONNECTING:
-                        bridge.isConnected = false
-                        bridge.hasFirstVideoFrame = false
-                        bridge.hostSessionLocked = false
-                        bridge.hostAppVersion = ""
-                        bridge.hostOsPlatform = ""
-                        bridge.lastUpdateResult = ""
-                        bridge.captureBlockedReason = ""
-                        bridge.lastFrameCursorOmitted = false
-                        bridge.hasVideoFrameCursorOmittedState = false
-                        bridge.lastAutoUnlockFeedback = nil
-                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
+                        // Typed new outer transport attempt, not an inner progress stage.
+                        bridge.setConnectionAttemptActive(true)
+                        bridge.desktopTransportUnavailable()
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_CONNECTED:
+                        guard let connectedLane, connectedLane.isActive else { return }
+                        let newlyConnected = !bridge.isConnected
                         bridge.isConnected = true
-                        bridge.hasFirstVideoFrame = bridge.lastSubmittedFrameAt != nil
+                        bridge.setConnectionAttemptActive(false)
+                        bridge.hasFirstVideoFrame = bridge.videoController.hasSubmittedFrame(on: connectedLane)
                         var t = bridge.telemetry
                         if !route.isEmpty { t.routeName = route }
                         t.isRelayOnly = route.contains("纯中转") || route.localizedCaseInsensitiveContains("relay")
                         bridge.telemetry = t
                         bridge.statusText = "同步桌面画面..."
-                        bridge.requestIdr()
+                        if newlyConnected && !bridge.hasFirstVideoFrame {
+                            connectedLane.withHandle { h, epoch, attempt in
+                                qlink_client_request_idr_for_transport(h, epoch, attempt)
+                            }
+                        }
                     case QLINK_STATE_ERROR:
-                        bridge.isConnected = false
-                        bridge.hasFirstVideoFrame = false
-                        bridge.hostSessionLocked = false
-                        bridge.hostAppVersion = ""
-                        bridge.hostOsPlatform = ""
-                        bridge.lastUpdateResult = ""
-                        bridge.captureBlockedReason = ""
-                        bridge.lastFrameCursorOmitted = false
-                        bridge.hasVideoFrameCursorOmittedState = false
-                        bridge.lastAutoUnlockFeedback = nil
-                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
+                        bridge.setConnectionAttemptActive(false)
+                        bridge.desktopTransportUnavailable()
+                        ticket.revoke()
+                        bridge.desktopTicket = nil
+                        bridge.desktopEventFence = DesktopEventFence()
+                        bridge.desktopDeferredStatus.removeAll(keepingCapacity: true)
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_DISCONNECTED:
-                        bridge.isConnected = false
-                        bridge.hasFirstVideoFrame = false
-                        bridge.hostSessionLocked = false
-                        bridge.hostAppVersion = ""
-                        bridge.hostOsPlatform = ""
-                        bridge.lastUpdateResult = ""
-                        bridge.captureBlockedReason = ""
-                        bridge.lastFrameCursorOmitted = false
-                        bridge.hasVideoFrameCursorOmittedState = false
-                        bridge.lastAutoUnlockFeedback = nil
-                        bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
+                        bridge.setConnectionAttemptActive(false)
+                        bridge.desktopTransportUnavailable()
+                        ticket.revoke()
+                        bridge.desktopTicket = nil
+                        bridge.desktopEventFence = DesktopEventFence()
+                        bridge.desktopDeferredStatus.removeAll(keepingCapacity: true)
                         let localized = QlinkBridge.localizeStatusDetail(detail)
                         if detail.contains("接管") || detail.contains("主动断开") {
                             bridge.authRejectedMessage = localized
@@ -1118,30 +1661,31 @@ final class QlinkBridge: ObservableObject {
                 }
             },
             on_video_frame: { ud, codec, keyframe, _fid, ts90k, ptr, len in
-                guard let ud, let ptr, len > 0 else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                guard let ticket = DesktopCallbackTicket.lookup(ud), let ptr, len > 0 else { return }
                 let data = Data(bytes: ptr, count: len)
-                bridge.mediaCallbacks.lastVideoFrameAt = Date()
-                bridge.mediaCallbacks.onVideoFrame?(codec, keyframe, ts90k, data)
+                ticket.withMediaLane { bridge, lane in
+                    bridge.mediaCallbacks.lastVideoFrameAt = Date()
+                    bridge.mediaCallbacks.onVideoFrame?(lane, codec, keyframe, ts90k, data)
+                }
             },
             on_audio_pcm: { ud, sr, ch, ptr, count in
-                guard let ud, let ptr, count > 0 else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                guard let ticket = DesktopCallbackTicket.lookup(ud), let ptr, count > 0 else { return }
                 let samples = Array(UnsafeBufferPointer(start: ptr, count: count))
-                bridge.mediaCallbacks.onAudioPcm?(sr, ch, samples)
+                ticket.withMedia { bridge in bridge.mediaCallbacks.onAudioPcm?(sr, ch, samples) }
             },
             on_telemetry: { ud, rtt, fps, kbps, fec, routeCode in
-                guard let ud else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
+                guard let ticket = DesktopCallbackTicket.lookup(ud), let bridge = ticket.bridge else { return }
                 let r: String
                 let isRelay = (routeCode == QLINK_ROUTE_RELAY_BACKUP)
                 switch routeCode {
                 case QLINK_ROUTE_LAN_DIRECT: r = "LAN 直连"
                 case QLINK_ROUTE_IPV6_DIRECT: r = "IPv6 直连"
                 case QLINK_ROUTE_IPV4_P2P: r = "IPv4 P2P"
-                default: r = "纯中转 (Relay)"
+                case QLINK_ROUTE_RELAY_BACKUP: r = "纯中转 (Relay)"
+                default: r = "智能选路中"
                 }
                 Task { @MainActor in
+                    guard bridge.desktopTicket === ticket, bridge.isConnected else { return }
                     bridge.lastTelemetryAt = Date()
                     // Coalesce into a single struct assignment (and yield to telemetry_ex when fresh)
                     // so SwiftUI never re-renders 6x per 500ms tick!
@@ -1150,6 +1694,8 @@ final class QlinkBridge: ObservableObject {
                     t.routeName = r
                     t.isRelayOnly = isRelay
                     t.fps = fps
+                    bridge.sampleRendererRate()
+                    t.renderedFps = bridge.rendererRate
                     t.kbps = kbps
                     t.rttMs = rtt
                     t.fecRecovered = fec
@@ -1159,22 +1705,35 @@ final class QlinkBridge: ObservableObject {
                 }
             }
         )
-        ffiControlQueue.async { [weak self] in
-            guard let self else { return }
-            let evtUd = Unmanaged.passUnretained(self).toOpaque()
-            qlink_client_set_event_callback(h, evtUd) { ud, jsonPtr in
-                guard let ud, let jsonPtr else { return }
-                let bridge = Unmanaged<QlinkBridge>.fromOpaque(ud).takeUnretainedValue()
-                let raw = String(cString: jsonPtr)
-                Task { @MainActor in
-                    bridge.handleEventJson(raw)
+        registerEventCallback(h)
+        ffiControlQueue.async {
+            // Never hold the bridge's last strong reference on ffiControlQueue; deinit drains it.
+            guard DesktopCallbackTicket.lookup(UnsafeMutableRawPointer(bitPattern: ticket.id)) != nil else { return }
+            let rc = hubUrl.withCString { cHub in
+                targetId.withCString { cTarget in
+                    qlink_client_connect_ex(h, cHub, cTarget, nil, forceRelay, relayAssist, cbs)
                 }
             }
-            hubUrl.withCString { cHub in
-                targetId.withCString { cTarget in
-                    // Pass nil for stun_addr_opt so Rust auto-derives Hub's self-hosted dual-port STUN
-                    // (host:3478 + :3480) for Symmetric NAT stride prediction + public STUN fallback.
-                    _ = qlink_client_connect_ex(h, cHub, cTarget, nil, forceRelay, relayAssist, cbs)
+            let epoch = rc == 0 ? qlink_client_connection_epoch(h) : 0
+            DispatchQueue.main.async {
+                guard let bridge = ticket.bridge, bridge.desktopTicket === ticket else { return }
+                if rc == 0 {
+                    bridge.desktopEventFence.bind(epoch)
+                    if bridge.desktopEventFence.isClosed {
+                        bridge.setConnectionAttemptActive(true)
+                        bridge.desktopTransportUnavailable()
+                    }
+                    let deferred = bridge.desktopDeferredStatus
+                    bridge.desktopDeferredStatus.removeAll(keepingCapacity: true)
+                    for event in deferred { bridge.handleEventJson(event) }
+                } else {
+                    bridge.statusText = "连接参数无效 (\(rc))"
+                    bridge.setConnectionAttemptActive(false)
+                    bridge.desktopTransportUnavailable()
+                    ticket.revoke()
+                    bridge.desktopTicket = nil
+                    bridge.desktopEventFence = DesktopEventFence()
+                    bridge.desktopDeferredStatus.removeAll(keepingCapacity: true)
                 }
             }
         }
@@ -1191,13 +1750,22 @@ final class QlinkBridge: ObservableObject {
         }
     }
 
-    func submitAssistCode(_ code: String) {
-        guard let h = handle else { return }
+    @discardableResult
+    func submitAssistCode(_ code: String, challenge: AssistChallengeReceipt?) -> Bool {
+        guard let h = handle, let challenge, assistChallengeReceipt == challenge else { return false }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
+        let rc = trimmed.withCString {
+            qlink_client_submit_assist_code_for_transport(h, $0, challenge.connectionEpoch,
+                                                        challenge.transportAttempt, challenge.challengeGeneration)
+        }
+        guard rc == 0 else { return false }
+        // A queue/response accepted by the exact native challenge is not auth success.
+        // The next HostStatus or new scoped challenge supplies that result.
+        assistChallengeReceipt = nil
         authRejectedMessage = nil
         authChallengeRequired = false
-        trimmed.withCString { _ = qlink_client_submit_assist_code(h, $0) }
+        return true
     }
 
     func setMicCaptureEnabled(_ enabled: Bool, deactivateOnStop: Bool = false, notifyIfActive: Bool = false) {
@@ -1472,7 +2040,11 @@ final class QlinkBridge: ObservableObject {
             }
         }
     }
-    func requestIdr() { if let h = handle { qlink_client_request_idr(h) } }
+    func requestIdr() {
+        desktopTicket?.withMediaLane { _, lane in
+            lane.withHandle { h, epoch, attempt in qlink_client_request_idr_for_transport(h, epoch, attempt) }
+        }
+    }
 
     func setQualityIntent(mode: Int32, manualBitrateKbps: UInt32 = 0, maxFps: UInt32 = 60, manualScalePct: UInt32 = 100, allow444: Bool = false) {
         guard let h = handle else { return }
@@ -1480,8 +2052,11 @@ final class QlinkBridge: ObservableObject {
     }
 
     func requestCodecFallback(fromCodec: UInt8, toCodec: UInt8, reason: String) {
-        guard let h = handle else { return }
-        reason.withCString { qlink_client_request_codec_fallback(h, fromCodec, toCodec, $0) }
+        desktopTicket?.withMediaLane { _, lane in
+            lane.withHandle { h, epoch, attempt in
+                reason.withCString { qlink_client_request_codec_fallback_for_transport(h, fromCodec, toCodec, $0, epoch, attempt) }
+            }
+        }
     }
 
     #if QLINK_DEV_CHANNEL
@@ -1564,83 +2139,209 @@ final class QlinkBridge: ObservableObject {
     nonisolated static let defaultPtySessionId = "ios-main"
     #endif
 
-    func openPty(hubUrl: String, targetId: String, sessionId: String = QlinkBridge.defaultPtySessionId, cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false) async -> Bool {
+    @discardableResult private func advancePtyRequestGeneration() -> UInt64 {
+        ptyRequestGeneration &+= 1
+        if ptyRequestGeneration == 0 { ptyRequestGeneration = 1 }
+        return ptyRequestGeneration
+    }
+
+    /// View-owner identity is local (never sent to the Host), so a recreated window/sheet
+    /// with the same persistent Host terminal id cannot inherit another view's command rights.
+    func ptyMatches(targetId: String, sessionId: String = QlinkBridge.defaultPtySessionId,
+                    owner: UUID? = nil, requestTicket: UInt64? = nil) -> Bool {
+        ptyCallerMatches(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: requestTicket)
+    }
+
+    private func ptyCallerMatches(targetId: String?, sessionId: String?, owner: UUID?, requestTicket: UInt64?,
+                                  requireActiveTicket: Bool = true) -> Bool {
+        // No scope is the explicit app-wide legacy cleanup path; normal terminal
+        // views always supply their own target, session and local UUID.
+        if targetId == nil && sessionId == nil && owner == nil && requestTicket == nil { return true }
+        guard let identity = ptyViewIdentity,
+              identity.matches(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: requestTicket) else { return false }
+        if requireActiveTicket, let requestTicket, ptyEventFence.requestTicket != requestTicket { return false }
+        return true
+    }
+
+    func openPty(hubUrl: String, targetId: String, sessionId: String = QlinkBridge.defaultPtySessionId,
+                 cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false, owner: UUID? = nil) async -> Bool {
+        await openPtyTicket(hubUrl: hubUrl, targetId: targetId, sessionId: sessionId,
+                            cols: cols, rows: rows, forceRelay: forceRelay, owner: owner) != nil
+    }
+
+    func openPtyTicket(hubUrl: String, targetId: String, sessionId: String = QlinkBridge.defaultPtySessionId,
+                       cols: UInt16 = 80, rows: UInt16 = 24, forceRelay: Bool = false, owner: UUID? = nil) async -> UInt64? {
+        guard !Task.isCancelled else { return nil }
+        let sessionId = sessionId.isEmpty ? Self.defaultPtySessionId : sessionId
         guard let h = handle else {
+            ptyEventFence.invalidate()
+            ptyViewIdentity = PtyViewIdentity(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: 0)
+            ptyConnected = false
+            ptyPhase = .failed
+            ptyOutput = ""
             ptyError = "通信引擎未就绪"
-            return false
+            return nil
         }
+        if ptyExpectedId == sessionId && ptyTarget == targetId && ptyViewOwner == owner && (ptyOpenInFlight || ptyConnected) {
+            return ptyConnected ? ptyEventFence.requestTicket : nil
+        }
+        let replacing = ptyExpectedId != nil
+        ptyLaunchTicket?.revoke()
+        // Retire the old caller before DIAL cancellation; native highwater also prevents
+        // a late queued old open from taking over a newer terminal after local revocation.
+        if replacing {
+            ptyEventFence.invalidate()
+            let closingTicket = advancePtyRequestGeneration()
+            qlink_client_pty_close_with_ticket(h, closingTicket)
+        }
+        let generation = advancePtyRequestGeneration()
+        ptyEventFence.begin(ticket: generation, sessionId: sessionId)
+        ptyViewIdentity = PtyViewIdentity(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: generation)
+        ptyOpenInFlight = true
+        let launch = DesktopCallbackTicket.make(self)
+        ptyLaunchTicket = launch
         // Always ensure Rust event callback is active before opening standalone PTY
         // (e.g. from Device Detail before/after a remote desktop session).
         registerEventCallback(h)
         ptyConnected = false
+        ptyPhase = .opening
         ptyError = nil
         ptyOutput = ""
+        let queue = ptyQueue
         let rc: Int32 = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let code: Int32 = hubUrl.withCString { cHub in
-                    targetId.withCString { cTarget in
-                        sessionId.withCString { cSid in
-                            qlink_client_pty_open(h, cHub, cTarget, cSid, cols, rows, forceRelay)
+            // Wait for previously queued desktop disconnects before standalone PTY attach.
+            // Do not block desktop lifecycle on the possibly slow PTY network operation.
+            ffiControlQueue.async {
+                queue.async {
+                    guard DesktopCallbackTicket.lookup(UnsafeMutableRawPointer(bitPattern: launch.id)) != nil else {
+                        cont.resume(returning: -6); return
+                    }
+                    let code: Int32 = hubUrl.withCString { cHub in
+                        targetId.withCString { cTarget in
+                            sessionId.withCString { cSid in
+                                qlink_client_pty_open_with_ticket(h, cHub, cTarget, cSid, cols, rows, forceRelay, generation)
+                            }
                         }
                     }
+                    cont.resume(returning: code)
                 }
-                cont.resume(returning: code)
             }
+        }
+        guard ptyRequestGeneration == generation else { return nil }
+        if Task.isCancelled {
+            closePty(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: generation)
+            return nil
+        }
+        ptyOpenInFlight = false
+        if rc != 0 && ptyPhase != .exited {
+            ptyPhase = .failed
         }
         if rc != 0 && ptyError == nil {
             ptyError = "连接远程终端失败 (code=\(rc))"
         }
-        return rc == 0
+        return rc == 0 && ptyEventFence.requestTicket == generation ? generation : nil
     }
 
-    func writePty(_ data: String) {
-        guard let h = handle else { return }
-        data.withCString { _ = qlink_client_pty_write(h, $0) }
+    func writePty(_ data: String, targetId: String? = nil, sessionId: String? = nil,
+                  owner: UUID? = nil, requestTicket: UInt64? = nil) {
+        let ticket = ptyEventFence.requestTicket
+        guard ptyConnected, ticket != 0, let h = handle,
+              ptyCallerMatches(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: requestTicket) else { return }
+        data.withCString { _ = qlink_client_pty_write_with_ticket(h, $0, ticket) }
     }
 
-    func resizePty(cols: UInt16, rows: UInt16) {
-        guard let h = handle else { return }
-        _ = qlink_client_pty_resize(h, cols, rows)
+    func resizePty(cols: UInt16, rows: UInt16, targetId: String? = nil, sessionId: String? = nil,
+                   owner: UUID? = nil, requestTicket: UInt64? = nil) {
+        let ticket = ptyEventFence.requestTicket
+        guard ptyConnected, ticket != 0, let h = handle,
+              ptyCallerMatches(targetId: targetId, sessionId: sessionId, owner: owner, requestTicket: requestTicket) else { return }
+        _ = qlink_client_pty_resize_with_ticket(h, cols, rows, ticket)
     }
 
-    func closePty() {
-        guard let h = handle else { return }
-        qlink_client_pty_close(h)
+    func closePty(targetId: String? = nil, sessionId: String? = nil, owner: UUID? = nil, requestTicket: UInt64? = nil) {
+        guard ptyCallerMatches(targetId: targetId, sessionId: sessionId, owner: owner,
+                               requestTicket: requestTicket, requireActiveTicket: false) else { return }
+        ptyLaunchTicket?.revoke()
+        ptyLaunchTicket = nil
+        let closingTicket = advancePtyRequestGeneration()
+        ptyEventFence.invalidate()
+        ptyViewIdentity = nil
+        ptyOpenInFlight = false
         ptyConnected = false
+        ptyPhase = .idle
         ptyError = nil
+        guard let h = handle else { return }
+        // The caller-owned highwater rejects late older opens/closes natively; no
+        // repeated queued close is needed (which itself could race a replacement).
+        qlink_client_pty_close_with_ticket(h, closingTicket)
     }
 
-    func startPortForward(hubUrl: String, targetId: String, localPort: UInt16, remoteHost: String, remotePort: UInt16, forceRelay: Bool = false) async throws -> PortForwardEntry {
+    func captureToolsRequestReceipt(ownedBy owner: ToolRequestReceipt? = nil) -> ToolRequestReceipt {
+        // An existing window may capture another action, but cannot rebind its owner.
+        let scope = owner?.scope ?? toolAccountScope
+        return ToolRequestReceipt(scope: scope, nativeGenerationAtCapture: scope.nativeGeneration)
+    }
+
+    func isToolsRequestCurrent(_ receipt: ToolRequestReceipt) -> Bool {
+        let scope = receipt.scope
+        guard scope === toolAccountScope, scope.isActive else { return false }
+        if let generation = receipt.nativeGenerationAtCapture { return scope.nativeGeneration == generation }
+        return true
+    }
+
+    private func awaitToolAccountBarrier(_ receipt: ToolRequestReceipt, handle: OpaquePointer) async throws -> UInt64 {
+        // New-login actions captured before the full native logout completes wait on
+        // its lifecycle executor. The exact old account receipt is rejected before
+        // reading the native generation, not rebound to a newly logged-in identity.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            ffiControlQueue.async { cont.resume() }
+        }
+        guard isToolsRequestCurrent(receipt), !Task.isCancelled else { throw CancellationError() }
+        let generation = qlink_client_tools_generation(handle)
+        guard receipt.scope.bind(generation), isToolsRequestCurrent(receipt) else { throw CancellationError() }
+        return generation
+    }
+
+    func startPortForward(hubUrl: String, targetId: String, localPort: UInt16, remoteHost: String, remotePort: UInt16, forceRelay: Bool = false, receipt: ToolRequestReceipt) async throws -> PortForwardEntry {
         guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+        let scope = receipt.scope
+        let toolsGeneration = try await awaitToolAccountBarrier(receipt, handle: h)
         let entry: PortForwardEntry = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 var buf = [CChar](repeating: 0, count: 512)
                 let rc: Int32 = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         remoteHost.withCString { cRHost in
-                            qlink_client_port_forward_start(h, cHub, cTarget, localPort, cRHost, remotePort, forceRelay, &buf, buf.count)
+                            qlink_client_port_forward_start_for_tools_generation(h, cHub, cTarget, localPort, cRHost, remotePort, forceRelay, &buf, buf.count, toolsGeneration)
                         }
                     }
                 }
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 let text = String(cString: buf)
                 if rc > 0 {
-                    cont.resume(returning: PortForwardEntry(localPort: UInt16(rc), remoteHost: remoteHost, remotePort: remotePort, summary: text))
+                    cont.resume(returning: PortForwardEntry(localPort: UInt16(rc), remoteHost: remoteHost, remotePort: remotePort, summary: text, toolsGeneration: toolsGeneration))
                 } else {
                     cont.resume(throwing: NSError(domain: "Qlink", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "端口映射启动失败" : text]))
                 }
             }
         }
-        if !portForwards.contains(where: { $0.localPort == entry.localPort }) {
-            portForwards.append(entry)
-        }
+        guard scope === toolAccountScope, scope.isActive else { throw CancellationError() }
+        // A new accepted listener on a reused port supersedes only the old local row.
+        portForwards.removeAll { $0.localPort == entry.localPort }
+        portForwards.append(entry)
         return entry
     }
 
-    func stopPortForward(localPort: UInt16) {
-        if let h = handle {
-            _ = qlink_client_port_forward_stop(h, localPort)
+    @discardableResult func stopPortForward(_ entry: PortForwardEntry) -> Bool {
+        guard let h = handle, let generation = entry.toolsGeneration,
+              toolAccountScope.nativeGeneration == generation,
+              portForwards.contains(where: { $0.operationID == entry.operationID && $0.toolsGeneration == generation }) else { return false }
+        let rc = qlink_client_port_forward_stop_for_tools_generation(h, entry.localPort, generation)
+        if rc == 0 || rc == -2 {
+            portForwards.removeAll { $0.operationID == entry.operationID && $0.toolsGeneration == generation }
         }
-        portForwards.removeAll { $0.localPort == localPort }
+        return rc == 0
     }
 
     func listRemoteDirPage(
@@ -1650,18 +2351,22 @@ final class QlinkBridge: ObservableObject {
         cursor: UInt32 = 0,
         limit: UInt32 = 500,
         query: String = "",
-        forceRelay: Bool = false
+        forceRelay: Bool = false,
+        receipt: ToolRequestReceipt
     ) async throws -> RemoteDirPage {
         guard let h = handle else {
             throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"])
         }
-        return try await withCheckedThrowingContinuation { cont in
+        let scope = receipt.scope
+        let toolsGeneration = try await awaitToolAccountBarrier(receipt, handle: h)
+        let result: RemoteDirPage = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 let ptr: UnsafeMutablePointer<CChar>? = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         remotePath.withCString { cPath in
                             query.withCString { cQuery in
-                                qlink_client_list_dir_page(h, cHub, cTarget, cPath, cursor, limit, cQuery, forceRelay)
+                                qlink_client_list_dir_page_for_tools_generation(h, cHub, cTarget, cPath, cursor, limit, cQuery, forceRelay, toolsGeneration)
                             }
                         }
                     }
@@ -1671,22 +2376,27 @@ final class QlinkBridge: ObservableObject {
                     return
                 }
                 defer { qlink_string_free(ptr) }
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 let text = String(cString: ptr)
                 guard let data = text.data(using: .utf8),
                       let parsed = try? JSONDecoder().decode(RemoteDirPage.self, from: data) else {
                     cont.resume(throwing: NSError(domain: "Qlink", code: -5, userInfo: [NSLocalizedDescriptionKey: "目录数据解析失败"]))
                     return
                 }
+                if parsed.error_kind == "scope_changed" { cont.resume(throwing: CancellationError()); return }
                 cont.resume(returning: parsed)
             }
         }
+        guard scope === toolAccountScope, scope.isActive else { throw CancellationError() }
+        return result
     }
 
     func listRemoteDir(
         hubUrl: String,
         targetId: String,
         remotePath: String,
-        forceRelay: Bool = false
+        forceRelay: Bool = false,
+        receipt: ToolRequestReceipt
     ) async throws -> RemoteDirListing {
         let page = try await listRemoteDirPage(
             hubUrl: hubUrl,
@@ -1695,7 +2405,8 @@ final class QlinkBridge: ObservableObject {
             cursor: 0,
             limit: 2000,
             query: "",
-            forceRelay: forceRelay
+            forceRelay: forceRelay,
+            receipt: receipt
         )
         if let err = page.error, !err.isEmpty, page.entries.isEmpty {
             throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: err])
@@ -1730,21 +2441,27 @@ final class QlinkBridge: ObservableObject {
         targetId: String,
         remotePath: String,
         localPath: String,
-        forceRelay: Bool = false
+        forceRelay: Bool = false,
+        receipt: ToolRequestReceipt
     ) async throws -> Int64 {
         guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
-        return try await withCheckedThrowingContinuation { cont in
+        let scope = receipt.scope
+        let toolsGeneration = try await awaitToolAccountBarrier(receipt, handle: h)
+        registerEventCallback(h)
+        let result: Int64 = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 var err = [CChar](repeating: 0, count: 1024)
                 let bytes: Int64 = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         remotePath.withCString { cRemote in
                             localPath.withCString { cLocal in
-                                qlink_client_file_download(h, cHub, cTarget, cRemote, cLocal, forceRelay, &err, err.count)
+                                qlink_client_file_download_for_tools_generation(h, cHub, cTarget, cRemote, cLocal, forceRelay, &err, err.count, toolsGeneration)
                             }
                         }
                     }
                 }
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 if bytes == -2 {
                     cont.resume(returning: -2)
                 } else if bytes < 0 {
@@ -1755,6 +2472,8 @@ final class QlinkBridge: ObservableObject {
                 }
             }
         }
+        guard scope === toolAccountScope, scope.isActive else { throw CancellationError() }
+        return result
     }
 
     func uploadLocalFile(
@@ -1762,21 +2481,27 @@ final class QlinkBridge: ObservableObject {
         targetId: String,
         localPath: String,
         remotePath: String,
-        forceRelay: Bool = false
+        forceRelay: Bool = false,
+        receipt: ToolRequestReceipt
     ) async throws -> Int64 {
         guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
-        return try await withCheckedThrowingContinuation { cont in
+        let scope = receipt.scope
+        let toolsGeneration = try await awaitToolAccountBarrier(receipt, handle: h)
+        registerEventCallback(h)
+        let result: Int64 = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 var err = [CChar](repeating: 0, count: 1024)
                 let bytes: Int64 = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         localPath.withCString { cLocal in
                             remotePath.withCString { cRemote in
-                                qlink_client_file_upload(h, cHub, cTarget, cLocal, cRemote, forceRelay, &err, err.count)
+                                qlink_client_file_upload_for_tools_generation(h, cHub, cTarget, cLocal, cRemote, forceRelay, &err, err.count, toolsGeneration)
                             }
                         }
                     }
                 }
+                guard scope.isActive else { cont.resume(throwing: CancellationError()); return }
                 if bytes == -2 {
                     cont.resume(returning: -2)
                 } else if bytes < 0 {
@@ -1787,12 +2512,18 @@ final class QlinkBridge: ObservableObject {
                 }
             }
         }
+        guard scope === toolAccountScope, scope.isActive else { throw CancellationError() }
+        return result
     }
 
-    func pauseFileTransfer() {
-        if let h = handle {
-            qlink_client_file_pause(h)
-        }
+    @discardableResult func pauseFileTransfer(_ progress: FileTransferProgress) -> Bool {
+        guard let h = handle, let generation = progress.toolsGeneration,
+              toolAccountScope.nativeGeneration == generation,
+              progress.state == "running", let active = activeFileTransfer,
+              active.state == "running", active.toolsGeneration == generation,
+              active.direction == progress.direction, active.localPath == progress.localPath,
+              active.remotePath == progress.remotePath else { return false }
+        return qlink_client_file_pause_for_tools_generation(h, generation) == 0
     }
 
     // MARK: - Network Diagnostics, WoL, Proxy & Host Policy FFI
@@ -1957,7 +2688,18 @@ final class QlinkBridge: ObservableObject {
         )
     }
 
-    func disconnect() {
+    func disconnect() { disconnectDesktop(closeAllTools: false) }
+
+    func disconnectAll() { disconnectDesktop(closeAllTools: true) }
+
+    private func disconnectDesktop(closeAllTools: Bool) {
+        setConnectionAttemptActive(false)
+        desktopTicket?.revoke()
+        desktopTicket = nil
+        desktopEventFence = DesktopEventFence()
+        desktopDeferredStatus.removeAll(keepingCapacity: true)
+        resetRendererRate()
+        statusText = "连接已断开"
         pendingConnectRequest = nil
         DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
         setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
@@ -1965,33 +2707,51 @@ final class QlinkBridge: ObservableObject {
         videoController.resetForNewSession()
         isConnected = false
         hasFirstVideoFrame = false
-        hostSessionLocked = false
-        hostRunningAsSystem = true
-        hostAppVersion = ""
-        hostOsPlatform = ""
-        lastUpdateResult = ""
-        captureBlockedReason = ""
-        lastFrameCursorOmitted = false
-        hasVideoFrameCursorOmittedState = false
-        lastAutoUnlockFeedback = nil
+        clearDesktopHostStatus()
         lastTelemetryAt = .distantPast
         lastTelemetryExAt = .distantPast
-        ptyConnected = false
         authChallengeRequired = false
         authRejectedMessage = nil
+        if closeAllTools {
+            // Full account/exit cleanup invalidates pending native launches and all old
+            // local event/operation scopes. Normal desktop navigation leaves these alone.
+            toolAccountScope.revoke()
+            toolAccountScope = ToolAccountScope()
+            closePty()
+            ptyOutput = ""
+            activeFileTransfer = nil
+            portForwards.removeAll(keepingCapacity: true)
+            eventTicket?.revoke()
+            eventTicket = nil
+            pendingAssistCode = nil
+            if let h = handle { qlink_client_set_assist_code(h, nil) }
+            disableFileHost()
+        }
         if let h = handle {
+            let nextScope = toolAccountScope
             ffiControlQueue.async {
-                // Keep event_callback alive for standalone tools (Terminal / File Transfer)
-                // opened from Device Detail after disconnecting desktop; cleared only in deinit.
-                qlink_client_disconnect(h)
+                if closeAllTools {
+                    qlink_client_disconnect(h)
+                    // This next account can acquire only the post-logout native generation.
+                    nextScope.bind(qlink_client_tools_generation(h))
+                } else {
+                    // Preserve independently owned PTY, file and forwarding sessions.
+                    qlink_client_disconnect_desktop(h)
+                }
             }
         }
     }
 
     deinit {
+        desktopTicket?.revoke()
+        eventTicket?.revoke()
+        ptyLaunchTicket?.revoke()
+        toolAccountScope.revoke()
         pathMonitor.cancel()
         mediaCallbacks.rawHandle = nil
         if let h = handle {
+            ffiControlQueue.sync {}
+            ptyQueue.sync {}
             ffiControlQueue.sync {
                 qlink_client_set_event_callback(h, nil, nil)
                 qlink_client_destroy(h)

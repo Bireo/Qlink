@@ -418,10 +418,12 @@ object MobileFileAgent {
         token: String,
         targetDeviceId: String,
         path: String,
+        currentOwner: () -> Boolean,
     ): MobileRemoteListResult = withContext(Dispatchers.IO) {
         val obj = postJsonRpc(
             hubHttp = hubHttp,
             token = token,
+            currentOwner = currentOwner,
             endpoint = "/api/mobile-files/list",
             body = JSONObject()
                 .put("target_device_id", targetDeviceId)
@@ -454,10 +456,12 @@ object MobileFileAgent {
         token: String,
         targetDeviceId: String,
         path: String,
+        currentOwner: () -> Boolean,
     ) = withContext(Dispatchers.IO) {
         postJsonRpc(
             hubHttp = hubHttp,
             token = token,
+            currentOwner = currentOwner,
             endpoint = "/api/mobile-files/mkdir",
             body = JSONObject()
                 .put("target_device_id", targetDeviceId)
@@ -471,10 +475,12 @@ object MobileFileAgent {
         token: String,
         targetDeviceId: String,
         path: String,
+        currentOwner: () -> Boolean,
     ) = withContext(Dispatchers.IO) {
         postJsonRpc(
             hubHttp = hubHttp,
             token = token,
+            currentOwner = currentOwner,
             endpoint = "/api/mobile-files/delete",
             body = JSONObject()
                 .put("target_device_id", targetDeviceId)
@@ -511,6 +517,7 @@ object MobileFileAgent {
         token: String,
         endpoint: String,
         body: JSONObject,
+        currentOwner: () -> Boolean,
     ): JSONObject {
         val base = HubAccountClient.normalizeHttp(hubHttp)
         var conn: HttpURLConnection? = null
@@ -524,6 +531,7 @@ object MobileFileAgent {
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Authorization", "Bearer $token")
             }
+            check(currentOwner()) { "工具会话已失效" }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
             val code = conn.responseCode
             val text = readResponseText(conn, code)

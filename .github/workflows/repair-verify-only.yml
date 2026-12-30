@@ -1,0 +1,417 @@
+name: Qlink Repair - Compile and Test Only
+
+# This is an isolated validation workflow, never a release entry point.
+on:
+  push:
+    branches:
+      - 'verify/qlink-repair-1230-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qlink-repair-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  QLINK_VERIFY_BASELINE: '426926e4e88218f2fae5a5038d4b4f2d2a97858e'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  windows-compile-test:
+    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source identity
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$QLINK_VERIFY_BASELINE" HEAD
+          printf 'Baseline: %s\nCandidate: %s\n' "$QLINK_VERIFY_BASELINE" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Core, host and viewer compile and isolated library tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustc -Vv
+          cargo -V
+          cargo check --locked --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Keep test execution inside reviewed CPU, simulated or local-loopback
+          # suites. Compile (but never execute) all other workspace test targets.
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Invoke-ReviewedRustTests {
+            param(
+              [string]$Package, [string]$Target, [string]$Filter, [int]$Expected,
+              [switch]$Exact
+            )
+            $base = @("test", "--locked", "-p", $Package)
+            if ($Target -eq "lib") { $base += "--lib" } else { $base += @("--bin", $Target) }
+            if ($Filter) { $base += $Filter }
+            $listArgs = $base + @("--", "--list")
+            if ($Exact) { $listArgs += "--exact" }
+            $listedOutput = & cargo @listArgs 2>&1
+            $listExit = $LASTEXITCODE
+            $listedLines = $listedOutput | ForEach-Object { $_.ToString() }
+            if ($listExit -ne 0) {
+              $listedLines | Write-Host
+              exit $listExit
+            }
+            $names = @($listedLines | Where-Object { $_ -match '^.+: test$' })
+            $count = $names.Count
+            # Verify selections before execution: no silent zero-test pass, no
+            # newly added/unreviewed cases entering a scoped filter.
+            if ($count -ne $Expected) {
+              throw "Unexpected discovered test count for $Package $Filter : $count (expected $Expected)"
+            }
+            $names | Write-Host
+            $runArgs = $base + @("--", "--test-threads=1")
+            if ($Exact) { $runArgs += "--exact" }
+            $result = & cargo @runArgs 2>&1
+            $testExit = $LASTEXITCODE
+            $lines = $result | ForEach-Object { $_.ToString() }
+            $lines | Write-Host
+            if ($testExit -ne 0) { exit $testExit }
+            $summary = @($lines | Where-Object { $_ -match '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored;' })
+            if ($summary.Count -ne 1) { throw "Missing clean test-result summary: $Package $Filter" }
+            $passed = [int]([regex]::Match($summary[0], 'ok\. ([0-9]+) passed;').Groups[1].Value)
+            if ($passed -ne $count -or $passed -eq 0) {
+              throw "Selected test result does not match discovered count: $Package $Filter"
+            }
+          }
+          # Pure protocol/media libraries (no device I/O, no real network endpoints).
+          Invoke-ReviewedRustTests qlink-proto lib "" 21
+          Invoke-ReviewedRustTests qlink-media lib "" 161
+
+          # Core typed attempt/recovery and Tools partial-frame cancellation on Tokio duplex.
+          Invoke-ReviewedRustTests qlink-core lib "viewer::late_candidate_tests::" 11
+          Invoke-ReviewedRustTests qlink-core lib "attempt::tests::" 3
+          Invoke-ReviewedRustTests qlink-tools lib "terminal::cancel_safe_terminal_tests::" 2
+
+          # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
+          # production service, real devices, shell commands or broadcast are exercised.
+          $ffiTests = @(
+            "transport_mailbox_retires_every_ephemeral_input_without_replay",
+            "pty_request_tickets_preserve_caller_order_and_reject_legacy_interference",
+            "delayed_pty_input_and_resize_cannot_cross_target_ticket",
+            "pty_epoch_rejects_superseded_events",
+            "durable_quality_is_latest_per_user_request_not_replayed_input",
+            "file_event_registration_rejects_late_delivery_after_replace_or_clear",
+            "old_auth_dialog_cannot_answer_rotated_challenge",
+            "retiring_desktop_tools_scope_preserves_independent_tools_and_other_grants",
+            "stale_transport_cannot_cancel_new_autotest_owner",
+            "tools_logout_generation_rejects_queued_old_dial_before_it_can_start",
+            "caller_tools_generation_fences_queued_bulk_entries_at_actual_c_abi_after_logout",
+            "late_port_forward_install_rejects_old_account_and_primary_scope",
+            "transport_stamp_rejects_older_request_and_attempt_without_new_counter_mutation",
+            "tests::file_conn_p2p_grace_is_3000ms_and_singleflight_coalesces_same_target",
+            "tests::file_conn_pool_cleans_slot_after_error_and_cancellation",
+            "tests::file_conn_pool_dials_distinct_targets_in_parallel",
+            "tests::file_conn_pool_disconnect_during_dial_evicts_stale_session_and_does_not_cache",
+            "tests::file_conn_pool_isolates_force_relay_modes_for_same_target",
+            "tools_scope_separates_hub_and_relay_policy",
+            "tests::bind_bulk_barrier_waits_past_initial_hs_and_handles_legacy_or_reject",
+            "tests::event_cb_rwlock_drains_inflight_callback_before_clearing",
+            "tests::paste_preserves_utf8_and_crlf_across_input_frames",
+            "tests::paste_rejects_busy_or_oversize_without_a_partial_prefix",
+            "tests::positioned_click_supersedes_only_motion_from_before_its_anchor",
+            "tests::mobile_video_caps_advertises_and_filters_hevc_and_h264",
+            "mobile_host::tests::disabling_remote_assist_revokes_terminal_port_forward_and_view_caps"
+          )
+          foreach ($case in $ffiTests) {
+            Invoke-ReviewedRustTests qlink-mobile-ffi lib $case 1 -Exact
+          }
+          cargo check --locked -p qlink-mobile-ffi --lib --features dev-telemetry
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Host/Viewer native binary tests explicitly exclude actual capture,
+          # renderer hardware, keyboard/mouse injection and execution of updates.
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "host_status_truth::tests::" 4
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "low_rendition_gate::tests::" 4
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input_injection_lease::tests::" 4
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input::receipt_tests::" 3
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::input_" 5
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::interaction_backlog_keeps_click_position_and_drag_sequence" 1 -Exact
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 12
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 9
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::hud_never_substitutes_decode_or_receive_for_display_measurement" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::control_feedback_prefers_dxgi_displayed_then_submitted_then_decoded" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::pending_presents_confirm_once_and_expire_without_another_frame" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::recovery_gop_batch_preserves_contiguous_reference_chain" 1 -Exact          cargo build --locked --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Desktop TypeScript, regression and native binary compile (no installer)
+        shell: pwsh
+        working-directory: apps/desktop
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:security
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/directory-request-epoch.test.mjs scripts/control-directory-eligibility.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path src-tauri/bin -Force | Out-Null
+          foreach ($exe in @("qlink-hub.exe", "qlink-host-win.exe", "qlink-viewer-win.exe")) {
+            Copy-Item -LiteralPath "../../target/debug/$exe" -Destination "src-tauri/bin/$exe"
+          }
+          cargo build --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # No Tauri bundler, setup packer, service installer or executable launch.
+      - name: QA guard tests
+        shell: pwsh
+        run: |
+          python -B scripts/test-android-release-signature.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/test-qlink-offline-smoke.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  android-compile-test:
+    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$QLINK_VERIFY_BASELINE" HEAD
+          printf 'Baseline: %s\nCandidate: %s\n' "$QLINK_VERIFY_BASELINE" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+          cache-disabled: true
+      - name: Select official Android NDK and compiler toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then SDKMGR="$(command -v sdkmanager)"; fi
+          # Do not auto-accept new licenses or provision signing credentials.
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+          NDK="$SDK_ROOT/ndk/27.0.12077973"
+          grep -Eq 'Pkg.Revision *= *27.0.12077973' "$NDK/source.properties"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\nANDROID_NDK_HOME=%s\nANDROID_NDK_ROOT=%s\n' "$SDK_ROOT" "$SDK_ROOT" "$NDK" "$NDK" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Compile Rust native static libraries with exact lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          cargo ndk --version
+          cargo ndk --platform 26 -t arm64-v8a -t x86_64 build --release --locked -p qlink-mobile-ffi
+          CPP_LIBS="mobile/android/app/src/main/cpp/libs"
+          mkdir -p "$CPP_LIBS/arm64-v8a" "$CPP_LIBS/x86_64"
+          cp target/aarch64-linux-android/release/libqlink_mobile_ffi.a "$CPP_LIBS/arm64-v8a/"
+          cp target/x86_64-linux-android/release/libqlink_mobile_ffi.a "$CPP_LIBS/x86_64/"
+          # Only line endings may differ; any declaration/content drift fails the gate.
+          python3 -c 'from pathlib import Path; a=Path("crates/qlink-mobile-ffi/include/qlink_mobile.h"); b=Path("mobile/android/app/src/main/cpp/qlink_mobile.h"); assert a.read_bytes().replace(b"\r\n",b"\n")==b.read_bytes().replace(b"\r\n",b"\n"), "Android FFI header differs from canonical"'
+      - name: Compile and link JNI plus Kotlin and JVM unit tests (no APK)
+        working-directory: mobile/android
+        run: |
+          gradle --no-daemon :app:externalNativeBuildProdDebug :app:compileProdDebugKotlin :app:testProdDebugUnitTest
+      - name: Require real Android JUnit cases and zero skipped/failures
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          paths = sorted(Path("mobile/android/app/build/test-results/testProdDebugUnitTest").glob("*.xml"))
+          assert paths, "No Android JUnit XML was produced"
+          cases = [c for p in paths for c in ET.parse(p).getroot().iter("testcase")]
+          identities = {(c.get("classname"), c.get("name")) for c in cases}
+          assert len(cases) == len(identities), "Duplicate JUnit case identifiers"
+          assert len(cases) == 100, f"Expected 100 frozen Android unit tests, got {len(cases)}"
+          assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
+          print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
+          PY
+      - name: Verify both JNI outputs and 16KB ELF segments
+        shell: bash
+        run: |
+          set -euo pipefail
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for ABI in arm64-v8a x86_64; do
+            SO="$(find mobile/android/app/.cxx mobile/android/app/build -type f -path "*/$ABI/libqlink_jni.so" -print -quit 2>/dev/null || true)"
+            if [ -z "$SO" ]; then echo "Missing JNI for $ABI"; exit 1; fi
+            # Exact JNI symbols must exist in both ABIs, including scoped callbacks.
+            SYMBOLS="$("$READELF" --dyn-syms --wide "$SO")"
+            for FN in nativeConnectionEpoch nativePtyOpenWithTicket nativePtyCloseWithTicket nativePtyWriteWithTicket nativePtyResizeWithTicket nativeDisconnectDesktop nativeTransportAttempt nativeScopedIdr nativeScopedFallback nativeScopedOutput nativeScopedTiming nativeSubmitAssistCodeForTransport nativePtyOpen nativePtyClose nativePtyWrite nativePtyResize nativeSubmitAssistCode nativeDisconnect nativeToolsGeneration nativeFileListForToolsGeneration nativeListDirPageForToolsGeneration nativeFileDownloadForToolsGeneration nativeFileUploadForToolsGeneration nativeFilePauseForToolsGeneration nativePortForwardStartForToolsGeneration nativePortForwardStopForToolsGeneration nativeFileList nativeListDirPage nativeFileDownload nativeFileUpload nativeFilePause nativePortForwardStart nativePortForwardStop; do
+              if ! grep -Eq "[[:space:]]Java_io_qlink_viewer_QlinkNative_${FN}$" <<< "$SYMBOLS"; then
+                echo "Missing JNI symbol in $ABI: $FN"; exit 1
+              fi
+            done
+            NEEDED="$("$READELF" -d "$SO" | grep NEEDED)"
+            if printf '%s\n' "$NEEDED" | grep -qE '/|runner|libqlink_mobile_ffi'; then echo "Unexpected shared dependency in $ABI"; exit 1; fi
+            ALIGNS="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}')"
+            test -n "$ALIGNS"
+            while IFS= read -r alignment; do
+              if (( alignment < 16384 )); then echo "Insufficient ELF segment alignment in $ABI"; exit 1; fi
+            done <<< "$ALIGNS"
+            printf '%s linked JNI and ELF segment alignment verified\n' "$ABI"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-junit-validation-${{ github.sha }}
+          path: mobile/android/app/build/test-results/testProdDebugUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  apple-ios-compile-test:
+    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$QLINK_VERIFY_BASELINE" HEAD
+          printf 'Baseline: %s\nCandidate: %s\n' "$QLINK_VERIFY_BASELINE" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Require Xcode 26 and actual iOS 26 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
+          if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+          xcodebuild -version | grep -Eq '^Xcode 26([. ]|$)'
+          xcodebuild -showsdks | grep -E 'iphoneos26([.0-9]*)'
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+      - name: Apple source contracts and pure Swift runtime fixture
+        run: |
+          python3 -B mobile/ios/Tests/check_apple_wiring.py
+          python3 -B mobile/ios/Tests/apple_candidate_contracts.py
+      - name: Core linking and actual unsigned iPhone/iPad SDK compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-ios -p qlink-mobile-ffi
+          cmp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
+          cmp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
+          xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libqlink_mobile_ffi.a -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
+          cd mobile/ios
+          xcodegen generate
+          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -derivedDataPath build-verify CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          PLIST="build-verify/Build/Products/Release-iphoneos/Qlink.app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$PLIST" | grep -E '^iphoneos26'
+          /usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "$PLIST"
+          # Do not sign, create a Payload archive/IPA, install or distribute.
+
+  apple-macos-compile-test:
+    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$QLINK_VERIFY_BASELINE" HEAD
+          printf 'Baseline: %s\nCandidate: %s\n' "$QLINK_VERIFY_BASELINE" "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - name: Require Xcode 26 and macOS 26 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
+          if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+          xcodebuild -version | grep -Eq '^Xcode 26([. ]|$)'
+          xcodebuild -showsdks | grep -E 'macosx26([.0-9]*)'
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen --version
+      - name: Link universal native core and compile application and test target
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-apple-darwin -p qlink-mobile-ffi
+          cargo build --locked --release --target aarch64-apple-darwin -p qlink-mobile-ffi
+          mkdir -p "$RUNNER_TEMP/qlink-universal"
+          lipo -create target/x86_64-apple-darwin/release/libqlink_mobile_ffi.a target/aarch64-apple-darwin/release/libqlink_mobile_ffi.a -output "$RUNNER_TEMP/qlink-universal/libqlink_mobile_ffi.a"
+          cmp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
+          cmp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
+          xcodebuild -create-xcframework -library "$RUNNER_TEMP/qlink-universal/libqlink_mobile_ffi.a" -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
+          cd mobile/ios
+          xcodegen generate
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
+          lipo -verify_arch arm64 x86_64 build-verify/Build/Products/Debug/Qlink.app/Contents/MacOS/Qlink
+      - name: Run isolated deterministic macOS feature tests
+        shell: bash
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
+          # XCTest uses a hosted app. Its ordinary startup would query the Hub
+          # even without login. Isolate this ephemeral runner before app launch.
+          defaults write io.qlink.macos qlink.mac.hubHttp -string 'http://127.0.0.1:1'
+          defaults write io.qlink.macos qlink.mac.token -string ''
+          defaults write io.qlink.macos qlink.mac.autoUpdate -bool false
+          defaults write io.qlink.macos qlink.mac.preventSleep -bool false
+          test "$(defaults read io.qlink.macos qlink.mac.hubHttp)" = 'http://127.0.0.1:1'
+          test -z "$(defaults read io.qlink.macos qlink.mac.token)"
+          test "$(defaults read io.qlink.macos qlink.mac.autoUpdate)" = '0'
+          result="$RUNNER_TEMP/qlink-mac-verify-tests.xcresult"
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testDisplaySelectionHelperNonContiguousIdsAndFullResolutionModes \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testViewerUiConfigToolbarCompletenessAndFourPresets \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testHostUpdateVersionAndUnsolicitedStatusGuards \
+            -only-testing:QlinkMacTests/MacFirstFramePresentationTests \
+            test-without-building
+          xcrun xcresulttool get test-results summary --path "$result" > "$RUNNER_TEMP/qlink-mac-verify-summary.json"
+          python3 - "$RUNNER_TEMP/qlink-mac-verify-summary.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              summary = json.load(f)
+          expected = 16 # 5 chosen feature tests + 11 terminal/assist XCTest cases
+          assert summary.get("totalTestCount") == expected == summary.get("passedTests"), "Missing or unexpectedly filtered macOS tests"
+          assert summary.get("failedTests") == 0 and summary.get("skippedTests") == 0, "Failed or skipped macOS tests"
+          print(f"macOS actual unit tests: {expected}, 0 failures/skips.")
+          PY
+          # No real account, remote host, packaging or release tasks.

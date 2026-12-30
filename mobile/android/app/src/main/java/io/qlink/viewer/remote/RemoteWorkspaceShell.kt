@@ -203,7 +203,7 @@ fun RemoteWorkspaceShell(
     }
     var uiActivityTick by remember { mutableIntStateOf(0) }
     var showExitConfirm by remember { mutableStateOf(false) }
-    var assistCodeDraft by remember { mutableStateOf("") }
+    var assistCodeDraft by remember(targetId, controller.assistTicket) { mutableStateOf("") }
     var middleButtonHeld by remember { mutableStateOf(false) }
     var connectHapticPlayed by remember { mutableStateOf(false) }
     var wasBackgrounded by remember { mutableStateOf(false) }
@@ -580,7 +580,7 @@ fun RemoteWorkspaceShell(
         if (controller.superResPendingAction == pending) {
             controller.superResPendingAction = null
             controller.superResLoadingLabel = null
-            controller.inlineToast = if (pending == "off") "已请求还原原生分辨率" else "超分启动超时，请检查被控端虚拟屏驱动状态"
+            controller.inlineToast = if (pending == "off") "还原结果未确认" else "超分启动超时，请检查被控端虚拟屏驱动状态"
         }
     }
 
@@ -596,15 +596,17 @@ fun RemoteWorkspaceShell(
     }
 
     // Remote Host Update: track disconnect during restart & automatically restore connection on first frame
-    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect) {
+    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect, controller.hostUpdateVersionConfirmed) {
         if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) return@LaunchedEffect
         if (!isConnected) {
             controller.hostUpdateSawDisconnect = true
             controller.hostUpdateStageIndex = 4
             controller.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
         } else if (hasFirstVideoFrame && controller.hostUpdateSawDisconnect) {
-            controller.dismissRemoteHostUpdate()
-            controller.inlineToast = "被控端更新完成，已自动恢复连接"
+            if (controller.hostUpdateVersionConfirmed) {
+                controller.dismissRemoteHostUpdate()
+                controller.inlineToast = "被控端更新完成，已自动恢复连接"
+            } else controller.hostUpdateStatusText = "连接已恢复，正在核验版本..."
         }
     }
 
@@ -615,16 +617,23 @@ fun RemoteWorkspaceShell(
     LaunchedEffect(controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect) {
         if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) return@LaunchedEffect
         val startedMs = android.os.SystemClock.elapsedRealtime()
+        var retryWaitMs = 3_500L
+        var lastAttemptMs = startedMs
         while (controller.hostUpdateActive && controller.hostUpdateAwaitingReconnect) {
             delay(3500)
             if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) break
             if (android.os.SystemClock.elapsedRealtime() - startedMs > 120_000L) {
                 controller.hostUpdateFailed = true
                 controller.hostUpdateAwaitingReconnect = false
-                controller.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                controller.hostUpdateStatusText = if (latestIsConnected) "连接已恢复，更新版本未确认" else "等待被控端重启超时，请检查被控电脑状态"
                 break
             }
-            if (!latestIsConnected) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (io.qlink.viewer.UpdateEvidence.canRetry(latestIsConnected, controller.connectionFailed, now - lastAttemptMs, retryWaitMs)) {
+                // The FFI owns recovery inside a live request. Retry only a genuinely terminal request.
+                lastAttemptMs = now
+                retryWaitMs = (retryWaitMs * 2).coerceAtMost(30_000L)
+                controller.connectionFailed = false
                 controller.hostUpdateSawDisconnect = true
                 controller.hostUpdateStageIndex = 4
                 controller.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
@@ -735,6 +744,7 @@ fun RemoteWorkspaceShell(
         controller.authChallengeRequired,
         isDormantSuspended,
         controller.hostUpdateActive,
+        controller.decoderTransport,
     ) {
         if (isDormantSuspended) {
             firstFrameAutoFallbackTried = false
@@ -744,6 +754,7 @@ fun RemoteWorkspaceShell(
         if (!isConnected || hasFirstVideoFrame || controller.authChallengeRequired || isDormantSuspended || controller.hostUpdateActive) {
             return@LaunchedEffect
         }
+        val watchdogStamp = controller.decoderTransport ?: return@LaunchedEffect
         var startedAtMs = android.os.SystemClock.elapsedRealtime()
         var codecFallbackSent = false
         var stallHandled = false
@@ -773,18 +784,21 @@ fun RemoteWorkspaceShell(
                 startedAtMs = android.os.SystemClock.elapsedRealtime()
                 codecFallbackSent = false
                 stallHandled = false
-                controller.nativeClient.requestIdr()
+                // No keyframe can be generated until capture is unblocked.
                 delay(650L)
                 continue
             } else if (!stallHandled && firstFrameStallReason != null) {
                 firstFrameStallReason = null
             }
             val elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAtMs
-            if (!codecFallbackSent && elapsedMs >= 3_000L) {
+            val hasReceivedVideo = controller.lastVideoFrameAtMs > 0L
+            if (!codecFallbackSent && hasReceivedVideo && controller.decoderCallbacks.ready(watchdogStamp) &&
+                controller.lastReceivedVideoCodec == CODEC_HEVC && elapsedMs >= 3_000L) {
                 codecFallbackSent = true
-                controller.nativeClient.requestCodecFallback(CODEC_HEVC, CODEC_H264, "first_frame_timeout")
+                controller.nativeClient.decoderFallback(watchdogStamp, CODEC_HEVC, CODEC_H264, "first_frame_timeout")
             }
-            controller.nativeClient.requestIdr()
+            // The FFI handles missing transport frames and the decoder owns missing
+            // keyframe/output recovery. Don't add a parallel 650ms IDR loop here.
             if (elapsedMs >= 6_000L) {
                 if (!stallHandled) {
                     stallHandled = true
@@ -796,7 +810,8 @@ fun RemoteWorkspaceShell(
                             autoFallbackAlreadyTried = firstFrameAutoFallbackTried,
                             isOnRelayPath = isOnRelayPath,
                             noVideoRx = noVideoRx,
-                            allowRelay = controller.allowPureRelay || controller.allowCfRelay,
+                            allowRelay = (controller.allowPureRelay || controller.allowCfRelay) &&
+                                controller.telemetry.routeCode?.let { it in 0..2 } == true,
                             captureBlockedReason = blocked,
                         )
                     ) {
@@ -969,7 +984,8 @@ fun RemoteWorkspaceShell(
                         if ((wasBackgrounded || pausedByPipDismiss) && !inPipNow) {
                             wasBackgrounded = false
                             if (!curConnected) {
-                                if (!curAutoResuming) {
+                                if (!curAutoResuming && controller.connectionFailed && !controller.hostUpdateActive) {
+                                    controller.connectionFailed = false
                                     curReconnect(controller.forceRelayBoost)
                                 }
                             } else {
@@ -980,8 +996,13 @@ fun RemoteWorkspaceShell(
                                 resumeWatchdogJob?.cancel()
                                 resumeWatchdogJob = shellScope.launch {
                                     delay(3500L)
-                                    if (!curDormantSuspended && (!curConnected || controller.lastVideoFrameAtMs <= beforeTs)) {
-                                        curReconnect(controller.forceRelayBoost)
+                                    if (!curDormantSuspended && !controller.hostUpdateActive) {
+                                        if (!curConnected && controller.connectionFailed) {
+                                            controller.connectionFailed = false
+                                            curReconnect(controller.forceRelayBoost)
+                                        } else if (curConnected && controller.lastVideoFrameAtMs <= beforeTs && controller.captureBlockedReason.isBlank()) {
+                                            controller.nativeClient.requestIdr()
+                                        }
                                     }
                                 }
                             }
@@ -2143,6 +2164,7 @@ fun RemoteWorkspaceShell(
     }
 
     if (controller.authChallengeRequired) {
+        val shownTicket = controller.assistTicket
         AppleModalSheetDialog(
             onDismiss = {
                 controller.authChallengeRequired = false
@@ -2153,14 +2175,10 @@ fun RemoteWorkspaceShell(
             darkTheme = true,
             dismissOnClickOutside = false,
             primaryLabel = "连接验证",
-            primaryEnabled = assistCodeDraft.trim().isNotEmpty(),
+            primaryEnabled = shownTicket != null && !controller.assistSubmitting && assistCodeDraft.trim().isNotEmpty(),
             onPrimary = {
                 val cleaned = assistCodeDraft.trim()
-                if (cleaned.isNotEmpty()) {
-                    controller.authRejectedMessage = null
-                    controller.authChallengeRequired = false
-                    controller.nativeClient.submitAssistCode(cleaned)
-                }
+                if (controller.submitAssistPrompt(shownTicket, cleaned)) assistCodeDraft = ""
             },
             secondaryLabel = "退出",
             onSecondary = {
@@ -3771,7 +3789,8 @@ private fun RemoteVideoTouchStage(
                 (controller.externalMouseMode == ExternalMouseMode.AUTO_DESKTOP_ABSOLUTE ||
                     (controller.externalMouseMode == ExternalMouseMode.GAME_RELATIVE_LOCKED && !controller.externalMousePointerCaptured))
 
-            AndroidView(
+            val mediaStamp = controller.decoderTransport
+            key(mediaStamp) { AndroidView(
                 factory = { ctx ->
                     var relAccumX = 0f
                     var relAccumY = 0f
@@ -3874,9 +3893,13 @@ private fun RemoteVideoTouchStage(
                         var boundSurface: AndroidSurface? = null
                         var boundTexture: SurfaceTexture? = null
                         var boundDecoder: H264SurfaceDecoder? = null
+                        var boundLease: io.qlink.viewer.DecoderCallbacks.Lease? = null
 
                         fun attachTexture(st: SurfaceTexture) {
                             if (boundTexture === st && boundSurface?.isValid == true && boundDecoder != null) return
+                            val stamp = mediaStamp ?: return
+                            val lease = controller.decoderCallbacks.attach(stamp) ?: return
+                            boundLease = lease
                             val oldDec = boundDecoder
                             boundDecoder = null
                             if (oldDec != null) {
@@ -3890,18 +3913,20 @@ private fun RemoteVideoTouchStage(
                             val dec = H264SurfaceDecoder(
                                 surface = surface,
                                 releaseSurfaceOnStop = true,
-                                onNeedIdr = { controller.nativeClient.requestIdr() },
-                                onFirstFrameReady = { latestOnFirstFrameReady(it) },
+                                onNeedIdr = { controller.decoderCallbacks.run(lease) { controller.nativeClient.decoderIdr(stamp) } },
+                                onFirstFrameReady = { source ->
+                                    activityRunMain(ctx) { controller.decoderCallbacks.run(lease) { latestOnFirstFrameReady(source) } }
+                                },
                                 onVideoAspectChanged = { aspect ->
-                                    activityRunMain(ctx) { latestOnDecoderAspectChanged(aspect) }
+                                    activityRunMain(ctx) { controller.decoderCallbacks.run(lease) { latestOnDecoderAspectChanged(aspect) } }
                                 },
                                 onRequestCodecFallback = { fromCodec, toCodec, reason ->
-                                    controller.nativeClient.requestCodecFallback(fromCodec, toCodec, reason)
+                                    controller.decoderCallbacks.run(lease) { controller.nativeClient.decoderFallback(stamp, fromCodec, toCodec, reason) }
                                 },
                                 onDecodeSubmit = { decMs, submitMs ->
-                                    controller.nativeClient.recordDecodePresent(decMs, submitMs)
+                                    controller.decoderCallbacks.run(lease) { controller.nativeClient.decoderTiming(stamp, decMs, submitMs) }
                                 },
-                                onOutput = controller.nativeClient::recordOutput,
+                                onOutput = { event, age -> controller.decoderCallbacks.run(lease) { controller.nativeClient.decoderOutput(stamp, event, age) } },
                             )
                             boundDecoder = dec
                             dec.start()
@@ -3920,12 +3945,19 @@ private fun RemoteVideoTouchStage(
                             }
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                if (boundTexture !== st) return true
+                                controller.decoderCallbacks.detach(boundLease)
+                                boundLease = null
                                 val oldDec = boundDecoder
                                 boundDecoder = null
                                 boundSurface = null
                                 boundTexture = null
+                                if (oldDec == null) return true
+                                // Returning false transfers this exact texture to us. Keep its
+                                // BufferQueue alive while the old MediaCodec drains off the UI thread.
+                                oldDec.afterOwnedSurfaceRelease { runCatching { st.release() }; Unit }
                                 latestOnSurfaceDestroyed(oldDec)
-                                return true
+                                return false
                             }
 
                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
@@ -3965,7 +3997,7 @@ private fun RemoteVideoTouchStage(
                     controller.externalMousePointerCaptured = false
                 },
                 modifier = Modifier.size(width = fitW, height = fitH),
-            )
+            ) }
         }
 
         // Redrawn DPI-aware (dp.toPx()) 13-shape virtual mouse cursor with exact hotspot alignment
@@ -4577,13 +4609,7 @@ private fun RemoteVideoTouchStage(
             val stallReason = firstFrameStallReason?.takeIf {
                 isConnected && !hasFirstVideoFrame && !controller.authChallengeRequired
             }
-            val isDisconnectedOrFailed = !isConnected && (
-                statusText.contains("断开") ||
-                statusText.contains("失败") ||
-                statusText.contains("超时") ||
-                statusText.contains("不在线") ||
-                statusText.contains("控制中")
-            )
+            val isDisconnectedOrFailed = !isConnected && controller.connectionFailed
             BlackConnectingOverlay(
                 statusText = when {
                     controller.authChallengeRequired -> "等待输入协助验证码"
@@ -4606,6 +4632,8 @@ internal fun localizeCaptureBlockedReason(raw: String): String? {
     return when {
         blocked == "winlogon_requires_service" ->
             "被控电脑处于锁屏界面，需启动系统服务或解锁后重试"
+        blocked.startsWith("capture_start_failed:capture_open:") -> "被控端画面采集无法启动"
+        blocked.startsWith("capture_start_failed:encoder_open:") -> "被控端视频编码器无法启动"
         blocked.startsWith("first_frame_timeout:no_encoder:") ->
             "被控端视频编码器不可用，请检查显卡驱动或重启被控端后重试"
         blocked.startsWith("first_frame_timeout:") ->

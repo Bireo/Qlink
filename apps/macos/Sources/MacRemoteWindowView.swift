@@ -5,6 +5,98 @@ import Carbon.HIToolbox
 import QlinkCore
 import SwiftUI
 
+/// Existing first-frame overlay presentation, derived from typed transport state.
+/// Host failure detail is localized in the existing status chip; it is not a retry signal.
+struct MacFirstFramePresentation: Equatable {
+    let primaryText: String
+    let errorMessage: String?
+    let terminal: Bool
+
+    /// After an earlier frame, only a current connected producer's explicit
+    /// startup failure may cover the old picture. A recoverable or stale signal may not.
+    static func shouldShow(hasFirstFrame: Bool, connected: Bool, captureReason: String) -> Bool {
+        !hasFirstFrame || (connected &&
+            captureReason.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("capture_start_failed:"))
+    }
+
+    static func resolve(status: String, connected: Bool, attemptActive: Bool,
+                        authChallenge: Bool, authError: String?, captureReason: String) -> Self {
+        let fallback = connected ? "正在同步远程画面..." : "连接已结束"
+        let text = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        let auth = authError?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if authChallenge {
+            // An active verification challenge has its own existing sheet.
+            return Self(primaryText: text.isEmpty ? "等待协助验证" : text,
+                        errorMessage: auth, terminal: false)
+        }
+        if !connected {
+            if attemptActive {
+                return Self(primaryText: text.isEmpty ? "正在连接..." : text,
+                            errorMessage: auth, terminal: false)
+            }
+            // The remote window is launched after connect() is invoked.
+            // Inactive + disconnected means no automatic connection work remains.
+            return Self(primaryText: auth.flatMap { $0.isEmpty ? nil : $0 } ??
+                            (text.isEmpty ? fallback : text),
+                        errorMessage: nil, terminal: true)
+        }
+        let reason = captureReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if reason.hasPrefix("capture_start_failed:") {
+            let message: String
+            if reason.hasPrefix("capture_start_failed:capture_open:") {
+                message = "被控端画面采集无法启动"
+            } else if reason.hasPrefix("capture_start_failed:encoder_open:") {
+                message = "被控端视频编码器无法启动"
+            } else {
+                message = "被控端视频启动失败"
+            }
+            return Self(primaryText: message, errorMessage: nil, terminal: true)
+        }
+        // A live transport may be waiting on capture or a keyframe. Do not
+        // conflate those recoverable warnings with a terminal startup failure.
+        let activeText: String
+        if reason == "winlogon_requires_service" {
+            activeText = "被控端需要系统服务权限"
+        } else if reason.hasPrefix("first_frame_timeout:no_encoder:") {
+            activeText = "被控端视频编码器暂未就绪"
+        } else if reason.hasPrefix("first_frame_timeout:") {
+            activeText = "被控端画面采集超时"
+        } else {
+            activeText = text.isEmpty ? fallback : text
+        }
+        return Self(primaryText: activeText, errorMessage: nil, terminal: false)
+    }
+}
+
+/// Tracks only the challenge receipt owning the in-memory text field, never its
+/// contents. The displayed receipt must still be the bridge's current challenge.
+struct MacAssistDraftOwner<Receipt: Equatable> {
+    private(set) var receipt: Receipt? = nil
+
+    @discardableResult
+    mutating func synchronize(to next: Receipt?) -> Bool {
+        guard receipt != next else { return false }
+        receipt = next
+        return true
+    }
+
+    func isCurrent(displayed: Receipt, latest: Receipt?, required: Bool) -> Bool {
+        required && latest == displayed
+    }
+
+    func permitsSubmission(displayed: Receipt, latest: Receipt?, required: Bool) -> Bool {
+        receipt == displayed && isCurrent(displayed: displayed, latest: latest, required: required)
+    }
+
+    /// A stale accepted-submit callback may clear only its own draft.
+    @discardableResult
+    mutating func clear(for displayed: Receipt) -> Bool {
+        guard receipt == displayed else { return false }
+        receipt = nil
+        return true
+    }
+}
+
 struct MacRemoteWindowView: View {
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject var account: MacAccountStore
@@ -24,6 +116,7 @@ struct MacRemoteWindowView: View {
 
     @StateObject private var session = MacRemoteSessionState()
     @State private var assistCodeInput: String = ""
+    @State private var assistDraftOwner = MacAssistDraftOwner<AssistChallengeReceipt>()
     @State private var lastClipboardSyncText: String = ""
     @State private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     @State private var clipboardTimer: Timer? = nil
@@ -132,16 +225,37 @@ struct MacRemoteWindowView: View {
                                 }
                             )
                             .transition(.opacity)
-                        } else if !bridge.hasFirstVideoFrame && !isAuditCapsuleMode {
+                        } else if !isAuditCapsuleMode && MacFirstFramePresentation.shouldShow(
+                            hasFirstFrame: bridge.hasFirstVideoFrame,
+                            connected: bridge.isConnected,
+                            captureReason: bridge.captureBlockedReason
+                        ) {
+                            let firstFrame = MacFirstFramePresentation.resolve(
+                                status: bridge.statusText,
+                                connected: bridge.isConnected,
+                                attemptActive: bridge.connectionAttemptActive,
+                                authChallenge: bridge.authChallengeRequired,
+                                authError: bridge.authRejectedMessage,
+                                captureReason: bridge.captureBlockedReason
+                            )
                             MacRemoteConnectingOverlay(
-                                statusText: bridge.statusText,
+                                statusText: firstFrame.primaryText,
                                 targetDeviceId: targetDeviceId,
                                 targetDisplayName: targetDisplayName,
                                 isConnected: bridge.isConnected,
                                 authChallengeRequired: bridge.authChallengeRequired,
-                                errorMessage: bridge.authRejectedMessage,
+                                errorMessage: firstFrame.errorMessage,
                                 onCancel: { exitRemoteSession() }
                             )
+                            // Restart the existing overlay only on a terminal/active
+                            // transition and leave terminal arcs static, not an endless spinner.
+                            .id(firstFrame.terminal)
+                            .transaction { transaction in
+                                if firstFrame.terminal {
+                                    transaction.animation = nil
+                                    transaction.disablesAnimations = true
+                                }
+                            }
                             .transition(.opacity)
                         } else {
                             connectedOverlays(in: CGSize(
@@ -150,12 +264,37 @@ struct MacRemoteWindowView: View {
                             ))
                         }
 
-                        if bridge.authChallengeRequired {
+                        if bridge.authChallengeRequired, let displayed = bridge.assistChallengeReceipt {
                             MacAssistCodeModal(
-                                codeInput: $assistCodeInput,
-                                onCancel: { exitRemoteSession() },
-                                onSubmit: { submitAssist() }
+                                codeInput: Binding(
+                                    get: {
+                                        assistDraftOwner.permitsSubmission(
+                                            displayed: displayed, latest: bridge.assistChallengeReceipt,
+                                            required: bridge.authChallengeRequired
+                                        ) ? assistCodeInput : ""
+                                    },
+                                    set: { value in
+                                        guard assistDraftOwner.isCurrent(
+                                            displayed: displayed, latest: bridge.assistChallengeReceipt,
+                                            required: bridge.authChallengeRequired
+                                        ) else { return }
+                                        if assistDraftOwner.synchronize(to: displayed) {
+                                            assistCodeInput = ""
+                                        }
+                                        assistCodeInput = value
+                                    }
+                                ),
+                                onCancel: {
+                                    guard assistDraftOwner.isCurrent(
+                                        displayed: displayed, latest: bridge.assistChallengeReceipt,
+                                        required: bridge.authChallengeRequired
+                                    ) else { return }
+                                    clearAssistDraft(for: displayed)
+                                    exitRemoteSession()
+                                },
+                                onSubmit: { submitAssist(for: displayed) }
                             )
+                            .id(displayed)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -225,8 +364,11 @@ struct MacRemoteWindowView: View {
             )
         }
         .onAppear {
+            synchronizeAssistDraft()
             setupSessionOnAppear()
         }
+        .onChange(of: bridge.assistChallengeReceipt) { _ in synchronizeAssistDraft() }
+        .onChange(of: bridge.authChallengeRequired) { _ in synchronizeAssistDraft() }
         .onChange(of: bridge.isConnected) { connected in
             if connected {
                 applyInitialRemoteActionsIfConnected()
@@ -245,29 +387,28 @@ struct MacRemoteWindowView: View {
         .onChange(of: bridge.hostStatusMessageSeq) { _ in
             session.handleHostStatusMessage(bridge.lastHostStatusMessage)
         }
-        .onChange(of: bridge.hasFirstVideoFrame) { ready in
-            if ready && bridge.isConnected && session.hostUpdateActive && session.hostUpdateAwaitingReconnect && session.hostUpdateSawDisconnect {
-                session.dismissRemoteHostUpdate()
-                session.showFeedback("被控端更新完成，已自动恢复连接")
-            }
-        }
+        .onChange(of: bridge.hasFirstVideoFrame) { _ in finishRemoteHostUpdateIfVerified() }
+        .onChange(of: bridge.hostAppVersion) { _ in finishRemoteHostUpdateIfVerified() }
         .task(id: session.hostUpdateAwaitingReconnect) {
             guard session.hostUpdateActive && session.hostUpdateAwaitingReconnect && !isAuditCapsuleMode else { return }
-            let startedAt = Date()
+            let startedAt = ProcessInfo.processInfo.systemUptime
             while !Task.isCancelled && session.hostUpdateActive && session.hostUpdateAwaitingReconnect {
                 try? await Task.sleep(nanoseconds: 3_500_000_000)
                 guard !Task.isCancelled && session.hostUpdateActive && session.hostUpdateAwaitingReconnect else { break }
-                if Date().timeIntervalSince(startedAt) > 120 {
+                finishRemoteHostUpdateIfVerified()
+                guard session.hostUpdateActive && session.hostUpdateAwaitingReconnect else { break }
+                if ProcessInfo.processInfo.systemUptime - startedAt > 120 {
                     session.hostUpdateFailed = true
                     session.hostUpdateAwaitingReconnect = false
-                    session.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                    session.hostUpdateStatusText = bridge.isConnected && bridge.hasFirstVideoFrame
+                        ? "已恢复连接，更新版本未确认"
+                        : "等待被控端重启超时，请检查被控电脑状态"
                     break
                 }
-                if !bridge.isConnected {
+                if !bridge.isConnected && !bridge.connectionAttemptActive {
                     session.hostUpdateSawDisconnect = true
                     session.hostUpdateStageIndex = 4
                     session.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
-                    bridge.disconnect()
                     bridge.connect(
                         hubUrl: HubAccountClient.httpToWs(account.hubHttp),
                         targetId: targetDeviceId,
@@ -287,6 +428,8 @@ struct MacRemoteWindowView: View {
             }
         }
         .onDisappear {
+            _ = assistDraftOwner.synchronize(to: nil)
+            assistCodeInput = ""
             cleanupSessionOnDisappear()
         }
     }
@@ -574,6 +717,14 @@ struct MacRemoteWindowView: View {
     #endif
 
     // MARK: - Lifecycle & Action Wiring
+
+    private func finishRemoteHostUpdateIfVerified() {
+        guard session.hostUpdateActive, session.hostUpdateAwaitingReconnect,
+              session.hostUpdateSawDisconnect, bridge.isConnected, bridge.hasFirstVideoFrame,
+              session.isHostUpdateVersionVerified(bridge.hostAppVersion) else { return }
+        session.dismissRemoteHostUpdate()
+        session.showFeedback("被控端更新完成，已自动恢复连接")
+    }
 
     private func setupSessionOnAppear() {
         didCleanupSession = false
@@ -1302,11 +1453,40 @@ struct MacRemoteWindowView: View {
         }
     }
 
-    private func submitAssist() {
+    private func synchronizeAssistDraft() {
+        let current = bridge.authChallengeRequired ? bridge.assistChallengeReceipt : nil
+        if assistDraftOwner.synchronize(to: current) || current == nil {
+            assistCodeInput = ""
+        }
+    }
+
+    private func clearAssistDraft(for displayed: AssistChallengeReceipt) {
+        if assistDraftOwner.clear(for: displayed) {
+            assistCodeInput = ""
+        }
+    }
+
+    private func submitAssist(for displayed: AssistChallengeReceipt) {
+        guard assistDraftOwner.permitsSubmission(
+            displayed: displayed, latest: bridge.assistChallengeReceipt,
+            required: bridge.authChallengeRequired
+        ) else {
+            // Clear only the obsolete draft, never a newer modal's fresh input.
+            clearAssistDraft(for: displayed)
+            return
+        }
         let code = assistCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return }
-        bridge.submitAssistCode(code)
-        assistCodeInput = ""
+        // Accepted means the precise scoped command was queued, not authorized.
+        // Preserve Bridge's existing authentication outcome and wait for Host.
+        if bridge.submitAssistCode(code, challenge: displayed) {
+            clearAssistDraft(for: displayed)
+        } else if !assistDraftOwner.isCurrent(displayed: displayed, latest: bridge.assistChallengeReceipt,
+                                               required: bridge.authChallengeRequired) {
+            clearAssistDraft(for: displayed)
+        }
+        // Same-challenge queue rejection retains input for an intentional retry;
+        // receipt replacement/close clears it through the observers above.
     }
 
     private func exitRemoteSession() {

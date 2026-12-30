@@ -284,7 +284,7 @@ private struct MacMenuBarContent: View {
         Button("退出 Qlink") {
             let activeTarget = account.activeControlTargetId
             hostManager.stopHosting()
-            bridge.disconnect()
+            bridge.disconnectAll()
             if let activeTarget {
                 Task {
                     await account.releaseControlSession(targetDeviceId: activeTarget)

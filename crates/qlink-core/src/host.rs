@@ -661,7 +661,7 @@ impl HostVideoSender {
         self.pacer.sync_single_loop_budget_kbps(wire_kbps);
     }
 
-    /// Sets the monotonic clock origin used by `MicroPacer` to stamp exact wire-emission `send_ts_ms_low`.
+    /// Sets the monotonic clock origin for application-to-QUIC handoff `send_ts_ms_low`.
     pub fn set_wire_clock_origin(&self, origin: Instant) {
         self.pacer.set_wire_clock_origin(origin);
     }
@@ -864,44 +864,6 @@ impl HostVideoSender {
         let count = shards.len();
         let wire_bytes: usize = shards.iter().map(|s| s.len()).sum();
 
-        // Shadow-only drain comparisons include the complete FEC-encoded frame.
-
-        // In-flight bytes are separate: adding them would count network transit as queueing.
-
-        if (meta.keyframe || meta.frame_id % 30 == 0) && tracing::enabled!(tracing::Level::DEBUG) {
-
-            if let Some((pacer_bytes, head_age)) = self.pacer.pending_sample() {
-
-                let hinted = self.pacer.single_loop_budget_kbps();
-
-                let kbps = if hinted == 0 { wire_hint_kbps } else { hinted.min(wire_hint_kbps) };
-
-                let bytes = queued.saturating_add(pacer_bytes).saturating_add(wire_bytes);
-
-                let drain_ms = bytes as f64 * 8.0 / f64::from(kbps.max(1));
-
-                let flight = self.cc_bridge.as_ref().map(|b| b.last_in_flight_bytes.load(AtomicOrdering::Relaxed));
-
-                let cwnd = self.cc_bridge.as_ref().map(|b| b.last_cwnd_bytes.load(AtomicOrdering::Relaxed));
-
-                tracing::debug!(
-
-                    frame_id = meta.frame_id, keyframe = meta.keyframe,
-
-                    pacer_bytes, pacer_head_us = head_age.as_micros() as u64,
-
-                    quic_queued = queued, wire_bytes, kbps, drain_ms, ?flight, ?cwnd,
-
-                    over_16ms = drain_ms > 16.0, over_32ms = drain_ms > 32.0,
-
-                    over_48ms = drain_ms > 48.0, "video send budget sample"
-
-                );
-
-            }
-
-        }
-
         let elapsed_ms = self.session_started.elapsed().as_millis() as u64;
         // On non-LAN P2P links, always route the first 2.5s through MicroPacer with a smooth
         // ramp-up cap (3.5 Mbps -> target bitrate) so initial IDR + FEC frames never flood
@@ -937,13 +899,48 @@ impl HostVideoSender {
             raw_wire_kbps
         };
 
+        // Preserve the existing pacing policy, including its ordinary-rate FEC
+        // headroom. Emergency parity is selected per frame and is accounted in
+        // actual datagram bytes; do not raise the path budget merely because a
+        // single recovery frame has more parity.
+        let fec_mult = 1.0 + f64::from(ratio.clamp(0.0, 0.50));
+        let route_headroom = if route == RouteKind::LanDirect { 1.15 } else { 1.05 };
+        let paced_wire_kbps = ((f64::from(wire_kbps) * fec_mult * route_headroom).round() as u32)
+            .clamp(wire_kbps, 150_000);
+
+        // Shadow-only estimate: application datagram bytes include FEC,
+        // framing and padding, but exclude QUIC/IP/link headers. Use the
+        // SAME pacing reference as MicroPacer, not the raw video-only hint.
+        // In-flight bytes measure transit, not bytes awaiting handoff.
+        if (meta.keyframe || meta.frame_id % 30 == 0) && tracing::enabled!(tracing::Level::DEBUG) {
+            if let Some((pacer_bytes, head_age)) = self.pacer.pending_sample() {
+                let kbps = self.pacer.effective_wire_budget_kbps(paced_wire_kbps);
+                let bytes = queued.saturating_add(pacer_bytes).saturating_add(wire_bytes);
+                let drain_ms = bytes as f64 * 8.0 / f64::from(kbps.max(1));
+                let flight = self.cc_bridge.as_ref().map(|b| b.last_in_flight_bytes.load(AtomicOrdering::Relaxed));
+                let cwnd = self.cc_bridge.as_ref().map(|b| b.last_cwnd_bytes.load(AtomicOrdering::Relaxed));
+                tracing::debug!(
+                    frame_id = meta.frame_id, keyframe = meta.keyframe,
+                    coded_frame_bytes = frame.len(), app_overhead_bytes = wire_bytes.saturating_sub(frame.len()),
+                    fec_target_ratio = ratio, emergency, low_rtt_direct,
+                    pacer_bytes, pacer_head_us = head_age.as_micros() as u64,
+                    quic_queued = queued, wire_bytes, video_hint_kbps = wire_hint_kbps,
+                    paced_wire_kbps, kbps, drain_ms, ?flight, ?cwnd,
+                    over_16ms = drain_ms > 16.0, over_32ms = drain_ms > 32.0,
+                    over_48ms = drain_ms > 48.0, "video send budget sample"
+                );
+            }
+        }
+
         if low_rtt_direct {
             // LAN & low-RTT direct P2P: populate RetransmitRing for 0x24 NACK rescue, then emit with
             // zero timer sleeps & 24-shard cooperative yields so concurrent control/input tasks never stall!
             self.pacer
                 .record_lan_fast_frame(meta.frame_id, meta.keyframe, &shards, rtt_ms);
             let burst = 24usize;
+            let origin = self.pacer.wire_clock_origin();
             for (idx, shard) in shards.into_iter().enumerate() {
+                let shard = qlink_media::pacer::stamp_transport_handoff(shard, origin);
                 match self.conn.send_datagram(shard) {
                     Ok(()) => {}
                     Err(quinn::SendDatagramError::TooLarge) => {
@@ -962,12 +959,6 @@ impl HostVideoSender {
             }
         } else {
             // Cross-network P2P / large LAN IDR (>36 shards) / Hotspot / Relay: MicroPacer dispersion.
-            // Include active FEC parity + light burst headroom so FEC shards never artificially
-            // starve MicroPacer below the target video bitrate on LAN 4K60 or 5G P2P!
-            let fec_mult = 1.0 + f64::from(ratio.clamp(0.0, 0.50));
-            let route_headroom = if route == RouteKind::LanDirect { 1.15 } else { 1.05 };
-            let paced_wire_kbps = ((f64::from(wire_kbps) * fec_mult * route_headroom).round() as u32)
-                .clamp(wire_kbps, 150_000);
             if self.pacer.enqueue_frame_routed_checked_with_hotspot(
                 meta.frame_id,
                 meta.keyframe,

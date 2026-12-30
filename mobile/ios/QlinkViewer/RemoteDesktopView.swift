@@ -370,7 +370,7 @@ struct RemoteDesktopView: View {
                                 case "ACTION_FILES":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailFileTarget = dev }
                                 case "ACTION_TERMINAL":
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = dev }
+                                    openAccountTerminal(dev)
                                 case "ACTION_MORE_TOOLS":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailMoreToolsTarget = dev }
                                 default: showToast(msg)
@@ -459,7 +459,7 @@ struct RemoteDesktopView: View {
                             }
                         )
                         .edgeSwipeBack {
-                            bridge.closePty()
+                            // The sheet cancels only its own PTY owner/ticket on disappearance.
                             detailTerminalTarget = nil
                         }
                         .transition(.move(edge: .trailing))
@@ -469,6 +469,7 @@ struct RemoteDesktopView: View {
                     if let mDev = detailMoreToolsTarget {
                         IOSLightMoreToolsSheet(
                             online: mDev.online,
+                            remoteControlAvailable: mDev.remoteControlAvailable && mDev.device_id != bridge.localDeviceId,
                             toolOrder: $remoteStore.toolOrder,
                             onAction: { key in
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
@@ -478,10 +479,10 @@ struct RemoteDesktopView: View {
                                 case "files":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailFileTarget = mDev }
                                 case "viewOnly":
-                                    if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true, isAssist: false) }
-                                    else { showToast("设备当前离线") }
+                                    if let reason = mDev.remoteControlBlockReason { showToast(reason) }
+                                    else { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true, isAssist: false) }
                                 case "terminal":
-                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = mDev }
+                                    openAccountTerminal(mDev)
                                 case "wol":
                                     let mac = (mDev.mac_address ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                                     if mac.isEmpty {
@@ -499,16 +500,16 @@ struct RemoteDesktopView: View {
                                         }
                                     }
                                 case "reboot":
-                                    if !mDev.online {
-                                        showToast("设备当前离线，无法执行重启")
-                                    } else {
+                                    if let reason = mDev.remoteControlBlockReason {
+                                        showToast(reason)
+                                    } else if mDev.device_id != bridge.localDeviceId {
                                         pendingPowerAction = "reboot"
                                         pendingPowerDevice = mDev
                                     }
                                 case "shutdown":
-                                    if !mDev.online {
-                                        showToast("设备当前离线，无法执行关机")
-                                    } else {
+                                    if let reason = mDev.remoteControlBlockReason {
+                                        showToast(reason)
+                                    } else if mDev.device_id != bridge.localDeviceId {
                                         pendingPowerAction = "shutdown"
                                         pendingPowerDevice = mDev
                                     }
@@ -940,8 +941,29 @@ struct RemoteDesktopView: View {
         return UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
     }
 
+    private func openAccountTerminal(_ device: AccountDevice) {
+        let latest = devices.first(where: { $0.device_id == device.device_id }) ?? device
+        guard latest.device_id != bridge.localDeviceId else {
+            showToast("不能远程操作本机")
+            return
+        }
+        if let reason = latest.remoteControlBlockReason {
+            showToast(reason)
+            return
+        }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+            detailTerminalTarget = latest
+        }
+    }
+
     private func nudgeDevice(_ dev: AccountDevice) {
-        guard !authToken.isEmpty, nudgingDeviceId != dev.device_id else { return }
+        let latest = devices.first(where: { $0.device_id == dev.device_id }) ?? dev
+        guard latest.device_id != bridge.localDeviceId,
+              !authToken.isEmpty, nudgingDeviceId != dev.device_id else { return }
+        if let reason = latest.remoteControlBlockReason {
+            showToast(reason)
+            return
+        }
         nudgingDeviceId = dev.device_id
         let hub = hubHttp
         let tok = authToken
@@ -1001,6 +1023,15 @@ struct RemoteDesktopView: View {
     }
 
     private func executeOutsideRemotePower(device: AccountDevice, action: String) {
+        let latest = devices.first(where: { $0.device_id == device.device_id }) ?? device
+        guard latest.device_id != bridge.localDeviceId else {
+            showToast("不能远程操作本机")
+            return
+        }
+        if let reason = latest.remoteControlBlockReason {
+            showToast(reason)
+            return
+        }
         let verb = action == "reboot" ? "重启" : "关机"
         if bridge.isConnected && activeTargetId == device.device_id {
             let code = action == "reboot" ? QLINK_HOST_ACTION_REBOOT : QLINK_HOST_ACTION_SHUTDOWN
@@ -1050,6 +1081,21 @@ struct RemoteDesktopView: View {
         let tok = authToken
         let ctrlId = bridge.localDeviceId
         let ctrlName = localDeviceDisplayName
+
+        // Initial known-account entries must not confuse mobile heartbeat with host availability.
+        // Existing-session reconnects may target a host temporarily absent during restart, and
+        // unknown assist invite targets are authorized by their own server-side flow.
+        guard targetId != ctrlId else {
+            showToast("不能远程控制本机")
+            return
+        }
+        let hasExplicitAssistCode = assistCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if !preserveAssistCode && !isAssist && !hasExplicitAssistCode,
+           let knownDevice = devices.first(where: { $0.device_id == targetId }),
+           let reason = knownDevice.remoteControlBlockReason {
+            showToast(reason)
+            return
+        }
 
         Task {
             if !preserveAssistCode && !tok.isEmpty && !ctrlId.isEmpty {
@@ -1592,6 +1638,8 @@ struct RemoteDesktopView: View {
             }
         }
         exitRemoteSession()
+        // Account logout retires independent files/PTY/grants immediately, not only the desktop.
+        bridge.disconnectAll()
         Self.clearCachedDevices()
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             profileSubPageActive = false
@@ -2570,7 +2618,7 @@ private struct IOSControllableDevicesTab: View {
             let hPad: CGFloat = isLandscape && w >= 900 ? 32 : (w >= 640 ? 24 : 18)
             let maxContentW: CGFloat = isLandscape && w >= 1020 ? 1240 : (w >= 640 ? 940 : .infinity)
             let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 14), count: colCount)
-            let heroDesktop = isPad ? onlineList.first(where: { $0.isDesktop && $0.device_id != localDeviceId }) : nil
+            let heroDesktop = isPad ? onlineList.first(where: { $0.isDesktop && $0.remoteControlAvailable && $0.device_id != localDeviceId }) : nil
             let remainingOnline = heroDesktop != nil ? onlineList.filter { $0.device_id != heroDesktop!.device_id } : onlineList
 
             VStack(spacing: 0) {
@@ -2727,7 +2775,7 @@ private struct IOSControllableDevicesTab: View {
                                                     Text("被控中").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
                                                 } else {
                                                     OnlinePulseDot(online: true, size: 6)
-                                                    Text("在线 · 推荐直连").font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
+                                                    Text("在线").font(.system(size: 11, weight: .medium)).foregroundStyle(.white)
                                                 }
                                             }
                                             .padding(.horizontal, 10)
@@ -2978,6 +3026,19 @@ private struct IOSControllableDevicesTab: View {
 }
 
 private extension AccountDevice {
+    /// Account presence and the ability to accept a remote-control session are distinct.
+    /// Old API versions omitted host_online; only desktop presence had that meaning.
+    var remoteControlBlockReason: String? {
+        if !online { return "设备当前离线" }
+        if allow_control == false { return "设备未开启远程控制" }
+        if host_online == false || (host_online == nil && !isDesktop) {
+            return "设备在线，远控服务未就绪"
+        }
+        return nil
+    }
+
+    var remoteControlAvailable: Bool { remoteControlBlockReason == nil }
+
     var isMacDevice: Bool {
         let os = os_name.lowercased()
         let name = displayLabel.lowercased()
@@ -3096,36 +3157,27 @@ private struct IOSDeviceCard: View {
                                 .foregroundStyle(Color.orange)
                                 .lineLimit(1)
                         } else {
-                            let liveDisplaySpec = device.hardware?.screen?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: device.platformIconName)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 22, height: 22)
-                                        .background(
-                                            effectiveOnline
-                                                ? (device.isMacDevice ? Color(red: 0.18, green: 0.20, blue: 0.24) : qBrandBlue)
-                                                : Color(red: 0.72, green: 0.75, blue: 0.80),
-                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        )
-                                    if let sid = device.short_id, !sid.isEmpty {
-                                        Text(device.formattedShortId)
-                                            .font(.system(size: 12, design: .monospaced))
-                                            .foregroundStyle(qTextSecondary)
-                                    }
-                                }
-                                if effectiveOnline && !liveDisplaySpec.isEmpty {
-                                    Text(liveDisplaySpec)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(qTextSecondary.opacity(0.88))
-                                        .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Image(systemName: device.platformIconName)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 22, height: 22)
+                                    .background(
+                                        effectiveOnline
+                                            ? (device.isMacDevice ? Color(red: 0.18, green: 0.20, blue: 0.24) : qBrandBlue)
+                                            : Color(red: 0.72, green: 0.75, blue: 0.80),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    )
+                                if let sid = device.short_id, !sid.isEmpty {
+                                    Text(device.formattedShortId)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(qTextSecondary)
                                 }
                             }
                         }
                     }
                     Spacer()
-                    if busyByOther, let onNudge {
+                    if busyByOther, device.remoteControlAvailable, let onNudge {
                         Button(action: onNudge) {
                             HStack(spacing: 3) {
                                 Image(systemName: "bell.badge.fill")
@@ -3360,8 +3412,14 @@ private struct IOSDeviceDetailView: View {
     }
 
     private var busyByOther: Bool {
-        !isSelf && device.isDesktop && device.isControlledByOther(localDeviceId: localDeviceId)
+        !isSelf && device.isDesktop && device.remoteControlAvailable && device.isControlledByOther(localDeviceId: localDeviceId)
     }
+
+    private var controlBlockReason: String? {
+        isSelf ? "不能远程控制本机" : device.remoteControlBlockReason
+    }
+
+    private var canControlNow: Bool { controlBlockReason == nil }
 
     private var resolvedHardware: DeviceHardware? {
         if !isSelf { return device.hardware }
@@ -3537,10 +3595,10 @@ private struct IOSDeviceDetailView: View {
                             guard device.isDesktop else { return }
                             if busyByOther {
                                 onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
-                            } else if device.online {
+                            } else if canControlNow {
                                 onEnterDesktop(false, nil, nil, nil)
-                            } else {
-                                onToast("设备当前离线，请确认电脑端 Qlink 正在运行")
+                            } else if let reason = controlBlockReason {
+                                onToast(reason)
                             }
                         }
 
@@ -3614,15 +3672,15 @@ private struct IOSDeviceDetailView: View {
                                 }
                             } else {
                                 Button {
-                                    if device.online { onEnterDesktop(false, nil, nil, nil) }
-                                    else { onToast("设备当前离线，请确认电脑端 Qlink 正在运行") }
+                                    if canControlNow { onEnterDesktop(false, nil, nil, nil) }
+                                    else if let reason = controlBlockReason { onToast(reason) }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: device.online ? "play.fill" : "moon.fill")
+                                        Image(systemName: canControlNow ? "play.fill" : (device.online ? "lock" : "moon.fill"))
                                             .font(.caption.weight(.bold))
-                                        Text(device.online ? "进入桌面" : "设备离线")
+                                        Text(canControlNow ? "进入桌面" : (device.online ? "远控不可用" : "设备离线"))
                                             .font(.subheadline.weight(.semibold))
-                                        if device.online {
+                                        if canControlNow {
                                             Image(systemName: "chevron.right")
                                                 .font(.caption.weight(.bold))
                                         }
@@ -3663,14 +3721,15 @@ private struct IOSDeviceDetailView: View {
                             detailStripItem("play.rectangle", "观看模式") {
                                 if busyByOther {
                                     onToast("该设备正在被「\(device.controllerDisplayName)」控制中，可点击提醒对方")
-                                } else if device.online {
+                                } else if canControlNow {
                                     onEnterDesktop(true, nil, nil, nil)
-                                } else {
-                                    onToast("设备当前离线")
+                                } else if let reason = controlBlockReason {
+                                    onToast(reason)
                                 }
                             }
                             detailStripItem("terminal", "终端") {
-                                if device.online { onToast("ACTION_TERMINAL") } else { onToast("设备当前离线") }
+                                if canControlNow { onToast("ACTION_TERMINAL") }
+                                else if let reason = controlBlockReason { onToast(reason) }
                             }
                             detailStripItem("square.grid.2x2", "更多") {
                                 onToast("ACTION_MORE_TOOLS")
@@ -3739,10 +3798,10 @@ private struct IOSDeviceDetailView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 12)], spacing: 12) {
                             ForEach(savedApps) { app in
                                 Button {
-                                    if device.online {
+                                    if canControlNow {
                                         onEnterDesktop(false, nil, nil, app.target)
-                                    } else {
-                                        onToast("设备当前离线")
+                                    } else if let reason = controlBlockReason {
+                                        onToast(reason)
                                     }
                                 } label: {
                                     VStack(spacing: 6) {
@@ -4175,7 +4234,7 @@ private struct DeviceInfoActionSheet: View {
                     tint: .orange,
                     action: onToggleFavorite
                 )
-                if device.isDesktop && device.online {
+                if device.isDesktop && device.remoteControlAvailable && !isSelf {
                     Divider().padding(.leading, 44)
                     sheetRow(icon: "network", title: "强制中转连接", tint: .indigo, action: onForceRelayConnect)
                 }
@@ -5871,14 +5930,9 @@ private struct IOSProfileTab: View {
                         subPageCard {
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("后台保活时长")
-                                            .font(.subheadline)
-                                            .foregroundStyle(qTextPrimary)
-                                        Text("到期后自动零耗电休眠，切回即自动续连")
-                                            .font(.caption)
-                                            .foregroundStyle(qTextSecondary)
-                                    }
+                                    Text("后台保活时长")
+                                        .font(.subheadline)
+                                        .foregroundStyle(qTextPrimary)
                                     Spacer()
                                     Picker("后台保活时长", selection: $bgGraceSec) {
                                         Text("30 秒").tag(30)
@@ -5891,14 +5945,9 @@ private struct IOSProfileTab: View {
                                 }
                                 Divider()
                                 Toggle(isOn: $bgAutoPip) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("退后台自动切小窗")
-                                            .font(.subheadline)
-                                            .foregroundStyle(qTextPrimary)
-                                        Text("系统原生画中画保活，可边切应用边看画面")
-                                            .font(.caption)
-                                            .foregroundStyle(qTextSecondary)
-                                    }
+                                    Text("退后台自动切小窗")
+                                        .font(.subheadline)
+                                        .foregroundStyle(qTextPrimary)
                                 }
                                 .tint(qBrandBlue)
                             }
@@ -6149,12 +6198,7 @@ private struct IOSProfileTab: View {
                                 subPageCard {
                                     VStack(alignment: .leading, spacing: 12) {
                                         HStack {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text("阿里中转").font(.subheadline).foregroundStyle(qTextPrimary)
-                                                Text("关闭后仅保留打洞")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(qTextSecondary)
-                                            }
+                                            Text("阿里中转").font(.subheadline).foregroundStyle(qTextPrimary)
                                             Spacer()
                                             Toggle(
                                                 "",
@@ -6184,18 +6228,14 @@ private struct IOSProfileTab: View {
                                             )
                                             .labelsHidden()
                                             .tint(qBrandBlue)
+                                            .accessibilityLabel("阿里中转")
                                             .disabled(pureRelayBusy)
                                         }
 
                                         Divider()
 
                                         HStack {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text("边缘中转").font(.subheadline).foregroundStyle(qTextPrimary)
-                                                Text("直连失败自动协助")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(qTextSecondary)
-                                            }
+                                            Text("边缘中转").font(.subheadline).foregroundStyle(qTextPrimary)
                                             Spacer()
                                             Toggle(
                                                 "",
@@ -6225,6 +6265,7 @@ private struct IOSProfileTab: View {
                                             )
                                             .labelsHidden()
                                             .tint(qBrandBlue)
+                                            .accessibilityLabel("边缘中转")
                                             .disabled(cfRelayBusy)
                                         }
                                     }

@@ -110,9 +110,9 @@ struct MacViewerControlHub: View {
         isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : telemetryStore.telemetry.rttMs
     }
 
-    private var effectiveFps: Float {
-        let live = telemetryStore.telemetry.displayFps
-        return isAuditMode && live == 0 ? 60 : live
+    private var effectiveFpsText: String {
+        if isAuditMode { return "60fps" }
+        return telemetryStore.telemetry.renderedFps.map { String(format: "%.0ffps", $0) } ?? "— fps"
     }
 
     private var effectiveRouteLabel: String {
@@ -154,7 +154,7 @@ struct MacViewerControlHub: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : (effectiveRtt < 80 ? Color(hex: 0x30D158) : Color.orange))
+                .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : (effectiveRtt <= 0 ? Color.white.opacity(0.4) : (effectiveRtt < 80 ? Color(hex: 0x30D158) : Color.orange)))
                 .frame(width: 7, height: 7)
 
             Text(effectiveRouteLabel)
@@ -164,7 +164,7 @@ struct MacViewerControlHub: View {
 
             Spacer()
 
-            Text(String(format: "%.0fms · %.0ffps", effectiveRtt, effectiveFps))
+            Text("\(effectiveRtt > 0 ? String(format: "%.0fms", effectiveRtt) : "— ms") · \(effectiveFpsText)")
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(Color.white.opacity(0.62))
 
@@ -979,9 +979,9 @@ struct MacViewerControlHub: View {
 
     private var networkTabView: some View {
         let t = telemetryStore.telemetry
-        let routeStr = bridge.isConnected ? (t.routeName.isEmpty ? "直连" : t.routeName) : (isAuditMode ? "LAN 直连" : "等待连接")
+        let routeStr = bridge.isConnected ? (t.routeName.isEmpty ? "未知" : t.routeName) : (isAuditMode ? "LAN 直连" : "等待连接")
         let rttVal = isAuditMode && t.rttMs == 0 ? Float(14.2) : t.rttMs
-        let fpsVal = isAuditMode && t.displayFps == 0 ? Float(60) : t.displayFps
+        let fpsText = isAuditMode ? "60 fps" : (t.renderedFps.map { String(format: "%.0f fps", $0) } ?? "— fps")
         let delayVal = isAuditMode && t.displayFrameDelayMs <= 0.5 ? Float(18.4) : t.displayFrameDelayMs
         let capVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(2.4) : t.capP50Ms
         let encVal = isAuditMode && t.segmentedSumMs <= 0.1 ? Float(4.2) : t.encP50Ms
@@ -1000,7 +1000,7 @@ struct MacViewerControlHub: View {
                     cardDivider
                     kvRow("编解码 / 采集", "\(t.codecName.uppercased()) · \(t.captureMode)")
                     cardDivider
-                    kvRow("延迟 (RTT / 帧)", String(format: "%.1f ms / %.1f ms", rttVal, delayVal))
+                    kvRow("延迟 (RTT / 帧估)", "\(rttVal > 0 ? String(format: "%.1f ms", rttVal) : "—") / \(delayVal > 0 ? String(format: "%.1f ms", delayVal) : "—")")
                     if hasSegments {
                         cardDivider
                         kvRow(
@@ -1013,7 +1013,7 @@ struct MacViewerControlHub: View {
                     cardDivider
                     kvRow("丢包 / FEC", String(format: "%.1f%% · %u", t.lossPct, t.fecRecovered))
                     cardDivider
-                    kvRow("实测帧率 / 码率", String(format: "%.0f fps · %.1f Mbps", fpsVal, mbpsVal))
+                    kvRow("渲染率 / 码率", String(format: "%@ · %.1f Mbps", fpsText, mbpsVal))
                     cardDivider
                     kvRow("分辨率 / 流量", "\(resW)×\(resH) · \(qFormatBytes(t.bytesRxTotal))")
                     cardDivider

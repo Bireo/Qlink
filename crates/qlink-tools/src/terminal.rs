@@ -452,10 +452,93 @@ pub enum TerminalEvent {
     Error(String),
 }
 
+/// The server explicitly rejected an attach; reconnecting or repeating it is
+/// not a transport retry and must not bypass the capability decision.
+#[derive(Debug)]
+pub struct TerminalAttachRejected(pub String);
+impl std::fmt::Display for TerminalAttachRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote terminal attach error: {}", self.0)
+    }
+}
+impl std::error::Error for TerminalAttachRejected {}
+
+/// A partial stream read can be cancelled by the UI's concurrent input/resize
+/// branch. Persist header/payload across polls rather than losing already-read bytes.
+#[derive(Default)]
+struct TerminalFrameReader {
+    header: [u8; 5],
+    header_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+impl TerminalFrameReader {
+    async fn read<R: tokio::io::AsyncRead + Unpin>(
+        &mut self, recv: &mut R,
+    ) -> Result<Option<(u8, Vec<u8>)>> {
+        use tokio::io::AsyncReadExt;
+        while self.header_read < self.header.len() {
+            let n = recv.read(&mut self.header[self.header_read..]).await?;
+            if n == 0 {
+                if self.header_read == 0 { return Ok(None); }
+                return Err(anyhow!("terminal stream ended inside frame header"));
+            }
+            self.header_read += n;
+        }
+        let len = u32::from_be_bytes(self.header[1..5].try_into().unwrap()) as usize;
+        if len > 4 * 1024 * 1024 {
+            return Err(anyhow!("terminal frame too large: {len}"));
+        }
+        if self.payload.len() != len {
+            self.payload.resize(len, 0);
+        }
+        while self.payload_read < len {
+            let n = recv.read(&mut self.payload[self.payload_read..]).await?;
+            if n == 0 { return Err(anyhow!("terminal stream ended inside frame payload")); }
+            self.payload_read += n;
+        }
+        let packet = (self.header[0], std::mem::take(&mut self.payload));
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok(Some(packet))
+    }
+}
+
+#[cfg(test)]
+mod cancel_safe_terminal_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn split_header_and_payload_survive_cancelled_reads() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let mut reader = TerminalFrameReader::default();
+        tx.write_all(&[OP_OUTPUT, 0]).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), reader.read(&mut rx)).await.is_err());
+        tx.write_all(&[0, 0, 3, b'A']).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), reader.read(&mut rx)).await.is_err());
+        tx.write_all(&[b'B', b'C', OP_EXITED, 0, 0, 0, 4, 0, 0, 0, 42]).await.unwrap();
+        assert_eq!(reader.read(&mut rx).await.unwrap(), Some((OP_OUTPUT, b"ABC".to_vec())));
+        assert_eq!(reader.read(&mut rx).await.unwrap(), Some((OP_EXITED, vec![0, 0, 0, 42])));
+        tx.shutdown().await.unwrap();
+        assert_eq!(reader.read(&mut rx).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn truncated_terminal_frame_is_not_clean_eof() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let mut reader = TerminalFrameReader::default();
+        tx.write_all(&[OP_OUTPUT, 0, 0, 0, 2, b'A']).await.unwrap();
+        tx.shutdown().await.unwrap();
+        assert!(reader.read(&mut rx).await.is_err());
+    }
+}
+
 pub struct RemoteTerminalClient {
     pub info: AttachedInfo,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    reader: TerminalFrameReader,
 }
 
 impl RemoteTerminalClient {
@@ -483,12 +566,9 @@ impl RemoteTerminalClient {
         match op {
             OP_ATTACHED => {
                 let info: AttachedInfo = serde_json::from_slice(&payload)?;
-                Ok(Self { info, send, recv })
+                Ok(Self { info, send, recv, reader: TerminalFrameReader::default() })
             }
-            OP_ERROR => Err(anyhow!(
-                "remote terminal attach error: {}",
-                String::from_utf8_lossy(&payload)
-            )),
+            OP_ERROR => Err(TerminalAttachRejected(String::from_utf8_lossy(&payload).into_owned()).into()),
             other => Err(anyhow!("unexpected terminal attach reply opcode: {other}")),
         }
     }
@@ -519,7 +599,7 @@ impl RemoteTerminalClient {
     }
 
     pub async fn recv_event(&mut self) -> Result<Option<TerminalEvent>> {
-        let Some((op, payload)) = read_frame(&mut self.recv).await? else {
+        let Some((op, payload)) = self.reader.read(&mut self.recv).await? else {
             return Ok(None);
         };
         let ev = match op {
@@ -529,7 +609,7 @@ impl RemoteTerminalClient {
                 TerminalEvent::Exited(i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]))
             }
             OP_ERROR => TerminalEvent::Error(String::from_utf8_lossy(&payload).into_owned()),
-            _ => return Ok(None),
+            _ => return Err(anyhow!("unexpected terminal event opcode/length: {op}/{}", payload.len())),
         };
         Ok(Some(ev))
     }

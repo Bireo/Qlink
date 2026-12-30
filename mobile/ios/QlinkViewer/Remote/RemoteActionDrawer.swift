@@ -326,14 +326,20 @@ struct IOSRemoteActionDrawerHost: View {
                             }
                             if store.quickSwitchScreenInTopBar {
                                 DrawerQuickTileButton(icon: "display.2", label: "切换屏幕", width: tileW) {
-                                    guard bridge.displays.count > 1 else {
+                                    guard let active = store.confirmedResolutionDisplay(bridge: bridge),
+                                          let receipt = bridge.hostResolutionReceipt,
+                                          let currentPos = receipt.displays.firstIndex(where: { $0.index == active.index }) else {
+                                        store.showTransientToast("屏幕信息尚未确认")
+                                        return
+                                    }
+                                    guard receipt.displays.count > 1 else {
                                         store.showTransientToast("当前主机仅有 1 个显示器")
                                         return
                                     }
-                                    let currentPos = bridge.displays.firstIndex(where: { $0.index == bridge.activeDisplayIndex }) ?? 0
-                                    let nextDisplay = bridge.displays[(currentPos + 1) % bridge.displays.count]
+                                    let nextDisplay = receipt.displays[(currentPos + 1) % receipt.displays.count]
                                     store.switchDisplay(nextDisplay.index, bridge: bridge)
                                 }
+                                .disabled(store.superResPendingAction != nil)
                             }
                             if store.micQuickBarVisible {
                                 DrawerQuickTileButton(icon: "mic.fill", label: "麦克风", active: store.micActive, width: tileW) {
@@ -766,7 +772,7 @@ struct IOSRemoteActionDrawerHost: View {
         let selectedFpsIdx = fpsList.firstIndex(of: store.targetFps)
             ?? fpsList.lastIndex(where: { $0 <= store.targetFps })
             ?? 0
-        let curDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
+        let curDisp = store.confirmedResolutionDisplay(bridge: bridge)
         let hostRefreshHz = Int(curDisp?.refresh_hz ?? 0)
         let hasFpsAboveHostRefresh = hostRefreshHz > 0 && fpsList.contains(where: { $0 > hostRefreshHz })
         let isLanDirect = telemetryStore.telemetry.routeName.contains("局域网")
@@ -879,15 +885,16 @@ struct IOSRemoteActionDrawerHost: View {
                     .padding(.horizontal, 4)
 
                     // Unified Super-Resolution Bar (authoritative Host state + loading spinner)
-                    let isSrActive = store.isSuperResConfirmedActive(bridge: bridge)
                     let activeSrTier = store.activeSuperResTierLabel(bridge: bridge)
-                    let srBusy = store.superResPendingAction != nil
+                    let isSrActive = activeSrTier != nil
+                    let isNativeConfirmed = store.isNativeResolutionConfirmed(bridge: bridge)
+                    let srBusy = store.superResPendingAction != nil || !bridge.isConnected || !bridge.hasFirstVideoFrame
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(isSrActive ? RemotePalette.primaryBlue : RemotePalette.textSecondary)
-                            Text("GPU 无损超分")
+                            Text("GPU 超分")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(.white)
                             Spacer()
@@ -905,7 +912,7 @@ struct IOSRemoteActionDrawerHost: View {
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(RemotePalette.primaryBlue)
                             } else {
-                                Text("原生输出")
+                                Text(isNativeConfirmed ? "原生输出" : "未确认")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(RemotePalette.textSecondary)
                             }
@@ -913,7 +920,7 @@ struct IOSRemoteActionDrawerHost: View {
                         HStack(spacing: 7) {
                             superResOptionPill(
                                 title: "原生",
-                                active: !isSrActive,
+                                active: isNativeConfirmed,
                                 loading: store.superResPendingAction == "off",
                                 disabled: srBusy
                             ) {
@@ -973,12 +980,11 @@ struct IOSRemoteActionDrawerHost: View {
 
     // MARK: - Screen + Resolution + Scale
     private var screenPage: some View {
-        let displays = bridge.displays.isEmpty
-            ? [RemoteDisplayInfo(index: 0, device_name: "DISPLAY1", friendly_name: "主显示器 1", width: 1920, height: 1080, refresh_hz: 60, scale_pct: 100, is_primary: true)]
-            : bridge.displays
-        let activeDisp = displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? displays[0]
-        let activeSpecStr = "\(String(activeDisp.width))×\(String(activeDisp.height))"
-        let activeHzStr = activeDisp.refresh_hz > 0 ? "\(String(activeDisp.refresh_hz))Hz" : "60Hz"
+        let activeDisp = store.confirmedResolutionDisplay(bridge: bridge)
+        let displays = activeDisp != nil ? (bridge.hostResolutionReceipt?.displays ?? []) : []
+        let activeSpecStr = activeDisp.map { "\($0.width)×\($0.height)" } ?? "—"
+        let activeHzStr = activeDisp.flatMap { $0.refresh_hz > 0 ? "\($0.refresh_hz)Hz" : nil } ?? "—"
+        let switchBusy = store.superResPendingAction != nil || !bridge.isConnected || !bridge.hasFirstVideoFrame
 
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "屏幕", onBack: pop)
@@ -987,9 +993,9 @@ struct IOSRemoteActionDrawerHost: View {
                     RemoteSectionHeader(title: "多显示屏管理")
                     VStack(spacing: 0) {
                         ForEach(displays) { disp in
-                            let sel = disp.index == bridge.activeDisplayIndex
-                            let dSpec = "\(String(disp.width))×\(String(disp.height))"
-                            let dHz = disp.refresh_hz > 0 ? "\(String(disp.refresh_hz))Hz" : "60Hz"
+                            let sel = disp.index == activeDisp?.index
+                            let dSpec = disp.width > 0 && disp.height > 0 ? "\(disp.width)×\(disp.height)" : "—"
+                            let dHz = disp.refresh_hz > 0 ? "\(disp.refresh_hz)Hz" : "—"
                             Button {
                                 store.switchDisplay(disp.index, bridge: bridge)
                             } label: {
@@ -1015,12 +1021,13 @@ struct IOSRemoteActionDrawerHost: View {
                                 .background(sel ? Color.white.opacity(0.08) : Color.clear)
                             }
                             .buttonStyle(.plain)
+                            .disabled(switchBusy)
                             RemoteRowDividerView()
                         }
                         RemoteNavRowView(
                             title: "编码缩放",
                             subtitle: "不改主机物理屏与刷新率",
-                            valueText: store.selectedScalePct == 100 ? "100% 原生" : "\(String(store.selectedScalePct))%"
+                            valueText: "\(String(store.selectedScalePct))%"
                         ) { push(.screenScale) }
                         RemoteRowDividerView()
                         RemoteNavRowView(
@@ -1045,7 +1052,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "自适应防遮挡",
                             icon: "iphone.landscape",
-                            subtitle: "默认全屏铺满；开启后仅单侧避开灵动岛",
+                            subtitle: "按需避开灵动岛",
                             isOn: $store.adaptiveNotchAvoidance
                         ) { _ in store.persist() }
                     }
@@ -1059,48 +1066,47 @@ struct IOSRemoteActionDrawerHost: View {
     }
 
     private var screenResolutionPage: some View {
-        let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
-        let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
-        let hostNativeH = Int(activeDisp?.native_height ?? activeDisp?.height ?? 1080)
-        let curW = telemetryStore.telemetry.activeWidth >= 320 ? Int(telemetryStore.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
-        let curH = telemetryStore.telemetry.activeHeight >= 240 ? Int(telemetryStore.telemetry.activeHeight) : Int(activeDisp?.height ?? 1080)
-        let curSpec = "\(String(curW))x\(String(curH))"
-        let nativeSpec = "\(String(hostNativeW))x\(String(hostNativeH))"
-        let hostModes: [(String, String, Int, Int)] = {
-            var list: [(String, String, Int, Int)]
-            if let modes = activeDisp?.supported_modes, !modes.isEmpty {
-                list = modes.compactMap { m in
-                    let parts = m.split(separator: "x")
-                    guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
-                    return (m, "\(String(w)) × \(String(h))", w, h)
-                }
-            } else {
-                list = [
-                    ("1920x1080", "1920 × 1080", 1920, 1080),
-                    ("1680x1050", "1680 × 1050", 1680, 1050),
-                    ("1600x900", "1600 × 900", 1600, 900),
-                    ("1280x720", "1280 × 720", 1280, 720),
-                ]
-            }
-            // Seamlessly offer virtual super-resolution tiers when physical display EDID is < 2K/4K
+        // The current physical display and encoded stream are different quantities. Never
+        // guess a display index, EDID mode or 1080p when no current Host receipt exists.
+        let activeDisp = store.confirmedResolutionDisplay(bridge: bridge)
+        let nativePhysical = activeDisp?.is_virtual == false ? activeDisp : nil
+        let hostNativeW = nativePhysical?.native_width.map { Int($0) } ?? 0
+        let hostNativeH = nativePhysical?.native_height.map { Int($0) } ?? 0
+        let nativeLabel = hostNativeW > 0 && hostNativeH > 0 ? "\(hostNativeW)×\(hostNativeH)" : "—"
+        let isNativeActive = store.isNativeResolutionConfirmed(bridge: bridge)
+        let activeSrTier = store.activeSuperResTierLabel(bridge: bridge)
+        let srBusy = store.superResPendingAction != nil || !bridge.isConnected || !bridge.hasFirstVideoFrame
+        let reportedModes: [(String, String, Int, Int, String?)] = (activeDisp?.supported_modes ?? []).compactMap { m in
+            let parts = m.split(separator: "x")
+            guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0,
+                  UInt32(exactly: w) != nil, UInt32(exactly: h) != nil else { return nil }
+            return (m, "\(w) × \(h)", w, h, nil)
+        }
+        let hostModes: [(String, String, Int, Int, String?)] = {
+            var list: [(String, String, Int, Int, String?)] = reportedModes.isEmpty ? [
+                ("1920x1080", "1920 × 1080", 1920, 1080, nil),
+                ("1680x1050", "1680 × 1050", 1680, 1050, nil),
+                ("1600x900", "1600 × 900", 1600, 900, nil),
+                ("1280x720", "1280 × 720", 1280, 720, nil),
+            ] : reportedModes
+            // Extra SR tiers remain available as requests, not fabricated host EDID modes.
             if !list.contains(where: { $0.2 == 2560 && $0.3 == 1440 }) {
-                list.insert(("2560x1440", "2560 × 1440 · 2K 超分", 2560, 1440), at: 0)
+                list.insert(("2560x1440", "2560 × 1440 · 2K 超分", 2560, 1440, "2k"), at: 0)
             }
             if !list.contains(where: { $0.2 == 3840 && $0.3 == 2160 }) {
-                list.insert(("3840x2160", "3840 × 2160 · 4K 超分", 3840, 2160), at: 0)
+                list.insert(("3840x2160", "3840 × 2160 · 4K 超分", 3840, 2160, "4k"), at: 0)
             }
             return list
         }()
+        let hasActiveTierRow = activeSrTier != nil && hostModes.contains { $0.4?.uppercased() == activeSrTier }
 
         return VStack(spacing: 0) {
-            RemoteDrawerHeaderView(title: "物理分辨率", onBack: pop)
+            RemoteDrawerHeaderView(title: "屏幕分辨率", onBack: pop)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(spacing: 0) {
-                        let isNativeActive = (curSpec == nativeSpec)
                         Button {
                             store.applyResolution(spec: "FOLLOW_HOST", width: hostNativeW, height: hostNativeH, bridge: bridge)
-                            store.showTransientToast("正在恢复原生分辨率 \(String(hostNativeW))×\(String(hostNativeH))")
                             pop()
                         } label: {
                             HStack(spacing: 8) {
@@ -1109,7 +1115,7 @@ struct IOSRemoteActionDrawerHost: View {
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
-                                Text("\(String(hostNativeW))×\(String(hostNativeH))")
+                                Text(nativeLabel)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(isNativeActive ? Color.white.opacity(0.92) : RemotePalette.textSecondary)
                                     .lineLimit(1)
@@ -1124,20 +1130,22 @@ struct IOSRemoteActionDrawerHost: View {
                             .background(isNativeActive ? RemotePalette.primaryBlue : Color.clear)
                         }
                         .buttonStyle(.plain)
+                        .disabled(srBusy)
                     }
                     .remoteCard()
 
-                    RemoteSectionHeader(title: "主机当前屏支持的模式")
+                    RemoteSectionHeader(title: reportedModes.isEmpty ? "可尝试模式" : "主机显示模式")
                     VStack(spacing: 0) {
                         ForEach(Array(hostModes.enumerated()), id: \.offset) { idx, it in
+                            let modeSelected = it.4.map { activeSrTier == $0.uppercased() } ?? (
+                                !hasActiveTierRow
+                                    && activeDisp.map { Int($0.width) == it.2 && Int($0.height) == it.3 } == true
+                            )
                             Button {
-                                if it.1.contains("4K 超分") {
-                                    store.requestSuperRes("4k", bridge: bridge)
-                                } else if it.1.contains("2K 超分") {
-                                    store.requestSuperRes("2k", bridge: bridge)
+                                if let tier = it.4 {
+                                    store.requestSuperRes(tier, bridge: bridge)
                                 } else {
                                     store.applyResolution(spec: it.0, width: it.2, height: it.3, bridge: bridge)
-                                    store.showTransientToast("正在切换分辨率至 \(String(it.2))×\(String(it.3))")
                                 }
                                 pop()
                             } label: {
@@ -1147,7 +1155,7 @@ struct IOSRemoteActionDrawerHost: View {
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Spacer()
-                                    if curSpec == it.0 {
+                                    if modeSelected {
                                         Image(systemName: "checkmark")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(.white)
@@ -1155,9 +1163,10 @@ struct IOSRemoteActionDrawerHost: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 11.5)
-                                .background(curSpec == it.0 ? RemotePalette.primaryBlue : Color.clear)
+                                .background(modeSelected ? RemotePalette.primaryBlue : Color.clear)
                             }
                             .buttonStyle(.plain)
+                            .disabled(srBusy || (it.4 == nil && activeDisp == nil))
                             if idx < hostModes.count - 1 { RemoteRowDividerView() }
                         }
                     }
@@ -1631,7 +1640,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "退后台自动小窗 PiP",
                             icon: "pip",
-                            subtitle: "切出应用时自动切入画中画，保持系统最高保活优先级",
+                            subtitle: "允许时退后台进入小窗",
                             isOn: $store.bgAutoPipEnabled
                         ) { _ in store.persist() }
                     }
@@ -1659,6 +1668,7 @@ struct IOSRemoteActionDrawerHost: View {
 
     private var networkStatusPage: some View {
         let t = telemetryStore.telemetry
+        let fresh = bridge.isConnected && Date().timeIntervalSince(bridge.lastTelemetryAt) < 2.5
         return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "网络状态", onBack: pop)
             ScrollView {
@@ -1666,28 +1676,24 @@ struct IOSRemoteActionDrawerHost: View {
                     VStack(alignment: .leading, spacing: 7) {
                         HStack(spacing: 8) {
                             NetworkSignalBarsView(connected: bridge.isConnected, rttMs: t.rttMs)
-                            Text("网络延时：\(Int(t.rttMs)) ms")
+                            Text(fresh && t.rttMs.isFinite && t.rttMs > 0 ? String(format: "网络延时：%.0f ms", t.rttMs) : "网络延时：—")
                                 .font(.system(size: 15.5, weight: .bold))
                                 .foregroundStyle(.white)
                         }
                         .padding(.bottom, 4)
-                        kv("帧延时", String(format: "%.1f ms", t.displayFrameDelayMs))
-                        if t.segmentedSumMs > 0.1 {
+                        kv("估算帧延时", fresh && t.displayFrameDelayMs.isFinite && t.displayFrameDelayMs > 0 ? String(format: "%.1f ms", t.displayFrameDelayMs) : "—")
+                        if fresh && t.segmentedSumMs > 0.1 {
                             kv(
                                 "分项耗时",
                                 String(
-                                    format: "cap %.1f + enc %.1f + net %.1f + sub %.1f + pres %.1f ms",
+                                    format: "cap %.1f · enc %.1f · net %.1f · dec %.1f · sub %.1f ms",
                                     t.capP50Ms, t.encP50Ms, t.netFecP50Ms, t.decP50Ms, t.presentP50Ms
                                 )
                             )
-                            Text("注：sub 为解码提交耗时（非 GPU 解码完成耗时）")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(RemotePalette.textSecondary)
-                                .padding(.leading, 90)
                         }
-                        kv("帧率", "\(Int(t.displayFps.rounded())) fps")
-                        kv("带宽占用", String(format: "%.1f Mbps", t.kbps / 1000))
-                        kv("丢包率", String(format: "%.1f%%", t.lossPct))
+                        kv("显示帧率", fresh ? (t.renderedFps.map { String(format: "%.0f fps", $0) } ?? "—") : "—")
+                        kv("带宽占用", fresh ? String(format: "%.1f Mbps", t.kbps / 1000) : "—")
+                        kv("丢包率", fresh ? String(format: "%.1f%%", t.lossPct) : "—")
                         RemoteRowDividerView().padding(.vertical, 3)
                         kv("连接时间", store.formattedDuration(t.connectedSecs))
                         kv("加密通道", t.routeName)
@@ -1696,7 +1702,7 @@ struct IOSRemoteActionDrawerHost: View {
                         kv("客户端版本", "iOS v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0")")
                         kv("客户端系统", "iOS \(UIDevice.current.systemVersion)")
                         RemoteRowDividerView().padding(.vertical, 3)
-                        kv("编解码器", "硬编/硬解")
+                        kv("编码器", t.encoderName.isEmpty ? "—" : t.encoderName)
                         kv("编码格式", t.codecName)
                         kv("采集方式", t.captureMode)
                     }
@@ -1844,7 +1850,7 @@ struct IOSRemoteActionDrawerHost: View {
                 }
                 .remoteCard()
 
-                Text("退后台后立即暂停画面传输（零视频流量），宽限期满自动进入零耗电休眠，切回前台自动无感恢复；文件传输或小窗期间自动顺延。")
+                Text("后台暂停画面，宽限期后断开；文件传输或小窗期间顺延。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(RemotePalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)

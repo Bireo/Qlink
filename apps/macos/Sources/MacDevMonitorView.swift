@@ -351,7 +351,7 @@ struct MacDevMonitorView: View {
                     title: "本机作为控制端快照（macOS Viewer）",
                     snap: viewerSnap,
                     fallbackStatus: bridge.isConnected
-                        ? String(format: "%@ · %.0f fps · 帧延迟 %.1f ms · RTT %.1f ms · %.1f Mbps", telemetryStore.telemetry.routeName, telemetryStore.telemetry.displayFps, telemetryStore.telemetry.displayFrameDelayMs, telemetryStore.telemetry.rttMs, telemetryStore.telemetry.kbps / 1000.0)
+                        ? String(format: "%@ · %@ · 估算帧延迟 %.1f ms · RTT %.1f ms · %.1f Mbps", telemetryStore.telemetry.routeName, telemetryStore.telemetry.renderedFps.map { String(format: "%.0f fps", $0) } ?? "— fps", telemetryStore.telemetry.displayFrameDelayMs, telemetryStore.telemetry.rttMs, telemetryStore.telemetry.kbps / 1000.0)
                         : "未连接 / 无实时视频流"
                 )
 

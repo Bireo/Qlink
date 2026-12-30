@@ -11,10 +11,14 @@ mod capture;
 #[cfg(windows)]
 mod audio_registry;
 mod capture_registry;
+mod host_status_truth;
+#[cfg(windows)]
+mod low_rendition_gate;
 #[cfg(windows)]
 mod desktop;
 mod cursor;
 mod input;
+mod input_injection_lease;
 mod physical_overlay;
 mod remote_update;
 #[cfg(windows)]
@@ -295,11 +299,11 @@ fn default_identity_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
 }
 
-static CAPTURE_BLOCKED_REASON: std::sync::OnceLock<std::sync::Mutex<String>> =
+static DESKTOP_BLOCKED_REASON: std::sync::OnceLock<std::sync::Mutex<String>> =
     std::sync::OnceLock::new();
 
-fn set_capture_blocked_reason(reason: &str) {
-    let slot = CAPTURE_BLOCKED_REASON.get_or_init(|| std::sync::Mutex::new(String::new()));
+fn set_desktop_blocked_reason(reason: &str) {
+    let slot = DESKTOP_BLOCKED_REASON.get_or_init(|| std::sync::Mutex::new(String::new()));
     if let Ok(mut g) = slot.lock() {
         if g.as_str() != reason {
             *g = reason.to_string();
@@ -307,8 +311,8 @@ fn set_capture_blocked_reason(reason: &str) {
     }
 }
 
-fn current_capture_blocked_reason() -> String {
-    CAPTURE_BLOCKED_REASON
+fn current_desktop_blocked_reason() -> String {
+    DESKTOP_BLOCKED_REASON
         .get()
         .and_then(|m| m.lock().ok())
         .map(|g| g.clone())
@@ -340,21 +344,6 @@ const FIRST_FRAME_SELF_HEAL_TIMEOUT: Duration = Duration::from_millis(2500);
 const FIRST_FRAME_DIAG_BLOCKED_TIMEOUT: Duration = Duration::from_millis(3000);
 const FIRST_FRAME_TIMEOUT_REASON_PREFIX: &str = "first_frame_timeout:";
 
-fn clear_first_frame_timeout_reason_in(slot: &mut String) -> bool {
-    if slot.starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX) {
-        slot.clear();
-        true
-    } else {
-        false
-    }
-}
-
-fn clear_first_frame_timeout_blocked_reason() {
-    let slot = CAPTURE_BLOCKED_REASON.get_or_init(|| std::sync::Mutex::new(String::new()));
-    if let Ok(mut g) = slot.lock() {
-        clear_first_frame_timeout_reason_in(&mut g);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirstFrameWatchdogAction {
@@ -423,6 +412,11 @@ impl FirstFrameWatchdog {
             // Pause zero-frame self-heal while Winlogon/desktop-permission block is active so we
             // never mis-trigger fallback or overwrite `winlogon_requires_service`.
             self.no_frame_since = None;
+            // If fallback was already attempted, its diagnostic countdown
+            // must not include time blocked by the lock screen.
+            if !self.diagnostic_reported {
+                self.zero_frame_fallback_at = None;
+            }
             return FirstFrameWatchdogAction::None;
         }
         let since = *self.no_frame_since.get_or_insert(now);
@@ -436,11 +430,11 @@ impl FirstFrameWatchdog {
             return FirstFrameWatchdogAction::None;
         }
         if !self.diagnostic_reported {
-            if let Some(fallback_at) = self.zero_frame_fallback_at {
-                if now.saturating_duration_since(fallback_at) >= FIRST_FRAME_DIAG_BLOCKED_TIMEOUT {
-                    self.diagnostic_reported = true;
-                    return FirstFrameWatchdogAction::ReportDiagnosticBlocked;
-                }
+            // After a blocked interval allow a full fresh diagnostic window.
+            let fallback_at = *self.zero_frame_fallback_at.get_or_insert(now);
+            if now.saturating_duration_since(fallback_at) >= FIRST_FRAME_DIAG_BLOCKED_TIMEOUT {
+                self.diagnostic_reported = true;
+                return FirstFrameWatchdogAction::ReportDiagnosticBlocked;
             }
         }
         FirstFrameWatchdogAction::None
@@ -466,7 +460,10 @@ fn format_first_frame_blocked_reason(
 }
 
 /// Populates C2 HostStatus metadata fields (tags 32–36) consistently on every status broadcast.
-fn populate_host_status_metadata(hs: &mut qlink_proto::control::HostStatus) {
+fn populate_host_status_metadata(
+    hs: &mut qlink_proto::control::HostStatus,
+    producer: &host_status_truth::FirstFrameDiagnostic,
+) {
     hs.host_app_version = remote_update::current_app_version().to_string();
     hs.host_os_platform = "windows".to_string();
     hs.host_running_as_system = {
@@ -480,7 +477,9 @@ fn populate_host_status_metadata(hs: &mut qlink_proto::control::HostStatus) {
         }
     };
     hs.last_update_result = remote_update::read_last_update_result();
-    hs.capture_blocked_reason = current_capture_blocked_reason();
+    hs.capture_blocked_reason = host_status_truth::active_capture_reason(
+        &current_desktop_blocked_reason(), producer,
+    );
 }
 
 fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -939,6 +938,27 @@ fn mouse_seq_accept(last_seq: &mut Option<u32>, seq: u32) -> bool {
 #[derive(Clone)]
 struct InputWorkerHandle {
     state: Arc<(std::sync::Mutex<InputQueueState>, std::sync::Condvar)>,
+    perms: Arc<qlink_tools::SessionToolPermissions>,
+    diagnostic: Arc<std::sync::atomic::AtomicU8>,
+    worker_id: u64,
+}
+
+// Only the primary session scope owns this guard. Copies of the callback
+// handle never shut down their worker merely by being dropped.
+struct InputWorkerSessionGuard(InputWorkerHandle);
+impl Drop for InputWorkerSessionGuard {
+    fn drop(&mut self) { self.0.shutdown(); }
+}
+
+fn input_permission_epoch(perms: &qlink_tools::SessionToolPermissions) -> Option<u64> {
+    let epoch = perms.epoch();
+    if perms.is_controller() && perms.has_cap(qlink_proto::capability::CAP_CONTROL)
+        && perms.epoch() == epoch
+    {
+        Some(epoch)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -949,12 +969,97 @@ struct InputQueueState {
     touch_frames: std::collections::VecDeque<qlink_proto::media::FastTouchDatagram>,
     target_monitor: Option<(i32, i32, u32, u32)>,
     release_all: bool,
+    release_blocked: bool,
     closed: bool,
+    generation: u64,
+    cap_epoch: Option<u64>,
+}
+
+struct InputBatch {
+    mouse_opt: Option<(u32, f32, f32)>,
+    discrete_ev: Option<qlink_proto::control::InputEvent>,
+    touch_ev: Option<qlink_proto::media::FastTouchDatagram>,
+    mon_opt: Option<(i32, i32, u32, u32)>,
+    do_release_all: bool,
+    closed: bool,
+    generation: u64,
+    cap_epoch: Option<u64>,
 }
 
 impl InputQueueState {
+    fn request_release(&mut self, close: bool) {
+        self.closed |= close;
+        self.generation = self.generation.wrapping_add(1);
+        self.cap_epoch = None;
+        self.latest_mouse = None;
+        self.discrete.clear();
+        self.touch_frames.clear();
+        self.queued_buttons = 0;
+        self.target_monitor = None;
+        self.release_all = true;
+    }
+
+    fn prepare_enqueue(&mut self, epoch: u64) -> bool {
+        if self.closed || self.release_blocked { return false; }
+        if self.cap_epoch.is_some_and(|prev| prev != epoch) {
+            self.request_release(false);
+        }
+        self.cap_epoch = Some(epoch);
+        true
+    }
+
+    fn has_work(&self) -> bool {
+        self.closed || self.release_all || self.latest_mouse.is_some()
+            || !self.discrete.is_empty() || !self.touch_frames.is_empty()
+    }
+
+    fn take_batch(&mut self) -> InputBatch {
+        if self.closed {
+            // The closed state is itself terminal; never remove an old input,
+            // even if a release flag was previously consumed.
+            self.discrete.clear();
+            self.touch_frames.clear();
+            self.latest_mouse = None;
+            self.queued_buttons = 0;
+            self.target_monitor = None;
+            self.release_all = true;
+        }
+        let release = std::mem::take(&mut self.release_all);
+        let mut batch = InputBatch {
+            mouse_opt: None, discrete_ev: None, touch_ev: None, mon_opt: None,
+            do_release_all: release, closed: self.closed, generation: self.generation,
+            cap_epoch: self.cap_epoch,
+        };
+        if release {
+            // request_release already discarded the previous generation.
+            // Inputs accepted in the new generation wait behind the release.
+            return batch;
+        }
+        batch.mon_opt = self.target_monitor.take();
+        if let Some(tf) = self.touch_frames.pop_front() {
+            batch.touch_ev = Some(tf);
+        } else if let Some(ev) = self.discrete.pop_front() {
+            // Preserve causal latest mouse position before a click/wheel.
+            if matches!(ev.event, Some(qlink_proto::control::InputKind::MouseButton(_))
+                | Some(qlink_proto::control::InputKind::MouseWheel(_)))
+            {
+                batch.mouse_opt = self.latest_mouse.take();
+            }
+            batch.discrete_ev = Some(ev);
+        } else {
+            batch.mouse_opt = self.latest_mouse.take();
+        }
+        batch
+    }
+
+    fn batch_is_current(&self, generation: u64, cap_epoch: Option<u64>) -> bool {
+        !self.closed && !self.release_all && !self.release_blocked && self.generation == generation
+            && cap_epoch.is_some() && self.cap_epoch == cap_epoch
+    }
+
     fn enqueue_discrete(&mut self, ev: qlink_proto::control::InputEvent) {
         use qlink_proto::control::InputKind;
+        if self.closed { return; }
         if matches!(ev.event, Some(InputKind::MouseAbs(_))) {
             self.latest_mouse = None;
             // Only coalesce adjacent hover positions under pressure. A button,
@@ -982,7 +1087,7 @@ impl InputQueueState {
                 || matches!(&ev.event, Some(InputKind::Key(k)) if !k.pressed);
             if !release { return; }
             if self.discrete.len() >= 288 {
-                self.release_all = true;
+                self.request_release(false);
                 return;
             }
         }
@@ -994,13 +1099,34 @@ impl InputQueueState {
     }
 }
 
+#[cfg(windows)]
+fn refresh_worker_input_desktop(binding: &mut Option<desktop::InputDesktop>, last: &mut Instant) -> bool {
+    if last.elapsed() < Duration::from_millis(250) { return false; }
+    *last = Instant::now();
+    if let Some(current) = binding.as_mut() {
+        current.refresh().is_ok()
+    } else {
+        match desktop::InputDesktop::new() {
+            Ok(new_binding) => { *binding = Some(new_binding); true }
+            Err(_) => false,
+        }
+    }
+}
+
 impl InputWorkerHandle {
-    fn spawn() -> Self {
+    fn spawn(perms: Arc<qlink_tools::SessionToolPermissions>) -> Self {
         let state = Arc::new((
             std::sync::Mutex::new(InputQueueState::default()),
             std::sync::Condvar::new(),
         ));
         let worker_state = state.clone();
+        let worker_perms = perms.clone();
+        let lease = input_injection_lease::InputInjectionLease::global();
+        let worker_id = lease.allocate();
+        let diagnostic = Arc::new(std::sync::atomic::AtomicU8::new(
+            input_injection_lease::DeliveryDiagnostic::Clear as u8,
+        ));
+        let worker_diagnostic = diagnostic.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
             qlink_win_codec::timer::boost_media_thread_priority();
@@ -1018,208 +1144,286 @@ impl InputWorkerHandle {
             let mut last_mouse_seq: Option<u32> = None;
             let mut last_desktop_refresh = Instant::now() - Duration::from_secs(5);
             let mut last_fail_log = Instant::now() - Duration::from_secs(5);
+            let mut last_handoff_log = Instant::now() - Duration::from_secs(5);
+            let mut last_release_log = Instant::now() - Duration::from_secs(5);
+            let mut owns_lease = false;
 
             loop {
-                let (mouse_opt, discrete_ev, touch_ev, mon_opt, do_release_all, closed) = {
+                let InputBatch {
+                    mouse_opt, discrete_ev, touch_ev, mon_opt, do_release_all,
+                    closed, generation, cap_epoch,
+                } = {
                     let (lock, cv) = &*worker_state;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.latest_mouse.is_none()
-                        && st.discrete.is_empty()
-                        && st.touch_frames.is_empty()
-                        && !st.release_all
-                        && !st.closed
-                    {
-                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let mon = st.target_monitor.take();
-                    let rel_all = std::mem::take(&mut st.release_all);
-                    if rel_all {
-                        st.discrete.clear();
-                        st.queued_buttons = 0;
-                        st.touch_frames.clear();
-                        st.latest_mouse = None;
-                        (None, None, None, mon, true, st.closed)
-                    } else if let Some(tf) = st.touch_frames.pop_front() {
-                        (None, None, Some(tf), mon, false, st.closed)
-                    } else if let Some(ev) = st.discrete.pop_front() {
-                        // Causal ordering: if a click/wheel arrives right after a 0-RTT fast mouse
-                        // move, inject the pending latest_mouse BEFORE the button/wheel event so
-                        // Windows never clicks at stale cursor coordinates!
-                        let pre_mouse = if matches!(
-                            ev.event,
-                            Some(qlink_proto::control::InputKind::MouseButton(_))
-                                | Some(qlink_proto::control::InputKind::MouseWheel(_))
-                        ) {
-                            st.latest_mouse.take()
+                    loop {
+                        if st.cap_epoch.is_some()
+                            && input_permission_epoch(&worker_perms) != st.cap_epoch
+                        {
+                            // Role/capability revocation must not rely solely on a delayed callback.
+                            st.request_release(false);
+                        }
+                        if st.has_work() {
+                            break;
+                        }
+                        if owns_lease {
+                            // A control owner with held keys may otherwise sleep indefinitely
+                            // if a role is revoked without a release callback.
+                            let (guard, _) = cv.wait_timeout(st, Duration::from_millis(50))
+                                .unwrap_or_else(|e| e.into_inner());
+                            st = guard;
                         } else {
-                            None
-                        };
-                        (pre_mouse, Some(ev), None, mon, false, st.closed)
-                    } else {
-                        (st.latest_mouse.take(), None, None, mon, false, st.closed)
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
+                    st.take_batch()
                 };
+                if do_release_all {
+                    if owns_lease {
+                        use input_injection_lease::ReleaseOutcome;
+                        let outcome = lease.release_owned(worker_id, || injector.release_all());
+                        match outcome {
+                            ReleaseOutcome::Released => {
+                                owns_lease = false;
+                                worker_diagnostic.store(input_injection_lease::DeliveryDiagnostic::Clear as u8, Ordering::Release);
+                                let (lock, _) = &*worker_state;
+                                lock.lock().unwrap_or_else(|e| e.into_inner()).release_blocked = false;
+                            }
+                            ReleaseOutcome::NotOwner => {
+                                // No late old release may touch the new owner.
+                                owns_lease = false;
+                                worker_diagnostic.store(input_injection_lease::DeliveryDiagnostic::Clear as u8, Ordering::Release);
+                                tracing::warn!("Input release skipped for an expired owner");
+                            }
+                            ReleaseOutcome::Pending | ReleaseOutcome::Panicked => {
+                                worker_diagnostic.store(input_injection_lease::DeliveryDiagnostic::ReleasePending as u8, Ordering::Release);
+                                // Old held-state is retained; fail closed rather than
+                                // allowing a new controller to inherit stale contacts.
+                                {
+                                    let (lock, _) = &*worker_state;
+                                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.release_blocked = true;
+                                    st.request_release(closed);
+                                }
+                                #[cfg(windows)]
+                                let _ = refresh_worker_input_desktop(&mut input_desktop, &mut last_desktop_refresh);
+                                if last_release_log.elapsed() >= Duration::from_secs(2) {
+                                    last_release_log = Instant::now();
+                                    tracing::warn!(?outcome, "Input release not confirmed; new input withheld until the old owner can release");
+                                }
+                                // One retry every 250ms on this OS worker. Do not
+                                // block async controls or release without evidence.
+                                std::thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
+                        }
+                    }
+                    if closed { break; }
+                    continue;
+                }
+                let batch_current = || {
+                    if input_permission_epoch(&worker_perms) != cap_epoch {
+                        return false;
+                    }
+                    let (lock, _) = &*worker_state;
+                    lock.lock().unwrap_or_else(|e| e.into_inner())
+                        .batch_is_current(generation, cap_epoch)
+                };
+                if !batch_current() { continue; }
+
+                if !owns_lease {
+                    // Only this dedicated input worker waits, never the async
+                    // session or UI. Do not execute an old click after a long
+                    // handoff delay; new input can retry once the old owner releases.
+                    let deadline = Instant::now() + Duration::from_millis(250);
+                    while batch_current() && Instant::now() < deadline {
+                        let wait = deadline.saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(20));
+                        if lease.wait_acquire(worker_id, wait) {
+                            owns_lease = true;
+                            worker_diagnostic.store(input_injection_lease::DeliveryDiagnostic::Clear as u8, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if !owns_lease {
+                        if batch_current() {
+                            worker_diagnostic.store(input_injection_lease::DeliveryDiagnostic::HandoffPending as u8, Ordering::Release);
+                            let (lock, _) = &*worker_state;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.batch_is_current(generation, cap_epoch) {
+                                st.request_release(false);
+                            }
+                            if last_handoff_log.elapsed() >= Duration::from_secs(2) {
+                                last_handoff_log = Instant::now();
+                                tracing::warn!("Input handoff awaiting previous owner release; expired input discarded");
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if !batch_current() { continue; }
                 if let Some(rect) = mon_opt {
                     injector.set_target_monitor(rect);
                 }
-                if do_release_all {
-                    injector.release_all();
-                    if closed {
-                        break;
+                let request_batch_release = || {
+                    let (lock, _) = &*worker_state;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.batch_is_current(generation, cap_epoch) {
+                        st.request_release(false);
                     }
-                    continue;
-                }
+                };
                 if let Some(tf) = touch_ev {
-                    let ok = injector.inject_touch_frame(&tf);
+                    if !batch_current() { continue; }
+                    let mut ok = injector.inject_touch_frame(&tf);
                     #[cfg(windows)]
-                    if !ok && last_desktop_refresh.elapsed() >= Duration::from_millis(250) {
-                        // Desktop switch (Winlogon/UAC): rebind input desktop then retry once.
-                        last_desktop_refresh = Instant::now();
-                        let refreshed = if let Some(binding) = input_desktop.as_mut() {
-                            binding.refresh().is_ok()
-                        } else {
-                            match desktop::InputDesktop::new() {
-                                Ok(b) => {
-                                    input_desktop = Some(b);
-                                    true
-                                }
-                                Err(_) => false,
-                            }
-                        };
-                        if refreshed {
-                            let _ = injector.inject_touch_frame(&tf);
-                        }
+                    if !ok && batch_current()
+                        && refresh_worker_input_desktop(&mut input_desktop, &mut last_desktop_refresh)
+                        && batch_current()
+                    {
+                        ok = injector.inject_touch_frame(&tf);
+                    }
+                    if !ok {
+                        request_batch_release();
                         if last_fail_log.elapsed() >= Duration::from_secs(2) {
                             last_fail_log = Instant::now();
-                            tracing::warn!("InjectTouchInput failed (desktop switch / UIPI); refreshed input desktop");
+                            tracing::warn!("Native touch input was not confirmed; stale input discarded and release requested");
                         }
-                    }
-                    #[cfg(not(windows))]
-                    let _ = ok;
-                    if closed {
-                        break;
                     }
                     continue;
                 }
-                let mut retry_ev: Option<qlink_proto::control::InputEvent> = None;
-                let mut injected_ok = true;
+
+                let mut inject_event = |injector: &mut input::WinInputInjector,
+                                        ev: &qlink_proto::control::InputEvent| {
+                    if !batch_current() { return input::InjectionOutcome::Failed; }
+                    let mut outcome = injector.inject(ev);
+                    #[cfg(windows)]
+                    if outcome == input::InjectionOutcome::Failed && batch_current()
+                        && refresh_worker_input_desktop(&mut input_desktop, &mut last_desktop_refresh)
+                        && batch_current()
+                    {
+                        outcome = injector.inject(ev);
+                    }
+                    if outcome != input::InjectionOutcome::Complete && last_fail_log.elapsed() >= Duration::from_secs(2) {
+                        last_fail_log = Instant::now();
+                        tracing::warn!(?outcome, "Host input not fully accepted; partial events will not be replayed");
+                    }
+                    outcome
+                };
                 if let Some((seq, x, y)) = mouse_opt {
-                    if mouse_seq_accept(&mut last_mouse_seq, seq) {
+                    if batch_current() && mouse_seq_accept(&mut last_mouse_seq, seq) {
                         let ev = qlink_proto::control::InputEvent {
                             event: Some(qlink_proto::control::InputKind::MouseAbs(
                                 qlink_proto::control::MouseMoveAbs { x, y, seq },
                             )),
                         };
-                        injected_ok = injector.inject(&ev);
-                        if !injected_ok {
-                            retry_ev = Some(ev);
+                        if inject_event(&mut injector, &ev) != input::InjectionOutcome::Complete {
+                            // A queued click must not happen at the previous
+                            // cursor coordinates if its preceding move failed.
+                            request_batch_release();
+                            continue;
                         }
                     }
                 }
                 if let Some(ev) = discrete_ev {
+                    if !batch_current() { continue; }
                     let allow = match ev.event {
-                        Some(qlink_proto::control::InputKind::MouseAbs(ref m)) => {
-                            mouse_seq_accept(&mut last_mouse_seq, m.seq)
-                        }
+                        Some(qlink_proto::control::InputKind::MouseAbs(ref m)) =>
+                            mouse_seq_accept(&mut last_mouse_seq, m.seq),
                         _ => true,
                     };
-                    if allow {
-                        injected_ok = injector.inject(&ev);
-                        if !injected_ok {
-                            retry_ev = Some(ev);
-                        }
-                    }
-                }
-                #[cfg(windows)]
-                if !injected_ok {
-                    if last_desktop_refresh.elapsed() >= Duration::from_millis(250) {
-                        last_desktop_refresh = Instant::now();
-                        let refreshed = if let Some(binding) = input_desktop.as_mut() {
-                            binding.refresh().is_ok()
-                        } else {
-                            match desktop::InputDesktop::new() {
-                                Ok(b) => {
-                                    input_desktop = Some(b);
-                                    true
-                                }
-                                Err(_) => false,
-                            }
-                        };
-                        if refreshed {
-                            if let Some(ref ev) = retry_ev {
-                                injected_ok = injector.inject(ev);
-                            }
-                        }
-                    }
-                    if !injected_ok && last_fail_log.elapsed() >= Duration::from_secs(2) {
-                        last_fail_log = Instant::now();
-                        let err = std::io::Error::last_os_error();
-                        tracing::warn!(
-                            os_error = %err,
-                            "Win32 SendInput returned 0 (UIPI elevated target window or desktop switch)"
-                        );
+                    if allow && inject_event(&mut injector, &ev) != input::InjectionOutcome::Complete {
+                        request_batch_release();
                     }
                 }
                 #[cfg(not(windows))]
-                let _ = (&retry_ev, &mut last_desktop_refresh, &mut last_fail_log);
-                if closed {
-                    break;
-                }
+                let _ = &mut last_desktop_refresh;
             }
-            injector.release_all();
+            // Terminal exit is reached only after the owner release was
+            // confirmed, or if this worker never held the input lease.
+            debug_assert!(!owns_lease);
         });
-        Self { state }
+        Self { state, perms, diagnostic, worker_id }
+    }
+
+    fn delivery_diagnostic(&self) -> input_injection_lease::DeliveryDiagnostic {
+        use input_injection_lease::{DeliveryDiagnostic, InputInjectionLease};
+        let current = self.diagnostic.load(Ordering::Acquire);
+        // If the previous worker has now finished release, this expired
+        // input stays discarded, but the user can submit new input.
+        if current == DeliveryDiagnostic::HandoffPending as u8
+            && InputInjectionLease::global().can_claim(self.worker_id)
+        {
+            let _ = self.diagnostic.compare_exchange(
+                current, DeliveryDiagnostic::Clear as u8, Ordering::AcqRel, Ordering::Acquire,
+            );
+        }
+        DeliveryDiagnostic::from_raw(self.diagnostic.load(Ordering::Acquire))
     }
 
     fn set_monitor(&self, rect: (i32, i32, u32, u32)) {
         if rect.2 == 0 || rect.3 == 0 {
             return;
         }
+        let Some(epoch) = input_permission_epoch(&self.perms) else { return; };
         let (lock, _) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            st.target_monitor = Some(rect);
+            if st.prepare_enqueue(epoch) {
+                st.target_monitor = Some(rect);
+            }
         }
     }
 
     fn push_fast_mouse(&self, seq: u32, x: f32, y: f32) {
+        let Some(epoch) = input_permission_epoch(&self.perms) else { return; };
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            st.latest_mouse = Some((seq, x, y));
-            cv.notify_one();
+            if st.prepare_enqueue(epoch) {
+                st.latest_mouse = Some((seq, x, y));
+                cv.notify_one();
+            }
         }
     }
 
     fn push_discrete(&self, ev: qlink_proto::control::InputEvent) {
+        let Some(epoch) = input_permission_epoch(&self.perms) else { return; };
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            st.enqueue_discrete(ev);
-            cv.notify_one();
+            if st.prepare_enqueue(epoch) {
+                st.enqueue_discrete(ev);
+                cv.notify_one();
+            }
         }
     }
 
     fn push_touch(&self, tf: qlink_proto::media::FastTouchDatagram) {
+        let Some(epoch) = input_permission_epoch(&self.perms) else { return; };
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            if st.touch_frames.len() < 128 {
-                st.touch_frames.push_back(tf);
+            if st.prepare_enqueue(epoch) {
+                if st.touch_frames.len() < 128 {
+                    st.touch_frames.push_back(tf);
+                }
+                cv.notify_one();
             }
-            cv.notify_one();
         }
     }
 
     fn release_all(&self) {
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            st.release_all = true;
-            cv.notify_one();
+            if !st.closed {
+                st.request_release(false);
+                cv.notify_one();
+            }
         }
     }
 
     fn shutdown(&self) {
         let (lock, cv) = &*self.state;
         if let Ok(mut st) = lock.lock() {
-            st.closed = true;
-            cv.notify_one();
+            if !st.closed {
+                st.request_release(true);
+                cv.notify_one();
+            }
         }
     }
 }
@@ -2459,9 +2663,10 @@ async fn serve_peer(
     }
 
     // Dedicated OS thread for Win32 input injection (zero async loop blocking + unified mouse_seq)
-    let input_worker = InputWorkerHandle::spawn();
     let stop = Arc::new(AtomicBool::new(false));
     let session_perms = qlink_tools::SessionToolPermissions::new(false);
+    let input_worker = InputWorkerHandle::spawn(session_perms.clone());
+    let _input_worker_session_guard = InputWorkerSessionGuard(input_worker.clone());
     session_perms.set_device_id(&peer.viewer_device_id);
     session_perms.attach_external_mask(peer.capability_mask());
     if tools_only && peer.same_account {
@@ -2667,8 +2872,8 @@ async fn serve_peer(
                     )),
                 })
                 .await;
-            session_hub::HostSessionHub::global().leave_session(&peer.session_id);
             input_worker.shutdown();
+            session_hub::HostSessionHub::global().leave_session(&peer.session_id);
             peer.close();
             return;
         }
@@ -3640,40 +3845,12 @@ async fn serve_peer(
                 .unwrap_or_else(|_| "DXGI".into());
             let role_snap = session_hub::HostSessionHub::global().snapshot_for(&peer_session_id);
             let vdd_snap = qlink_vdd::VirtualDisplayManager::global().status_snapshot();
-            let sr_packed = ctrl.super_res_target.load(Ordering::Acquire);
-            let (rep_w, rep_h, rep_enc_name) = if sr_packed != 0 {
-                let sr_w = (sr_packed >> 32) as u32;
-                let sr_h = (sr_packed & 0xFFFF_FFFF) as u32;
-                let enc_name = if st_now.encoder_name.contains("SuperRes")
-                    || st_now.encoder_name.contains("NIS")
-                    || st_now.encoder_name.contains("FSR")
-                    || st_now.encoder_name.contains("XeSS")
-                {
-                    st_now.encoder_name.clone()
-                } else {
-                    let sr_gpu = qlink_win_codec::gpu_convert::detect_best_super_res_gpu();
-                    if st_now.encoder_name.is_empty() {
-                        format!("{} SuperRes", sr_gpu.vendor.label())
-                    } else {
-                        format!("{} + {} SuperRes", st_now.encoder_name, sr_gpu.vendor.label())
-                    }
-                };
-                (
-                    if st_now.width >= sr_w { st_now.width } else { sr_w },
-                    if st_now.height >= sr_h { st_now.height } else { sr_h },
-                    enc_name,
-                )
-            } else {
-                // When Super-Res is explicitly OFF, strip any stale "+ ... SuperRes" suffix immediately
-                // so clients never misreport Super-Res as ON while the encoder finishes hot-resizing!
-                let clean_enc = st_now
-                    .encoder_name
-                    .split(" + ")
-                    .next()
-                    .unwrap_or(&st_now.encoder_name)
-                    .to_string();
-                (st_now.width, st_now.height, clean_enc)
-            };
+            // Active video status reflects only what the encoder/pipeline
+            // actually published, not a pending user request.
+            let (rep_w, rep_h, rep_enc_name, rep_encoder_hw) =
+                host_status_truth::active_video_receipt(
+                    st_now.width, st_now.height, &st_now.encoder_name, st_now.encoder_hw,
+                );
             let mut hs = qlink_proto::control::HostStatus {
                 auth_accepted: true,
                 auth_message: "ok".into(),
@@ -3695,7 +3872,7 @@ async fn serve_peer(
                 active_width: rep_w,
                 active_height: rep_h,
                 encoder_name: rep_enc_name,
-                encoder_hw: st_now.encoder_hw,
+                encoder_hw: rep_encoder_hw,
                 protocol_version: 2,
                 supports_hw_cursor_passthrough: true,
                 supports_fast_input_v2: true,
@@ -3720,7 +3897,7 @@ async fn serve_peer(
                 supports_relay_rollback: true,
                 ..Default::default()
             };
-            populate_host_status_metadata(&mut hs);
+            populate_host_status_metadata(&mut hs, &ctrl.first_frame_diagnostic);
             hs
     };
 
@@ -3782,6 +3959,7 @@ async fn serve_peer(
         (locked_now, blocked_now)
     };
 
+    let mut last_input_diagnostic = input_injection_lease::DeliveryDiagnostic::Clear;
     let mut lock_poll_interval = tokio::time::interval(Duration::from_secs(1));
     lock_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lock_poll_interval.tick().await;
@@ -4223,11 +4401,13 @@ async fn serve_peer(
                         );
                     }
                     let now_locked = system_ops::is_workstation_locked();
-                    let cur_blocked = current_capture_blocked_reason();
+                    let cur_blocked = host_status_truth::active_capture_reason(
+                        &current_desktop_blocked_reason(), &producer_ctrl.first_frame_diagnostic,
+                    );
                     if now_locked != last_session_locked {
                         last_session_locked = now_locked;
                         if !now_locked {
-                            set_capture_blocked_reason("");
+                            set_desktop_blocked_reason("");
                         }
                         tracing::info!(
                             session_locked = now_locked,
@@ -4284,6 +4464,20 @@ async fn serve_peer(
                                 ))),
                             })
                             .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                    }
+                    // This is a separate post-authentication status event,
+                    // not an override of any authorization or capture error.
+                    // Emit only on ownership barrier transitions.
+                    let input_diag = input_worker.delivery_diagnostic();
+                    if let Some(message) = input_diag.transition_message(last_input_diagnostic) {
+                        last_input_diagnostic = input_diag;
+                        let st_now = stream_state_rx.borrow().clone();
+                        let mut hs = build_host_status(&st_now, &producer_ctrl);
+                        hs.auth_message = message.into();
+                        let _ = peer.send_control(qlink_proto::control::ControlMessage {
+                            seq: ctrl_seq, ts_ms: 0, payload: Some(ControlPayload::HostStatus(hs)),
+                        }).await;
                         ctrl_seq = ctrl_seq.wrapping_add(1);
                     }
                     continue;
@@ -4945,34 +5139,15 @@ async fn serve_peer(
                                     if let Ok(mut g) = cached_displays_json.lock() {
                                         *g = fresh_json;
                                     }
-                                    let mut st_now = stream_state_rx.borrow().clone();
+                                    let st_now = stream_state_rx.borrow().clone();
                                     let mut hs = build_host_status(&st_now, &producer_ctrl);
-                                    if restore_req.is_some() {
-                                        if sr_toggled || (st_now.width == aw && st_now.height == ah) {
-                                            st_now.width = aw;
-                                            st_now.height = ah;
-                                            st_now.fps = effective_fps_cap(
-                                                restored_fps,
-                                                producer_ctrl.peer_max_fps.load(Ordering::Acquire),
-                                                producer_ctrl.thermal_fps_cap.load(Ordering::Acquire),
-                                            );
-                                            hs = build_host_status(&st_now, &producer_ctrl);
-                                            hs.auth_message = "ok".into();
-                                        } else {
-                                            // Real VDD capture reload in progress: report restoring honestly
-                                            // until `stream_state_rx.changed()` pushes verified native dims!
-                                            hs.auth_message = "sr_progress:restoring".into();
-                                        }
-                                    } else if sr_toggled || (st_now.width == aw && st_now.height == ah) {
-                                        st_now.width = aw;
-                                        st_now.height = ah;
-                                        hs = build_host_status(&st_now, &producer_ctrl);
-                                    } else {
-                                        // Real VDD/display capture reload is now in progress: send `ready`
-                                        // when dimensions are already confirmed on Solo VDD so mobile clears
-                                        // the loading pill cleanly without 16s false timeout!
-                                        hs.auth_message = format!("sr_progress:ready:{aw}x{ah}");
-                                    }
+                                    // The display mode succeeded; the capture/encoder may still be
+                                    // rebuilding. Never overwrite the real stream receipt or declare
+                                    // Super-Res ready based solely on display topology/request flags.
+                                    hs.auth_message = host_status_truth::resolution_confirmation_status(
+                                        st_now.width, st_now.height, &st_now.encoder_name,
+                                        aw, ah, restore_req.is_some(),
+                                    ).into();
                                     let _ = peer
                                         .send_control(qlink_proto::control::ControlMessage {
                                             seq: ctrl_seq,
@@ -7016,6 +7191,9 @@ async fn serve_peer(
         cap_reg.unsubscribe(0, capture_registry::RenditionTier::Low, &peer.session_id);
         audio_registry::AudioRegistry::global().unsubscribe(&peer.session_id);
     }
+    // Invalidate queued input before relinquishing the controller slot or
+    // waiting on potentially slow display restoration.
+    input_worker.shutdown();
     session_hub::HostSessionHub::global().leave_session(&peer.session_id);
     emit_host_sessions_event();
     if session_hub::HostSessionHub::global()
@@ -7040,7 +7218,6 @@ async fn serve_peer(
     video_tx_task.abort();
     audio_tx_task.abort();
     tool_dispatcher.abort();
-    input_worker.shutdown();
     if lock_on_exit.load(Ordering::Relaxed) {
         tracing::info!("Locking Windows workstation on disconnect as requested");
         let _ = qlink_advanced::lock_screen::lock_workstation();
@@ -9143,6 +9320,7 @@ fn run_shared_ring_low_encode_loop(
 
     let mut nv12 = Vec::new();
     let mut last_seq = 0u64;
+    let mut low_idr_gate = low_rendition_gate::LowRenditionIdrGate::default();
     let mut last_br = init_br;
     let mut last_fps = init_fps;
     let mut last_tight_vbv = init_tight_vbv;
@@ -9161,7 +9339,9 @@ fn run_shared_ring_low_encode_loop(
             qlink_win_codec::vram_ring::SnapshotLatestOutcome::Shutdown => break,
         };
         let seq = meta.ring_seq;
-        let mut want_idr = ctrl.force_idr.swap(false, Ordering::AcqRel) || meta.force_idr;
+        let mut want_idr = low_idr_gate.needs_idr(
+            seq, meta.force_idr, ctrl.force_idr.swap(false, Ordering::AcqRel),
+        );
         let limit = ctrl.current_weak_limit();
         let fps = ctrl.low_rendition_fps();
         let br = limit.video_kbps(ctrl.target_bitrate.load(Ordering::Relaxed).clamp(800, 10_000));
@@ -9336,6 +9516,8 @@ fn run_shared_ring_low_encode_loop(
             }
             Err(_) => Vec::new(),
         };
+        let emitted_keyframe = packets.iter().any(|pkt| pkt.keyframe && !pkt.data.is_empty());
+        low_idr_gate.finish_attempt(seq, meta.force_idr, want_idr, emitted_keyframe);
         for pkt in packets {
             let fid = ctrl.frame_seq.fetch_add(1, Ordering::Relaxed);
             let completed_at = Instant::now();
@@ -9353,6 +9535,12 @@ fn run_shared_ring_low_encode_loop(
             });
             let _ = capture_reg.fanout_frame(disp_key, capture_registry::RenditionTier::Low, shared);
             last_emit = completed_at;
+        }
+        if want_idr && !emitted_keyframe {
+            // The pending request is retained. Bound retry polling when the
+            // encoder has not produced a keyframe, without changing pacing
+            // limits for successful frames or introducing GPU waits.
+            std::thread::sleep(Duration::from_millis(8));
         }
     }
 }
@@ -9379,7 +9567,7 @@ fn run_win_capture_encode_loop(
     impl Drop for ProducerExitGuard {
         fn drop(&mut self) {
             self.ctrl.stop.store(true, Ordering::Release);
-            clear_first_frame_timeout_blocked_reason();
+            self.ctrl.first_frame_diagnostic.clear_on_exit();
             if self.tier == capture_registry::RenditionTier::High {
                 self.reg.clear_shared_ring(self.disp_key);
             }
@@ -9492,7 +9680,7 @@ fn run_win_capture_encode_loop(
     let mut input_desktop = match desktop::InputDesktop::new() {
         Ok(binding) => {
             if !system_ops::is_workstation_locked() {
-                set_capture_blocked_reason("");
+                set_desktop_blocked_reason("");
             }
             Some(binding)
         }
@@ -9506,7 +9694,7 @@ fn run_win_capture_encode_loop(
                     error = %err_s,
                     "Winlogon OpenInputDesktop denied without LOCAL SYSTEM service; flagging winlogon_requires_service"
                 );
-                set_capture_blocked_reason("winlogon_requires_service");
+                set_desktop_blocked_reason("winlogon_requires_service");
             } else {
                 tracing::warn!(error = %err_s, "Input desktop binding unavailable; keeping current desktop");
             }
@@ -9566,14 +9754,23 @@ fn run_win_capture_encode_loop(
                         c
                     } else {
                         tracing::error!(error = %e, "Failed to open Windows desktop capture even after headless VDD");
+                        ctrl.first_frame_diagnostic.report_start_failure(
+                            new_idx, host_status_truth::ProducerStartStage::CaptureOpen,
+                        );
                         return;
                     }
                 } else {
                     tracing::error!(error = %e, "Failed to open Windows desktop capture");
+                    ctrl.first_frame_diagnostic.report_start_failure(
+                        active_disp, host_status_truth::ProducerStartStage::CaptureOpen,
+                    );
                     return;
                 }
             } else {
                 tracing::error!(error = %e, "Failed to open Windows desktop capture");
+                ctrl.first_frame_diagnostic.report_start_failure(
+                    active_disp, host_status_truth::ProducerStartStage::CaptureOpen,
+                );
                 return;
             }
         }
@@ -9723,6 +9920,9 @@ fn run_win_capture_encode_loop(
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to initialize fallback video encoder");
+                ctrl.first_frame_diagnostic.report_start_failure(
+                    active_disp, host_status_truth::ProducerStartStage::EncoderOpen,
+                );
                 return;
             }
         }
@@ -9909,7 +10109,7 @@ fn run_win_capture_encode_loop(
             first_frame_wd.reset();
             hdr_vram_disabled = false;
             dxgi_retry_interval = Duration::from_secs(3);
-            clear_first_frame_timeout_blocked_reason();
+            ctrl.first_frame_diagnostic.clear();
             baseline_frame_seq = frame_seq.load(Ordering::Acquire);
             let started = *empty_since.get_or_insert_with(Instant::now);
             if started.elapsed() >= Duration::from_millis(200)
@@ -9933,16 +10133,16 @@ fn run_win_capture_encode_loop(
                 baseline_frame_seq = cur_frame_seq;
                 if first_frame_wd.on_valid_frame_emitted()
                     == FirstFrameWatchdogAction::ClearBlockedReason
-                    && (!system_ops::is_workstation_locked()
-                        || current_capture_blocked_reason()
-                            .starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX))
                 {
-                    set_capture_blocked_reason("");
+                    ctrl.first_frame_diagnostic.clear();
+                    if !system_ops::is_workstation_locked() {
+                        set_desktop_blocked_reason("");
+                    }
                 }
             }
             let lock_or_desktop_blocked =
                 (system_ops::is_workstation_locked() && !service_win::is_running_as_system())
-                    || current_capture_blocked_reason() == "winlogon_requires_service";
+                    || current_desktop_blocked_reason() == "winlogon_requires_service";
             match first_frame_wd.poll(Instant::now(), true, lock_or_desktop_blocked) {
                 FirstFrameWatchdogAction::None | FirstFrameWatchdogAction::ClearBlockedReason => {}
                 FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback => {
@@ -10071,7 +10271,7 @@ fn run_win_capture_encode_loop(
                         reason = %reason,
                         "Still 0 valid encoded frames 3.0s after physical-primary GDI+SW self-heal; reporting HostStatus.capture_blocked_reason"
                     );
-                    set_capture_blocked_reason(&reason);
+                    ctrl.first_frame_diagnostic.report(&reason);
                 }
             }
         }
@@ -10084,7 +10284,7 @@ fn run_win_capture_encode_loop(
             // switching onto a broken virtual display auto-recovers back to physical primary
             // instead of stalling forever, while healthy displays immediately get HW/zero-copy.
             first_frame_wd.reset_for_display_switch();
-            clear_first_frame_timeout_blocked_reason();
+            ctrl.first_frame_diagnostic.clear();
             baseline_frame_seq = frame_seq.load(Ordering::Acquire);
             hdr_vram_disabled = false;
             dxgi_retry_interval = Duration::from_secs(3);
@@ -10246,10 +10446,10 @@ fn run_win_capture_encode_loop(
                     && !service_win::is_running_as_system()
                     && is_winlogon_access_denied(&e.to_string())
                 {
-                    set_capture_blocked_reason("winlogon_requires_service");
+                    set_desktop_blocked_reason("winlogon_requires_service");
                 }
             } else if !system_ops::is_workstation_locked() && !first_frame_wd.diagnostic_reported {
-                set_capture_blocked_reason("");
+                set_desktop_blocked_reason("");
             }
             // Always reopen capturer on explicit display/VDD/resolution reload so switching between
             // a 2560x1440 physical DXGI monitor and a 2560x1440 Solo Virtual Display (WGC) NEVER
@@ -10930,12 +11130,12 @@ fn run_win_capture_encode_loop(
                         && cur_idr_bytes > 0
                         && cur_idr_bytes <= 4_096
                     {
-                        set_capture_blocked_reason("winlogon_requires_service");
+                        set_desktop_blocked_reason("winlogon_requires_service");
                     } else {
                         black_idr_since = None;
                         if cur_idr_bytes > 8_000 {
                             black_recoveries = 0;
-                            set_capture_blocked_reason("");
+                            set_desktop_blocked_reason("");
                         }
                     }
 
@@ -11632,11 +11832,11 @@ fn run_win_capture_encode_loop(
             black_idr_since = None;
             black_recoveries = 0;
             if !first_frame_wd.diagnostic_reported {
-                set_capture_blocked_reason("");
+                set_desktop_blocked_reason("");
             }
         } else if (captured && gdi_frame_all_black) || black_idr_since.is_some() {
             if locked_now && !service_win::is_running_as_system() {
-                set_capture_blocked_reason("winlogon_requires_service");
+                set_desktop_blocked_reason("winlogon_requires_service");
                 black_idr_since = None;
             } else {
                 let now = Instant::now();
@@ -11878,7 +12078,7 @@ fn run_win_capture_encode_loop(
                     } else if cur_idr_sz > 8_000 {
                         black_idr_since = None;
                         black_recoveries = 0;
-                        set_capture_blocked_reason("");
+                        set_desktop_blocked_reason("");
                     }
                 } else if used_vram_path && encoder.is_zero_copy() {
                     consecutive_empty_zero_copy = consecutive_empty_zero_copy.saturating_add(1);
@@ -12297,7 +12497,9 @@ fn activate_solo_vdd_super_res(
                     let final_w = confirmed.width;
                     let final_h = confirmed.height;
                     sr_slot.store(0, Ordering::Release);
-                    let _ = status_tx.send(format!("sr_progress:ready:{final_w}x{final_h}"));
+                    // A VDD mode is now installed, but it has not necessarily
+                    // produced a new encoded frame yet. Report progress only.
+                    let _ = status_tx.send(format!("sr_progress:encoding:{final_w}x{final_h}"));
                     tracing::info!(
                         req_w = w,
                         req_h = h,
@@ -12359,6 +12561,127 @@ fn activate_solo_vdd_super_res(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_primary_scope_drop_closes_only_its_worker_and_normal_close_is_idempotent() {
+        let make_handle = |worker_id| InputWorkerHandle {
+            state: Arc::new((std::sync::Mutex::new(InputQueueState::default()), std::sync::Condvar::new())),
+            perms: qlink_tools::SessionToolPermissions::new(true),
+            diagnostic: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            worker_id,
+        };
+        let old = make_handle(10);
+        let next = make_handle(11);
+        drop(old.clone()); // Ordinary callback handle clone is not the primary guard.
+        assert!(!old.state.0.lock().unwrap().closed);
+        {
+            let _primary = InputWorkerSessionGuard(old.clone());
+            let mut st = old.state.0.lock().unwrap();
+            assert!(st.prepare_enqueue(1));
+            st.latest_mouse = Some((1,0.5,0.5));
+        } // Aborted/dropped primary future follows this same Drop path.
+        let mut st = old.state.0.lock().unwrap();
+        assert!(st.closed && st.release_all && st.latest_mouse.is_none());
+        let generation = st.generation;
+        assert!(st.take_batch().do_release_all);
+        drop(st);
+        old.shutdown(); // Normal cleanup or late duplicate callback.
+        old.release_all(); // Late demote callback cannot reopen the queue.
+        let st = old.state.0.lock().unwrap();
+        assert_eq!(st.generation, generation);
+        assert!(!st.release_all);
+        assert!(!next.state.0.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn input_shutdown_discards_touch_discrete_hover_and_invalidates_inflight_generation() {
+        use qlink_proto::control::{InputEvent, InputKind, MouseButton};
+        let mut st = InputQueueState::default();
+        assert!(st.prepare_enqueue(7));
+        st.target_monitor = Some((0,0,1920,1080));
+        st.latest_mouse = Some((10,0.5,0.5));
+        st.enqueue_discrete(InputEvent { event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true, input_seq: 0 })) });
+        st.touch_frames.push_back(qlink_proto::media::FastTouchDatagram { seq: 4, contacts: Vec::new() });
+        let old_generation = st.generation;
+        let old_receipt = st.cap_epoch;
+        st.request_release(true);
+        assert!(!st.batch_is_current(old_generation, old_receipt));
+        assert!(st.discrete.is_empty() && st.touch_frames.is_empty() && st.latest_mouse.is_none());
+        assert!(!st.prepare_enqueue(8));
+        // Even direct queue callers cannot append to a terminal worker.
+        st.enqueue_discrete(InputEvent { event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true, input_seq: 0 })) });
+        let batch = st.take_batch();
+        assert!(batch.closed && batch.do_release_all);
+        assert!(batch.discrete_ev.is_none() && batch.touch_ev.is_none() && batch.mouse_opt.is_none() && batch.mon_opt.is_none());
+    }
+
+    #[test]
+    fn input_release_precedes_new_generation_without_reordering_its_click() {
+        use qlink_proto::control::{InputEvent, InputKind, MouseButton};
+        let mut st = InputQueueState::default();
+        assert!(st.prepare_enqueue(7));
+        st.latest_mouse = Some((10,0.1,0.1));
+        let old = st.take_batch();
+        st.request_release(false);
+        assert!(!st.batch_is_current(old.generation, old.cap_epoch));
+        assert!(st.prepare_enqueue(7));
+        st.target_monitor = Some((0,0,1920,1080));
+        st.latest_mouse = Some((11,0.9,0.8));
+        st.enqueue_discrete(InputEvent { event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true, input_seq: 0 })) });
+        let release = st.take_batch();
+        assert!(release.do_release_all && !release.closed);
+        assert!(release.mouse_opt.is_none() && release.discrete_ev.is_none() && release.mon_opt.is_none());
+        let click = st.take_batch();
+        assert!(!click.do_release_all);
+        assert_eq!(click.mouse_opt, Some((11,0.9,0.8)));
+        assert_eq!(click.mon_opt, Some((0,0,1920,1080)));
+        assert!(matches!(click.discrete_ev.unwrap().event, Some(InputKind::MouseButton(_))));
+        assert!(st.batch_is_current(click.generation, click.cap_epoch));
+    }
+
+    #[test]
+    fn input_permission_epoch_change_flushes_old_batch_and_revocation_cannot_replay() {
+        let perms = qlink_tools::SessionToolPermissions::new(true);
+        let epoch = input_permission_epoch(&perms).unwrap();
+        let mut st = InputQueueState::default();
+        assert!(st.prepare_enqueue(epoch));
+        st.latest_mouse = Some((1,0.1,0.1));
+        let old = st.take_batch();
+        perms.set_controller(false);
+        assert_eq!(input_permission_epoch(&perms), None);
+        perms.set_controller(true);
+        let next = input_permission_epoch(&perms).unwrap();
+        assert_ne!(next, epoch);
+        assert!(st.prepare_enqueue(next));
+        st.touch_frames.push_back(qlink_proto::media::FastTouchDatagram { seq: 2, contacts: Vec::new() });
+        assert!(!st.batch_is_current(old.generation, old.cap_epoch));
+        assert!(st.take_batch().do_release_all);
+        let touch = st.take_batch();
+        assert!(touch.touch_ev.is_some());
+        assert!(st.batch_is_current(touch.generation, touch.cap_epoch));
+    }
+
+    #[test]
+    fn input_shutdown_generation_and_owner_lease_prevent_late_old_release() {
+        let gate = input_injection_lease::InputInjectionLease::default();
+        let old = gate.allocate();
+        let next = gate.allocate();
+        assert!(gate.wait_acquire(old, Duration::ZERO));
+        let mut st = InputQueueState::default();
+        assert!(st.prepare_enqueue(1));
+        st.latest_mouse = Some((1,0.1,0.1));
+        let pending = st.take_batch();
+        st.request_release(true);
+        assert!(!st.batch_is_current(pending.generation, pending.cap_epoch));
+        assert!(st.take_batch().do_release_all);
+        assert!(!gate.wait_acquire(next, Duration::ZERO));
+        let mut releases = 0;
+        assert_eq!(gate.release_owned(old, || { releases += 1; true }), input_injection_lease::ReleaseOutcome::Released);
+        assert!(gate.wait_acquire(next, Duration::ZERO));
+        assert_eq!(gate.release_owned(old, || { releases += 1; true }), input_injection_lease::ReleaseOutcome::NotOwner);
+        assert_eq!(releases, 1);
+        assert!(gate.wait_acquire(next, Duration::ZERO));
+    }
 
     #[test]
     fn interaction_backlog_keeps_click_position_and_drag_sequence() {
@@ -13941,17 +14264,22 @@ mod tests {
         assert!(!is_winlogon_access_denied("DXGI_ERROR_WAIT_TIMEOUT"));
 
         // HostStatus tags 32–36 population
-        set_capture_blocked_reason("winlogon_requires_service");
+        let producer = host_status_truth::FirstFrameDiagnostic::default();
+        set_desktop_blocked_reason("winlogon_requires_service");
         // Clearing first-frame timeout MUST NOT wipe lock-screen/service-permission reasons.
-        clear_first_frame_timeout_blocked_reason();
+        producer.report("first_frame_timeout:zero_frames_after_gdi_sw_fallback:display=0");
+        producer.clear();
         let mut hs = qlink_proto::control::HostStatus::default();
-        populate_host_status_metadata(&mut hs);
+        populate_host_status_metadata(&mut hs, &producer);
         assert_eq!(hs.host_app_version, remote_update::current_app_version());
         assert_eq!(hs.host_os_platform, "windows");
         assert_eq!(hs.capture_blocked_reason, "winlogon_requires_service");
-        set_capture_blocked_reason("first_frame_timeout:zero_frames_after_gdi_sw_fallback:display=0");
-        clear_first_frame_timeout_blocked_reason();
-        populate_host_status_metadata(&mut hs);
+        set_desktop_blocked_reason("");
+        producer.report("first_frame_timeout:zero_frames_after_gdi_sw_fallback:display=0");
+        populate_host_status_metadata(&mut hs, &producer);
+        assert_eq!(hs.capture_blocked_reason, "first_frame_timeout:zero_frames_after_gdi_sw_fallback:display=0");
+        producer.clear();
+        populate_host_status_metadata(&mut hs, &producer);
         assert_eq!(hs.capture_blocked_reason, "");
 
         // GDI all-black pixel sampling helper
@@ -14176,6 +14504,22 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_watchdog_pauses_diagnostic_if_locked_after_fallback() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+        assert_eq!(wd.poll(t0, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.poll(t0 + Duration::from_millis(2500), true, false),
+                   FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(3), true, true), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.poll(t0 + Duration::from_secs(20), true, true), FirstFrameWatchdogAction::None);
+        let unlock = t0 + Duration::from_secs(21);
+        assert_eq!(wd.poll(unlock, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.poll(unlock + Duration::from_millis(2999), true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.poll(unlock + Duration::from_secs(3), true, false),
+                   FirstFrameWatchdogAction::ReportDiagnosticBlocked);
+    }
+
+    #[test]
     fn first_frame_watchdog_triggers_fallback_once_at_2_5s_and_reports_diag_after_3_0s() {
         let t0 = Instant::now();
         let mut wd = FirstFrameWatchdog::default();
@@ -14218,7 +14562,7 @@ mod tests {
         );
 
         // Verify diagnostic reason formatting cleanly (without mutating the global
-        // CAPTURE_BLOCKED_REASON static tested concurrently by c1_c2_host_status_metadata).
+        // DESKTOP_BLOCKED_REASON static tested concurrently by c1_c2_host_status_metadata).
         let reason = format_first_frame_blocked_reason(0, "gdi", "mf_h264_sw", true);
         assert!(reason.starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX));
         assert!(reason.contains("display=0"));
@@ -14275,19 +14619,14 @@ mod tests {
     }
 
     #[test]
-    fn first_frame_timeout_clear_only_clears_timeout_prefix_and_preserves_other_reasons() {
-        let mut timeout_reason =
-            format_first_frame_blocked_reason(0, "gdi", "mf_h264_sw", true);
-        assert!(clear_first_frame_timeout_reason_in(&mut timeout_reason));
-        assert!(timeout_reason.is_empty());
-
-        let mut winlogon_reason = "winlogon_requires_service".to_string();
-        assert!(!clear_first_frame_timeout_reason_in(&mut winlogon_reason));
-        assert_eq!(winlogon_reason, "winlogon_requires_service");
-
-        let mut empty_reason = String::new();
-        assert!(!clear_first_frame_timeout_reason_in(&mut empty_reason));
-        assert!(empty_reason.is_empty());
+    fn first_frame_timeout_clear_only_clears_producer_and_preserves_other_reasons() {
+        let producer = host_status_truth::FirstFrameDiagnostic::default();
+        let reason = format_first_frame_blocked_reason(0, "gdi", "mf_h264_sw", true);
+        producer.report(&reason);
+        assert_eq!(host_status_truth::active_capture_reason("", &producer), reason);
+        producer.clear();
+        assert_eq!(host_status_truth::active_capture_reason("", &producer), "");
+        assert_eq!(host_status_truth::active_capture_reason("winlogon_requires_service", &producer), "winlogon_requires_service");
     }
 
     #[test]

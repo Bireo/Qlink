@@ -37,6 +37,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Require pinned production signing identity
+        if: ${{ env.QLINK_CHANNEL == 'prod' }}
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          QLINK_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          QLINK_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          QLINK_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          python3 -B scripts/test-android-release-signature.py
+          python3 -B scripts/verify-android-release-signature.py preflight
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
@@ -66,10 +76,18 @@ jobs:
           QLINK_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           QLINK_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ "$QLINK_CHANNEL" = "prod" ] && [ -z "$ANDROID_KEYSTORE_B64" ]; then
+            echo "::error::Production APK requires the persistent release signing key."
+            exit 1
+          fi
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/qlink-release.jks
-            export QLINK_ANDROID_KEYSTORE_PATH="/tmp/qlink-release.jks"
-            echo "Using persistent release keystore for seamless in-app APK upgrades."
+            umask 077
+            keyfile="$(mktemp)"
+            trap 'rm -f "$keyfile"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$keyfile"
+            test -s "$keyfile"
+            export QLINK_ANDROID_KEYSTORE_PATH="$keyfile"
+            echo "Using persistent release keystore."
           fi
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             FLAVOR_CAP="Dev"
@@ -81,11 +99,12 @@ jobs:
             OUT_APK="Qlink-Android-${RELEASE_FILE_TAG}.apk"
           fi
           gradle "test${FLAVOR_CAP}ReleaseUnitTest" "assemble${FLAVOR_CAP}Release" --no-daemon
-          rm -f /tmp/qlink-release.jks
           cp "app/build/outputs/apk/${FLAVOR_LOW}/release/app-${FLAVOR_LOW}-release.apk" "../../${OUT_APK}"
           echo "OUT_APK=${OUT_APK}" >> $GITHUB_ENV
           echo "FLAVOR_CAP=${FLAVOR_CAP}" >> $GITHUB_ENV
       - name: Verify APK ELF Integrity (No Build Paths, Single .so, 16KB Page Alignment)
+        env:
+          QLINK_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: |
           mkdir -p /tmp/apk_check
           unzip -q "${OUT_APK}" -d /tmp/apk_check
@@ -112,7 +131,13 @@ jobs:
           done
           echo "=== Checking launcher icon ==="
           unzip -l "${OUT_APK}" | grep "ic_launcher" | head -n 10
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${OUT_APK}"
+          apksigner_output="$(mktemp)"
+          trap 'rm -f "$apksigner_output"' EXIT
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${OUT_APK}" > "$apksigner_output"
+          cat "$apksigner_output"
+          if [ "$QLINK_CHANNEL" = "prod" ]; then
+            python3 -B scripts/verify-android-release-signature.py verify "$apksigner_output"
+          fi
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "${OUT_APK}"
           sha256sum "${OUT_APK}" > "${OUT_APK}.sha256"
           echo "APK ELF, signature & resource verification PASSED!"

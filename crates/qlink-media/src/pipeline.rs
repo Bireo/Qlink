@@ -199,8 +199,21 @@ pub enum TryRecvError {
     Disconnected,
 }
 
+struct QueuedFrame<T> {
+    frame: T,
+    enqueued_at: Instant,
+}
+
+/// Local compressed-frame queue only: neither network RTT nor decode/present latency.
+/// Empty queues have no oldest-age sample; zero means a real immediate sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameQueueSnapshot {
+    pub depth: usize,
+    pub oldest_age: Option<Duration>,
+}
+
 struct FrameQueueState<T> {
-    queue: VecDeque<T>,
+    queue: VecDeque<QueuedFrame<T>>,
     needs_idr: bool,
     tx_closed: bool,
     rx_closed: bool,
@@ -245,6 +258,17 @@ pub struct FrameQueueTx<T> {
 
 impl<T> FrameQueueTx<T> {
     pub fn push(&self, frame: T, is_keyframe: bool) -> PushOutcome {
+        self.push_with_timestamp(frame, is_keyframe, None)
+    }
+
+    // Timestamp accepted entries under the queue lock, not before waiting on it.
+    // An explicit timestamp is for deterministic tests, never a network clock.
+    fn push_with_timestamp(
+        &self,
+        frame: T,
+        is_keyframe: bool,
+        timestamp: Option<Instant>,
+    ) -> PushOutcome {
         let outcome = {
             let mut st = self
                 .shared
@@ -257,7 +281,10 @@ impl<T> FrameQueueTx<T> {
             if is_keyframe {
                 let superseded = st.queue.len();
                 st.queue.clear();
-                st.queue.push_back(frame);
+                st.queue.push_back(QueuedFrame {
+                    frame,
+                    enqueued_at: timestamp.unwrap_or_else(Instant::now),
+                });
                 st.needs_idr = false;
                 PushOutcome::Queued { superseded }
             } else if st.needs_idr {
@@ -266,7 +293,10 @@ impl<T> FrameQueueTx<T> {
                 st.needs_idr = true;
                 return PushOutcome::Overflow;
             } else {
-                st.queue.push_back(frame);
+                st.queue.push_back(QueuedFrame {
+                    frame,
+                    enqueued_at: timestamp.unwrap_or_else(Instant::now),
+                });
                 PushOutcome::Queued { superseded: 0 }
             }
         };
@@ -325,7 +355,7 @@ impl<T> FrameQueueRx<T> {
         st.queue.is_empty()
     }
 
-    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+    fn try_recv_entry(&mut self) -> Result<QueuedFrame<T>, TryRecvError> {
         let mut st = self
             .shared
             .state
@@ -338,11 +368,59 @@ impl<T> FrameQueueRx<T> {
         }
     }
 
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        self.try_recv_entry().map(|entry| entry.frame)
+    }
+
+    /// The duration is elapsed local queue residency of this accepted frame.
+    pub fn try_recv_timed(&mut self) -> Result<(T, Duration), TryRecvError> {
+        let mut st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match st.queue.pop_front() {
+            Some(entry) => {
+                let wait = Instant::now().saturating_duration_since(entry.enqueued_at);
+                Ok((entry.frame, wait))
+            }
+            None if st.tx_closed => Err(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
+        }
+    }
+
+    /// Observe current queue depth and actual oldest accepted frame age.
+    pub fn snapshot(&self) -> FrameQueueSnapshot {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        FrameQueueSnapshot {
+            depth: st.queue.len(),
+            oldest_age: st.queue.front().map(|entry| {
+                now.saturating_duration_since(entry.enqueued_at)
+            }),
+        }
+    }
+
     /// Waits for the next frame. Returns `None` once the producer is dropped and the
     /// queue is drained. Cancel-safe: state is re-checked on every call.
     pub async fn recv(&mut self) -> Option<T> {
         loop {
             match self.try_recv() {
+                Ok(f) => return Some(f),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => self.shared.notify.notified().await,
+            }
+        }
+    }
+
+    /// Same SPSC wakeup and cancellation contract as recv(), with local queue wait.
+    pub async fn recv_timed(&mut self) -> Option<(T, Duration)> {
+        loop {
+            match self.try_recv_timed() {
                 Ok(f) => return Some(f),
                 Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => self.shared.notify.notified().await,
@@ -435,6 +513,54 @@ mod frame_queue_tests {
         assert_eq!(rx.recv().await, Some(2));
         assert_eq!(rx.recv().await, None);
         assert!(FrameQueueRx::<u32>::closed().recv().await.is_none());
+    }
+
+    #[test]
+    fn time_receipts_measure_residency_not_depth_or_target_fps() {
+        let (tx, mut rx) = frame_queue(3);
+        assert_eq!(rx.snapshot(), FrameQueueSnapshot { depth: 0, oldest_age: None });
+        let age = Duration::from_secs(2);
+        let start = Instant::now().checked_sub(age).unwrap();
+        assert_eq!(tx.push_with_timestamp(1, true, Some(start)), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(tx.push(2, false), PushOutcome::Queued { superseded: 0 });
+        let snapshot = rx.snapshot();
+        assert_eq!(snapshot.depth, 2);
+        assert!(snapshot.oldest_age.unwrap() >= age);
+        let (frame, waited) = rx.try_recv_timed().unwrap();
+        assert_eq!(frame, 1);
+        assert!(waited >= age);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert_eq!(rx.snapshot().oldest_age, None);
+    }
+
+    #[test]
+    fn keyframe_supersession_replaces_queue_age_and_rejected_frames_do_not_pollute_it() {
+        let (tx, mut rx) = frame_queue(2);
+        let old = Duration::from_secs(60);
+        let start = Instant::now().checked_sub(old).unwrap();
+        assert_eq!(tx.push_with_timestamp(1, true, Some(start)), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(tx.push(2, false), PushOutcome::Queued { superseded: 0 });
+        assert_eq!(tx.push(3, false), PushOutcome::Overflow);
+        assert_eq!(tx.push(4, false), PushOutcome::WaitingForIdr);
+        assert_eq!(rx.snapshot().depth, 2);
+        assert!(rx.snapshot().oldest_age.unwrap() >= old);
+        assert_eq!(tx.push(5, true), PushOutcome::Queued { superseded: 2 });
+        assert_eq!(rx.snapshot().depth, 1);
+        let (frame, waited) = rx.try_recv_timed().unwrap();
+        assert_eq!(frame, 5);
+        assert!(waited < old);
+        assert!(rx.snapshot().oldest_age.is_none());
+    }
+
+    #[tokio::test]
+    async fn timed_recv_cancellation_and_sender_close_preserve_receipts() {
+        let (tx, mut rx) = frame_queue(1);
+        assert!(tokio::time::timeout(Duration::from_millis(1), rx.recv_timed()).await.is_err());
+        tx.push(7, true);
+        drop(tx);
+        let (frame, _) = rx.recv_timed().await.unwrap();
+        assert_eq!(frame, 7);
+        assert!(rx.recv_timed().await.is_none());
     }
 
     #[tokio::test]

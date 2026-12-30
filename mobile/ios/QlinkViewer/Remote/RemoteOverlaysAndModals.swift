@@ -16,55 +16,6 @@ struct IOSRemoteNetworkHudView: View {
         self.store = store
     }
 
-    /// Strictly monotonic RTT -> 5-dot signal quality mapping (lower RTT never yields fewer lit dots).
-    private static func signalDotCount(connected: Bool, stalled: Bool, rttMs: Float) -> Int {
-        guard connected && !stalled else { return 0 }
-        if rttMs < 30 { return 5 }
-        if rttMs < 60 { return 4 }
-        if rttMs < 120 { return 3 }
-        if rttMs < 220 { return 2 }
-        return 1
-    }
-
-    private static func displayAlignedHeight(activeHeight: UInt32, activeDisplayHeight: UInt32?) -> UInt32 {
-        let rawH = activeHeight > 0 ? activeHeight : (activeDisplayHeight ?? 1080)
-        // Restore odd physical display height (e.g. 1179) when H.264/HEVC encoder aligns it to even (1178).
-        if rawH > 0 && rawH % 2 == 0 {
-            if let dispH = activeDisplayHeight, dispH % 2 == 1, abs(Int(dispH) - Int(rawH)) <= 2 {
-                return dispH
-            }
-            let nb = UIScreen.main.nativeBounds
-            let devShort = UInt32(round(min(nb.width, nb.height)))
-            let devLong = UInt32(round(max(nb.width, nb.height)))
-            if devShort % 2 == 1 && abs(Int(devShort) - Int(rawH)) <= 2 {
-                return devShort
-            }
-            if devLong % 2 == 1 && abs(Int(devLong) - Int(rawH)) <= 2 {
-                return devLong
-            }
-        }
-        return rawH
-    }
-
-    @ViewBuilder
-    private func signalDotsView(count: Int, stalled: Bool, relayWarn: Bool) -> some View {
-        let litColor: Color = {
-            if relayWarn { return Color(red: 1.0, green: 0.78, blue: 0.14) }
-            if stalled || count == 0 { return RemotePalette.warningOrange }
-            if count >= 4 { return RemotePalette.onlineGreen }
-            if count >= 2 { return RemotePalette.warningOrange }
-            return RemotePalette.dangerRed
-        }()
-        HStack(spacing: 2.5) {
-            ForEach(0..<5, id: \.self) { idx in
-                Circle()
-                    .fill(idx < count ? litColor : Color.white.opacity(0.22))
-                    .frame(width: 4, height: 4)
-            }
-        }
-        .allowsHitTesting(false)
-    }
-
     private func syncLocalSessionAnchor() {
         if bridge.isConnected && bridge.hasFirstVideoFrame {
             if localSessionAnchor == nil {
@@ -79,20 +30,15 @@ struct IOSRemoteNetworkHudView: View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let now = context.date
             let t = telemetryStore.telemetry
-            let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
-            let encH = Self.displayAlignedHeight(activeHeight: t.activeHeight, activeDisplayHeight: activeDisp?.height)
             let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
             let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
-            let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
             let relayWarn = t.isRelayOnly
             let hwMaxFps = max(60, min(144, Int(UIScreen.main.maximumFramesPerSecond)))
             let expectedMaxFps = min(max(30, store.targetFps), hwMaxFps)
-            let targetFpsVal = Int(t.activeFps > 0 ? t.activeFps : UInt32(expectedMaxFps))
             // Suppress steady-FPS badge during 2.5s FPS/Super-Res transition window and never falsely
             // flag normal 120Hz hardware alignment when user selected 144fps on a 120Hz ProMotion screen.
             let inFpsTransition = store.superResPendingAction != nil
                 || now.timeIntervalSince(store.lastFpsSwitchAt) < 2.5
-            let shownFps = t.displayFps
             let frameAge = bridge.lastSubmittedFrameAt.map { max(0, now.timeIntervalSince($0)) } ?? .infinity
             let anchorDate = store.sessionFirstFrameAt ?? localSessionAnchor
             let sessionAge: TimeInterval = anchorDate.map { max(0, now.timeIntervalSince($0)) } ?? 0
@@ -100,29 +46,44 @@ struct IOSRemoteNetworkHudView: View {
             let hasFreshTelemetry = bridge.lastTelemetryAt != .distantPast
                 && (anchorDate.map { bridge.lastTelemetryAt >= $0.addingTimeInterval(-1.5) } ?? true)
             let telemetryAge: TimeInterval = hasFreshTelemetry ? max(0, now.timeIntervalSince(bridge.lastTelemetryAt)) : 0
+            let metricsCurrent = bridge.isConnected && hasFreshTelemetry && telemetryAge < 2.5
+            // Nil = no current presentation sample, distinct from a real measured zero.
+            let validRendererFps: Float? = t.renderedFps.flatMap { value in
+                value.isFinite && value >= 0 && value <= 1000 ? value : nil
+            }
+            let shownFps = metricsCurrent ? validRendererFps : nil
+            let fpsValue = shownFps.map { String(Int($0.rounded())) } ?? "—"
+            // Only the actual stream height, never this viewer's panel or a fabricated 1080P.
+            let encH = metricsCurrent ? t.activeHeight : 0
+            let heightTag = encH > 0 ? "\(encH)P" : "—P"
+            let resText = "\(heightTag) · \(tierTag)\(srBadge)"
+            let delayEstimate = t.displayFrameDelayMs
+            let delayKnown = metricsCurrent && delayEstimate.isFinite && delayEstimate > 0
+            let rttKnown = metricsCurrent && t.rttMs.isFinite && t.rttMs > 0 && t.rttMs < 3_600_000
+            let rttValue = rttKnown ? String(Int(t.rttMs)) : "—"
             let inConnectGrace = bridge.isConnected && (anchorDate == nil || sessionAge < 3.5)
             let isDeadSocket = bridge.hasFirstVideoFrame
                 && !inConnectGrace
                 && (hasFreshTelemetry ? telemetryAge >= 2.5 : sessionAge >= 4.0)
-            // Treat a connected, live-telemetry, clean link as healthy static idle even when
-            // Windows DXGI pauses output (`frameAge >= 3.5` or `shownFps < 0.5`), keeping live RTT visible.
+            // A live, low-traffic link with few actual presentations and no lost frames
+            // can be static; a configured FPS target or missing presentation sample is not proof.
             let isCleanStatic = bridge.isConnected
                 && !isDeadSocket
                 && hasFreshTelemetry
                 && telemetryAge < 2.5
-                && shownFps < 15.0
+                && shownFps.map { $0 < 0.5 } == true
                 && t.kbps < 650.0
                 && t.lossPct < 1.5
                 && t.fecUnrecFrames == 0
-                && (frameAge >= 1.5 || shownFps < 0.5 || targetFpsVal >= 30)
+                && frameAge >= 1.5
             let isStalledRecovering = bridge.hasFirstVideoFrame
                 && (!bridge.isConnected
                     || isDeadSocket
                     || (!inConnectGrace && frameAge >= 1.5 && !isCleanStatic)
-                    || (!inConnectGrace && shownFps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
+                    || (!inConnectGrace && shownFps.map { $0 < 1.0 } == true && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
             let steadyFpsActive = !inFpsTransition
                 && !isStalledRecovering
-                && shownFps >= 1.0
+                && shownFps.map { abs($0 - Float(t.activeFps)) <= 2.0 } == true
                 && t.activeFps >= 15
                 && Int(t.activeFps) + 2 < expectedMaxFps
             let isStaticIdle = !isStalledRecovering && !inConnectGrace && isCleanStatic
@@ -130,11 +91,6 @@ struct IOSRemoteNetworkHudView: View {
                 ? UInt64(max(0, Int(sessionAge)))
                 : 0
             let effectiveConnectedSecs = max(t.connectedSecs, localElapsedSecs)
-            let signalDots = Self.signalDotCount(
-                connected: bridge.isConnected,
-                stalled: isStalledRecovering,
-                rttMs: t.rttMs
-            )
             let isPad = QlinkOrientationManager.isPad
 
             Button {
@@ -142,7 +98,15 @@ struct IOSRemoteNetworkHudView: View {
             } label: {
                 if compact {
                     HStack(spacing: 5) {
-                        signalDotsView(count: signalDots, stalled: isStalledRecovering, relayWarn: relayWarn)
+                        Circle()
+                            .fill(
+                                relayWarn
+                                    ? RemotePalette.dangerRed
+                                    : (isStalledRecovering
+                                        ? RemotePalette.warningOrange
+                                        : (rttKnown && t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange))
+                            )
+                            .frame(width: 6, height: 6)
                         if relayWarn {
                             Text("纯中转")
                                 .font(.system(size: 9.5, weight: .bold))
@@ -166,7 +130,7 @@ struct IOSRemoteNetworkHudView: View {
                         }
                         Text(isStalledRecovering
                             ? "-- ms · 恢复中"
-                            : (isStaticIdle ? "\(Int(t.rttMs))ms · 静止(\(String(targetFpsVal)))" : "\(Int(t.rttMs))ms · \(Int(shownFps.rounded()))fps"))
+                            : (isStaticIdle ? "\(rttValue)ms · \(fpsValue)fps (可能静止)" : "\(rttValue)ms · \(fpsValue)fps"))
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(
@@ -188,33 +152,34 @@ struct IOSRemoteNetworkHudView: View {
                             )
                     )
                 } else {
-                    let kbpsStr = isStalledRecovering
+                    let kbpsStr = (isStalledRecovering || !metricsCurrent)
                         ? "-- Kbps"
                         : (t.kbps >= 1000
                             ? String(format: "%.1f Mbps", t.kbps / 1000.0)
                             : String(format: "%.1f Kbps", t.kbps))
                     let fpsLine: String = {
                         if isStalledRecovering {
-                            return "0 fps (恢复中)"
+                            return "\(fpsValue) fps (恢复中)"
                         } else if steadyFpsActive {
-                            return "\(Int(shownFps.rounded())) fps (稳帧\(t.activeFps))"
+                            return "\(fpsValue) fps (稳帧\(t.activeFps))"
                         } else if isStaticIdle {
-                            return "\(Int(shownFps.rounded())) fps (静止·\(String(targetFpsVal)))"
+                            return "\(fpsValue) fps (可能静止)"
                         } else {
-                            return "\(Int(shownFps.rounded())) fps"
+                            return "\(fpsValue) fps"
                         }
                     }()
                     let lines: [String] = {
                         var arr = [
+                            store.formattedDuration(effectiveConnectedSecs),
                             t.routeName,
                             fpsLine,
                             kbpsStr,
-                            isStalledRecovering ? "-- ms" : "\(Int(t.rttMs)) ms",
-                            isStalledRecovering ? "-- ms frm." : String(format: "%.1f ms frm.", t.displayFrameDelayMs),
-                            isStalledRecovering ? "-- loss" : String(format: "%.1f%% loss", t.lossPct),
+                            isStalledRecovering ? "-- ms" : "\(rttValue) ms",
+                            (isStalledRecovering || !delayKnown) ? "-- ms frm." : String(format: "≈%.1f ms frm.", delayEstimate),
+                            (isStalledRecovering || !metricsCurrent) ? "-- loss" : String(format: "%.1f%% loss", t.lossPct),
                             resText,
                         ]
-                        if !isStalledRecovering && t.segmentedSumMs > 0.1 {
+                        if !isStalledRecovering && metricsCurrent && t.segmentedSumMs > 0.1 {
                             if t.decP50Ms >= 0.05 {
                                 arr.append(
                                     String(
@@ -266,14 +231,6 @@ struct IOSRemoteNetworkHudView: View {
                                 .background(Color(red: 0.08, green: 0.52, blue: 1.0).opacity(0.24), in: Capsule())
                                 .padding(.bottom, 1)
                                 .allowsHitTesting(false)
-                        }
-                        HStack(spacing: 5) {
-                            Text(store.formattedDuration(effectiveConnectedSecs))
-                                .font(.system(size: isPad ? 10.5 : 9.5, weight: .regular, design: .monospaced))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .foregroundStyle(Color.white.opacity(0.88))
-                            signalDotsView(count: signalDots, stalled: isStalledRecovering, relayWarn: relayWarn)
                         }
                         // Stable positional identity (`id: \.offset`) prevents SwiftUI from running
                         // insert/remove slide animations on text changes during external `withAnimation` calls!
@@ -1234,10 +1191,6 @@ struct IOSOnboardingGuideOverlay: View {
                                 .frame(maxWidth: isLandscape ? 580 : .infinity)
                                 .frame(height: isLandscape ? 78 : 92)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                Text("通过\(barName)可快速切出键盘、控制中心与窗口操作")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(RemotePalette.textSecondary)
-                                    .multilineTextAlignment(.center)
                             }
                         } else {
                             VStack(spacing: isLandscape ? 10 : 14) {
@@ -1335,6 +1288,7 @@ struct IOSLightFileTransferSheet: View {
     let forceRelay: Bool
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
+    @State private var viewToolsReceipt: ToolRequestReceipt
     let onDismiss: () -> Void
 
     init(
@@ -1351,6 +1305,7 @@ struct IOSLightFileTransferSheet: View {
         self.forceRelay = forceRelay
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
         self.onDismiss = onDismiss
     }
 
@@ -1377,18 +1332,22 @@ struct IOSLightFileTransferSheet: View {
     }
 
     private func loadDir(_ path: String) {
+        let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard bridge.isToolsRequestCurrent(receipt) else { return }
         loading = true
         statusBanner = nil
         loadError = nil
         Task {
             do {
-                let listing = try await bridge.listRemoteDir(hubUrl: hubWsUrl, targetId: targetId, remotePath: path, forceRelay: forceRelay)
+                let listing = try await bridge.listRemoteDir(hubUrl: hubWsUrl, targetId: targetId, remotePath: path, forceRelay: forceRelay, receipt: receipt)
+                guard bridge.isToolsRequestCurrent(receipt) else { return }
                 remotePath = listing.path
                 entries = listing.entries.sorted { a, b in
                     if a.is_dir != b.is_dir { return a.is_dir }
                     return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
                 }
             } catch {
+                guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
                 loadError = error.localizedDescription
                 statusBanner = "目录读取失败：\(error.localizedDescription)"
             }
@@ -1443,7 +1402,7 @@ struct IOSLightFileTransferSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
-            if let prog = telemetryStore.activeFileTransfer, prog.state == "running" {
+            if bridge.isToolsRequestCurrent(viewToolsReceipt), let prog = telemetryStore.activeFileTransfer, prog.state == "running" {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.75)
@@ -1453,7 +1412,7 @@ struct IOSLightFileTransferSheet: View {
                             .lineLimit(1)
                         Spacer()
                         Button {
-                            bridge.pauseFileTransfer()
+                            bridge.pauseFileTransfer(prog)
                         } label: {
                             Text("暂停")
                                 .font(.system(size: 11, weight: .semibold))
@@ -1463,6 +1422,7 @@ struct IOSLightFileTransferSheet: View {
                                 .background(Color.orange, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(prog.toolsGeneration == nil)
                     }
                     ProgressView(value: prog.fraction)
                         .tint(RemotePalette.primaryBlue)
@@ -1599,9 +1559,12 @@ struct IOSLightFileTransferSheet: View {
                                 let cleanName = safeName.isEmpty ? "download.bin" : safeName
                                 let dst = downloadsDir.appendingPathComponent(cleanName)
                                 let partDst = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
+                                let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+                                guard bridge.isToolsRequestCurrent(receipt) else { return }
                                 Task {
                                     do {
-                                        let bytes = try await bridge.downloadRemoteFile(hubUrl: hubWsUrl, targetId: targetId, remotePath: next, localPath: partDst.path, forceRelay: forceRelay)
+                                        let bytes = try await bridge.downloadRemoteFile(hubUrl: hubWsUrl, targetId: targetId, remotePath: next, localPath: partDst.path, forceRelay: forceRelay, receipt: receipt)
+                                        guard bridge.isToolsRequestCurrent(receipt) else { return }
                                         inProgress.removeAll { $0 == "下载中：\(entry.name)" }
                                         if bytes == -2 {
                                             statusBanner = "已暂停下载：\(entry.name)（再次点击自动断点续传）"
@@ -1616,6 +1579,7 @@ struct IOSLightFileTransferSheet: View {
                                             shareFileUrl = dst
                                         }
                                     } catch {
+                                        guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
                                         inProgress.removeAll { $0 == "下载中：\(entry.name)" }
                                         statusBanner = "下载失败（已保留断点）：\(error.localizedDescription)"
                                     }
@@ -1660,6 +1624,8 @@ struct IOSLightFileTransferSheet: View {
         }
         .fileImporter(isPresented: $showDocPicker, allowedContentTypes: [.item]) { res in
             guard case .success(let url) = res else { return }
+            let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+            guard bridge.isToolsRequestCurrent(receipt) else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             let name = url.lastPathComponent
@@ -1671,11 +1637,13 @@ struct IOSLightFileTransferSheet: View {
             inProgress.append("上传中：\(name)")
             Task {
                 do {
-                    let bytes = try await bridge.uploadLocalFile(hubUrl: hubWsUrl, targetId: targetId, localPath: tmp.path, remotePath: remoteDest, forceRelay: forceRelay)
+                    let bytes = try await bridge.uploadLocalFile(hubUrl: hubWsUrl, targetId: targetId, localPath: tmp.path, remotePath: remoteDest, forceRelay: forceRelay, receipt: receipt)
+                    guard bridge.isToolsRequestCurrent(receipt) else { return }
                     inProgress.removeAll { $0 == "上传中：\(name)" }
                     sent.insert("\(name) (\(max(1, bytes / 1024)) KB)", at: 0)
                     statusBanner = "上传成功：\(name)"
                 } catch {
+                    guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
                     inProgress.removeAll { $0 == "上传中：\(name)" }
                     statusBanner = "上传失败：\(error.localizedDescription)"
                 }
@@ -1798,18 +1766,55 @@ struct IOSRemoteTerminalSheet: View {
     let onDismiss: () -> Void
 
     @State private var cmdDraft = ""
+    @State private var terminalOwner = UUID()
+    @State private var terminalTicket: UInt64? = nil
+    private let terminalSessionId = "ios-main"
+
+    private var ownsOutput: Bool {
+        bridge.ptyMatches(targetId: targetId, sessionId: terminalSessionId, owner: terminalOwner)
+    }
+
+    private var terminalOutput: String { ownsOutput ? bridge.ptyOutput : "" }
+    private var terminalError: String? { ownsOutput ? bridge.ptyError : nil }
+
+    private var terminalDisconnected: Bool {
+        guard ownsOutput else { return false }
+        if bridge.ptyPhase == .exited { return true }
+        guard let ticket = terminalTicket, bridge.ptyPhase != .failed else { return false }
+        return !bridge.ptyMatches(targetId: targetId, sessionId: terminalSessionId,
+                                  owner: terminalOwner, requestTicket: ticket)
+    }
+
+    private var terminalFailed: Bool { ownsOutput && (terminalError != nil || bridge.ptyPhase == .failed) }
+
+    private var displayedTerminalError: String? {
+        terminalError ?? (terminalFailed ? "终端连接失败" : (terminalDisconnected ? "终端连接已断开" : nil))
+    }
+
+    private var canSend: Bool {
+        guard let ticket = terminalTicket, bridge.ptyConnected else { return false }
+        return bridge.ptyMatches(targetId: targetId, sessionId: terminalSessionId,
+                                 owner: terminalOwner, requestTicket: ticket)
+    }
+
+    private var terminalTitle: String {
+        if canSend { return "远程终端 (已连接)" }
+        if terminalFailed { return "远程终端 (连接失败)" }
+        if terminalDisconnected { return "远程终端 (已断开)" }
+        return "远程终端 (连接中...)"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             RemoteDrawerHeaderView(
-                title: bridge.ptyConnected ? "远程终端 (已连接)" : (bridge.ptyError != nil ? "远程终端 (连接失败)" : "远程终端 (连接中...)"),
+                title: terminalTitle,
                 onBack: {
-                    bridge.closePty()
+                    closeOwnedTerminal()
                     onDismiss()
                 }
             )
 
-            if let err = bridge.ptyError {
+            if let err = displayedTerminalError {
                 HStack(spacing: 8) {
                     Text(err)
                         .font(.system(size: 11.5))
@@ -1817,9 +1822,9 @@ struct IOSRemoteTerminalSheet: View {
                         .lineLimit(2)
                     Spacer()
                     Button("重试连接") {
-                        Task {
-                            _ = await bridge.openPty(hubUrl: hubWsUrl, targetId: targetId, sessionId: "ios-main", cols: 90, rows: 28, forceRelay: forceRelay)
-                        }
+                        closeOwnedTerminal()
+                        terminalTicket = nil
+                        terminalOwner = UUID()
                     }
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
@@ -1834,21 +1839,24 @@ struct IOSRemoteTerminalSheet: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(bridge.ptyOutput.isEmpty ? "正在连接 Windows ConPTY 持久化终端..." : bridge.ptyOutput)
+                    Text(terminalOutput.isEmpty
+                         ? (canSend ? "等待终端输出..." : (displayedTerminalError != nil ? "终端未连接" : "正在连接 Windows ConPTY 持久化终端..."))
+                         : terminalOutput)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(Color(red: 0.90, green: 0.93, blue: 0.96))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
                         .id("bottom")
                 }
-                .onChange(of: bridge.ptyOutput.count) { _ in
+                .onChange(of: terminalOutput.count) { _ in
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
 
             HStack(spacing: 6) {
                 ForEach([("Ctrl+C", "\u{03}"), ("Tab", "\t"), ("Esc", "\u{1B}"), ("Clear", "cls\r\n")], id: \.0) { lbl, seq in
-                    Button(lbl) { bridge.writePty(seq) }
+                    Button(lbl) { sendOwned(seq) }
+                        .disabled(!canSend)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 9)
@@ -1871,6 +1879,7 @@ struct IOSRemoteTerminalSheet: View {
                     .onSubmit { sendCmd() }
 
                 Button("执行") { sendCmd() }
+                    .disabled(!canSend)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -1881,17 +1890,40 @@ struct IOSRemoteTerminalSheet: View {
         }
         .background(Color(red: 0.05, green: 0.067, blue: 0.09).ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .task {
-            if !bridge.ptyConnected {
-                _ = await bridge.openPty(hubUrl: hubWsUrl, targetId: targetId, sessionId: "ios-main", cols: 90, rows: 28, forceRelay: forceRelay)
+        .task(id: "\(targetId)|\(terminalOwner.uuidString)") {
+            let owner = terminalOwner
+            let target = targetId
+            terminalTicket = nil
+            // The session is persistent per target; the UI owner and native ticket are per request.
+            let ticket = await bridge.openPtyTicket(hubUrl: hubWsUrl, targetId: target,
+                                                     sessionId: terminalSessionId, cols: 90, rows: 28,
+                                                     forceRelay: forceRelay, owner: owner)
+            guard !Task.isCancelled, terminalOwner == owner, targetId == target else {
+                bridge.closePty(targetId: target, sessionId: terminalSessionId, owner: owner, requestTicket: ticket)
+                return
             }
+            terminalTicket = ticket
         }
+        .onChange(of: targetId) { _ in cmdDraft = "" }
+        .onDisappear { closeOwnedTerminal() }
+    }
+
+    private func closeOwnedTerminal() {
+        bridge.closePty(targetId: targetId, sessionId: terminalSessionId,
+                        owner: terminalOwner, requestTicket: terminalTicket)
+    }
+
+    private func sendOwned(_ data: String) {
+        guard canSend, let ticket = terminalTicket else { return }
+        bridge.writePty(data, targetId: targetId, sessionId: terminalSessionId,
+                        owner: terminalOwner, requestTicket: ticket)
     }
 
     private func sendCmd() {
+        guard canSend else { return }
         let line = cmdDraft + "\r\n"
+        sendOwned(line)
         cmdDraft = ""
-        bridge.writePty(line)
     }
 }
 
@@ -1902,6 +1934,16 @@ struct IOSPortForwardSheet: View {
     let forceRelay: Bool
     @ObservedObject var bridge: QlinkBridge
     let onDismiss: () -> Void
+    @State private var viewToolsReceipt: ToolRequestReceipt
+
+    init(hubWsUrl: String, targetId: String, forceRelay: Bool, bridge: QlinkBridge, onDismiss: @escaping () -> Void) {
+        self.hubWsUrl = hubWsUrl
+        self.targetId = targetId
+        self.forceRelay = forceRelay
+        self.bridge = bridge
+        self.onDismiss = onDismiss
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
+    }
 
     @State private var localPortStr = "18080"
     @State private var remoteHost = "127.0.0.1"
@@ -1909,7 +1951,8 @@ struct IOSPortForwardSheet: View {
     @State private var feedback: String? = nil
 
     var body: some View {
-        VStack(spacing: 0) {
+        let scopedForwards = bridge.isToolsRequestCurrent(viewToolsReceipt) ? bridge.portForwards : []
+        return VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "端口映射 / 内网穿透", onBack: onDismiss)
             ScrollView {
                 VStack(spacing: 12) {
@@ -1929,11 +1972,16 @@ struct IOSPortForwardSheet: View {
                                 feedback = "请输入有效目标端口 (1-65535)"
                                 return
                             }
+                            let receipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+                            let host = remoteHost
+                            guard bridge.isToolsRequestCurrent(receipt) else { return }
                             Task {
                                 do {
-                                    let entry = try await bridge.startPortForward(hubUrl: hubWsUrl, targetId: targetId, localPort: lp, remoteHost: remoteHost, remotePort: rp, forceRelay: forceRelay)
+                                    let entry = try await bridge.startPortForward(hubUrl: hubWsUrl, targetId: targetId, localPort: lp, remoteHost: host, remotePort: rp, forceRelay: forceRelay, receipt: receipt)
+                                    guard bridge.isToolsRequestCurrent(receipt) else { return }
                                     feedback = "隧道已建立：\(entry.summary)"
                                 } catch {
+                                    guard bridge.isToolsRequestCurrent(receipt), !(error is CancellationError) else { return }
                                     feedback = "启动失败：\(error.localizedDescription)"
                                 }
                             }
@@ -1953,20 +2001,21 @@ struct IOSPortForwardSheet: View {
                     .padding(12)
                     .remoteCard()
 
-                    RemoteSectionHeader(title: "运行中的隧道 (\(bridge.portForwards.count))")
+                    RemoteSectionHeader(title: "运行中的隧道 (\(scopedForwards.count))")
                     VStack(spacing: 0) {
-                        if bridge.portForwards.isEmpty {
+                        if scopedForwards.isEmpty {
                             Text("暂无活跃端口映射").font(.system(size: 12.5)).foregroundStyle(RemotePalette.textSecondary)
                                 .frame(maxWidth: .infinity).padding(14)
                         } else {
-                            ForEach(bridge.portForwards) { pf in
+                            ForEach(scopedForwards) { pf in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(pf.summary).font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
                                         Text("本机访问 http://127.0.0.1:\(pf.localPort)").font(.system(size: 11)).foregroundStyle(RemotePalette.textSecondary)
                                     }
                                     Spacer()
-                                    Button("停止") { bridge.stopPortForward(localPort: pf.localPort) }
+                                    Button("停止") { bridge.stopPortForward(pf) }
+                                        .disabled(pf.toolsGeneration == nil)
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(RemotePalette.dangerRed)
                                 }
@@ -1988,6 +2037,7 @@ struct IOSPortForwardSheet: View {
 /// Standard "更多工具" Sheet (Reorderable + WoL/Reboot/Shutdown, Zero Liquid Glass).
 struct IOSLightMoreToolsSheet: View {
     let online: Bool
+    let remoteControlAvailable: Bool
     @Binding var toolOrder: [String]
     let onAction: (String) -> Void
     let onDismiss: () -> Void
@@ -2039,7 +2089,7 @@ struct IOSLightMoreToolsSheet: View {
                 VStack(spacing: 10) {
                     VStack(spacing: 0) {
                         ForEach(Array(toolOrder.prefix(3).enumerated()), id: \.element) { idx, key in
-                            toolRow(key: key, idx: idx, enabled: true)
+                            toolRow(key: key, idx: idx, enabled: toolEnabled(key))
                             if idx < 2 { Divider().padding(.horizontal, 14) }
                         }
                     }
@@ -2048,8 +2098,7 @@ struct IOSLightMoreToolsSheet: View {
                     VStack(spacing: 0) {
                         ForEach(Array(toolOrder.dropFirst(3).enumerated()), id: \.element) { offset, key in
                             let idx = offset + 3
-                            let enabled = (key == "wol") ? !online : online
-                            toolRow(key: key, idx: idx, enabled: enabled)
+                            toolRow(key: key, idx: idx, enabled: toolEnabled(key))
                             if offset < toolOrder.dropFirst(3).count - 1 { Divider().padding(.horizontal, 14) }
                         }
                     }
@@ -2059,6 +2108,14 @@ struct IOSLightMoreToolsSheet: View {
             }
         }
         .background(RemotePalette.lightBg.ignoresSafeArea())
+    }
+
+    private func toolEnabled(_ key: String) -> Bool {
+        switch key {
+        case "files": return online
+        case "wol": return !online
+        default: return remoteControlAvailable
+        }
     }
 
     private func toolRow(key: String, idx: Int, enabled: Bool) -> some View {
@@ -2090,5 +2147,6 @@ struct IOSLightMoreToolsSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled && !reordering)
     }
 }

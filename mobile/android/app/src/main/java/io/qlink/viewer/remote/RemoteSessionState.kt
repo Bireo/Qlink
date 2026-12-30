@@ -87,6 +87,7 @@ data class RemoteDisplayItem(
 
 data class ExtendedTelemetry(
     val routeName: String = "连接中",
+    val routeCode: Int? = null,
     val isRelayOnly: Boolean = false,
     val rttMs: Float = 0f,
     val frameDelayMs: Float = 0f,
@@ -106,26 +107,29 @@ data class ExtendedTelemetry(
     val connectedSecs: Long = 0L,
     val hostIp: String = "-",
     val clientIp: String = "-",
-    val codecName: String = "H264",
-    val captureMode: String = "DXGI",
+    val codecName: String = "-",
+    val captureMode: String = "-",
     val encoderName: String = "",
     val activeWidth: Int = 0,
     val activeHeight: Int = 0,
     val activeFps: Int = 0,
-    val resolutionLabel: String = "1080P",
-    val networkTypeLabel: String = "Wi-Fi",
+    val resolutionLabel: String = "-",
+    val networkTypeLabel: String = "-",
 ) {
-    /** Real rendered FPS when reported (>0), falling back to submitted FPS, then transport FPS. */
-    val displayFps: Float
-        get() = when {
-            renderedFps != null && renderedFps > 0f -> renderedFps
-            submittedFps > 0f -> submittedFps
-            else -> fps
-        }
+    /** No transport/submission fallback: neither proves Android presented a frame. */
+    val displayFps: Float?
+        get() = renderedFps?.takeIf { it.isFinite() && it >= 0f }
+
+    val displayFpsText: String
+        get() = displayFps?.toInt()?.toString() ?: "--"
 
     /** Additive one-way pipeline latency segments (capture + encode + net/FEC + decode + present). */
     val additiveLatencyTotalMs: Float
         get() = capP50Ms + encP50Ms + netFecP50Ms + decP50Ms + presentP50Ms
+
+    val estimatedFrameDelayText: String
+        get() = effectiveFrameDelayMs.takeIf { it.isFinite() && it > 0.05f }
+            ?.let { "≈${it.toInt()} ms" } ?: "-- ms"
 
     val hasLatencyBreakdown: Boolean
         get() = additiveLatencyTotalMs > 0.05f
@@ -161,8 +165,20 @@ class RemoteSessionController(
     var showDrawer by mutableStateOf(false)
     @Volatile
     var lastVideoFrameAtMs: Long = 0L
+    @Volatile var lastReceivedVideoCodec = -1
+    internal val decoderCallbacks = io.qlink.viewer.DecoderCallbacks()
+    internal var decoderTransport by mutableStateOf<io.qlink.viewer.DecoderTransport?>(null)
+        private set
+    internal fun bindDecoderTransport(stamp: io.qlink.viewer.DecoderTransport?) {
+        decoderCallbacks.transport(stamp)
+        decoderTransport = stamp
+    }
+    var localLatchedSize: (() -> Pair<Int, Int>?)? = null
+    private var hostOutput by mutableStateOf<io.qlink.viewer.HostOutputEvidence?>(null)
+    var localTextureFps: (() -> Float?)? = null
     @Volatile
     var lastTelemetryAtMs: Long = 0L
+    @Volatile var lastExtendedTelemetryElapsed: Long = -10_000L
     /** Monotonic elapsedRealtime lease during which external pickers/permissions must NOT trigger background auto-disconnect. */
     @Volatile
     var suppressBackgroundDisconnectUntilMs: Long = 0L
@@ -226,6 +242,11 @@ class RemoteSessionController(
     var superResPendingAction by mutableStateOf<String?>(null)
 
     // One-click Remote Host Update state (pure-black progress overlay + auto-reconnect)
+    private var currentHostSession: io.qlink.viewer.SessionStamp? = null
+    private var updateFrom: io.qlink.viewer.SessionStamp? = null
+    private var expectedUpdateVersion by mutableStateOf<String?>(null)
+    private var returnedHost by mutableStateOf<io.qlink.viewer.HostVersionReceipt?>(null)
+    val hostUpdateVersionConfirmed: Boolean get() = io.qlink.viewer.UpdateEvidence.verified(updateFrom, expectedUpdateVersion, returnedHost)
     var hostUpdateActive by mutableStateOf(false)
     var hostUpdateStatusText by mutableStateOf("")
     var hostUpdateProgress by mutableFloatStateOf(0f)
@@ -281,6 +302,30 @@ class RemoteSessionController(
     var toolbarCollapsed by mutableStateOf(autoHideToolbar == AutoHideToolbarMode.ALWAYS)
 
     // Assist auth challenge state
+    private val assistFence = io.qlink.viewer.AssistPromptFence()
+    internal var assistTicket by mutableStateOf<io.qlink.viewer.AssistTicket?>(null)
+        private set
+    internal var assistSubmitting by mutableStateOf(false)
+        private set
+    internal fun clearAssistPrompt() {
+        assistFence.clear()
+        assistTicket = null
+        assistSubmitting = false
+        authChallengeRequired = false
+    }
+    internal fun submitAssistPrompt(ticket: io.qlink.viewer.AssistTicket?, code: String): Boolean {
+        if (ticket == null || !assistFence.current(ticket) || assistSubmitting || code.isBlank()) return false
+        when (nativeClient.submitAssistCode(code, ticket)) {
+            0 -> { assistSubmitting = true; authRejectedMessage = null; return true }
+            1 -> {
+                clearAssistPrompt()
+                authChallengeRequired = true
+                authRejectedMessage = "验证码请求已过期，请重新连接"
+            }
+            else -> authRejectedMessage = "未能发送验证码，请重试"
+        }
+        return false
+    }
     var authChallengeRequired by mutableStateOf(false)
     var authRejectedMessage by mutableStateOf<String?>(null)
     // Compact top-center control request capsule ("C 想控制此设备")
@@ -301,10 +346,45 @@ class RemoteSessionController(
     var lastFrameCursorOmitted by mutableStateOf(false)
     var supportsCursorOmittedFlag by mutableStateOf(false)
     var ptyOutput by mutableStateOf("")
+    var connectionFailed by mutableStateOf(false)
     var ptyConnected by mutableStateOf(false)
     var ptyError by mutableStateOf<String?>(null)
+    var ptyEnded by mutableStateOf(false)
+    private val ptyGate = io.qlink.viewer.PtyEventGate()
+    private val sessionEvents = io.qlink.viewer.SessionEventFence()
+
+    fun beginPtyEvents(): Long {
+        val ticket = ptyGate.begin()
+        ptyEnded = false
+        ptyConnected = false
+        ptyError = null
+        ptyOutput = ""
+        return ticket
+    }
+
+    fun currentPtyTicket(ticket: Long) = ptyGate.current(ticket)
+    fun ptyCommandsReady(ticket: Long) = ptyGate.canSend(ticket, ptyConnected)
+
+    fun endPtyEvents(ticket: Long) {
+        val fence = ptyGate.retire(ticket) ?: return
+        ptyConnected = false
+        nativeClient.ptyClose(fence)
+    }
     var activeFileTransfer by mutableStateOf<FileTransferProgress?>(null)
     val portForwards = mutableStateListOf<ActivePortForward>()
+    internal val toolAccount = io.qlink.viewer.ToolAccountFence()
+    internal var transferAccountKey: String = "guest:" + java.util.UUID.randomUUID().toString()
+        private set
+    internal fun bindToolAccount(userId: String?) {
+        transferAccountKey = userId?.takeIf { it.isNotBlank() }?.let { "account:$it" } ?: "guest:" + java.util.UUID.randomUUID()
+    }
+    internal fun clearAccountTools() {
+        ptyGate.close(); ptyOutput = ""; ptyConnected = false; ptyEnded = false; ptyError = null
+        portForwards.clear(); activeFileTransfer = null
+        lastSyncedClipboard = ""
+        clearAssistPrompt()
+    }
+
     var lastSyncedClipboard by mutableStateOf("")
 
     // Effective bitrate & estimated MB/min matching video formula
@@ -370,6 +450,10 @@ class RemoteSessionController(
     }
 
     fun resetHostSessionMetadata() {
+        inputHandoffState = null
+        returnedHost = null
+        currentHostSession = null
+        hostOutput = null
         hostSessionLocked = false
         captureBlockedReason = ""
         lastFrameCursorOmitted = false
@@ -385,6 +469,7 @@ class RemoteSessionController(
      */
     fun loadDeviceQuality(targetDeviceId: String) {
         val cleanId = targetDeviceId.trim()
+        if (activeQualityDeviceId != cleanId && hostUpdateActive) dismissRemoteHostUpdate()
         activeQualityDeviceId = cleanId.takeIf { it.isNotEmpty() }
         resetHostSessionMetadata()
         if (cleanId.isEmpty()) {
@@ -596,32 +681,10 @@ class RemoteSessionController(
         inlineToast = "已切换至 ${nextItem.friendlyName.ifBlank { "显示器 ${nextItem.index + 1}" }}"
     }
 
-    fun isSuperResConfirmedActive(): Boolean {
-        val enc = telemetry.encoderName
-        if (enc.contains("SuperRes", ignoreCase = true) ||
-            enc.contains("NIS") ||
-            enc.contains("FSR") ||
-            enc.contains("XeSS")
-        ) {
-            return true
-        }
-        val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex } ?: displays.firstOrNull()
-        val hostNativeW = activeDisp?.nativeWidth?.takeIf { it > 0 } ?: activeDisp?.width ?: 1920
-        val streamW = if (telemetry.activeWidth >= 320) telemetry.activeWidth else (activeDisp?.width ?: 1920)
-        if (activeDisp?.isVirtual == true && streamW >= 2560) return true
-        return hostNativeW > 0 && streamW > hostNativeW
-    }
+    fun isSuperResConfirmedActive() = hostOutput?.tier(localLatchedSize?.invoke()) != null
 
-    fun activeSuperResTierLabel(): String? {
-        if (!isSuperResConfirmedActive()) return null
-        val streamW = if (telemetry.activeWidth >= 320) telemetry.activeWidth else 0
-        val streamH = if (telemetry.activeHeight >= 240) telemetry.activeHeight else 0
-        return if (streamH >= 2000 || (streamW >= 3800 && streamH >= 1600) || (streamH == 0 && telemetry.resolutionLabel.startsWith("2160"))) {
-            "4K"
-        } else {
-            "2K"
-        }
-    }
+    fun activeSuperResTierLabel(): String? =
+        hostOutput?.tier(localLatchedSize?.invoke())?.uppercase(java.util.Locale.ROOT)
 
     fun requestSuperRes(mode: String) {
         val arg = when (mode) {
@@ -641,11 +704,15 @@ class RemoteSessionController(
                 "sr:off"
             }
         }
+        hostOutput = null
         superResPendingAction = mode
         nativeClient.sendHostCommand(QlinkNative.HOST_ACTION_SET_RESOLUTION, true, arg)
     }
 
     fun startRemoteHostUpdate() {
+        updateFrom = currentHostSession
+        expectedUpdateVersion = null
+        returnedHost = null
         hostUpdateActive = true
         hostUpdateFailed = false
         hostUpdateAwaitingReconnect = false
@@ -657,6 +724,8 @@ class RemoteSessionController(
     }
 
     fun dismissRemoteHostUpdate() {
+        updateFrom = null
+        expectedUpdateVersion = null
         hostUpdateActive = false
         hostUpdateFailed = false
         hostUpdateAwaitingReconnect = false
@@ -666,28 +735,22 @@ class RemoteSessionController(
         hostUpdateStageIndex = 0
     }
 
+    private var inputHandoffState: String? = null
     fun handleHostStatusMessage(msg: String) {
+        val handoff = when (msg) {
+            "input_handoff_pending" -> "正在切换控制，请稍后重试"
+            "input_release_pending" -> "正在释放按键，请稍后重试"
+            "input_handoff_resolved" -> "上一会话输入释放完成"
+            else -> null
+        }
+        if (handoff != null) {
+            if (inputHandoffState != msg) { inputHandoffState = msg; inlineToast = handoff }
+            return
+        }
         if (msg.startsWith("sr_progress:")) {
             val body = msg.removePrefix("sr_progress:")
-            if (body.startsWith("ready")) {
-                val pending = superResPendingAction
-                val hadPending = pending != null || superResLoadingLabel != null
-                val detail = body.removePrefix("ready").removePrefix(":").trim().lowercase()
-                superResPendingAction = null
-                superResLoadingLabel = null
-                pushQualityToHost()
-                if (!hadPending) return
-                inlineToast = when {
-                    pending == "off" || detail.contains("off") || detail.contains("native") ->
-                        "已还原原生分辨率"
-                    detail.contains("4k") || detail.contains("3840") || detail.contains("2160") || pending == "4k" ->
-                        "已开启 4K 超分"
-                    detail.contains("2k") || detail.contains("2560") || detail.contains("1440") || pending == "2k" ->
-                        "已开启 2K 超分"
-                    else -> "已开启 2K/4K 超分"
-                }
-                return
-            }
+            // Even a legacy "ready" is only a control acknowledgement. Only a new
+            // host status plus a matching local decoder presentation can finish this action.
             if (superResPendingAction == null) return
             superResLoadingLabel = when {
                 body.startsWith("creating") -> "正在启动虚拟超级屏..."
@@ -711,10 +774,14 @@ class RemoteSessionController(
             return
         }
         if (msg.startsWith("host_update:")) {
+            if (!hostUpdateActive || isExiting) return
             val parts = msg.split(":", limit = 4)
             val phase = parts.getOrNull(1).orEmpty()
-            val pct = parts.getOrNull(2)?.toFloatOrNull() ?: 0f
+            val pct = io.qlink.viewer.UpdateEvidence.progress(parts.getOrNull(2)) ?: return
             val detail = parts.getOrNull(3).orEmpty()
+            if (phase == "installing" || phase == "restarting") {
+                io.qlink.viewer.UpdateEvidence.version(detail)?.let { expectedUpdateVersion = it }
+            }
             when (phase) {
                 "checking" -> {
                     hostUpdateActive = true
@@ -770,17 +837,9 @@ class RemoteSessionController(
 
     fun reconcileSuperResConfirmation() {
         val pending = superResPendingAction ?: return
-        val confirmed = isSuperResConfirmedActive()
-        val streamW = telemetry.activeWidth
-        val hasVirtual = displays.any { it.isVirtual }
-        val physDisp = displays.firstOrNull { !it.isVirtual && it.index == activeDisplayIndex }
-            ?: displays.firstOrNull { !it.isVirtual }
-        val physW = physDisp?.nativeWidth?.takeIf { it > 0 } ?: physDisp?.width ?: 0
-        val matched = when (pending) {
-            "4k" -> confirmed && (streamW >= 3200 || telemetry.resolutionLabel.startsWith("2160"))
-            "2k" -> confirmed && streamW in 2400..3199
-            else -> !confirmed && !hasVirtual && (physW <= 0 || (streamW > 0 && streamW <= physW + 16))
-        }
+        val output = hostOutput ?: return
+        val local = localLatchedSize?.invoke()
+        val matched = if (pending == "off") output.restored(local) else output.tier(local) == pending
         if (matched) {
             superResPendingAction = null
             superResLoadingLabel = null
@@ -904,11 +963,24 @@ class RemoteSessionController(
 
     fun ingestEventJson(raw: String, onRemoteClipboard: (String) -> Unit, onRumble: (Int, Int) -> Unit) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        when (obj.optString("type")) {
+        val type = obj.optString("type")
+        if (obj.has("connection_epoch") && !sessionEvents.accept(nativeClient.connectionEpoch(),
+                obj.optLong("connection_epoch", -1L), obj.optLong("transport_attempt", -1L),
+                if (obj.isNull("session_id")) null else obj.optString("session_id").takeIf { it.isNotBlank() },
+                if (type == "connection_lifecycle") obj.optString("phase") else null)) return
+        if (type.startsWith("pty_") && !ptyGate.accept(type,
+                if (obj.has("pty_epoch")) obj.optLong("pty_epoch", -1L) else null,
+                if (obj.has("request_ticket")) obj.optLong("request_ticket", 0L) else null)) return
+        val sid = obj.optString("session_id", "").takeIf { !obj.isNull("session_id") && it.isNotBlank() }
+        val nativeSession = if (sid != null && obj.optLong("connection_epoch", 0L) > 0L && obj.optLong("transport_attempt", -1L) >= 0L)
+            io.qlink.viewer.SessionStamp(obj.optLong("connection_epoch"), obj.optLong("transport_attempt"), sid) else null
+        if (nativeSession != null && (type == "host_status" ||
+                (type == "connection_lifecycle" && obj.optString("phase") == "connected"))) currentHostSession = nativeSession
+        when (type) {
             "telemetry_ex" -> {
+                lastExtendedTelemetryElapsed = android.os.SystemClock.elapsedRealtime()
                 lastTelemetryAtMs = System.currentTimeMillis()
                 val cur = telemetry
-                val activeDisp = displays.firstOrNull { it.index == activeDisplayIndex }
                 val aw = obj.optInt("active_width", 0)
                 val ah = obj.optInt("active_height", 0)
                 val afps = obj.optInt("active_fps", 0)
@@ -916,7 +988,6 @@ class RemoteSessionController(
                 val nextH = if (ah >= 240) ah else cur.activeHeight
                 val resLbl = when {
                     ah >= 240 -> "${ah}P"
-                    activeDisp != null -> "${activeDisp.height}P"
                     else -> cur.resolutionLabel
                 }
                 val isRelay = if (obj.has("is_relay_only")) {
@@ -930,7 +1001,7 @@ class RemoteSessionController(
                     0f
                 }
                 val parsedRenderedFps = if (obj.has("rendered_fps") && !obj.isNull("rendered_fps")) {
-                    obj.optDouble("rendered_fps", 0.0).toFloat().takeIf { it > 0f }
+                    obj.optDouble("rendered_fps", Double.NaN).toFloat().takeIf { it.isFinite() && it >= 0f }
                 } else {
                     null
                 }
@@ -944,12 +1015,13 @@ class RemoteSessionController(
                 val effectiveDelay = if (rawFrameDelayMs > 0.05f) rawFrameDelayMs else additiveSum
                 telemetry = cur.copy(
                     routeName = obj.optString("route", cur.routeName),
+                    routeCode = obj.optInt("route_code", -1).takeIf { it in 0..3 },
                     isRelayOnly = isRelay,
                     rttMs = obj.optDouble("rtt_ms", cur.rttMs.toDouble()).toFloat(),
                     frameDelayMs = effectiveDelay,
                     fps = obj.optDouble("fps", cur.fps.toDouble()).toFloat(),
                     submittedFps = parsedSubmittedFps,
-                    renderedFps = parsedRenderedFps,
+                    renderedFps = localTextureFps?.invoke() ?: parsedRenderedFps,
                     capP50Ms = capMs,
                     encP50Ms = encMs,
                     netFecP50Ms = netMs,
@@ -975,11 +1047,14 @@ class RemoteSessionController(
                 }
             }
             "auth_challenge" -> {
+                val ticket = io.qlink.viewer.AssistTicket(obj.optLong("connection_epoch"), obj.optLong("transport_attempt"), obj.optLong("challenge_generation"))
+                if (!assistFence.accept(ticket)) return
+                if (assistTicket != ticket) { assistSubmitting = false; authRejectedMessage = null }
+                assistTicket = ticket
                 authChallengeRequired = true
             }
             "auth_rejected" -> {
                 val msg = obj.optString("message", "验证码校验失败")
-                authRejectedMessage = msg
                 val nonAssistReject = msg.lowercase().contains("locked") ||
                     msg.contains("控制中") ||
                     msg.contains("接管") ||
@@ -987,18 +1062,24 @@ class RemoteSessionController(
                     msg.contains("本机") ||
                     msg.contains("disabled remote assistance")
                 if (!nonAssistReject) {
+                    val ticket = io.qlink.viewer.AssistTicket(obj.optLong("connection_epoch"), obj.optLong("transport_attempt"), obj.optLong("challenge_generation"))
+                    if (ticket.challenge > 0) {
+                        if (!assistFence.accept(ticket)) return
+                        assistTicket = ticket
+                    } else { clearAssistPrompt() }
+                    assistSubmitting = false
                     authChallengeRequired = true
-                } else {
-                    authChallengeRequired = false
-                }
+                } else clearAssistPrompt()
+                authRejectedMessage = msg
             }
             "host_status" -> {
-                if (obj.optBoolean("auth_accepted", true)) {
-                    authChallengeRequired = false
+                if (obj.has("auth_accepted") && obj.optBoolean("auth_accepted", false)) {
+                    clearAssistPrompt()
                     authRejectedMessage = null
                 }
                 val authMsg = obj.optString("auth_message", "")
-                if (authMsg.isNotBlank() && authMsg != "ok") {
+                if (authMsg.isNotBlank() && authMsg != "ok" &&
+                    (!authMsg.startsWith("input_") || obj.optBoolean("auth_accepted", false))) {
                     handleHostStatusMessage(authMsg)
                 }
                 val pMode = obj.optInt("privacy_mode", privacyMode.code)
@@ -1018,6 +1099,7 @@ class RemoteSessionController(
                 }
                 if (obj.has("host_app_version")) {
                     hostAppVersion = obj.optString("host_app_version", "").trim()
+                    returnedHost = nativeSession?.let { io.qlink.viewer.HostVersionReceipt(it, hostAppVersion) }
                 }
                 if (obj.has("last_update_result")) {
                     lastUpdateResult = obj.optString("last_update_result", "").trim()
@@ -1025,6 +1107,19 @@ class RemoteSessionController(
                 if (!supportsCursorOmittedFlag && obj.has("hw_cursor_omitted_active")) {
                     lastFrameCursorOmitted = obj.optBoolean("hw_cursor_omitted_active", false)
                 }
+                val outputDisplays = obj.optJSONArray("displays")
+                val outputIndex = obj.optInt("host_reported_active_display", -1)
+                val actualDisplay = (0 until (outputDisplays?.length() ?: 0)).asSequence()
+                    .mapNotNull { outputDisplays?.optJSONObject(it) }
+                    .firstOrNull { outputIndex >= 0 && it.optInt("index", -1) == outputIndex }
+                hostOutput = if (obj.optInt("host_reported_active_width") >= 320 && obj.optInt("host_reported_active_height") >= 240) {
+                    io.qlink.viewer.HostOutputEvidence(
+                        obj.optInt("host_reported_active_width"), obj.optInt("host_reported_active_height"), obj.optString("host_reported_encoder_name", ""),
+                        actualDisplay?.takeIf { it.has("is_virtual") }?.optBoolean("is_virtual"),
+                        actualDisplay?.optInt("width") ?: 0, actualDisplay?.optInt("height") ?: 0,
+                        actualDisplay?.optInt("native_width") ?: 0, actualDisplay?.optInt("native_height") ?: 0,
+                    )
+                } else null
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
                 val encName = obj.optString("encoder_name", telemetry.encoderName)
                 val aw = obj.optInt("active_width", telemetry.activeWidth)
@@ -1095,6 +1190,11 @@ class RemoteSessionController(
                     lastFrameCursorOmitted = obj.optBoolean("cursor_omitted", false)
                 }
             }
+            "pty_opening" -> {
+                ptyConnected = false
+                ptyError = null
+                ptyEnded = false
+            }
             "pty_ready" -> {
                 ptyConnected = true
                 ptyError = null
@@ -1102,12 +1202,16 @@ class RemoteSessionController(
             "pty_output" -> {
                 val chunk = obj.optString("data", "")
                 if (chunk.isNotEmpty()) {
+                    ptyConnected = true
+                    ptyError = null
                     val next = ptyOutput + chunk
                     ptyOutput = if (next.length > 64_000) next.takeLast(48_000) else next
                 }
             }
             "pty_error" -> {
+                ptyGate.close()
                 ptyConnected = false
+                ptyEnded = true
                 val err = obj.optString("error")
                 if (err.isNotBlank()) {
                     ptyError = err
@@ -1115,7 +1219,9 @@ class RemoteSessionController(
                 }
             }
             "pty_exit" -> {
+                ptyGate.close()
                 ptyConnected = false
+                ptyEnded = true
                 ptyOutput += "\n[终端已退出，返回码 ${obj.optInt("code", 0)}]\n"
             }
             "file_progress" -> {

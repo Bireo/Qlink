@@ -472,6 +472,9 @@ final class RemoteSessionStore: ObservableObject {
     @Published var superResLoadingLabel: String? = nil
     @Published var superResPendingAction: String? = nil
     private var superResTimeoutTask: Task<Void, Never>? = nil
+    private var superResRequestedAt: Date? = nil
+    private var manualResolutionTarget: (index: UInt32, width: UInt32, height: UInt32)? = nil
+    private var pendingDisplayIndex: UInt32? = nil
 
     // Three-stage iOS Background Keep-Alive & Seamless Resume
     @Published var bgGraceDurationSec: Int
@@ -761,6 +764,11 @@ final class RemoteSessionStore: ObservableObject {
     /// Loads silently remembered quality & per-device auto-unlock settings for a specific target device.
     func loadQualityMemory(for deviceId: String) {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A different device cannot satisfy the previous device's update verification.
+        if activeTargetDeviceId != cleanId {
+            if hostUpdateActive { dismissRemoteHostUpdate() }
+            cancelSuperResConfirmation()
+        }
         activeTargetDeviceId = cleanId
         hostUpdateCheckDoneForSession = false
         hostUpdatePromptInfo = nil
@@ -990,65 +998,173 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func switchDisplay(_ idx: UInt32, bridge: QlinkBridge) {
-        bridge.activeDisplayIndex = idx
-        bridge.sendHostCommand(action: QLINK_HOST_ACTION_SWITCH_DISPLAY, enabled: true, arg: "\(idx)")
+        guard canStartResolutionRequest(bridge: bridge) else { return }
+        guard let receipt = currentResolutionReceipt(bridge: bridge),
+              receipt.host.displays.contains(where: { $0.index == idx }) else {
+            showTransientToast("尚未取得显示器信息，请稍候")
+            return
+        }
+        guard receipt.active.index != idx else { return }
+        // Never optimistically move the active index; only the host may change it.
+        beginResolutionRequest(mode: "display", command: "\(idx)", loadingText: "正在切换显示器...",
+                               action: QLINK_HOST_ACTION_SWITCH_DISPLAY, displayTarget: idx, bridge: bridge)
+    }
+
+    private func hasGPUReceipt(_ encoder: String) -> Bool {
+        let upper = encoder.uppercased()
+        // Native host implementation advertises these actual converter labels. The generic
+        // old "+SuperRes" request-derived marker is not proof of a GPU scaler.
+        return upper.contains("NIS+RCAS") || upper.contains("FSR1 EASU+RCAS")
+            || upper.contains("XESS-SPATIAL") || upper.contains("GPU SPATIAL SR")
+    }
+
+    private func hasUnverifiedLegacySRMarker(_ encoder: String) -> Bool {
+        encoder.uppercased().contains("SUPERRES")
+    }
+
+    private func dimensionsMatch(_ width: UInt32, _ height: UInt32, _ targetWidth: UInt32, _ targetHeight: UInt32) -> Bool {
+        guard width > 0, height > 0, targetWidth > 0, targetHeight > 0 else { return false }
+        // Hardware codecs can align an odd dimension by one pixel.
+        return abs(Int64(width) - Int64(targetWidth)) <= 2 && abs(Int64(height) - Int64(targetHeight)) <= 2
+    }
+
+    private func currentResolutionReceipt(bridge: QlinkBridge, after: Date? = nil) -> (host: HostResolutionReceipt, active: RemoteDisplayInfo)? {
+        // These two receipts are from a fenced current desktop connection: complete raw
+        // HostStatus and an actual submitted coded video frame, not SwiftUI layout or UI targets.
+        guard bridge.isConnected, bridge.hasFirstVideoFrame, bridge.captureBlockedReason.isEmpty,
+              bridge.lastTelemetryAt != .distantPast,
+              Date().timeIntervalSince(bridge.lastTelemetryAt) < 2.5,
+              let host = bridge.hostResolutionReceipt,
+              let frame = bridge.submittedVideoReceipt,
+              after.map({ host.observedAt > $0 && frame.submittedAt > $0 }) ?? true,
+              host.width >= 320, host.height >= 240,
+              dimensionsMatch(host.width, host.height, frame.width, frame.height),
+              host.displayIndex == bridge.activeDisplayIndex,
+              host.displays == bridge.displays,
+              let active = host.displays.first(where: { $0.index == host.displayIndex }),
+              active.width > 0, active.height > 0 else { return nil }
+        return (host, active)
+    }
+
+    func confirmedResolutionDisplay(bridge: QlinkBridge) -> RemoteDisplayInfo? {
+        currentResolutionReceipt(bridge: bridge)?.active
+    }
+
+    private func confirmedSuperResTier(bridge: QlinkBridge, after: Date? = nil) -> String? {
+        guard let receipt = currentResolutionReceipt(bridge: bridge, after: after) else { return nil }
+        let host = receipt.host
+        let active = receipt.active
+        let label: String
+        if dimensionsMatch(host.width, host.height, 3840, 2160) { label = "4K" }
+        else if dimensionsMatch(host.width, host.height, 2560, 1440) { label = "2K" }
+        else { return nil }
+
+        if active.is_virtual == true {
+            // An enumerated virtual display is not enough: it must be the active one with matching mode.
+            return dimensionsMatch(active.width, active.height, host.width, host.height) ? label : nil
+        }
+        // On the physical path a real GPU upscaler receipt AND actual enlarged stream are required.
+        guard active.is_virtual == false, hasGPUReceipt(host.encoderName),
+              host.width >= active.width, host.height >= active.height,
+              (host.width > active.width || host.height > active.height) else { return nil }
+        return label
+    }
+
+    func isNativeResolutionConfirmed(bridge: QlinkBridge, after: Date? = nil) -> Bool {
+        guard let receipt = currentResolutionReceipt(bridge: bridge, after: after) else { return false }
+        let host = receipt.host
+        let active = receipt.active
+        let physicalTopology = !host.displays.isEmpty && host.displays.allSatisfy { $0.is_virtual == false }
+        guard physicalTopology, active.is_virtual == false,
+              let nativeW = active.native_width, let nativeH = active.native_height,
+              nativeW > 0, nativeH > 0, !host.encoderName.isEmpty,
+              !hasGPUReceipt(host.encoderName), !hasUnverifiedLegacySRMarker(host.encoderName) else { return false }
+        return dimensionsMatch(active.width, active.height, nativeW, nativeH)
+            && dimensionsMatch(host.width, host.height, nativeW, nativeH)
     }
 
     func isSuperResConfirmedActive(bridge: QlinkBridge) -> Bool {
-        let enc = bridge.telemetry.encoderName
-        if enc.localizedCaseInsensitiveContains("SuperRes")
-            || enc.contains("NIS")
-            || enc.contains("FSR")
-            || enc.contains("XeSS") {
-            return true
-        }
-        let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex }) ?? bridge.displays.first
-        let hostNativeW = Int(activeDisp?.native_width ?? activeDisp?.width ?? 1920)
-        let streamW = bridge.telemetry.activeWidth >= 320 ? Int(bridge.telemetry.activeWidth) : Int(activeDisp?.width ?? 1920)
-        if (activeDisp?.is_virtual ?? false) && streamW >= 2560 {
-            return true
-        }
-        return hostNativeW > 0 && streamW > hostNativeW
+        confirmedSuperResTier(bridge: bridge) != nil
     }
 
     func activeSuperResTierLabel(bridge: QlinkBridge) -> String? {
-        guard isSuperResConfirmedActive(bridge: bridge) else { return nil }
-        let streamW = Int(bridge.telemetry.activeWidth)
-        return streamW >= 3200 ? "4K" : "2K"
+        confirmedSuperResTier(bridge: bridge)
     }
 
-    func requestSuperRes(_ mode: String, bridge: QlinkBridge) {
+    func cancelSuperResConfirmation() {
         superResTimeoutTask?.cancel()
-        let cmdArg: String
-        let loadingText: String
-        switch mode {
-        case "4k":
-            cmdArg = "sr:4k"
-            loadingText = "正在开启 4K 超分..."
-            selectedResolution = "3840x2160"
-        case "2k":
-            cmdArg = "sr:2k"
-            loadingText = "正在开启 2K 超分..."
-            selectedResolution = "2560x1440"
-        default:
-            cmdArg = "sr:off"
-            loadingText = "正在还原原生分辨率..."
-            selectedResolution = "FOLLOW_HOST"
+        superResTimeoutTask = nil
+        superResRequestedAt = nil
+        manualResolutionTarget = nil
+        pendingDisplayIndex = nil
+        superResPendingAction = nil
+        superResLoadingLabel = nil
+    }
+
+    private func canStartResolutionRequest(bridge: QlinkBridge) -> Bool {
+        guard bridge.isConnected, bridge.hasFirstVideoFrame else {
+            showTransientToast("画面未就绪，请稍候")
+            return false
         }
+        guard superResPendingAction == nil else {
+            showTransientToast("分辨率切换中，请稍候")
+            return false
+        }
+        return true
+    }
+
+    private func beginResolutionRequest(mode: String, command: String, loadingText: String,
+                                        action: Int32 = QLINK_HOST_ACTION_SET_RESOLUTION,
+                                        manualTarget: (index: UInt32, width: UInt32, height: UInt32)? = nil,
+                                        displayTarget: UInt32? = nil,
+                                        bridge: QlinkBridge) {
+        cancelSuperResConfirmation()
+        let requestedAt = Date()
+        superResRequestedAt = requestedAt
+        manualResolutionTarget = manualTarget
+        pendingDisplayIndex = displayTarget
         superResPendingAction = mode
         superResLoadingLabel = loadingText
         lastFpsSwitchAt = Date()
-        bridge.sendHostCommand(
-            action: QLINK_HOST_ACTION_SET_RESOLUTION,
-            enabled: true,
-            arg: cmdArg
-        )
+        bridge.sendHostCommand(action: action, enabled: true, arg: command)
         superResTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
-            guard let self, !Task.isCancelled, self.superResPendingAction == mode else { return }
-            self.superResPendingAction = nil
-            self.superResLoadingLabel = nil
-            self.showTransientToast(mode == "off" ? "已请求还原原生分辨率" : "超分启动超时，请检查被控端虚拟屏驱动状态")
+            guard let self, !Task.isCancelled, self.superResPendingAction == mode,
+                  self.superResRequestedAt == requestedAt else { return }
+            self.cancelSuperResConfirmation()
+            let message: String
+            switch mode {
+            case "off": message = "原生分辨率还原尚未确认"
+            case "manual": message = "分辨率切换尚未确认"
+            case "display": message = "显示器切换尚未确认"
+            default: message = "超分启动超时，尚未确认实际输出"
+            }
+            self.showTransientToast(message)
+        }
+    }
+
+    func requestSuperRes(_ mode: String, bridge: QlinkBridge) {
+        guard canStartResolutionRequest(bridge: bridge) else { return }
+        if mode == "off", isNativeResolutionConfirmed(bridge: bridge) {
+            showTransientToast("当前已为原生分辨率")
+            return
+        }
+        if let tier = confirmedSuperResTier(bridge: bridge), tier.lowercased() == mode {
+            showTransientToast("当前已开启 \(tier) 超分")
+            return
+        }
+        switch mode {
+        case "4k":
+            selectedResolution = "3840x2160"
+            beginResolutionRequest(mode: mode, command: "sr:4k", loadingText: "正在开启 4K 超分...", bridge: bridge)
+        case "2k":
+            selectedResolution = "2560x1440"
+            beginResolutionRequest(mode: mode, command: "sr:2k", loadingText: "正在开启 2K 超分...", bridge: bridge)
+        case "off":
+            selectedResolution = "FOLLOW_HOST"
+            beginResolutionRequest(mode: mode, command: "sr:off", loadingText: "正在还原原生分辨率...", bridge: bridge)
+        default:
+            return
         }
     }
 
@@ -1112,28 +1228,20 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func startRemoteHostUpdate(bridge: QlinkBridge, expectedVersion: String? = nil) {
+        // Ignore duplicated UI actions; a completed/failed presentation must be dismissed first.
+        guard !hostUpdateActive, bridge.isConnected else { return }
         hostUpdateAckTask?.cancel()
         showDrawer = false
         hostUpdatePromptInfo = nil
         hostUpdatePreviousVersion = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         hostUpdatePreviousResult = bridge.lastUpdateResult
+        hostUpdateExpectedVersion = nil
         if let expectedVersion {
             let norm = AppUpdater.normalizedVersion(expectedVersion)
-            if !norm.isEmpty {
-                hostUpdateExpectedVersion = norm
-            }
-        } else if hostUpdateExpectedVersion == nil {
-            Task { @MainActor [weak self] in
-                let info: RemoteHostUpdateInfo?
-                if let cached = await AppUpdater.cachedLatestWindowsHostUpdate() {
-                    info = cached
-                } else {
-                    info = await AppUpdater.fetchLatestWindowsHostUpdate()
-                }
-                guard let self, self.hostUpdateActive, self.hostUpdateExpectedVersion == nil, let info else { return }
-                self.hostUpdateExpectedVersion = info.version
-            }
+            if !norm.isEmpty { hostUpdateExpectedVersion = norm }
         }
+        // When the drawer requests an unspecified update, only the host's own download/install
+        // status can establish the target. A later unrelated release fetch is not update evidence.
         hostUpdateActive = true
         hostUpdateFailed = false
         hostUpdateAwaitingReconnect = false
@@ -1168,6 +1276,21 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func handleHostStatusMessage(_ msg: String, bridge: QlinkBridge) {
+        // These HostStatus events describe an input-release fence, not execution or new control rights.
+        // Never replay an old key/click: the user can explicitly perform a new action after release.
+        switch msg {
+        case "input_handoff_pending":
+            showTransientToast("等待上一控制会话释放输入，请稍后重试")
+            return
+        case "input_release_pending":
+            showTransientToast("正在安全释放按键，暂缓输入")
+            return
+        case "input_handoff_resolved":
+            showTransientToast("上一会话输入释放完成")
+            return
+        default:
+            break
+        }
         if msg.hasPrefix("unlock_failed:") {
             // When the Face ID unlock FSM handled or is awaiting feedback, RemoteWorkspaceShell
             // renders `bridge.lastAutoUnlockFeedback` inline without emitting a duplicate error toast.
@@ -1203,32 +1326,18 @@ final class RemoteSessionStore: ObservableObject {
         if msg.hasPrefix("sr_progress:") {
             let body = String(msg.dropFirst("sr_progress:".count))
             if body.hasPrefix("ready") {
-                let pending = superResPendingAction
-                let hadPending = pending != nil || superResLoadingLabel != nil
-                superResTimeoutTask?.cancel()
-                superResTimeoutTask = nil
-                superResPendingAction = nil
-                superResLoadingLabel = nil
-                pushQuality(to: bridge)
-                if hadPending {
-                    if body.localizedCaseInsensitiveContains("4k") || pending == "4k" {
-                        showTransientToast("已开启 4K 超分")
-                    } else if body.localizedCaseInsensitiveContains("2k") || pending == "2k" {
-                        showTransientToast("已开启 2K 超分")
-                    } else if body.localizedCaseInsensitiveContains("off") || pending == "off" {
-                        showTransientToast("已还原原生分辨率")
-                    } else {
-                        showTransientToast("已开启超分画面")
-                    }
-                }
+                // Legacy hosts emit optimistic "ready"; only actual current telemetry and active display
+                // may prove completion. Keep the existing pending indicator and 15s deadline.
+                reconcileSuperResConfirmation(bridge: bridge)
                 return
             }
-            guard superResPendingAction != nil else { return }
-            if body.hasPrefix("creating") {
+            guard let pending = superResPendingAction else { return }
+            let enablingSR = pending == "2k" || pending == "4k"
+            if body.hasPrefix("creating"), enablingSR {
                 superResLoadingLabel = "正在启动虚拟超级屏..."
-            } else if body.hasPrefix("switching") {
+            } else if body.hasPrefix("switching"), enablingSR {
                 superResLoadingLabel = "正在切换超分分辨率..."
-            } else if body.hasPrefix("restoring") {
+            } else if body.hasPrefix("restoring"), pending == "off" {
                 superResLoadingLabel = "正在还原原生分辨率..."
             } else if body.hasPrefix("encoding") {
                 superResLoadingLabel = "正在同步高清画面..."
@@ -1237,19 +1346,23 @@ final class RemoteSessionStore: ObservableObject {
         }
         if msg.hasPrefix("resolution_error:") {
             let reason = String(msg.dropFirst("resolution_error:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            superResTimeoutTask?.cancel()
-            superResTimeoutTask = nil
-            superResPendingAction = nil
-            superResLoadingLabel = nil
+            cancelSuperResConfirmation()
             showTransientToast(reason.isEmpty ? "分辨率切换失败" : reason)
             return
         }
         if msg.hasPrefix("host_update:") {
-            hostUpdateAckTask?.cancel()
-            hostUpdateAckTask = nil
+            // Late or unsolicited status must not recreate a dismissed update overlay.
+            guard hostUpdateActive, !hostUpdateFailed else { return }
             let parts = msg.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
             let phase = parts.count > 1 ? parts[1] : ""
-            let pct = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+            let phaseIndex: [String: Int] = ["checking": 0, "downloading": 1, "verifying": 2, "installing": 3, "restarting": 4]
+            guard phase == "error" || phase == "up_to_date" || phaseIndex[phase] != nil else { return }
+            if let nextStage = phaseIndex[phase], nextStage < hostUpdateStageIndex { return }
+            if phase == "up_to_date" && hostUpdateAwaitingReconnect { return }
+            hostUpdateAckTask?.cancel()
+            hostUpdateAckTask = nil
+            let rawPct = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+            let pct = rawPct.isFinite ? min(100, max(0, rawPct)) : 0
             let detail = parts.count > 3 ? parts[3] : ""
             switch phase {
             case "checking":
@@ -1312,54 +1425,66 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func reconcileSuperResConfirmation(bridge: QlinkBridge) {
-        guard let pending = superResPendingAction else { return }
-        let confirmed = isSuperResConfirmedActive(bridge: bridge)
-        let streamW = Int(bridge.telemetry.activeWidth)
-        let hasVirtualDisplay = bridge.displays.contains(where: { $0.is_virtual == true })
-        let physDisp = bridge.displays.first(where: { $0.is_virtual != true && $0.index == bridge.activeDisplayIndex })
-            ?? bridge.displays.first(where: { $0.is_virtual != true })
-        let rawNativeW = physDisp?.native_width ?? 0
-        let physW = Int(rawNativeW > 0 ? rawNativeW : (physDisp?.width ?? 0))
+        guard let pending = superResPendingAction, let requestedAt = superResRequestedAt else { return }
         let matched: Bool
         switch pending {
         case "4k":
-            matched = confirmed && streamW >= 3200
+            matched = confirmedSuperResTier(bridge: bridge, after: requestedAt) == "4K"
         case "2k":
-            matched = confirmed && streamW >= 2400 && streamW < 3200
+            matched = confirmedSuperResTier(bridge: bridge, after: requestedAt) == "2K"
+        case "off":
+            matched = isNativeResolutionConfirmed(bridge: bridge, after: requestedAt)
+        case "manual":
+            if let target = manualResolutionTarget,
+               let receipt = currentResolutionReceipt(bridge: bridge, after: requestedAt) {
+                matched = receipt.active.index == target.index
+                    && dimensionsMatch(receipt.active.width, receipt.active.height, target.width, target.height)
+            } else { matched = false }
+        case "display":
+            if let target = pendingDisplayIndex,
+               let receipt = currentResolutionReceipt(bridge: bridge, after: requestedAt) {
+                matched = receipt.active.index == target
+            } else { matched = false }
         default:
-            // Require BOTH virtual display teardown AND encoder width returning to physical bounds
-            // so we never prematurely claim restored while still receiving stale 4K frames!
-            let dimsRestored = (physW <= 0) || (streamW > 0 && streamW <= physW + 16)
-            matched = !confirmed && !hasVirtualDisplay && dimsRestored
+            matched = false
         }
-        if matched {
-            superResTimeoutTask?.cancel()
-            superResTimeoutTask = nil
-            superResPendingAction = nil
-            superResLoadingLabel = nil
-            // Immediately re-sync user's chosen FPS / bitrate / ProMotion tier once topology settles!
-            pushQuality(to: bridge)
-            if pending == "4k" {
-                showTransientToast("已开启 4K 超分")
-            } else if pending == "2k" {
-                showTransientToast("已开启 2K 超分")
-            } else {
-                showTransientToast("已还原原生分辨率")
-            }
+        guard matched else { return }
+        let manual = manualResolutionTarget
+        cancelSuperResConfirmation()
+        // Existing resolution operations re-apply quality; changing monitor alone did not.
+        if pending != "display" { pushQuality(to: bridge) }
+        if pending == "display" {
+            showTransientToast("已切换显示器")
+        } else if pending == "4k" {
+            showTransientToast("已开启 4K 超分")
+        } else if pending == "2k" {
+            showTransientToast("已开启 2K 超分")
+        } else if let manual, pending == "manual" {
+            showTransientToast("已切换分辨率至 \(manual.width)×\(manual.height)")
+        } else {
+            showTransientToast("已还原原生分辨率")
         }
     }
 
     func applyResolution(spec: String, width: Int, height: Int, bridge: QlinkBridge) {
-        selectedResolution = spec
         if spec == "FOLLOW_HOST" {
             requestSuperRes("off", bridge: bridge)
-        } else {
-            bridge.sendHostCommand(
-                action: QLINK_HOST_ACTION_SET_RESOLUTION,
-                enabled: true,
-                arg: "\(bridge.activeDisplayIndex):\(width)x\(height)"
-            )
+            return
         }
+        guard canStartResolutionRequest(bridge: bridge) else { return }
+        guard let w = UInt32(exactly: width), let h = UInt32(exactly: height), w > 0, h > 0,
+              let active = currentResolutionReceipt(bridge: bridge)?.active else {
+            showTransientToast("尚未取得活动屏信息，请稍候")
+            return
+        }
+        if dimensionsMatch(active.width, active.height, w, h) {
+            showTransientToast("当前分辨率为 \(w)×\(h)")
+            return
+        }
+        selectedResolution = spec
+        beginResolutionRequest(mode: "manual", command: "\(active.index):\(width)x\(height)",
+                               loadingText: "正在切换分辨率...",
+                               manualTarget: (active.index, w, h), bridge: bridge)
     }
 
     func showTransientToast(_ msg: String, duration: TimeInterval = 2.0) {

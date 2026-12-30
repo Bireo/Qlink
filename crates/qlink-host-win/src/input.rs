@@ -4,11 +4,45 @@ use qlink_proto::control::{InputEvent, InputKind};
 use qlink_proto::media::{FastTouchDatagram, TouchContactPhase};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InjectionOutcome { Complete, Failed, Partial }
+impl InjectionOutcome {
+    fn single(ok: bool) -> Self { if ok { Self::Complete } else { Self::Failed } }
+}
+
+#[derive(Default)]
+struct InjectionProgress { attempted: usize, accepted: usize }
+impl InjectionProgress {
+    fn record(&mut self, attempted: usize, accepted: usize) {
+        self.attempted = self.attempted.saturating_add(attempted);
+        self.accepted = self.accepted.saturating_add(accepted.min(attempted));
+    }
+    fn outcome(&self) -> InjectionOutcome {
+        if self.accepted == self.attempted { InjectionOutcome::Complete }
+        else if self.accepted == 0 { InjectionOutcome::Failed }
+        else { InjectionOutcome::Partial }
+    }
+}
+
+// Unicode SendInput pairs each UTF-16 down with its corresponding up.
+// An accepted prefix of odd length leaves exactly one unmatched down.
+fn unmatched_unicode_down(units: &[u16], accepted: usize) -> Option<u16> {
+    let count = accepted.min(units.len().saturating_mul(2));
+    if count % 2 == 1 { units.get(count / 2).copied() } else { None }
+}
+
+fn retain_unconfirmed_releases<T: Copy + Eq + std::hash::Hash>(
+    held: &mut HashSet<T>, mut release: impl FnMut(T) -> bool,
+) {
+    held.retain(|&item| !release(item));
+}
+
 #[derive(Default)]
 pub struct WinInputInjector {
     /// Tracks held `(vk, scan_code, extended)` so `release_all()` releases the exact extended flags (zero stuck keys).
     held_keys: HashSet<(u16, u16, bool)>,
     held_mouse_buttons: HashSet<u32>,
+    held_unicode_units: HashSet<u16>,
     target_monitor_rect: Option<(i32, i32, u32, u32)>,
     /// Active native Windows touch contacts (`pointer_id -> (px, py)`) for `InjectTouchInput`.
     active_touch_contacts: HashMap<u32, (i32, i32)>,
@@ -23,11 +57,11 @@ impl WinInputInjector {
         }
     }
 
-    /// Injects one remote input event. Returns `false` if Win32 `SendInput` returned 0
-    /// (e.g. desktop switch / UAC / UIPI block), `true` otherwise.
-    pub fn inject(&mut self, ev: &InputEvent) -> bool {
+    /// Distinguish no accepted event from a partial compound event. A
+    /// partial text/wheel event must not be replayed wholesale.
+    pub(crate) fn inject(&mut self, ev: &InputEvent) -> InjectionOutcome {
         let Some(kind) = &ev.event else {
-            return true;
+            return InjectionOutcome::Complete;
         };
         #[cfg(windows)]
         {
@@ -36,26 +70,64 @@ impl WinInputInjector {
         #[cfg(not(windows))]
         {
             let _ = kind;
+            InjectionOutcome::Complete
+        }
+    }
+
+    /// Keep failed releases for retry on the same owner. True means all
+    /// tracked input releases were accepted by the OS, not just attempted.
+    pub fn release_all(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            let touch_released = self.cancel_all_touch_contacts();
+            retain_unconfirmed_releases(&mut self.held_keys, |(vk, scan, extended)| send_vk(vk, scan, extended, false));
+            retain_unconfirmed_releases(&mut self.held_mouse_buttons, |btn| send_mouse_button(btn, false));
+            retain_unconfirmed_releases(&mut self.held_unicode_units, send_unicode_up);
+            touch_released && self.held_keys.is_empty() && self.held_mouse_buttons.is_empty()
+                && self.held_unicode_units.is_empty()
+        }
+        #[cfg(not(windows))]
+        {
+            self.held_keys.clear();
+            self.held_mouse_buttons.clear();
+            self.active_touch_contacts.clear();
+            self.held_unicode_units.clear();
             true
         }
     }
 
-    /// Releases every held key, mouse button, and native touch contact when a Viewer disconnects or loses focus.
-    pub fn release_all(&mut self) {
-        let keys: Vec<(u16, u16, bool)> = self.held_keys.drain().collect();
-        let btns: Vec<u32> = self.held_mouse_buttons.drain().collect();
-        #[cfg(windows)]
-        {
-            self.cancel_all_touch_contacts();
-            for (vk, scan, extended) in keys {
-                let _ = send_vk(vk, scan, extended, false);
-            }
-            for btn in btns {
-                let _ = send_mouse_button(btn, false);
-            }
+    fn track_key_result(&mut self, vk: u16, scan: u16, extended: bool, pressed: bool, accepted: bool) {
+        if !accepted { return; }
+        if pressed {
+            self.held_keys.insert((vk, scan, extended));
+        } else {
+            self.held_keys.retain(|&(hvk, _, hext)| !(hvk == vk && hext == extended));
         }
-        #[cfg(not(windows))]
-        let _ = (keys, btns);
+    }
+
+    fn track_button_result(&mut self, button: u32, pressed: bool, accepted: bool) {
+        if !accepted || !(1..=5).contains(&button) { return; }
+        if pressed { self.held_mouse_buttons.insert(button); }
+        else { self.held_mouse_buttons.remove(&button); }
+    }
+
+    fn commit_touch_receipt(&mut self, proposed: HashMap<u32, (i32, i32)>, accepted: bool) -> bool {
+        if accepted { self.active_touch_contacts = proposed; }
+        accepted
+    }
+
+    #[cfg(windows)]
+    fn tracked_vk(&mut self, vk: u16, scan: u16, extended: bool, pressed: bool) -> bool {
+        let accepted = send_vk(vk, scan, extended, pressed);
+        self.track_key_result(vk, scan, extended, pressed, accepted);
+        accepted
+    }
+
+    #[cfg(windows)]
+    fn tracked_mouse_button(&mut self, button: u32, pressed: bool) -> bool {
+        let accepted = send_mouse_button(button, pressed);
+        self.track_button_result(button, pressed, accepted);
+        accepted
     }
 
     /// Injects a 0-RTT native multi-touch frame (`0x2A`) via Win32 `InjectTouchInput`
@@ -90,11 +162,9 @@ impl WinInputInjector {
     }
 
     #[cfg(windows)]
-    fn cancel_all_touch_contacts(&mut self) {
-        if self.active_touch_contacts.is_empty() || !self.touch_injection_ready {
-            self.active_touch_contacts.clear();
-            return;
-        }
+    fn cancel_all_touch_contacts(&mut self) -> bool {
+        if self.active_touch_contacts.is_empty() { return true; }
+        if !self.touch_injection_ready { return false; }
         use windows::Win32::Foundation::{POINT, RECT};
         use windows::Win32::UI::Input::Pointer::*;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -102,7 +172,7 @@ impl WinInputInjector {
         };
 
         let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(self.active_touch_contacts.len());
-        for (pid, (px, py)) in self.active_touch_contacts.drain() {
+        for (&pid, &(px, py)) in &self.active_touch_contacts {
             let mut info = POINTER_TOUCH_INFO::default();
             info.pointerInfo.pointerType = PT_TOUCH;
             info.pointerInfo.pointerId = pid;
@@ -117,11 +187,9 @@ impl WinInputInjector {
             };
             infos.push(info);
         }
-        if !infos.is_empty() {
-            unsafe {
-                let _ = InjectTouchInput(&infos);
-            }
-        }
+        // A failed native batch does not prove the contacts were released.
+        let accepted = unsafe { InjectTouchInput(&infos).is_ok() };
+        self.commit_touch_receipt(HashMap::new(), accepted)
     }
 
     #[cfg(windows)]
@@ -140,16 +208,13 @@ impl WinInputInjector {
         if !self.ensure_touch_injection() {
             // Clean fallback for environments where InjectTouchInput is blocked
             if let Some(first) = frame.contacts.first() {
-                let _ = send_mouse_abs_on_monitor(first.x, first.y, self.target_monitor_rect);
+                if !send_mouse_abs_on_monitor(first.x, first.y, self.target_monitor_rect) {
+                    return false;
+                }
                 match first.phase {
-                    TouchContactPhase::Down => {
-                        self.held_mouse_buttons.insert(1);
-                        return send_mouse_button(1, true);
-                    }
-                    TouchContactPhase::Up | TouchContactPhase::Cancel => {
-                        self.held_mouse_buttons.remove(&1);
-                        return send_mouse_button(1, false);
-                    }
+                    TouchContactPhase::Down => return self.tracked_mouse_button(1, true),
+                    TouchContactPhase::Up | TouchContactPhase::Cancel =>
+                        return self.tracked_mouse_button(1, false),
                     TouchContactPhase::Move => return true,
                 }
             }
@@ -169,16 +234,17 @@ impl WinInputInjector {
             (vx, vy, vw, vh, mon)
         };
 
+        let mut next_contacts = self.active_touch_contacts.clone();
         let mut seen_ids = HashSet::with_capacity(frame.contacts.len());
-        let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(frame.contacts.len() + self.active_touch_contacts.len());
+        let mut infos: Vec<POINTER_TOUCH_INFO> = Vec::with_capacity(frame.contacts.len() + next_contacts.len());
 
         for c in &frame.contacts {
             seen_ids.insert(c.pointer_id);
-            let (px, py, _, _) = compute_virtual_desk_abs(c.x, c.y, mon, (vx, vy, vw, vh));
-            let already_active = self.active_touch_contacts.contains_key(&c.pointer_id);
+            let (mut px, mut py, _, _) = compute_virtual_desk_abs(c.x, c.y, mon, (vx, vy, vw, vh));
+            let already_active = next_contacts.contains_key(&c.pointer_id);
             let flags = match c.phase {
                 TouchContactPhase::Down => {
-                    self.active_touch_contacts.insert(c.pointer_id, (px, py));
+                    next_contacts.insert(c.pointer_id, (px, py));
                     if already_active {
                         POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                     } else {
@@ -186,7 +252,7 @@ impl WinInputInjector {
                     }
                 }
                 TouchContactPhase::Move => {
-                    self.active_touch_contacts.insert(c.pointer_id, (px, py));
+                    next_contacts.insert(c.pointer_id, (px, py));
                     if already_active {
                         POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
                     } else {
@@ -194,17 +260,17 @@ impl WinInputInjector {
                     }
                 }
                 TouchContactPhase::Up => {
-                    self.active_touch_contacts.remove(&c.pointer_id);
-                    if !already_active {
-                        continue;
-                    }
+                    let Some((last_x, last_y)) = next_contacts.remove(&c.pointer_id) else { continue; };
+                    // Win32 requires UP at the preceding known contact position.
+                    // Using a newly reported coordinate here can cancel all contacts.
+                    px = last_x;
+                    py = last_y;
                     POINTER_FLAG_UP
                 }
                 TouchContactPhase::Cancel => {
-                    self.active_touch_contacts.remove(&c.pointer_id);
-                    if !already_active {
-                        continue;
-                    }
+                    let Some((last_x, last_y)) = next_contacts.remove(&c.pointer_id) else { continue; };
+                    px = last_x;
+                    py = last_y;
                     POINTER_FLAG_UP | POINTER_FLAG_CANCELED
                 }
             };
@@ -227,7 +293,7 @@ impl WinInputInjector {
 
         // Windows requires EVERY currently active contact to be included in each `InjectTouchInput`
         // call, otherwise Windows drops omitted contacts! Carry stationary active contacts as UPDATE.
-        for (&pid, &(px, py)) in &self.active_touch_contacts {
+        for (&pid, &(px, py)) in &next_contacts {
             if seen_ids.contains(&pid) {
                 continue;
             }
@@ -252,40 +318,30 @@ impl WinInputInjector {
         if infos.is_empty() {
             return true;
         }
-        unsafe { InjectTouchInput(&infos).is_ok() }
+        let accepted = unsafe { InjectTouchInput(&infos).is_ok() };
+        self.commit_touch_receipt(next_contacts, accepted)
     }
 
     #[cfg(windows)]
-    fn inject_windows(&mut self, kind: &InputKind) -> bool {
+    fn inject_windows(&mut self, kind: &InputKind) -> InjectionOutcome {
         match kind {
             InputKind::Key(k) => {
                 let vk = k.vk_code as u16;
                 let scan = k.scan_code as u16;
                 let extended = k.extended || is_extended_vk(vk);
-                if k.pressed {
-                    self.held_keys.insert((vk, scan, extended));
-                } else {
-                    self.held_keys.retain(|&(hvk, _, hext)| !(hvk == vk && hext == extended));
-                }
-                send_vk(vk, scan, extended, k.pressed)
+                InjectionOutcome::single(self.tracked_vk(vk, scan, extended, k.pressed))
             }
-            InputKind::MouseAbs(m) => send_mouse_abs_on_monitor(
+            InputKind::MouseAbs(m) => InjectionOutcome::single(send_mouse_abs_on_monitor(
                 m.x.clamp(0.0, 1.0),
                 m.y.clamp(0.0, 1.0),
                 self.target_monitor_rect,
-            ),
-            InputKind::MouseRel(m) => send_mouse_rel(m.dx, m.dy),
-            InputKind::MouseButton(b) => {
-                if b.pressed {
-                    self.held_mouse_buttons.insert(b.button);
-                } else {
-                    self.held_mouse_buttons.remove(&b.button);
-                }
-                send_mouse_button(b.button, b.pressed)
-            }
+            )),
+            InputKind::MouseRel(m) => InjectionOutcome::single(send_mouse_rel(m.dx, m.dy)),
+            InputKind::MouseButton(b) =>
+                InjectionOutcome::single(self.tracked_mouse_button(b.button, b.pressed)),
             InputKind::MouseWheel(w) => send_mouse_wheel(w.dx, w.dy),
-            InputKind::TextInput(t) => send_unicode_text(&t.content),
-            InputKind::Gamepad(_) => true,
+            InputKind::TextInput(t) => send_unicode_text(&t.content, self),
+            InputKind::Gamepad(_) => InjectionOutcome::Complete,
         }
     }
 }
@@ -451,9 +507,9 @@ fn send_mouse_button(button: u32, pressed: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn send_mouse_wheel(dx: i32, dy: i32) -> bool {
+fn send_mouse_wheel(dx: i32, dy: i32) -> InjectionOutcome {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    let mut ok = true;
+    let mut progress = InjectionProgress::default();
     if dy != 0 {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -469,7 +525,7 @@ fn send_mouse_wheel(dx: i32, dy: i32) -> bool {
             },
         };
         unsafe {
-            ok &= SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0;
+            progress.record(1, SendInput(&[input], std::mem::size_of::<INPUT>() as i32) as usize);
         }
     }
     if dx != 0 {
@@ -487,14 +543,31 @@ fn send_mouse_wheel(dx: i32, dy: i32) -> bool {
             },
         };
         unsafe {
-            ok &= SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0;
+            progress.record(1, SendInput(&[input], std::mem::size_of::<INPUT>() as i32) as usize);
         }
     }
-    ok
+    progress.outcome()
 }
 
 #[cfg(windows)]
-fn flush_unicode_units(units: &mut Vec<u16>) -> bool {
+fn send_unicode_up(unit: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0), wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                time: 0, dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+#[cfg(windows)]
+fn flush_unicode_units(units: &mut Vec<u16>, injector: &mut WinInputInjector,
+                       progress: &mut InjectionProgress) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     if units.is_empty() {
         return true;
@@ -526,33 +599,45 @@ fn flush_unicode_units(units: &mut Vec<u16>) -> bool {
             },
         });
     }
+    let accepted = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    progress.record(inputs.len(), accepted);
+    if let Some(unit) = unmatched_unicode_down(units, accepted) {
+        injector.held_unicode_units.insert(unit);
+    }
     units.clear();
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) > 0 }
+    accepted == inputs.len()
 }
 
 #[cfg(windows)]
 /// Sends a printable ASCII character via real hardware virtual-key + scan-code events (`VkKeyScanExW`
 /// + `MapVirtualKeyW`), which Windows 11 `LogonUI` PIN/password fields and secure dialogs accept
 /// reliably (unlike `KEYEVENTF_UNICODE` / `VK_PACKET` which LogonUI silently ignores!).
-pub(crate) fn send_ascii_via_vk_scancode(ch: char) -> bool {
+fn resolve_ascii_vk(ch: char) -> Option<(u16, bool)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, GetKeyboardLayout, VkKeyScanExW, VK_CAPITAL,
     };
     if !ch.is_ascii() || ch.is_ascii_control() {
-        return false;
+        return None;
     }
     let mapped = unsafe { VkKeyScanExW(ch as u16, GetKeyboardLayout(0)) };
     if mapped == -1 {
-        return false;
+        return None;
     }
     let vk = (mapped as u16) & 0x00FF;
     let shift_state = ((mapped as u16) >> 8) & 0x00FF;
     // Skip exotic AltGr/Ctrl combinations (bits 1/2); let KEYEVENTF_UNICODE handle those.
     if (shift_state & 0x06) != 0 || vk == 0 {
-        return false;
+        return None;
     }
     let caps_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
     let need_shift = ((shift_state & 0x01) != 0) ^ (ch.is_ascii_alphabetic() && caps_on);
+    Some((vk, need_shift))
+}
+
+// Kept for the existing dedicated Host system-operations login workflow.
+#[cfg(windows)]
+pub(crate) fn send_ascii_via_vk_scancode(ch: char) -> bool {
+    let Some((vk, need_shift)) = resolve_ascii_vk(ch) else { return false; };
     let mut ok = true;
     if need_shift {
         ok &= send_vk(0x10, 0, false, true);
@@ -566,58 +651,114 @@ pub(crate) fn send_ascii_via_vk_scancode(ch: char) -> bool {
 }
 
 #[cfg(windows)]
-fn send_unicode_text(text: &str) -> bool {
+fn send_unicode_text(text: &str, injector: &mut WinInputInjector) -> InjectionOutcome {
     let locked = crate::system_ops::is_workstation_locked();
-    let mut ok = true;
+    let mut progress = InjectionProgress::default();
     let mut units = Vec::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
+    'text: while let Some(ch) = chars.next() {
+        let control_vk = match ch {
             '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
+                if chars.peek() == Some(&'\n') { let _ = chars.next(); }
+                Some(0x0D)
+            }
+            '\n' => Some(0x0D),
+            '\t' => Some(0x09),
+            '\x08' => Some(0x08),
+            _ => None,
+        };
+        if let Some(vk) = control_vk {
+            if !flush_unicode_units(&mut units, injector, &mut progress) { break; }
+            for pressed in [true, false] {
+                let ok = injector.tracked_vk(vk, 0, false, pressed);
+                progress.record(1, usize::from(ok));
+                if !ok { break 'text; }
+            }
+            continue;
+        }
+        // Keep the existing printable ASCII hardware-key route on LogonUI,
+        // and preserve Unicode fallback for unmappable characters. If an
+        // actual hardware sequence is partial, do not replay it as Unicode.
+        if locked && ch.is_ascii() && !ch.is_ascii_control() {
+            if !flush_unicode_units(&mut units, injector, &mut progress) { break; }
+            if let Some((vk, shift)) = resolve_ascii_vk(ch) {
+                let steps = [(0x10, true), (vk, true), (vk, false), (0x10, false)];
+                let from = if shift { 0 } else { 1 };
+                let to = if shift { 4 } else { 3 };
+                for &(key, pressed) in &steps[from..to] {
+                    let ok = injector.tracked_vk(key, 0, false, pressed);
+                    progress.record(1, usize::from(ok));
+                    if !ok { break 'text; }
                 }
-                ok &= flush_unicode_units(&mut units);
-                ok &= send_vk(0x0D, 0, false, true);
-                ok &= send_vk(0x0D, 0, false, false);
-            }
-            '\n' => {
-                ok &= flush_unicode_units(&mut units);
-                ok &= send_vk(0x0D, 0, false, true);
-                ok &= send_vk(0x0D, 0, false, false);
-            }
-            '\t' => {
-                ok &= flush_unicode_units(&mut units);
-                ok &= send_vk(0x09, 0, false, true);
-                ok &= send_vk(0x09, 0, false, false);
-            }
-            '\x08' => {
-                ok &= flush_unicode_units(&mut units);
-                ok &= send_vk(0x08, 0, false, true);
-                ok &= send_vk(0x08, 0, false, false);
-            }
-            // On Win11 LogonUI (locked desktop), send ASCII via hardware VK+scancode because
-            // LogonUI silently drops KEYEVENTF_UNICODE (VK_PACKET). On the normal desktop, keep
-            // KEYEVENTF_UNICODE so active CJK IMEs (Pinyin/WeType) never hijack literal ASCII/URLs.
-            c if locked && c.is_ascii() && !c.is_ascii_control() => {
-                ok &= flush_unicode_units(&mut units);
-                if !send_ascii_via_vk_scancode(c) {
-                    let mut buf = [0u16; 2];
-                    for &u in c.encode_utf16(&mut buf).iter() {
-                        units.push(u);
-                    }
-                }
-            }
-            _ => {
-                let mut buf = [0u16; 2];
-                for &u in ch.encode_utf16(&mut buf).iter() {
-                    units.push(u);
-                }
+                continue;
             }
         }
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
     }
-    ok &= flush_unicode_units(&mut units);
-    ok
+    let _ = flush_unicode_units(&mut units, injector, &mut progress);
+    progress.outcome()
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn input_tracking_failed_key_and_button_transitions_do_not_forge_os_state() {
+        let mut i = WinInputInjector::default();
+        i.track_key_result(0x11, 29, true, true, false);
+        assert!(i.held_keys.is_empty());
+        i.track_key_result(0x11, 29, true, true, true);
+        i.track_key_result(0x11, 29, true, false, false);
+        assert!(i.held_keys.contains(&(0x11,29,true)));
+        i.track_key_result(0x11, 29, true, false, true);
+        assert!(i.held_keys.is_empty());
+        i.track_button_result(1, true, false);
+        assert!(i.held_mouse_buttons.is_empty());
+        i.track_button_result(1, true, true);
+        i.track_button_result(1, false, false);
+        assert!(i.held_mouse_buttons.contains(&1));
+        i.track_button_result(1, false, true);
+        assert!(i.held_mouse_buttons.is_empty());
+    }
+
+    #[test]
+    fn input_tracking_contact_batch_and_release_commit_only_on_accepted_receipt() {
+        let mut i = WinInputInjector::default();
+        let proposed = HashMap::from([(7,(100,200))]);
+        assert!(!i.commit_touch_receipt(proposed.clone(), false));
+        assert!(i.active_touch_contacts.is_empty());
+        assert!(i.commit_touch_receipt(proposed.clone(), true));
+        assert!(!i.commit_touch_receipt(HashMap::new(), false));
+        assert_eq!(i.active_touch_contacts, proposed);
+        assert!(i.commit_touch_receipt(HashMap::new(), true));
+        assert!(i.active_touch_contacts.is_empty());
+        let mut held = HashSet::from([1u32, 2, 3]);
+        retain_unconfirmed_releases(&mut held, |id| id != 2);
+        assert_eq!(held, HashSet::from([2]));
+        retain_unconfirmed_releases(&mut held, |_| true);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn input_tracking_partial_unicode_prefix_and_compound_outcome_are_not_full_success() {
+        let units = [0x41, 0xd83d, 0xde00];
+        assert_eq!(unmatched_unicode_down(&units, 0), None);
+        assert_eq!(unmatched_unicode_down(&units, 1), Some(0x41));
+        assert_eq!(unmatched_unicode_down(&units, 2), None);
+        assert_eq!(unmatched_unicode_down(&units, 3), Some(0xd83d));
+        assert_eq!(unmatched_unicode_down(&units, 5), Some(0xde00));
+        assert_eq!(unmatched_unicode_down(&units, 6), None);
+        let mut progress = InjectionProgress::default();
+        progress.record(6, 3);
+        assert_eq!(progress.outcome(), InjectionOutcome::Partial);
+        progress.record(1, 0);
+        assert_eq!(progress.outcome(), InjectionOutcome::Partial);
+        let mut failed = InjectionProgress::default();
+        failed.record(2, 0);
+        assert_eq!(failed.outcome(), InjectionOutcome::Failed);
+    }
 }
 
 #[cfg(all(test, windows))]

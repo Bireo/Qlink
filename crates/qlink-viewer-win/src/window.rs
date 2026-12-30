@@ -144,6 +144,7 @@ pub struct ViewerUiState {
     pub is_relay_only: bool,
     pub route_label: String,
     pub fps: f64,
+    pub fps_known: bool,
     pub mbps: f64,
     pub rtt_ms: f64,
     pub frame_delay_ms: f64,
@@ -1764,6 +1765,8 @@ mod win_impl {
 
     struct SharedState {
         frame: Mutex<FrameBuffer>,
+        // Serializes session invalidation with the final GPU/CPU submission.
+        video_epoch: Mutex<u64>,
         title: Mutex<String>,
         connect_status: Mutex<String>,
         nudge_pill: Mutex<Option<(String, Instant)>>,
@@ -1808,6 +1811,25 @@ mod win_impl {
     }
 
     impl ViewerWindowHandle {
+        pub fn set_video_epoch(&self, epoch: u64) {
+            if let Ok(mut current) = self.state.video_epoch.lock() {
+                *current = epoch;
+            }
+        }
+
+        pub fn present_gpu_for_epoch(&self, epoch: u64, surface: GpuDecodedSurface) -> bool {
+            let Ok(current) = self.state.video_epoch.lock() else { return false };
+            if epoch == 0 || *current != epoch { return false; }
+            self.present_gpu(surface);
+            true
+        }
+
+        pub fn present_recycle_for_epoch(&self, epoch: u64, width: u32, height: u32, bgra: Vec<u8>) -> (bool, Option<Vec<u8>>) {
+            let Ok(current) = self.state.video_epoch.lock() else { return (false, Some(bgra)) };
+            if epoch == 0 || *current != epoch { return (false, Some(bgra)); }
+            (true, self.present_recycle(width, height, bgra))
+        }
+
         #[allow(dead_code)]
         pub fn present(&self, width: u32, height: u32, bgra: Vec<u8>) {
             let _ = self.present_recycle(width, height, bgra);
@@ -1906,6 +1928,10 @@ mod win_impl {
                 }
             }
             recycled
+        }
+
+        pub fn has_active_presenter(&self) -> bool {
+            self.state.presenter_submit.lock().ok().is_some_and(|slot| slot.as_ref().is_some_and(|p| p.is_active()))
         }
 
         pub fn is_dxgi_zero_copy(&self) -> bool {
@@ -2067,6 +2093,8 @@ mod win_impl {
         }
 
         pub fn clear_frame_for_reconnect(&self, status: impl Into<String>) {
+            // A concurrent decode submission cannot interleave with clearing the old surface.
+            let _video_gate = self.state.video_epoch.lock().ok();
             self.unlock_mouse_if_locked();
             self.state.host_cursor_omitted.store(false, Ordering::Release);
             self.state.hw_cursor_active.store(false, Ordering::Release);
@@ -2273,6 +2301,7 @@ mod win_impl {
                 bgra: Vec::new(),
                 dirty: false,
             }),
+            video_epoch: Mutex::new(0),
             title: Mutex::new(initial_title.clone()),
             connect_status: Mutex::new(initial_status),
             nudge_pill: Mutex::new(None),
@@ -3923,6 +3952,11 @@ mod win_impl {
                     _ => false,
                 };
                 if replaced {
+                    if let Some(ref tracker) = renderer.latency {
+                        if let Ok(mut tracker) = tracker.lock() {
+                            tracker.reset_display_observation();
+                        }
+                    }
                     if let Some(ref p) = renderer.presenter {
                         p.set_vsync(state.vsync_enabled.load(Ordering::Acquire));
                     }
@@ -4302,14 +4336,18 @@ mod win_impl {
                 } else {
                     format!("{:.0}K", (ui.mbps * 1000.0).max(0.0))
                 };
+                let displayed_fps_txt = if !ui.fps_known { "— fps".to_string() } else if ui.fps > 0.0 { format!("≥{:.0}fps", ui.fps) } else { "0fps".to_string() };
+                let rtt_txt = if ui.rtt_ms > 0.0 { format!("{:.0}ms", ui.rtt_ms) } else { "— ms".to_string() };
                 let net_txt = if ui.is_relay_only {
-                    format!("中转 {:.0}ms · {:.0}fps · {}", ui.rtt_ms, ui.fps, rate_txt)
+                    format!("中转 {} · {} · {}", rtt_txt, displayed_fps_txt, rate_txt)
                 } else {
-                    format!("{:.0}ms · {:.0}fps · {}", ui.rtt_ms, ui.fps, rate_txt)
+                    format!("{} · {} · {}", rtt_txt, displayed_fps_txt, rate_txt)
                 };
                 let net_dot_col = |a: f32| {
                     if ui.is_relay_only {
                         rgba(255, 180, 0, a)
+                    } else if ui.rtt_ms <= 0.0 {
+                        rgba(160, 160, 160, a)
                     } else if ui.rtt_ms < 20.0 {
                         rgba(48, 209, 88, a)
                     } else if ui.rtt_ms < 65.0 {
@@ -5197,7 +5235,7 @@ mod win_impl {
                 // while automatically hiding the duplicate telemetry chip inside the floating toolbar!
                 if hud_a > 0.015 {
                     let route_short = if ui.is_relay_only { "中转" } else { "直连" };
-                    let hud_txt = format!("{} · {:.0}ms · {:.0}fps · {}", route_short, ui.rtt_ms, ui.fps, rate_txt);
+                    let hud_txt = format!("{} · {} · {} · {}", route_short, rtt_txt, displayed_fps_txt, rate_txt);
                     let hud_w = if ui.is_relay_only { 196.0 * s } else { 190.0 * s };
                     let hud_h = 30.0 * s;
                     let hud_x = if mode_now != BarMode::TopBar && side_edge_now == SideEdge::Left {

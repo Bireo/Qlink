@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AccountDevice,
@@ -31,6 +31,7 @@ import {
   X,
 } from "./AnimatedIcons";
 import { OsTileIcon } from "./DesktopOverlays";
+import { DirectoryRequestEpoch } from "../utils/directoryRequestEpoch";
 
 export interface TransferRecord {
   id: string;
@@ -55,7 +56,7 @@ interface FileTransferViewProps {
   initialRemoteDir?: string;
   prefs: Prefs;
   dropHover: boolean;
-  pendingDropPaths: string[];
+  pendingDrop: { targetId: string; paths: string[] } | null;
   onConsumePendingDrops: () => void;
   onToast: (msg: string) => void;
   onPushNotice: (title: string, detail: string, tone?: ActivityNotice["tone"]) => void;
@@ -130,7 +131,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   initialRemoteDir,
   prefs,
   dropHover,
-  pendingDropPaths,
+  pendingDrop,
   onConsumePendingDrops,
   onToast,
   onPushNotice,
@@ -146,12 +147,20 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   );
 
   const activeDevice = useMemo(() => {
-    const exact = remoteCandidates.find((d) => d.device_id === selectedDeviceId);
-    if (exact) return exact;
+    if (selectedDeviceId) {
+      return remoteCandidates.find((d) => d.device_id === selectedDeviceId) ?? null;
+    }
     return onlineCandidates[0] || remoteCandidates[0] || null;
   }, [remoteCandidates, onlineCandidates, selectedDeviceId]);
 
   const activeIsMobile = Boolean(activeDevice && isMobileOs(activeDevice.os_name));
+  const activeId = activeDevice?.device_id ?? "";
+  const activeOnline = Boolean(activeDevice?.online);
+  const safeProxyUrl = buildSafeProxyUrl(prefs.proxy);
+  const authScope = useRef({ token: authToken, hub: prefs.hubHttp });
+  useLayoutEffect(() => {
+    authScope.current = { token: authToken, hub: prefs.hubHttp };
+  }, [authToken, prefs.hubHttp]);
 
   useEffect(() => {
     if (activeDevice && activeDevice.device_id !== selectedDeviceId) {
@@ -174,6 +183,15 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   );
   const [remoteEntries, setRemoteEntries] = useState<RemoteDirEntry[]>([]);
   const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteReady, setRemoteReady] = useState(false);
+  const remoteRequests = useRef(new DirectoryRequestEpoch());
+  const remoteReadyEpoch = useRef<number | null>(null);
+  const remoteErrorEpoch = useRef<number | null>(null);
+  const hasCurrentListing = useCallback(() => {
+    const ready = remoteReadyEpoch.current;
+    return ready !== null && remoteRequests.current.isCurrent(ready);
+  }, []);
+  const localRequests = useRef(new DirectoryRequestEpoch());
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remotePermissionNeeded, setRemotePermissionNeeded] = useState(false);
   const [mkdirOpen, setMkdirOpen] = useState(false);
@@ -199,16 +217,18 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
 
   const loadLocalDir = useCallback(
     async (targetPath: string) => {
+      const request = localRequests.current.begin();
       setLocalLoading(true);
       try {
         const res = await native.listLocalDir(targetPath);
+        if (!localRequests.current.isCurrent(request)) return;
         setLocalDir(res.path);
         setLocalInput(res.path);
         setLocalEntries(res.entries);
       } catch (e: unknown) {
-        onToast(String(e));
+        if (localRequests.current.isCurrent(request)) onToast(String(e));
       } finally {
-        setLocalLoading(false);
+        if (localRequests.current.isCurrent(request)) setLocalLoading(false);
       }
     },
     [onToast]
@@ -216,7 +236,13 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
 
   const loadRemoteDir = useCallback(
     async (deviceId: string, targetPath: string, isMobile: boolean) => {
+      const request = remoteRequests.current.begin();
+      remoteReadyEpoch.current = null;
+      remoteErrorEpoch.current = null;
       setRemoteLoading(true);
+      setRemoteReady(false);
+      setRemoteEntries([]);
+      setRemotePermissionNeeded(false);
       setRemoteError(null);
       setConfirmDeleteName(null);
       setRemoteDir(targetPath);
@@ -227,6 +253,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
             throw new Error("登录态已失效，请重新登录");
           }
           const res = await mobileListDir(prefs.hubHttp, authToken, deviceId, targetPath);
+          if (!remoteRequests.current.isCurrent(request)) return;
           const resolvedPath = typeof res.path === "string" ? res.path : targetPath;
           setRemoteDir(resolvedPath);
           setRemoteInput(resolvedPath);
@@ -243,29 +270,35 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
             deviceId,
             targetPath,
             undefined,
-            buildSafeProxyUrl(prefs.proxy)
+            safeProxyUrl
           );
+          if (!remoteRequests.current.isCurrent(request)) return;
           const sorted = [...list].sort((a, b) => {
             if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
             return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
           });
           setRemoteEntries(sorted);
         }
+        remoteReadyEpoch.current = request;
+        setRemoteReady(true);
       } catch (e: unknown) {
+        if (!remoteRequests.current.isCurrent(request)) return;
         const msg = e instanceof Error ? e.message : String(e);
+        remoteErrorEpoch.current = request;
         setRemoteError(msg);
         setRemoteEntries([]);
         setRemotePermissionNeeded(false);
       } finally {
-        setRemoteLoading(false);
+        if (remoteRequests.current.isCurrent(request)) setRemoteLoading(false);
       }
     },
-    [authToken, prefs.hubHttp, prefs.proxy]
+    [authToken, prefs.hubHttp, safeProxyUrl]
   );
 
   // Initial local load
   useEffect(() => {
     void loadLocalDir(prefs.downloadDir || "DOWNLOADS");
+    return () => localRequests.current.invalidate();
   }, [loadLocalDir, prefs.downloadDir]);
 
   // Convert vertical mouse wheel into horizontal scroll for target device pill strip
@@ -321,26 +354,31 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
     };
   }, []);
 
-  // Load remote dir whenever target device or initialRemoteDir changes
-  const lastRemoteFetchRef = useRef<string>("");
-  useEffect(() => {
+  // Layout-phase invalidation prevents old rows becoming clickable for a new device.
+  // Stable device identity avoids repeated resets on directory heartbeat refreshes.
+  useLayoutEffect(() => {
+    remoteRequests.current.invalidate();
+    remoteReadyEpoch.current = null;
+    remoteErrorEpoch.current = null;
+    setRemoteReady(false);
     setMkdirOpen(false);
     setMkdirName("");
     setConfirmDeleteName(null);
-    if (!activeDevice || !activeDevice.online) {
-      lastRemoteFetchRef.current = "";
+    if (!activeId || !activeOnline) {
       setRemoteEntries([]);
+      setRemoteLoading(false);
       setRemotePermissionNeeded(false);
-      setRemoteError(activeDevice ? "该设备当前离线，上线后可自动浏览与传输文件" : null);
-      return;
+      setRemoteError(activeId ? "该设备当前离线，上线后可自动浏览与传输文件" : null);
+    } else {
+      const startDir = activeIsMobile ? (initialRemoteDir ?? "") : (initialRemoteDir || "DESKTOP");
+      void loadRemoteDir(activeId, startDir, activeIsMobile);
     }
-    const startDir = activeIsMobile ? (initialRemoteDir ?? "") : (initialRemoteDir || "DESKTOP");
-    const key = `${activeDevice.device_id}::${startDir}`;
-    if (lastRemoteFetchRef.current !== key) {
-      lastRemoteFetchRef.current = key;
-      void loadRemoteDir(activeDevice.device_id, startDir, activeIsMobile);
-    }
-  }, [activeDevice, activeIsMobile, initialRemoteDir, loadRemoteDir]);
+    return () => {
+      remoteRequests.current.invalidate();
+      remoteReadyEpoch.current = null;
+      remoteErrorEpoch.current = null;
+    };
+  }, [activeId, activeOnline, activeIsMobile, initialRemoteDir, loadRemoteDir]);
 
   const addRecord = useCallback((rec: TransferRecord) => {
     setTransfers((prev) => [rec, ...prev].slice(0, 12));
@@ -397,10 +435,19 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         onToast("登录态已失效，请重新登录");
         return;
       }
+      if (!remoteReady || remoteLoading || !hasCurrentListing()) {
+        onToast("请先完成远端目录读取");
+        return;
+      }
+      const listingEpoch = remoteRequests.current.current();
       const devName = activeDevice.alias || activeDevice.hostname;
       let anySucceeded = false;
 
       for (const fullLocal of paths) {
+        if (authScope.current.token !== authToken || authScope.current.hub !== prefs.hubHttp) {
+          onToast("账号或连接服务已变更，剩余文件未发送");
+          break;
+        }
         const rawName = fullLocal.split(/[\\/]/).pop() || "";
         const safeName = sanitizeRemoteFilename(rawName);
         if (!safeName) {
@@ -464,7 +511,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         }
       }
 
-      if (anySucceeded && (activeIsMobile || remoteDir.trim().toUpperCase() !== "DRIVES")) {
+      if (anySucceeded && remoteRequests.current.isCurrent(listingEpoch) &&
+          (activeIsMobile || remoteDir.trim().toUpperCase() !== "DRIVES")) {
         void loadRemoteDir(activeDevice.device_id, remoteDir, activeIsMobile);
       }
     },
@@ -473,6 +521,9 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
       activeIsMobile,
       authToken,
       remoteDir,
+      remoteReady,
+      remoteLoading,
+      hasCurrentListing,
       prefs.hubHttp,
       prefs.proxy,
       addRecord,
@@ -483,16 +534,27 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
     ]
   );
 
-  // Process native Tauri drag-and-drop paths passed from App
+  // A deferred drop belongs to the exact intended device; never retarget it.
+  const handledDrop = useRef<typeof pendingDrop>(null);
   useEffect(() => {
-    if (pendingDropPaths.length === 0) return;
-    const batch = [...pendingDropPaths];
+    if (!pendingDrop || handledDrop.current === pendingDrop) return;
+    const errorEpoch = remoteErrorEpoch.current;
+    const currentFailure = errorEpoch !== null && remoteRequests.current.isCurrent(errorEpoch);
+    if (pendingDrop.targetId !== activeId || !activeOnline || currentFailure) {
+      handledDrop.current = pendingDrop;
+      onConsumePendingDrops();
+      onToast("目标或目录已变更，请重新拖入文件");
+      return;
+    }
+    if (!remoteReady || remoteLoading || !hasCurrentListing() || busyKey !== null) return;
+    handledDrop.current = pendingDrop;
     onConsumePendingDrops();
-    void uploadLocalPaths(batch);
-  }, [pendingDropPaths, onConsumePendingDrops, uploadLocalPaths]);
+    void uploadLocalPaths(pendingDrop.paths);
+  }, [pendingDrop, activeId, activeOnline, remoteError, remoteReady, remoteLoading,
+      busyKey, hasCurrentListing, onConsumePendingDrops, onToast, uploadLocalPaths]);
 
   const handleDownloadRemote = async (entry: RemoteDirEntry) => {
-    if (!activeDevice || !activeDevice.online) return;
+    if (!activeDevice || !activeDevice.online || !remoteReady || remoteLoading || !hasCurrentListing()) return;
     if (activeIsMobile && !authToken) {
       onToast("登录态已失效，请重新登录");
       return;
@@ -505,6 +567,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
     const remoteFull = activeIsMobile
       ? joinMobilePath(remoteDir, safeName)
       : joinWinPath(remoteDir, safeName);
+    const localEpoch = localRequests.current.current();
+    const listingEpoch = remoteRequests.current.current();
     let targetLocalDir = localDir;
     if (!targetLocalDir || targetLocalDir.toUpperCase() === "DRIVES") {
       try {
@@ -515,6 +579,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         return;
       }
     }
+    if (!remoteRequests.current.isCurrent(listingEpoch)) return;
     const localFull = joinWinPath(targetLocalDir, safeName);
     const devName = activeDevice.alias || activeDevice.hostname;
     const recId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -558,7 +623,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
       }
       onToast(`已下载「${safeName}」到本地`);
       onPushNotice("文件下载完成", `${devName} → ${safeName}`, "success");
-      if (localDir.toUpperCase() !== "DRIVES") {
+      if (localRequests.current.isCurrent(localEpoch) && localDir.toUpperCase() !== "DRIVES") {
         void loadLocalDir(localDir);
       }
     } catch (e: unknown) {
@@ -571,7 +636,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   };
 
   const handleMobileMkdir = async () => {
-    if (!activeDevice || !activeDevice.online || !activeIsMobile) return;
+    if (!activeDevice || !activeDevice.online || !activeIsMobile || !remoteReady || remoteLoading || !hasCurrentListing()) return;
+    const listingEpoch = remoteRequests.current.current();
     if (!authToken) {
       onToast("登录态已失效，请重新登录");
       return;
@@ -589,10 +655,12 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         activeDevice.device_id,
         joinMobilePath(remoteDir, safeName)
       );
-      setMkdirName("");
-      setMkdirOpen(false);
       onToast(`已新建文件夹「${safeName}」`);
-      void loadRemoteDir(activeDevice.device_id, remoteDir, true);
+      if (remoteRequests.current.isCurrent(listingEpoch)) {
+        setMkdirName("");
+        setMkdirOpen(false);
+        void loadRemoteDir(activeDevice.device_id, remoteDir, true);
+      }
     } catch (e: unknown) {
       onToast(`新建文件夹失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -601,7 +669,8 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
   };
 
   const handleMobileDelete = async (entry: RemoteDirEntry) => {
-    if (!activeDevice || !activeDevice.online || !activeIsMobile) return;
+    if (!activeDevice || !activeDevice.online || !activeIsMobile || !remoteReady || remoteLoading || !hasCurrentListing()) return;
+    const listingEpoch = remoteRequests.current.current();
     if (!authToken) {
       onToast("登录态已失效，请重新登录");
       return;
@@ -619,9 +688,11 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
         activeDevice.device_id,
         joinMobilePath(remoteDir, safeName)
       );
-      setConfirmDeleteName(null);
       onToast(`已删除「${safeName}」`);
-      void loadRemoteDir(activeDevice.device_id, remoteDir, true);
+      if (remoteRequests.current.isCurrent(listingEpoch)) {
+        setConfirmDeleteName(null);
+        void loadRemoteDir(activeDevice.device_id, remoteDir, true);
+      }
     } catch (e: unknown) {
       onToast(`删除失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -634,10 +705,19 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
       onToast("请先选择一台在线远端设备");
       return;
     }
+    if (!remoteReady || remoteLoading || !hasCurrentListing()) {
+      onToast("请先完成远端目录读取");
+      return;
+    }
+    const listingEpoch = remoteRequests.current.current();
     setPickingFiles(true);
     try {
       const picked = await native.pickLocalFiles();
       if (picked.length > 0) {
+        if (!remoteRequests.current.isCurrent(listingEpoch)) {
+          onToast("目标或目录已变更，请重新选择文件");
+          return;
+        }
         await uploadLocalPaths(picked);
       }
     } catch (e: unknown) {
@@ -680,7 +760,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
           </button>
           <button
             className="btn btn-sm btn-primary"
-            disabled={!activeDevice?.online || pickingFiles || busyKey !== null}
+            disabled={!activeDevice?.online || !remoteReady || remoteLoading || pickingFiles || busyKey !== null}
             onClick={() => void handlePickAndUpload()}
           >
             {pickingFiles ? <ArcSpinnerSvg size={13} color="#fff" /> : <Upload size={13} />}
@@ -727,8 +807,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
                     onClick={() => {
                       const nextDir = dIsMobile ? "" : "DESKTOP";
                       onSelectDevice(d.device_id);
-                      if (d.online) {
-                        lastRemoteFetchRef.current = `${d.device_id}::${nextDir}`;
+                      if (d.online && selected) {
                         void loadRemoteDir(d.device_id, nextDir, dIsMobile);
                       }
                     }}
@@ -1054,7 +1133,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
                 )}
                 <span>「{activeDevice.alias || activeDevice.hostname}」当前离线</span>
               </div>
-            ) : remoteLoading ? (
+            ) : remoteLoading || (!remoteReady && !remoteError) ? (
               <div className="ft-pane-state">
                 <ArcSpinnerSvg size={18} color="var(--accent)" />
                 <span>正在读取远端目录...</span>
@@ -1074,7 +1153,7 @@ export const FileTransferView: React.FC<FileTransferViewProps> = ({
             ) : remoteEntries.length === 0 ? (
               <div className="ft-pane-state">
                 <FolderOpen size={22} color="var(--text-tertiary)" />
-                <span>远端当前目录为空</span>
+                <span>{remotePermissionNeeded ? "Qlink 接收目录为空" : "远端当前目录为空"}</span>
               </div>
             ) : (
               remoteEntries.map((entry) => {

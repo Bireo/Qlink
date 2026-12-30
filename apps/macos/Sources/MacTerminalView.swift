@@ -28,6 +28,10 @@ struct MacTerminalView: View {
     @State private var currentCols: UInt16 = 96
     @State private var currentRows: UInt16 = 28
     @State private var isConnecting: Bool = false
+    @State private var terminalOwner = UUID()
+    @State private var terminalRequestTicket: UInt64? = nil
+    @State private var attachAttempt = UUID()
+    @State private var attachTask: Task<Void, Never>? = nil
     @State private var clearedOffset: Int = 0
     @State private var commandHistory: [String] = []
     @State private var historyIndex: Int = -1
@@ -50,8 +54,17 @@ struct MacTerminalView: View {
         self.onClose = onClose
     }
 
+    private var ownsView: Bool {
+        bridge.ptyMatches(targetId: targetDeviceId, sessionId: sessionId, owner: terminalOwner)
+    }
+    private var ownsConnected: Bool {
+        guard bridge.ptyConnected, let ticket = terminalRequestTicket else { return false }
+        return bridge.ptyMatches(targetId: targetDeviceId, sessionId: sessionId, owner: terminalOwner, requestTicket: ticket)
+    }
+    private var ownedOutput: String { ownsView ? bridge.ptyOutput : "" }
+
     private var visibleRawOutput: String {
-        let raw = bridge.ptyOutput
+        let raw = ownedOutput
         guard clearedOffset > 0, clearedOffset <= raw.count else {
             return raw
         }
@@ -65,7 +78,7 @@ struct MacTerminalView: View {
             HStack(spacing: 10) {
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(bridge.ptyConnected ? Color(hex: 0x30D158) : (isConnecting ? Color(hex: 0xFF9F0A) : Color(hex: 0xFF453A)))
+                        .fill(ownsConnected ? Color(hex: 0x30D158) : (isConnecting ? Color(hex: 0xFF9F0A) : Color(hex: 0xFF453A)))
                         .frame(width: 8, height: 8)
                     Text(targetDisplayName.isEmpty ? targetDeviceId : targetDisplayName)
                         .font(.system(size: 13, weight: .semibold))
@@ -112,21 +125,21 @@ struct MacTerminalView: View {
                 .background(Color.white.opacity(0.08), in: Capsule())
 
                 Button("Ctrl+C") {
-                    bridge.writePty("\u{03}")
+                    sendPtyPayload("\u{03}")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(.orange)
-                .disabled(!bridge.ptyConnected)
+                .disabled(!ownsConnected)
                 .help("发送中断信号 (SIGINT)")
 
                 Button("清屏") {
-                    clearedOffset = bridge.ptyOutput.count
+                    clearedOffset = ownedOutput.count
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Button(bridge.ptyConnected ? "重连" : "连接") {
+                Button(ownsConnected ? "重连" : "连接") {
                     connectPty()
                 }
                 .buttonStyle(.borderedProminent)
@@ -135,7 +148,7 @@ struct MacTerminalView: View {
 
                 if let onClose {
                     Button("关闭") {
-                        bridge.closePty()
+                        cancelAttachAndClose()
                         onClose()
                     }
                     .buttonStyle(.bordered)
@@ -148,7 +161,7 @@ struct MacTerminalView: View {
 
             Divider().overlay(Color.white.opacity(0.1))
 
-            if let err = bridge.ptyError, !err.isEmpty {
+            if ownsView, let err = bridge.ptyError, !err.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -175,7 +188,7 @@ struct MacTerminalView: View {
                             .frame(height: 1)
                             .id("pty-bottom-anchor")
                     }
-                    .onChange(of: bridge.ptyOutput.count) { _ in
+                    .onChange(of: ownedOutput.count) { _ in
                         withAnimation(.easeOut(duration: 0.1)) {
                             proxy.scrollTo("pty-bottom-anchor", anchor: .bottom)
                         }
@@ -245,7 +258,7 @@ struct MacTerminalView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
-                    .disabled(!bridge.ptyConnected)
+                    .disabled(!ownsConnected)
                 }
             }
             .padding(.horizontal, 14)
@@ -254,64 +267,100 @@ struct MacTerminalView: View {
         }
         .frame(minWidth: 720, minHeight: 460)
         .onAppear {
-            if !targetDeviceId.isEmpty && !bridge.ptyConnected {
+            if !targetDeviceId.isEmpty && !ownsConnected {
                 connectPty()
             }
         }
-        .onDisappear {
-            bridge.closePty()
-        }
+        .onDisappear { cancelAttachAndClose() }
+        .onChange(of: targetDeviceId) { _ in resetForNewTerminal() }
+        .onChange(of: sessionId) { _ in resetForNewTerminal() }
     }
 
     private func quickKeyBtn(_ title: String, payload: String) -> some View {
-        Button(title) {
-            bridge.writePty(payload)
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.mini)
-        .disabled(!bridge.ptyConnected)
+        Button(title) { sendPtyPayload(payload) }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(!ownsConnected)
+    }
+
+    private func sendPtyPayload(_ payload: String) {
+        guard ownsConnected, let ticket = terminalRequestTicket else { return }
+        bridge.writePty(payload, targetId: targetDeviceId, sessionId: sessionId,
+                        owner: terminalOwner, requestTicket: ticket)
     }
 
     private func syncTerminalDimensions(for size: CGSize) {
         let charW = max(6.5, fontSize * 0.61)
         let lineH = max(13.0, fontSize * 1.35)
-        let nextCols = UInt16(max(40, min(240, Int((size.width - 28) / charW))))
-        let nextRows = UInt16(max(12, min(100, Int((size.height - 28) / lineH))))
+        guard size.width.isFinite, size.height.isFinite else { return }
+        let nextCols = UInt16(max(40, min(240, ((size.width - 28) / charW).rounded(.towardZero))))
+        let nextRows = UInt16(max(12, min(80, ((size.height - 28) / lineH).rounded(.towardZero))))
         if nextCols != currentCols || nextRows != currentRows {
             currentCols = nextCols
             currentRows = nextRows
-            if bridge.ptyConnected {
-                bridge.resizePty(cols: nextCols, rows: nextRows)
+            if ownsConnected, let ticket = terminalRequestTicket {
+                bridge.resizePty(cols: nextCols, rows: nextRows, targetId: targetDeviceId,
+                                 sessionId: sessionId, owner: terminalOwner, requestTicket: ticket)
             }
         }
     }
 
+    private func cancelAttachAndClose() {
+        attachAttempt = UUID()
+        attachTask?.cancel()
+        attachTask = nil
+        isConnecting = false
+        // Scope even when a new window reuses the same Host-side terminal id. The
+        // old view may disappear after the replacement's native attach succeeded.
+        bridge.closePty(owner: terminalOwner, requestTicket: terminalRequestTicket)
+        terminalRequestTicket = nil
+    }
+
+    private func resetForNewTerminal() {
+        cancelAttachAndClose()
+        commandInput = ""
+        clearedOffset = 0
+        commandHistory.removeAll(keepingCapacity: true)
+        historyIndex = -1
+        if !targetDeviceId.isEmpty { connectPty() }
+    }
+
     private func connectPty() {
         guard !targetDeviceId.isEmpty, !isConnecting else { return }
+        // Explicit reconnect reattaches the same persistent Host terminal using a new
+        // local owner/request; it cannot be targeted by the old view's late completion.
+        cancelAttachAndClose()
+        terminalOwner = UUID()
+        let owner = terminalOwner
+        let attempt = UUID()
+        let target = targetDeviceId
+        let sid = sessionId
+        attachAttempt = attempt
         clearedOffset = 0
         isConnecting = true
-        Task {
-            _ = await bridge.openPty(
-                hubUrl: hubWsUrl,
-                targetId: targetDeviceId,
-                sessionId: sessionId,
-                cols: currentCols,
-                rows: currentRows,
-                forceRelay: forceRelay
+        attachTask = Task { @MainActor in
+            guard !Task.isCancelled, attachAttempt == attempt else { return }
+            let ticket = await bridge.openPtyTicket(
+                hubUrl: hubWsUrl, targetId: target, sessionId: sid,
+                cols: currentCols, rows: currentRows, forceRelay: forceRelay, owner: owner
             )
-            await MainActor.run {
-                isConnecting = false
-                if bridge.ptyConnected {
-                    bridge.resizePty(cols: currentCols, rows: currentRows)
-                }
+            guard !Task.isCancelled, attachAttempt == attempt, terminalOwner == owner else { return }
+            terminalRequestTicket = ticket
+            isConnecting = false
+            attachTask = nil
+            if let ticket, bridge.ptyConnected,
+               bridge.ptyMatches(targetId: target, sessionId: sid, owner: owner, requestTicket: ticket) {
+                bridge.resizePty(cols: currentCols, rows: currentRows, targetId: target,
+                                 sessionId: sid, owner: owner, requestTicket: ticket)
             }
         }
     }
 
     private func sendCommandInput() {
+        guard ownsConnected else { return }
         let cmd = commandInput
         guard !cmd.isEmpty else {
-            bridge.writePty("\r")
+            sendPtyPayload("\r")
             return
         }
         commandHistory.insert(cmd, at: 0)
@@ -319,7 +368,7 @@ struct MacTerminalView: View {
             commandHistory = Array(commandHistory.prefix(50))
         }
         historyIndex = -1
-        bridge.writePty(cmd + "\r")
+        sendPtyPayload(cmd + "\r")
         commandInput = ""
     }
 }

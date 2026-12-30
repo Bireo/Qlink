@@ -110,6 +110,94 @@ fn peer_cert_pubkey(conn: &quinn::Connection) -> Option<[u8; 32]> {
 /// Progress callback invoked at key connection milestones (Signaling -> Verify -> Punch -> QUIC).
 pub type StageCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
+/// One bounded budget for a user connect or continuous outage recovery.
+/// The existing per-phase policy/relay deadlines remain unchanged.
+pub const VIEWER_CONNECT_BUDGET: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct ViewerConnectFailure {
+    error: anyhow::Error,
+    retryable: bool,
+}
+impl std::fmt::Display for ViewerConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+impl std::error::Error for ViewerConnectFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+/// Consume the core's retry classification; callers must not independently
+/// retry rejected, policy-blocked or expired requests based on UI wording.
+pub fn viewer_connect_failure_retryable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ViewerConnectFailure>().is_some_and(|e| e.retryable)
+}
+
+fn connect_failure(error: anyhow::Error, retryable: bool) -> anyhow::Error {
+    ViewerConnectFailure { error, retryable }.into()
+}
+
+fn classify_connect_retry(message: &str, no_retry: bool) -> bool {
+    let low = message.to_ascii_lowercase();
+    let non_retryable = no_retry
+        || message.contains("权限")
+        || message.contains("暂不可用")
+        || message.contains("拒绝")
+        || message.contains("不在线")
+        || message.contains("本机")
+        || message.contains("一对一")
+        || message.contains("控制中")
+        || low.contains("rejected")
+        || low.contains("offline");
+    !non_retryable
+        && (message.contains("超时")
+            || message.contains("直连建立失败")
+            || low.contains("timed out")
+            || low.contains("timeout")
+            || low.contains("unreachable")
+            || low.contains("no route")
+            || low.contains("dns")
+            || low.contains("failed to lookup")
+            || low.contains("connection refused")
+            || low.contains("reset by peer")
+            || low.contains("network is down")
+            || message.contains("信令连接已断开")
+            || message.contains("信令连接已关闭")
+            || message.contains("QUIC endpoint closed")
+            || message.contains("QUIC handshake")
+            || message.contains("signaling"))
+}
+
+/// Abort setup-only background work when the outer deadline/caller cancels
+/// the connect future (dropping a Tokio JoinHandle alone detaches the task).
+#[derive(Default)]
+struct ConnectSetupGuard {
+    tasks: Vec<tokio::task::AbortHandle>,
+    conn: Option<quinn::Connection>,
+}
+impl ConnectSetupGuard {
+    fn track(&mut self, task: &tokio::task::AbortHandle) {
+        self.tasks.push(task.clone());
+    }
+    fn finish(&mut self) {
+        self.tasks.clear();
+        self.conn = None;
+    }
+}
+impl Drop for ConnectSetupGuard {
+    fn drop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(conn) = self.conn.take() {
+            conn.close(0u32.into(), b"viewer connect cancelled");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ViewerConnectOptions {
     pub hub_ws_url: String,
@@ -404,16 +492,33 @@ impl ViewerSession {
         cellular: bool,
         lifecycle: &ViewerConnectAttempt,
     ) -> Result<Self> {
+        Self::connect_for_attempt_until(
+            identity, opts, relay_assist, allow_pure_relay, tools_only, on_stage, cellular,
+            lifecycle, tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET,
+        ).await
+    }
+
+    pub async fn connect_for_attempt_until(
+        identity: &DeviceIdentity,
+        opts: ViewerConnectOptions,
+        relay_assist: bool,
+        allow_pure_relay: bool,
+        tools_only: bool,
+        on_stage: Option<StageCallback>,
+        cellular: bool,
+        lifecycle: &ViewerConnectAttempt,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
         if !force_relay_precheck_allowed(opts.force_relay, allow_pure_relay, opts.allow_cf_relay) {
             lifecycle.failure("relay_policy");
-            return Err(anyhow!("中转服务维护中，暂不可用"));
+            return Err(connect_failure(anyhow!("中转服务维护中，暂不可用"), false));
         }
         // Persistent in-session 0x06 BGP Assist MUST strictly reflect explicit user opt-in!
         // Never promote persistent BGP Assist on connect retry (`attempt > 0`) or `!allow_pure_relay`.
         let user_persistent_assist = relay_assist && !opts.force_relay;
         let mut last_err = None;
         for attempt in 0..2 {
-            match Self::connect_once(
+            let outcome = tokio::time::timeout_at(deadline, Self::connect_once(
                 identity,
                 opts.clone(),
                 user_persistent_assist,
@@ -422,42 +527,27 @@ impl ViewerSession {
                 on_stage.clone(),
                 lifecycle.transport(),
                 cellular,
-            )
-            .await
-            {
+            )).await;
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    lifecycle.failure("timeout");
+                    return Err(connect_failure(anyhow!("连接超时（总时限）"), false));
+                }
+            };
+            match outcome {
                 Ok(session) => return Ok(session),
                 Err((e, no_retry)) => {
                     let msg = e.to_string();
                     let low = msg.to_ascii_lowercase();
-                    let non_retryable = no_retry
-                        || msg.contains("权限")
-                        || msg.contains("暂不可用")
-                        || msg.contains("拒绝")
-                        || msg.contains("不在线")
-                        || msg.contains("本机")
-                        || msg.contains("一对一")
-                        || msg.contains("控制中")
-                        || low.contains("rejected")
-                        || low.contains("offline");
-                    let retryable = attempt == 0
-                        && !non_retryable
-                        && (msg.contains("超时")
-                            || msg.contains("直连建立失败")
-                            || low.contains("timed out")
-                            || low.contains("timeout")
-                            || low.contains("unreachable")
-                            || low.contains("no route")
-                            || low.contains("dns")
-                            || low.contains("failed to lookup")
-                            || low.contains("connection refused")
-                            || low.contains("reset by peer")
-                            || low.contains("network is down")
-                            || msg.contains("信令连接已断开")
-                            || msg.contains("信令连接已关闭")
-                            || msg.contains("QUIC endpoint closed")
-                            || msg.contains("QUIC handshake")
-                            || msg.contains("signaling"));
-                    if retryable {
+                    let retryable = classify_connect_retry(&msg, no_retry);
+                    if attempt == 0 && retryable
+                        && tokio::time::Instant::now() + Duration::from_millis(350) >= deadline
+                    {
+                        lifecycle.failure("timeout");
+                        return Err(connect_failure(anyhow!("连接超时（总时限）"), false));
+                    }
+                    if attempt == 0 && retryable {
                         qlink_media::metrics::emit_decision_trace(
                             qlink_media::metrics::ControllerSource::Reconnect,
                             qlink_media::metrics::DecisionParam::ReconnectTriggered,
@@ -484,11 +574,11 @@ impl ViewerSession {
                     } else {
                         "connect_failed"
                     });
-                    return Err(e);
+                    return Err(connect_failure(e, retryable));
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("连接失败")))
+        Err(connect_failure(last_err.unwrap_or_else(|| anyhow!("连接失败")), false))
     }
 
     async fn connect_once(
@@ -539,6 +629,7 @@ impl ViewerSession {
         if !force_relay_precheck_allowed(opts.force_relay, allow_pure_relay, opts.allow_cf_relay) {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
+        let mut setup_guard = ConnectSetupGuard::default();
         let connect_started = Instant::now();
         emit_stage("连接信令服务...");
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
@@ -670,6 +761,9 @@ impl ViewerSession {
         let (remote_trickle_tx, remote_trickle_rx) = mpsc::channel::<TrickleUpdate>(64);
 
         // Wait for ConnectResponse from Hub / Host (buffering early Trickle & WS relay packets!)
+        if let Some(ref h) = local_trickle_abort {
+            setup_guard.track(h);
+        }
         let resp = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(evt) = sig_rx.recv().await {
                 match evt {
@@ -775,6 +869,8 @@ impl ViewerSession {
             }
         });
 
+        setup_guard.track(&ws_pump.abort_handle());
+
         // P1: CF-First independent WS relay pre-dial (zero Aliyun data bandwidth; 900ms fast-fail -> Aliyun UDP).
         let signal_ws_backup = effective_allow_pure_relay.then(|| {
             let mut sid16 = [0u8; 16];
@@ -875,6 +971,9 @@ impl ViewerSession {
         } else {
             None
         };
+        if let Some(ref h) = qad_trickle_abort {
+            setup_guard.track(h);
+        }
         // CF Edge Relay Escalation Gate: NEVER prematurely connect or race CF edge relay before
         // the Two-Round × 5-Attempt (10 total) hole-punch state machine completes! Only pre-dial
         // upfront when `force_relay` is explicitly requested (or for non-CF paid MASQUE).
@@ -1117,6 +1216,8 @@ impl ViewerSession {
             }
             probe_rx_bg
         });
+
+        setup_guard.track(&ping_responder.abort_handle());
 
         let relay_mode_live = relay_mode_from_env();
         let cf_ws_bg_pending = cf_ws_bg_slot
@@ -1856,6 +1957,7 @@ impl ViewerSession {
             }
         };
 
+        setup_guard.conn = Some(conn.clone());
         let quic_ms = quic_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let effective_qlog_profile = if won.route == RouteKind::RelayBackup {
             AckPathProfile::HalfDuplexWirelessOrCellular
@@ -2765,6 +2867,9 @@ impl ViewerSession {
                             MigrationAction::UnilateralRelayRescue { relay, epoch } => {
                                 win_1s.clear();
                                 delay_grad.reset();
+                                if let Ok(mut tracker) = dg_latency.lock() {
+                                    tracker.reset_network_path();
+                                }
                                 last_seen_path_epoch = dg_mux.path_epoch();
                                 if stability_guard().record_instability(&dg_target_id) {
                                     migration_ctrl.set_config(PathMigrationConfig::safe_plan1());
@@ -2858,6 +2963,9 @@ impl ViewerSession {
                             frames_in_window = 0;
                             last_fb = Instant::now();
                             delay_grad.reset();
+                            if let Ok(mut tracker) = dg_latency.lock() {
+                                tracker.reset_network_path();
+                            }
                             dg_cc_bridge.bump_epoch();
                             let _ = dg_mux.refresh_transmit_segments();
                             last_seen_path_epoch = cur_path_epoch;
@@ -3879,6 +3987,7 @@ impl ViewerSession {
         };
 
         cf_ws_drop_guard.active = false;
+        setup_guard.finish();
         Ok(Self {
             _attempt: None,
             session_id,
@@ -4985,6 +5094,31 @@ fn compute_viewer_effective_grace(
 #[cfg(test)]
 mod late_candidate_tests {
     use super::*;
+
+    #[test]
+    fn connect_recovery_classifies_terminal_before_transient() {
+        for message in ["权限拒绝: timeout", "中转服务维护中，暂不可用", "device offline",
+                        "host rejected", "不能远程控制本机设备", "一对一控制中"] {
+            assert!(!classify_connect_retry(message, false), "unexpected retry: {message}");
+        }
+        for message in ["信令连接已关闭", "timed out", "直连建立失败，等待边缘中转升级", "QUIC handshake"] {
+            assert!(classify_connect_retry(message, false), "missed retry: {message}");
+            assert!(!classify_connect_retry(message, true), "explicit terminal outcome must win");
+        }
+        let error = connect_failure(anyhow!("network timeout"), true);
+        assert!(viewer_connect_failure_retryable(&error));
+        assert_eq!(error.to_string(), "network timeout");
+        assert!(!viewer_connect_failure_retryable(&connect_failure(anyhow!("expired"), false)));
+    }
+
+    #[tokio::test]
+    async fn cancelled_connect_setup_aborts_background_work() {
+        let mut guard = ConnectSetupGuard::default();
+        let task = tokio::spawn(std::future::pending::<()>());
+        guard.track(&task.abort_handle());
+        drop(guard);
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn tools_only_never_arms_aliyun_assist_udp_bootstrap_or_clamps_p2p_grace() {

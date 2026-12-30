@@ -749,6 +749,16 @@ struct MacPortForwardModal: View {
     let device: AccountDevice
     let palette: QPalette
     var onClose: () -> Void
+    @State private var viewToolsReceipt: ToolRequestReceipt
+
+    init(bridge: QlinkBridge, account: MacAccountStore, device: AccountDevice, palette: QPalette, onClose: @escaping () -> Void) {
+        self.bridge = bridge
+        self.account = account
+        self.device = device
+        self.palette = palette
+        self.onClose = onClose
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
+    }
 
     @State private var localPortDraft: String = "18080"
     @State private var remoteHostDraft: String = "127.0.0.1"
@@ -758,7 +768,9 @@ struct MacPortForwardModal: View {
     @State private var errorText: String? = nil
 
     var body: some View {
-        let savedSpecs = account.portForwardSpecs[device.device_id] ?? []
+        let currentOwner = bridge.isToolsRequestCurrent(viewToolsReceipt)
+        let savedSpecs = currentOwner ? (account.portForwardSpecs[device.device_id] ?? []) : []
+        let scopedForwards = currentOwner ? bridge.portForwards : []
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 ZStack {
@@ -852,11 +864,11 @@ struct MacPortForwardModal: View {
 
                 // Active running forwards
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("已运行隧道 (\(bridge.portForwards.count))")
+                    Text("已运行隧道 (\(scopedForwards.count))")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(palette.textSecondary)
 
-                    if bridge.portForwards.isEmpty {
+                    if scopedForwards.isEmpty {
                         Text(device.online ? "当前无活动端口映射，点击「启动映射」实时打通本地端口" : "目标设备离线，无法启动实时端口映射")
                             .font(.system(size: 12))
                             .foregroundStyle(palette.textTertiary)
@@ -866,7 +878,7 @@ struct MacPortForwardModal: View {
                     } else {
                         ScrollView {
                             VStack(spacing: 6) {
-                                ForEach(bridge.portForwards) { entry in
+                                ForEach(scopedForwards) { entry in
                                     HStack(spacing: 10) {
                                         Circle()
                                             .fill(palette.green)
@@ -892,11 +904,13 @@ struct MacPortForwardModal: View {
                                         .controlSize(.mini)
 
                                         Button("停止", role: .destructive) {
-                                            bridge.stopPortForward(localPort: entry.localPort)
-                                            account.showToast("已停止端口 :\(entry.localPort) 映射")
+                                            if bridge.stopPortForward(entry) {
+                                                account.showToast("已停止端口 :\(entry.localPort) 映射")
+                                            }
                                         }
                                         .buttonStyle(.bordered)
                                         .controlSize(.mini)
+                                        .disabled(entry.toolsGeneration == nil)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 8)
@@ -980,27 +994,33 @@ struct MacPortForwardModal: View {
         errorText = nil
         starting = true
         let hubWs = HubAccountClient.httpToWs(account.hubHttp)
+        let targetId = device.device_id
+        let relay = (account.hubHealth?.allow_pure_relay ?? account.allowPureRelayFromHub) && (forceRelayForward || account.forcePureRelay)
+        let toolsReceipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard bridge.isToolsRequestCurrent(toolsReceipt) else { starting = false; return }
         Task {
             do {
                 let entry = try await bridge.startPortForward(
                     hubUrl: hubWs,
-                    targetId: device.device_id,
+                    targetId: targetId,
                     localPort: check.localPort,
                     remoteHost: check.remoteHost,
                     remotePort: check.remotePort,
-                    forceRelay: (account.hubHealth?.allow_pure_relay ?? account.allowPureRelayFromHub) && (forceRelayForward || account.forcePureRelay)
+                    forceRelay: relay, receipt: toolsReceipt
                 )
                 await MainActor.run {
+                    guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                     starting = false
-                    var specs = account.portForwardSpecs[device.device_id] ?? []
+                    var specs = account.portForwardSpecs[targetId] ?? []
                     if !specs.contains(check.spec) {
                         specs.append(check.spec)
-                        account.savePortForwardSpecs(for: device.device_id, specs: specs)
+                        account.savePortForwardSpecs(for: targetId, specs: specs)
                     }
                     account.showToast("端口映射已启动：127.0.0.1:\(entry.localPort)")
                 }
             } catch {
                 await MainActor.run {
+                    guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                     starting = false
                     errorText = error.localizedDescription
                 }

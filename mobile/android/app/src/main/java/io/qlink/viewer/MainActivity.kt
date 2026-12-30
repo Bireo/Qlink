@@ -176,48 +176,6 @@ private val TextPrimary = Color(0xFF1D1D1F)
 private val TextSecondary = Color(0xFF6E6E73)
 private val DividerGray = Color(0xFFEAECEF)
 
-internal class EarlyIdrBuffer {
-    data class Frame(
-        val sessionGen: Long,
-        val codec: Int,
-        val keyframe: Boolean,
-        val rtpTs90k: Int,
-        val data: ByteArray,
-    )
-
-    private val bufferedRef = java.util.concurrent.atomic.AtomicReference<Frame?>(null)
-
-    fun bufferIfSurfaceAbsent(
-        sessionGen: Long,
-        codec: Int,
-        keyframe: Boolean,
-        rtpTs90k: Int,
-        data: ByteArray,
-        currentSessionGen: Long,
-    ): Boolean {
-        if (sessionGen != currentSessionGen || !keyframe || data.isEmpty()) return false
-        bufferedRef.set(
-            Frame(
-                sessionGen = sessionGen,
-                codec = codec,
-                keyframe = true,
-                rtpTs90k = rtpTs90k,
-                data = data.copyOf(),
-            ),
-        )
-        return true
-    }
-
-    fun consumeForSurface(currentSessionGen: Long): Frame? {
-        val frame = bufferedRef.getAndSet(null) ?: return null
-        return if (frame.sessionGen == currentSessionGen) frame else null
-    }
-
-    fun clear() {
-        bufferedRef.set(null)
-    }
-}
-
 private data class TelemetryState(
     val routeName: String = "连接中",
     val fps: Float = 0f,
@@ -602,7 +560,7 @@ fun authenticateSystemUnlock(
 class MainActivity : FragmentActivity() {
     private lateinit var nativeClient: QlinkNative
     internal lateinit var lanMulticastLock: LanMulticastLock
-    private val audioPlayer = LowLatencyAudioPlayer()
+    private val audioPlayer = java.util.concurrent.atomic.AtomicReference<LowLatencyAudioPlayer?>(null)
     @Volatile
     internal var remoteInputPassthroughActive: Boolean = false
     @Volatile
@@ -896,7 +854,7 @@ class MainActivity : FragmentActivity() {
             lanMulticastLock.release()
         }
         QlinkKeepAliveService.stopAll(this)
-        audioPlayer.release()
+        audioPlayer.getAndSet(null)?.release()
         nativeClient.destroy()
     }
 }
@@ -905,7 +863,7 @@ class MainActivity : FragmentActivity() {
 private fun QlinkAndroidRoot(
     activity: ComponentActivity,
     nativeClient: QlinkNative,
-    audioPlayer: LowLatencyAudioPlayer,
+    audioPlayer: java.util.concurrent.atomic.AtomicReference<LowLatencyAudioPlayer?>,
 ) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("qlink_v2_prefs", Context.MODE_PRIVATE) }
@@ -1021,9 +979,25 @@ private fun QlinkAndroidRoot(
     val audioMutedRef = remember { java.util.concurrent.atomic.AtomicBoolean(prefs.getBoolean("default_muted", false)) }
     var surfaceDecoder by remember { mutableStateOf<H264SurfaceDecoder?>(null) }
     val surfaceDecoderRef = remember { java.util.concurrent.atomic.AtomicReference<H264SurfaceDecoder?>(null) }
+    val leaseOps = remember { OrderedControlLeases() }
     val remoteSessionGenRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val earlyIdrBuffer = remember { EarlyIdrBuffer() }
-    val lastTelemetryExMs = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+
+    // Modular remote workspace controller (single source of truth for v2 UI + host commands)
+    val remoteController = remember(nativeClient) {
+        RemoteSessionController(activity, nativeClient).also { ctl ->
+            ctl.bindToolAccount(currentUser?.id)
+            ctl.localTextureFps = { surfaceDecoderRef.get()?.latchedFps() }
+            ctl.localLatchedSize = { surfaceDecoderRef.get()?.latchedOutputSize() }
+        }
+    }
+    fun retireDecoderSurface() {
+        remoteController.clearAssistPrompt()
+        remoteController.bindDecoderTransport(null)
+        remoteController.telemetry = remoteController.telemetry.copy(routeCode = null, renderedFps = null)
+        surfaceDecoderRef.getAndSet(null)?.retire()
+        surfaceDecoder = null
+    }
 
     LaunchedEffect(keepScreenOn) {
         if (keepScreenOn) {
@@ -1095,7 +1069,49 @@ private fun QlinkAndroidRoot(
         }
     }
 
+    fun registerAccountListener() {
+        val accountTicket = remoteController.toolAccount.capture()
+        if (accountTicket == 0L) return
+        nativeClient.setEventListener(object : QlinkListener {
+            override fun onState(stateCode: Int, route: String, detail: String) {}
+            override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {}
+            override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {}
+            override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {}
+            override fun onEventJson(eventJson: String) {
+                if (!remoteController.toolAccount.current(accountTicket)) return
+                activity.runOnUiThread {
+                    if (!remoteController.toolAccount.current(accountTicket)) return@runOnUiThread
+                    remoteController.ingestEventJson(
+                        raw = eventJson,
+                        onRemoteClipboard = { txt ->
+                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("Qlink", txt))
+                        },
+                        onRumble = { large, small ->
+                            val amp = ((maxOf(large, small)).coerceIn(20, 255))
+                            val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                vib?.vibrate(VibrationEffect.createOneShot(45L, amp))
+                            } else {
+                                @Suppress("DEPRECATION")
+                                vib?.vibrate(45L)
+                            }
+                        },
+                    )
+                }
+            }
+        })
+    }
     fun persistSession(token: String, user: AccountUser) {
+        if (currentUser?.id != user.id) {
+            remoteController.toolAccount.pause()
+            remoteController.clearAccountTools()
+            nativeClient.clearEventListener()
+            nativeClient.disconnect()
+            remoteController.bindToolAccount(user.id)
+            remoteController.toolAccount.resume()
+            registerAccountListener()
+        }
         authToken = token
         currentUser = user
         prefs.edit()
@@ -1118,6 +1134,10 @@ private fun QlinkAndroidRoot(
     val recentlyRemovedIds = remember { mutableMapOf<String, Long>() }
 
     fun logout() {
+        remoteController.toolAccount.pause()
+        remoteController.clearAccountTools()
+        nativeClient.clearEventListener()
+        retireDecoderSurface()
         enqueueMobileFileAgentOp { MobileFileAgent.stop() }
         val prevToken = authToken
         val prevHub = hubHttp
@@ -1127,6 +1147,8 @@ private fun QlinkAndroidRoot(
                 runCatching { HubAccountClient.heartbeatDevice(prevHub, prevToken, prevId, online = false) }
             }
         }
+        leaseOps.nextIntent()
+        remoteSessionGenRef.incrementAndGet()
         nativeClient.disconnect()
         activeRemoteTargetId = null
         dormantSessionSnapshot = null
@@ -1138,6 +1160,9 @@ private fun QlinkAndroidRoot(
         showQrScanner = false
         authToken = ""
         currentUser = null
+        remoteController.bindToolAccount(null)
+        remoteController.toolAccount.resume()
+        registerAccountListener()
         devices = emptyList()
         hasLoadedOnce = false
         boundSessionKey = ""
@@ -1537,8 +1562,6 @@ private fun QlinkAndroidRoot(
         }
     }
 
-    // Modular remote workspace controller (single source of truth for v2 UI + host commands)
-    val remoteController = remember(nativeClient) { RemoteSessionController(activity, nativeClient) }
     DisposableEffect(activity, remoteController) {
         val mainAct = activity as? MainActivity
         mainAct?.activeRemoteController = remoteController
@@ -1561,41 +1584,7 @@ private fun QlinkAndroidRoot(
         }
     }
     var pendingLaunchAppTarget by remember { mutableStateOf<String?>(null) }
-    // Register persistent Rust event callback ONCE so standalone tools (Terminal / File Transfer)
-    // opened from Device Detail before/after desktop sessions AND active desktop sessions always
-    // receive pty_*, telemetry_ex, clipboard, rumble & control JSON events.
-    LaunchedEffect(nativeClient, remoteController) {
-        nativeClient.setEventListener(object : QlinkListener {
-            override fun onState(stateCode: Int, route: String, detail: String) {}
-            override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {}
-            override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {}
-            override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {}
-            override fun onEventJson(eventJson: String) {
-                if (eventJson.contains("\"telemetry_ex\"")) {
-                    lastTelemetryExMs.set(System.currentTimeMillis())
-                }
-                activity.runOnUiThread {
-                    remoteController.ingestEventJson(
-                        raw = eventJson,
-                        onRemoteClipboard = { txt ->
-                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("Qlink", txt))
-                        },
-                        onRumble = { large, small ->
-                            val amp = ((maxOf(large, small)).coerceIn(20, 255))
-                            val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                vib?.vibrate(VibrationEffect.createOneShot(45L, amp))
-                            } else {
-                                @Suppress("DEPRECATION")
-                                vib?.vibrate(45L)
-                            }
-                        },
-                    )
-                }
-            }
-        })
-    }
+    LaunchedEffect(nativeClient, remoteController) { registerAccountListener() }
     LaunchedEffect(allowPureRelay, allowCfRelay) {
         remoteController.allowPureRelay = allowPureRelay
         remoteController.allowCfRelay = allowCfRelay
@@ -1702,6 +1691,7 @@ private fun QlinkAndroidRoot(
     }
 
     fun exitRemoteSession(immediate: Boolean = false) {
+        val exitStamp = leaseOps.nextIntent()
         releaseLanDiscoveryMulticastLock()
         QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
         dormantSessionSnapshot = null
@@ -1721,14 +1711,16 @@ private fun QlinkAndroidRoot(
             }
             releaseScope.launch {
                 runCatching {
-                    HubAccountClient.controlSession(
-                        hubHttp = hub,
-                        token = tok,
-                        targetDeviceId = prevTarget,
-                        action = "release",
-                        controllerDeviceId = localId,
-                        controllerName = localName,
-                    )
+                    leaseOps.forTarget(prevTarget, exitStamp) {
+                        HubAccountClient.controlSession(
+                            hubHttp = hub,
+                            token = tok,
+                            targetDeviceId = prevTarget,
+                            action = "release",
+                            controllerDeviceId = localId,
+                            controllerName = localName,
+                        )
+                    }
                 }
                 if (!immediate) {
                     refreshDevices(silent = true)
@@ -1766,20 +1758,21 @@ private fun QlinkAndroidRoot(
 
         // Phase 2: Tear down decoder, audio & native QUIC session.
         // On KeepAlive `[立即断开]`, skip the 165ms dissolve delay so Android App Freezer never suspends teardown.
-        val exitGen = remoteSessionGenRef.incrementAndGet()
-        earlyIdrBuffer.clear()
-        val oldDec = surfaceDecoderRef.getAndSet(null)
-        surfaceDecoder = null
+        val exitingGeneration = remoteSessionGenRef.getAndIncrement()
+        val exitGen = exitingGeneration + 1L
+        val retiringAudio = audioPlayer.getAndSet(null)
+        earlyIdrBuffer.begin(remoteSessionGenRef.get())
+        retireDecoderSurface()
+        // Always clean up this exact session, even when the animation is cancelled.
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            runCatching { nativeClient.disconnectIfCurrent(exitingGeneration) }
+            runCatching { retiringAudio?.release() }
+        }
         if (immediate) {
             isConnected = false
             hasFirstVideoFrame = false
             remoteController.isExiting = false
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
-                runCatching { oldDec?.stop() }
-                runCatching { audioPlayer.release() }
-                runCatching { nativeClient.disconnect() }
-            }
             return
         }
         scope.launch {
@@ -1790,13 +1783,6 @@ private fun QlinkAndroidRoot(
                 hasFirstVideoFrame = false
                 remoteController.isExiting = false
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                runCatching { oldDec?.stop() }
-                if (stillExited) {
-                    runCatching { audioPlayer.release() }
-                    runCatching { nativeClient.disconnect() }
-                }
             }
         }
     }
@@ -1815,6 +1801,7 @@ private fun QlinkAndroidRoot(
         isDormantResume: Boolean = false,
         isAssistSession: Boolean = false,
     ) {
+        val startStamp = leaseOps.nextIntent()
         scope.launch {
             if (!isDormantResume) {
                 dormantSessionSnapshot = null
@@ -1828,28 +1815,40 @@ private fun QlinkAndroidRoot(
             }
             if (!preserveAssistCode && !effectiveAssistSession && authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                 ensureDeviceBound()
+                if (!leaseOps.current(startStamp)) return@launch
                 if (forceTakeover) {
+                    leaseOps.forTarget(targetId, startStamp) {
+                        HubAccountClient.controlSession(
+                            hubHttp = hubHttp,
+                            token = authToken,
+                            targetDeviceId = targetId,
+                            action = "force_disconnect",
+                            controllerDeviceId = localDeviceId,
+                            controllerName = localDisplayName,
+                        )
+                    }
+                }
+                val lease = leaseOps.forTarget(targetId, startStamp) {
                     HubAccountClient.controlSession(
                         hubHttp = hubHttp,
                         token = authToken,
                         targetDeviceId = targetId,
-                        action = "force_disconnect",
+                        action = "acquire",
                         controllerDeviceId = localDeviceId,
                         controllerName = localDisplayName,
                     )
                 }
-                val lease = HubAccountClient.controlSession(
-                    hubHttp = hubHttp,
-                    token = authToken,
-                    targetDeviceId = targetId,
-                    action = "acquire",
-                    controllerDeviceId = localDeviceId,
-                    controllerName = localDisplayName,
-                )
+                if (!leaseOps.current(startStamp)) {
+                    if (lease != null && !lease.busy) leaseOps.forTarget(targetId, startStamp) {
+                        HubAccountClient.controlSession(hubHttp, authToken, targetId, "release", localDeviceId, localDisplayName)
+                    }
+                    return@launch
+                }
                 if (!forceTakeover && lease != null && lease.busy) {
                     val holder = lease.controlledByName.ifBlank { "另一台设备" }
                     if (isDormantResume) {
                         isAutoResumingFromDormant = false
+                        remoteController.connectionFailed = true
                         sessionStatus = "设备正在被「$holder」控制中"
                     }
                     showToast("设备正在被「$holder」控制中，可点击提醒对方或强制接管")
@@ -1857,6 +1856,7 @@ private fun QlinkAndroidRoot(
                     return@launch
                 }
             }
+            if (!leaseOps.current(startStamp)) return@launch
             val canUseRelay = allowPureRelay || allowCfRelay
             if (forceRelayOverride == true && !canUseRelay) {
                 isAutoResumingFromDormant = false
@@ -1880,7 +1880,10 @@ private fun QlinkAndroidRoot(
             pendingLaunchAppTarget = launchAppTarget?.trim()?.takeIf { it.isNotEmpty() }
             audioMuted = muteOverride ?: defaultMuted
             audioMutedRef.set(audioMuted)
-            audioPlayer.resetForNewSession()
+            val sessionAudio = LowLatencyAudioPlayer()
+            audioPlayer.getAndSet(sessionAudio)?.let { previous ->
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { previous.release() }
+            }
             // Always update assist code on fresh session; preserve active code during in-session relay reconnect
             if (!preserveAssistCode) {
                 nativeClient.setAssistCode(assistCode)
@@ -1913,13 +1916,14 @@ private fun QlinkAndroidRoot(
             remoteController.toolbarCollapsed = (remoteController.autoHideToolbar == AutoHideToolbarMode.ALWAYS)
             (activity as? MainActivity)?.remoteInputPassthroughActive = !viewOnly
             val sessionGen = remoteSessionGenRef.incrementAndGet()
-            earlyIdrBuffer.clear()
+            earlyIdrBuffer.begin(remoteSessionGenRef.get())
             isConnected = false
             hasFirstVideoFrame = false
-            surfaceDecoderRef.get()?.resetForNewSession()
+            remoteController.connectionFailed = false
+            retireDecoderSurface()
             remoteController.lastVideoFrameAtMs = 0L
             remoteController.lastTelemetryAtMs = 0L
-            lastTelemetryExMs.set(0L)
+            remoteController.lastExtendedTelemetryElapsed = -10_000L
             telemetry = TelemetryState(routeName = "连接中")
             remoteController.telemetry = ExtendedTelemetry(routeName = "连接中", isRelayOnly = false)
             sessionStatus = "连接信令服务..."
@@ -1930,7 +1934,9 @@ private fun QlinkAndroidRoot(
                 releaseLanDiscoveryMulticastLock()
             }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
+            val attempt = MediaAttemptGate()
             nativeClient.connect(
+                generation = sessionGen,
                 hubUrl = wsUrl,
                 targetId = targetId,
                 stunAddr = null,
@@ -1940,34 +1946,42 @@ private fun QlinkAndroidRoot(
                 allowCfRelay = allowCfRelay,
                 listener = object : QlinkListener {
                 override fun onState(stateCode: Int, route: String, detail: String) {
-                    fun localizeDetail(raw: String): String {
+                    // Capture while receiving the real CONNECTED callback, not when a future decoder worker runs.
+                    val connectedStamp = if (stateCode == QlinkNative.STATE_CONNECTED)
+                        nativeClient.captureDecoderTransport(sessionGen) else null
+                    fun localizeDetail(raw: String, failure: Boolean = false): String {
+                        val fallback = if (failure) "连接失败" else "连接信令服务..."
                         val t = raw.trim()
-                        if (t.isEmpty()) return "连接信令服务..."
+                        if (t.isEmpty()) return fallback
                         // Preserve exact Chinese stage messages emitted by Rust core directly
                         if (t.any { it.code in 0x4E00..0x9FFF }) return t
                         val low = t.lowercase()
                         return when {
-                            low.contains("connecting") -> "连接信令服务..."
+                            low.contains("connecting") -> fallback
                             low.contains("timeout") || low.contains("timed out") -> "连接超时，请重试"
                             low.contains("offline") || low.contains("not found") -> "目标设备当前不在线"
                             low.contains("closed") || low.contains("disconnect") || low.contains("reset") -> "连接已断开"
-                            low.contains("auth") || low.contains("code") -> "等待协助验证码验证..."
-                            low.contains("relay") -> "正在建立加密中转通道..."
-                            else -> "连接信令服务..."
+                            low.contains("auth") || low.contains("code") -> if (failure) "验证失败" else "等待协助验证码验证..."
+                            low.contains("relay") -> if (failure) "中转连接失败" else "正在建立加密中转通道..."
+                            else -> fallback
                         }
                     }
                     activity.runOnUiThread {
                         if (remoteSessionGenRef.get() != sessionGen) return@runOnUiThread
                         when (stateCode) {
                             QlinkNative.STATE_CONNECTED -> {
+                                if (connectedStamp == null || !nativeClient.stillCurrent(connectedStamp)) return@runOnUiThread
+                                remoteController.bindDecoderTransport(connectedStamp)
+                                attempt.connected()
                                 isConnected = true
+                                remoteController.connectionFailed = false
                                 (activity as? MainActivity)?.hasLiveRemoteSession =
                                     activeRemoteTargetId != null && dormantSessionSnapshot == null && !remoteController.isExiting
                                 if (!remoteController.isAssistSession) {
                                     saveLastActiveSession(prefs, targetId, title)
                                 }
                                 releaseLanDiscoveryMulticastLock(delayMs = 5_000L)
-                                val effRoute = route.ifBlank { "IPv4 P2P" }
+                                val effRoute = route.ifBlank { "未知" }
                                 val isRelay = effRoute.contains("纯中转") || effRoute.contains("Relay", ignoreCase = true)
                                 telemetry = telemetry.copy(routeName = effRoute)
                                 remoteController.telemetry = remoteController.telemetry.copy(
@@ -1981,10 +1995,8 @@ private fun QlinkAndroidRoot(
                                 if (decNow != null && decNow.hasReadyFirstFrame()) {
                                     hasFirstVideoFrame = true
                                     isAutoResumingFromDormant = false
-                                } else if (decNow != null && !hasFirstVideoFrame && !decNow.hasReceivedFrames()) {
-                                    decNow.resetForNewSession()
                                 }
-                                nativeClient.requestIdr()
+                                nativeClient.decoderIdr(connectedStamp)
                                 val appTarget = pendingLaunchAppTarget
                                 if (!appTarget.isNullOrBlank()) {
                                     pendingLaunchAppTarget = null
@@ -1996,65 +2008,79 @@ private fun QlinkAndroidRoot(
                                 }
                             }
                             QlinkNative.STATE_ERROR -> {
+                                if (!attempt.terminal()) return@runOnUiThread
+                                remoteController.connectionFailed = true
                                 isConnected = false
                                 (activity as? MainActivity)?.hasLiveRemoteSession = false
                                 hasFirstVideoFrame = false
                                 isAutoResumingFromDormant = false
                                 releaseLanDiscoveryMulticastLock()
                                 QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
-                                surfaceDecoderRef.get()?.resetForNewSession()
-                                sessionStatus = localizeDetail(detail)
+                                retireDecoderSurface()
+                                sessionStatus = localizeDetail(detail, failure = true)
                                 if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {
-                                        HubAccountClient.controlSession(
-                                            hubHttp = hubHttp,
-                                            token = authToken,
-                                            targetDeviceId = targetId,
-                                            action = "release",
-                                            controllerDeviceId = localDeviceId,
-                                            controllerName = localDisplayName,
-                                        )
+                                        leaseOps.forTarget(targetId, startStamp) {
+                                            HubAccountClient.controlSession(
+                                                hubHttp = hubHttp,
+                                                token = authToken,
+                                                targetDeviceId = targetId,
+                                                action = "release",
+                                                controllerDeviceId = localDeviceId,
+                                                controllerName = localDisplayName,
+                                            )
+                                        }
                                     }
                                 }
                             }
                             QlinkNative.STATE_DISCONNECTED -> {
+                                if (!attempt.terminal()) return@runOnUiThread
+                                val hadError = remoteController.connectionFailed
+                                remoteController.connectionFailed = true
                                 isConnected = false
                                 (activity as? MainActivity)?.hasLiveRemoteSession = false
                                 hasFirstVideoFrame = false
                                 isAutoResumingFromDormant = false
                                 releaseLanDiscoveryMulticastLock()
                                 QlinkKeepAliveService.syncSessionState(activity, sessionActive = false, micActive = false)
-                                surfaceDecoderRef.get()?.resetForNewSession()
+                                retireDecoderSurface()
                                 val wasKicked = detail.contains("接管") || detail.contains("主动断开")
-                                sessionStatus = if (wasKicked) detail else "连接已断开"
+                                if (!hadError || wasKicked) sessionStatus = if (wasKicked) detail else "连接已断开"
                                 if (wasKicked) {
                                     showToast(detail)
                                     exitRemoteSession()
                                 } else if (authToken.isNotBlank() && localDeviceId.isNotBlank()) {
                                     scope.launch {
-                                        HubAccountClient.controlSession(
-                                            hubHttp = hubHttp,
-                                            token = authToken,
-                                            targetDeviceId = targetId,
-                                            action = "release",
-                                            controllerDeviceId = localDeviceId,
-                                            controllerName = localDisplayName,
-                                        )
+                                        leaseOps.forTarget(targetId, startStamp) {
+                                            HubAccountClient.controlSession(
+                                                hubHttp = hubHttp,
+                                                token = authToken,
+                                                targetDeviceId = targetId,
+                                                action = "release",
+                                                controllerDeviceId = localDeviceId,
+                                                controllerName = localDisplayName,
+                                            )
+                                        }
                                     }
                                 }
                             }
                             QlinkNative.STATE_CONNECTING -> {
-                                // Flip isConnected=false & clear stale video frame on automatic reconnect so
-                                // user never sees a frozen 0fps frame and quality preset re-pushes on reconnect.
-                                isConnected = false
-                                (activity as? MainActivity)?.hasLiveRemoteSession = false
-                                hasFirstVideoFrame = false
-                                remoteController.lastVideoFrameAtMs = 0L
-                                if (!effectiveForceRelay) {
-                                    beginLanDiscoveryMulticastLock()
+                                // Legacy libraries reuse CONNECTING for progress. A new attempt
+                                // only invalidates previously connected media, never an early IDR.
+                                if (attempt.connecting()) {
+                                    isConnected = false
+                                    (activity as? MainActivity)?.hasLiveRemoteSession = false
+                                    hasFirstVideoFrame = false
+                                    remoteController.lastVideoFrameAtMs = 0L
+                                    earlyIdrBuffer.begin(remoteSessionGenRef.get())
+                                    retireDecoderSurface()
+                                    if (!effectiveForceRelay) beginLanDiscoveryMulticastLock()
                                 }
-                                surfaceDecoderRef.get()?.resetForNewSession()
+                                remoteController.connectionFailed = false
                                 sessionStatus = localizeDetail(detail)
+                            }
+                            QlinkNative.STATE_CONNECTING_PROGRESS -> {
+                                if (!remoteController.connectionFailed && !isConnected) sessionStatus = localizeDetail(detail)
                             }
                             else -> {
                                 sessionStatus = localizeDetail(detail)
@@ -2066,35 +2092,37 @@ private fun QlinkAndroidRoot(
                 override fun onVideoFrame(codec: Int, keyframe: Boolean, frameId: Int, rtpTs90k: Int, data: ByteArray) {
                     val activeGen = remoteSessionGenRef.get()
                     if (activeGen != sessionGen) return
+                    remoteController.lastReceivedVideoCodec = codec
                     remoteController.lastVideoFrameAtMs = System.currentTimeMillis()
                     val dec = surfaceDecoderRef.get()
                     if (dec != null) {
-                        dec.decodeFrame(data, keyframe, rtpTs90k, codec)
+                        dec.decodeFrame(sessionGen, data, keyframe, rtpTs90k, codec)
                     } else if (earlyIdrBuffer.bufferIfSurfaceAbsent(sessionGen, codec, keyframe, rtpTs90k, data, activeGen)) {
                         val lateDec = surfaceDecoderRef.get()
                         if (lateDec != null && remoteSessionGenRef.get() == sessionGen) {
                             earlyIdrBuffer.consumeForSurface(sessionGen)?.let { buffered ->
-                                lateDec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                                lateDec.decodeFrame(sessionGen, buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
                             }
                         }
                     }
                 }
 
                 override fun onAudioPcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
-                    if (!audioMutedRef.get()) {
-                        audioPlayer.writePcm(sampleRate, channels, pcm)
+                    if (remoteSessionGenRef.get() == sessionGen && !audioMutedRef.get()) {
+                        sessionAudio.writePcm(sampleRate, channels, pcm)
                     }
                 }
 
                 override fun onTelemetry(rttMs: Float, fps: Float, kbps: Float, fecRecovered: Int, routeCode: Int) {
                     // Yield to telemetry_ex when fresh to avoid double Compose recompositions every 500ms
-                    if (System.currentTimeMillis() - lastTelemetryExMs.get() < 1200L) return
+                    if (android.os.SystemClock.elapsedRealtime() - remoteController.lastExtendedTelemetryElapsed < 1200L) return
                     val isRelay = (routeCode == 3)
                     val rName = when (routeCode) {
                         0 -> "LAN 直连"
                         1 -> "IPv6 直连"
                         2 -> "IPv4 P2P"
-                        else -> "纯中转 (Relay)"
+                        3 -> "纯中转 (Relay)"
+                        else -> "未知"
                     }
                     activity.runOnUiThread {
                         if (remoteSessionGenRef.get() != sessionGen) return@runOnUiThread
@@ -2108,10 +2136,11 @@ private fun QlinkAndroidRoot(
                         remoteController.lastTelemetryAtMs = System.currentTimeMillis()
                         remoteController.telemetry = remoteController.telemetry.copy(
                             routeName = rName,
+                            routeCode = routeCode.takeIf { it in 0..3 },
                             isRelayOnly = isRelay,
                             fps = fps,
                             submittedFps = 0f,
-                            renderedFps = null,
+                            renderedFps = remoteController.localTextureFps?.invoke(),
                             kbps = kbps,
                             rttMs = rttMs,
                             fecRecovered = fecRecovered,
@@ -2120,9 +2149,7 @@ private fun QlinkAndroidRoot(
                 }
 
                 override fun onEventJson(eventJson: String) {
-                    if (eventJson.contains("\"telemetry_ex\"")) {
-                        lastTelemetryExMs.set(System.currentTimeMillis())
-                    }
+                    if (remoteSessionGenRef.get() != sessionGen) return
                     activity.runOnUiThread {
                         if (remoteSessionGenRef.get() != sessionGen) return@runOnUiThread
                         remoteController.ingestEventJson(
@@ -2157,6 +2184,7 @@ private fun QlinkAndroidRoot(
     fun suspendRemoteSessionToDormant() {
         val tid = activeRemoteTargetId ?: return
         if (remoteController.isExiting) return
+        val suspendStamp = leaseOps.nextIntent()
         dormantSessionSnapshot = RemoteSessionSnapshot(
             targetId = tid,
             targetName = activeRemoteName.ifBlank { tid },
@@ -2178,30 +2206,33 @@ private fun QlinkAndroidRoot(
         remoteController.micActive = false
         remoteController.releaseAllRemoteInput()
         releaseLanDiscoveryMulticastLock()
-        remoteSessionGenRef.incrementAndGet()
-        earlyIdrBuffer.clear()
+        val retiringGeneration = remoteSessionGenRef.getAndIncrement()
+        val retiringAudio = audioPlayer.getAndSet(null)
+        earlyIdrBuffer.begin(remoteSessionGenRef.get())
         isConnected = false
         hasFirstVideoFrame = false
         isAutoResumingFromDormant = false
         sessionStatus = "已进入省电休眠"
-        surfaceDecoderRef.get()?.resetForNewSession()
+        retireDecoderSurface()
         val tok = authToken
         val hub = hubHttp
         val localId = localDeviceId
         val localName = localDisplayName
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { audioPlayer.release() }
-            runCatching { nativeClient.disconnect() }
+            runCatching { nativeClient.disconnectIfCurrent(retiringGeneration) }
+            runCatching { retiringAudio?.release() }
             if (tok.isNotBlank() && localId.isNotBlank()) {
                 runCatching {
-                    HubAccountClient.controlSession(
-                        hubHttp = hub,
-                        token = tok,
-                        targetDeviceId = tid,
-                        action = "release",
-                        controllerDeviceId = localId,
-                        controllerName = localName,
-                    )
+                    leaseOps.forTarget(tid, suspendStamp) {
+                        HubAccountClient.controlSession(
+                            hubHttp = hub,
+                            token = tok,
+                            targetDeviceId = tid,
+                            action = "release",
+                            controllerDeviceId = localId,
+                            controllerName = localName,
+                        )
+                    }
                 }
             }
         }
@@ -2370,31 +2401,34 @@ private fun QlinkAndroidRoot(
                         isDormantSuspended = dormantSessionSnapshot != null,
                         isAutoResuming = isAutoResumingFromDormant,
                         onResumeFromDormant = { resumeFromDormantSession() },
-                        onSurfaceReady = { dec ->
+                        onSurfaceReady = surfaceReady@{ dec ->
+                            if (activeRemoteTargetId == null || remoteController.isExiting ||
+                                remoteController.decoderTransport?.generation != remoteSessionGenRef.get()) {
+                                dec.retire()
+                                return@surfaceReady
+                            }
                             val currentGen = remoteSessionGenRef.get()
+                            dec.bindInputGeneration(currentGen)
                             earlyIdrBuffer.consumeForSurface(currentGen)?.let { buffered ->
-                                dec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                                dec.decodeFrame(currentGen, buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
                             }
                             val prev = surfaceDecoderRef.getAndSet(dec)
-                            if (prev !== dec) prev?.stop()
+                            if (prev !== dec) prev?.retire()
                             surfaceDecoder = dec
                             earlyIdrBuffer.consumeForSurface(remoteSessionGenRef.get())?.let { buffered ->
-                                dec.decodeFrame(buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
+                                dec.decodeFrame(currentGen, buffered.data, buffered.keyframe, buffered.rtpTs90k, buffered.codec)
                             }
-                            nativeClient.requestIdr()
+                            remoteController.decoderTransport?.let(nativeClient::decoderIdr)
                         },
                         onSurfaceDestroyed = { dec ->
-                            if (dec == null) {
-                                val prev = surfaceDecoderRef.getAndSet(null)
-                                surfaceDecoder = null
-                                prev?.stop()
-                                hasFirstVideoFrame = false
-                            } else {
+                            // A late/double destroy from a retired TextureView cannot
+                            // detach a different view's decoder.
+                            if (dec != null) {
                                 if (surfaceDecoderRef.compareAndSet(dec, null)) {
                                     surfaceDecoder = null
                                     hasFirstVideoFrame = false
                                 }
-                                dec.stop()
+                                dec.retire()
                             }
                         },
                         onFirstFrameReady = { dec ->
@@ -7124,7 +7158,6 @@ private fun ProfileTab(
                                                 val effectiveAllowRelay = healthInfo?.allowPureRelay ?: allowPureRelay
                                                 Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                                     Text("阿里中转", fontSize = 14.5.sp, color = TextPrimary)
-                                                    Text("关闭后仅保留打洞", fontSize = 11.5.sp, color = TextSecondary)
                                                 }
                                                 AppleCupertinoSwitch(
                                                     checked = effectiveAllowRelay,
@@ -7162,7 +7195,6 @@ private fun ProfileTab(
                                                 val effectiveAllowCfRelay = healthInfo?.allowCfRelay ?: allowCfRelay
                                                 Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                                     Text("边缘中转", fontSize = 14.5.sp, color = TextPrimary)
-                                                    Text("直连失败自动协助", fontSize = 11.5.sp, color = TextSecondary)
                                                 }
                                                 AppleCupertinoSwitch(
                                                     checked = effectiveAllowCfRelay,

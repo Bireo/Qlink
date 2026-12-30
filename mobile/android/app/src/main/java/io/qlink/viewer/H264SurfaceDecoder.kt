@@ -31,6 +31,7 @@ class H264SurfaceDecoder(
     private val onDecodeSubmit: ((Float, Float) -> Unit)? = null,
 ) {
     private data class QueuedFrame(
+        val attempt: Long,
         val annexB: ByteArray,
         val keyframe: Boolean,
         val rtpTs90k: Int,
@@ -49,6 +50,7 @@ class H264SurfaceDecoder(
     private val outputEpoch = AtomicLong()
     @Volatile private var codecOutputEpoch = -1L
     private val frameReadiness = SurfaceFrameReadiness()
+    private val textureFrames = TextureFrameWindow()
     private val fallbackState = DecoderFallbackStateMachine()
     private var activeCodecType: Int
         get() = fallbackState.activeCodecType
@@ -91,11 +93,14 @@ class H264SurfaceDecoder(
     private var pendingCodecReset: Boolean = false
 
     private val queueLock = Object()
+    private val inputOwner = DecoderInputFence()
+    fun bindInputGeneration(generation: Long) = synchronized(queueLock) { inputOwner.bind(generation) }
     private val codecFlushLock = Object()
     // 3 帧低延迟微队列：遇关键帧清空旧帧保最新，队满非关键帧安全清空并请求 IDR，绝不喂入断链 P 帧
     private val pendingQueue = KeyframeQueue<QueuedFrame>(3)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
+    private val retirement = RetirementLatch()
     // 工作线程世代号与退出释放开关：防止 start() 重启时旧工作线程 finally 误释放新会话共享 Surface
     private val workerGen = AtomicLong(0L)
     private val allowSurfaceReleaseOnExit = AtomicBoolean(true)
@@ -111,8 +116,11 @@ class H264SurfaceDecoder(
     private fun releaseSurfaceIfOwned() {
         if (releaseSurfaceOnStop && surfaceReleased.compareAndSet(false, true)) {
             runCatching { surface.release() }
+            retirement.finish()
         }
     }
+
+    fun afterOwnedSurfaceRelease(action: () -> Unit) = retirement.after(action)
 
     @Volatile
     var videoAspect: Float = 16f / 9f
@@ -204,6 +212,7 @@ class H264SurfaceDecoder(
     }
 
     private fun invalidateOutputLocked(resetFirstFrame: Boolean = false) {
+        textureFrames.reset()
         frameReadiness.reset(outputEpoch.incrementAndGet(), resetFirstFrame)
         stalePtsFloorUs = lastPtsUs
         lastOutputSubmittedMs = 0L
@@ -347,12 +356,17 @@ class H264SurfaceDecoder(
 
     @Synchronized
     private fun triggerIdrThrottled(force: Boolean = false) {
+        if (!running.get()) return
         val now = SystemClock.elapsedRealtime()
         if (force || now - lastIdrReqMs > 300L) {
             lastIdrReqMs = now
             onNeedIdr?.invoke()
         }
     }
+
+    fun latchedOutputSize(): Pair<Int, Int>? = synchronized(queueLock) { textureFrames.latchedSize }
+
+    fun latchedFps(): Float? = synchronized(queueLock) { textureFrames.fps(SystemClock.elapsedRealtime()) }
 
     fun hasReceivedFrames(): Boolean = receivedAnyFrame
 
@@ -363,8 +377,10 @@ class H264SurfaceDecoder(
     fun onSurfaceTextureUpdated(timestampNs: Long) {
         if (timestampNs % 1000L != 0L) return
         val notify = synchronized(queueLock) {
-            running.get() && !pendingCodecReset &&
-                frameReadiness.onTextureAcquired(outputEpoch.get(), timestampNs / 1000L)
+            if (!running.get() || pendingCodecReset) return
+            val ptsUs = timestampNs / 1000L
+            textureFrames.latch(ptsUs, SystemClock.elapsedRealtime())
+            frameReadiness.onTextureAcquired(outputEpoch.get(), ptsUs)
         }
         if (notify) onFirstFrameReady?.invoke(this)
     }
@@ -373,16 +389,17 @@ class H264SurfaceDecoder(
      * Non-blocking enqueue safe to call directly from JNI / Tokio threads.
      * Drops stale P-frames on backpressure and fast-forwards immediately to fresh IDR keyframes.
      */
-    fun decodeFrame(annexB: ByteArray, keyframe: Boolean, rtpTs90k: Int, codecType: Int = CODEC_H264) {
+    fun decodeFrame(generation: Long, annexB: ByteArray, keyframe: Boolean, rtpTs90k: Int, codecType: Int) {
         if (!running.get() || annexB.isEmpty()) return
-        receivedAnyFrame = true
         // Trust Rust's already-parsed keyframe flag to avoid full O(N) Annex-B byte scanning on every P-frame.
         val independent = keyframe
         var overflow = false
         val dropped = synchronized(queueLock) {
+            val attempt = inputOwner.stamp(generation) ?: return
             if (!running.get()) return
+            receivedAnyFrame = true
             overflow = !independent && pendingQueue.size() >= 3
-            val rejected = !pendingQueue.offer(QueuedFrame(annexB, independent, rtpTs90k, codecType), independent)
+            val rejected = !pendingQueue.offer(QueuedFrame(attempt, annexB, independent, rtpTs90k, codecType), independent)
             queueLock.notifyAll()
             rejected
         }
@@ -476,6 +493,8 @@ class H264SurfaceDecoder(
     }
 
     private fun outputLoop(mc: MediaCodec) {
+        // Output thread owns this codec only. Never infer dimensions from requests or SPS fallbacks.
+        var declaredOutputSize: Pair<Int, Int>? = null
         val info = MediaCodec.BufferInfo()
         while (running.get() && !Thread.currentThread().isInterrupted) {
             val activeNow = synchronized(queueLock) { codec === mc }
@@ -500,6 +519,7 @@ class H264SurfaceDecoder(
                 }
                 var newestIdx = firstIdx
                 var outPts = info.presentationTimeUs
+                var outSize = declaredOutputSize
                 while (running.get() && !Thread.currentThread().isInterrupted) {
                     val nextIdx = synchronized(codecFlushLock) {
                         if (!running.get() || outputEpoch.get() != epoch) -1
@@ -518,8 +538,9 @@ class H264SurfaceDecoder(
                         onOutput?.invoke(2, 0L)
                         newestIdx = nextIdx
                         outPts = info.presentationTimeUs
+                        outSize = declaredOutputSize
                     } else if (nextIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        handleOutputFormatChanged(mc)
+                        declaredOutputSize = handleOutputFormatChanged(mc)
                     } else {
                         break
                     }
@@ -551,6 +572,7 @@ class H264SurfaceDecoder(
                                 return@submit false
                             }
                             frameReadiness.onSubmitted(epoch, outPts)
+                            textureFrames.submit(outPts, outSize)
                             lastOutputSubmittedMs = SystemClock.elapsedRealtime()
                             framesSubmittedSinceOutput = 0
                             midSessionStallCount = 0
@@ -576,13 +598,12 @@ class H264SurfaceDecoder(
                     onDecodeSubmit?.invoke(0f, ((afterSubmitNs - submitStartNs) / 1_000_000f).coerceAtLeast(0.1f))
                 }
             } else if (firstIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                handleOutputFormatChanged(mc)
+                declaredOutputSize = handleOutputFormatChanged(mc)
             }
         }
     }
 
-    private fun handleOutputFormatChanged(mc: MediaCodec) {
-        runCatching {
+    private fun handleOutputFormatChanged(mc: MediaCodec): Pair<Int, Int>? = runCatching {
             val fmt = mc.outputFormat
             val hasCropX = fmt.containsKey("crop-right") && fmt.containsKey("crop-left")
             val hasCropY = fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")
@@ -614,9 +635,9 @@ class H264SurfaceDecoder(
                 configuredHeight = h
                 hasOutputFormatAspect = true
                 updateAspectIfChanged(w, h)
-            }
-        }
-    }
+                w to h
+            } else null
+        }.getOrNull()
 
     private fun updateAspectIfChanged(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
@@ -762,8 +783,9 @@ class H264SurfaceDecoder(
         return pts
     }
 
-    private fun ensureCodecStarted(codecType: Int, scan: AnnexBScan, payloadBytes: Int): MediaCodec? {
+    private fun ensureCodecStarted(codecType: Int, scan: AnnexBScan, payloadBytes: Int, attempt: Long): MediaCodec? {
         synchronized(queueLock) {
+            if (!inputOwner.valid(attempt)) return null
             codec?.let { return it }
         }
         val isHevc = (codecType == CODEC_HEVC)
@@ -803,17 +825,20 @@ class H264SurfaceDecoder(
         }
 
         val (mc, usedProfile) = created
-        synchronized(queueLock) {
-            if (!running.get()) {
-                runCatching { mc.stop(); mc.release() }
-                return null
-            }
+        val accepted = synchronized(queueLock) bind@{
+            if (!running.get() || !inputOwner.valid(attempt)) return@bind false
             codec = mc
             codecOutputEpoch = outputEpoch.get()
             activeCodecType = codecType
             codecProfile = usedProfile
             firstIdrSubmittedMs = 0L
             configuredHevcSps = if (isHevc) sps.copyOf() else null
+            true
+        }
+        if (!accepted) {
+            runCatching { mc.stop() }
+            runCatching { mc.release() }
+            return null
         }
         // Optional Surface feedback. Late callbacks from a released codec are ignored.
         runCatching {
@@ -862,6 +887,7 @@ class H264SurfaceDecoder(
     }
 
     private fun processFrame(item: QueuedFrame) {
+        if (!synchronized(queueLock) { inputOwner.valid(item.attempt) && running.get() }) return
         val isHevc = (item.codecType == CODEC_HEVC)
         val scan = scanAnnexB(item.annexB, isHevc)
         val nowMs = SystemClock.elapsedRealtime()
@@ -921,7 +947,8 @@ class H264SurfaceDecoder(
         }
 
         val payload = prependParamSets(item.annexB, scan, isHevc)
-        val mc = ensureCodecStarted(item.codecType, scan, payload.size)
+        val mc = ensureCodecStarted(item.codecType, scan, payload.size, item.attempt)
+        if (!synchronized(queueLock) { inputOwner.valid(item.attempt) && running.get() }) return
         if (mc == null) {
             if (scan.hasIdr) {
                 consecutiveInitFailures += 1
@@ -997,8 +1024,9 @@ class H264SurfaceDecoder(
      * Clears cached parameter sets and tears down the active MediaCodec so it cleanly re-initializes
      * on the first IDR with fresh SPS/PPS/VPS after a 5G handover or resolution change.
      */
-    fun resetForNewSession() {
+    fun resetForNewSession(generation: Long) {
         val shouldTeardownInline = synchronized(queueLock) {
+            inputOwner.bind(generation)
             invalidateOutputLocked(resetFirstFrame = true)
             pendingQueue.clear()
             waitingKeyframe = true
@@ -1022,7 +1050,25 @@ class H264SurfaceDecoder(
             pendingCodecReset = false
             teardownCodec()
         }
-        triggerIdrThrottled(force = true)
+        // The new connection/surface requests an IDR once actually bound. Never send
+        // one to the old or already-closed transport from a lifecycle reset.
+    }
+
+    /** One-shot retirement of a detached TextureView. The input worker's finally
+     * owns codec/output-thread/Surface teardown; Android's UI thread never joins it. */
+    fun retire() {
+        allowSurfaceReleaseOnExit.set(true)
+        running.set(false)
+        synchronized(queueLock) {
+            pendingQueue.clear()
+            queueLock.notifyAll()
+        }
+        val input = workerThread
+        if (input?.isAlive == true) {
+            input.interrupt()
+        } else {
+            releaseSurfaceIfOwned()
+        }
     }
 
     fun stop() {

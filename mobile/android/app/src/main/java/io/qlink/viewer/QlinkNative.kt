@@ -10,6 +10,31 @@ interface QlinkListener {
     fun onEventJson(eventJson: String) {}
 }
 
+/** Pin the original native object for the entire call, including blocking tool work.
+ * Closing forbids admission immediately. Cancellation runs while the handle still exists;
+ * only the reaper waits on outstanding readers. No UI wait and no forced free. */
+internal class NativeHandleLifetime {
+    private val readers = java.util.concurrent.locks.ReentrantReadWriteLock()
+    private val closing = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isClosing: Boolean get() = closing.get()
+    fun <T> use(get: () -> Long, call: (Long) -> T): T? {
+        val lock = readers.readLock()
+        if (closing.get() || !lock.tryLock()) return null
+        return try {
+            if (closing.get()) null else get().takeIf { it != 0L }?.let(call)
+        } finally { lock.unlock() }
+    }
+    fun close(handle: Long, cancel: () -> Unit, enqueue: (() -> Unit) -> Unit, destroy: (Long) -> Unit) {
+        if (!closing.compareAndSet(false, true)) return
+        try { cancel() } finally {
+            if (handle != 0L) enqueue {
+                val write = readers.writeLock(); write.lock()
+                try { destroy(handle) } finally { write.unlock() }
+            }
+        }
+    }
+}
+
 class QlinkNative(identityPath: String?) {
     companion object {
         private const val TAG = "QlinkNative"
@@ -34,6 +59,7 @@ class QlinkNative(identityPath: String?) {
         }
 
         const val STATE_CONNECTING = 0
+        const val STATE_CONNECTING_PROGRESS = 4
         const val STATE_CONNECTED = 1
         const val STATE_DISCONNECTED = 2
         const val STATE_ERROR = 3
@@ -108,15 +134,53 @@ class QlinkNative(identityPath: String?) {
     }
 
     private val nativeLock = Any()
-    @Volatile
-    private var handle: Long = if (nativeLoaded) {
+    // Native callback threads may be inside Rust's live-callback guard. They never
+    // wait for nativeLock or for shutdown, which drains those callbacks.
+    private val feedbackLifetime = NativeHandleLifetime()
+    private fun <T> withFeedbackHandle(action: (Long) -> T): T? =
+        feedbackLifetime.use({ if (nativeLoaded) handle else 0L }, action)
+    private fun <T : Any> withToolHandle(action: (Long) -> T): T =
+        withFeedbackHandle(action) ?: throw IllegalStateException("工具会话已结束")
+    internal fun captureDecoderTransport(generation: Long): DecoderTransport? = withFeedbackHandle { h ->
+        val epoch = nativeConnectionEpoch(h)
+        val attempt = if (epoch > 0L) nativeTransportAttempt(h, epoch) else 0L
+        if (attempt > 0L) DecoderTransport(epoch, attempt, generation) else null
+    }
+    internal fun stillCurrent(stamp: DecoderTransport) = withFeedbackHandle {
+        nativeTransportAttempt(it, stamp.epoch) == stamp.attempt
+    } == true
+    internal fun decoderIdr(s: DecoderTransport) { withFeedbackHandle { nativeScopedIdr(it, s.epoch, s.attempt) } }
+    internal fun decoderFallback(s: DecoderTransport, from: Int, to: Int, reason: String) {
+        withFeedbackHandle { nativeScopedFallback(it, from, to, reason, s.epoch, s.attempt) }
+    }
+    internal fun decoderOutput(s: DecoderTransport, event: Int, age: Long) {
+        withFeedbackHandle { nativeScopedOutput(it, event, age, s.epoch, s.attempt) }
+    }
+    internal fun decoderTiming(s: DecoderTransport, dec: Float, present: Float) {
+        withFeedbackHandle { nativeScopedTiming(it, dec, present, s.epoch, s.attempt) }
+    }
+    @Volatile private var handle: Long = if (nativeLoaded) {
         runCatching { nativeCreate(identityPath) }.getOrDefault(0L)
     } else 0L
     private var cbCtx: Long = 0L
+    // Read/written only inside nativeLock; never rely on reusable JNI pointer identity.
+    private var connectionGeneration = 0L
     private var eventCtx: Long = 0L
 
-    fun isReady(): Boolean = nativeLoaded && handle != 0L
+    fun isReady(): Boolean = nativeLoaded && handle != 0L && !feedbackLifetime.isClosing
 
+    // Never hold nativeLock inside a foreign event callback; UI invokes this after dispatch.
+    fun connectionEpoch(): Long = synchronized(nativeLock) {
+        if (isReady()) nativeConnectionEpoch(handle) else 0L
+    }
+
+    fun clearEventListener() {
+        synchronized(nativeLock) {
+            val old = eventCtx
+            eventCtx = 0L
+            if (isReady() && old != 0L) nativeClearEventListener(handle, old)
+        }
+    }
     fun setEventListener(listener: QlinkListener) {
         synchronized(nativeLock) {
             if (!isReady()) return
@@ -174,12 +238,11 @@ class QlinkNative(identityPath: String?) {
         if (isReady() && trimmed.isNotEmpty()) runCatching { nativeSetSenderName(handle, trimmed) }
     }
 
-    fun submitAssistCode(code: String): Int {
-        if (!isReady()) return -1
-        return runCatching { nativeSubmitAssistCode(handle, code.trim()) }.getOrDefault(-1)
-    }
+    internal fun submitAssistCode(code: String, t: AssistTicket): Int =
+        withFeedbackHandle { nativeSubmitAssistCodeForTransport(it, code, t.epoch, t.attempt, t.challenge) } ?: -1
 
     fun connect(
+        generation: Long,
         hubUrl: String,
         targetId: String,
         stunAddr: String?,
@@ -190,7 +253,7 @@ class QlinkNative(identityPath: String?) {
         listener: QlinkListener,
     ) {
         synchronized(nativeLock) {
-            disconnectLocked()
+            disconnectLocked(desktopOnly = true)
             if (!isReady()) {
                 listener.onState(STATE_ERROR, "", "底层通信引擎初始化失败: ${loadError ?: "unknown"}")
                 return
@@ -205,7 +268,9 @@ class QlinkNative(identityPath: String?) {
                 phase = "CONNECTING",
                 data = mapOf("target" to targetId, "force_relay" to forceRelay, "relay_assist" to relayAssist),
             )
+            connectionGeneration = generation
             cbCtx = nativeConnect(handle, hubUrl, targetId, stunAddr, forceRelay, relayAssist, listener)
+            if (cbCtx == 0L) listener.onState(STATE_ERROR, "", "无法建立连接，请重试")
         }
     }
 
@@ -269,9 +334,11 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) nativeClearAnnotations(handle)
     }
 
-    fun fileList(hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean = false): String {
+    internal fun toolsGeneration(): Long = withFeedbackHandle { nativeToolsGeneration(it) } ?: -1L
+
+    fun fileList(hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean = false, toolsGeneration: Long): String {
         if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\"}"
-        return listDirPage(hubUrl, targetId, remotePath, 0, 2000, "", forceRelay)
+        return listDirPage(hubUrl, targetId, remotePath, 0, 2000, "", forceRelay, toolsGeneration)
     }
 
     fun listDirPage(
@@ -281,11 +348,11 @@ class QlinkNative(identityPath: String?) {
         cursor: Int = 0,
         limit: Int = 500,
         query: String = "",
-        forceRelay: Boolean = false,
-    ): String {
+        forceRelay: Boolean = false, toolsGeneration: Long): String {
+        if (toolsGeneration < 0L) return "{\"error\":\"账户已变更\",\"error_kind\":\"scope_changed\"}"
         if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\",\"error_kind\":\"io_error\"}"
         return runCatching {
-            nativeListDirPage(handle, hubUrl, targetId, remotePath, cursor, limit, query, forceRelay)
+            withToolHandle { h -> nativeListDirPageForToolsGeneration(h, hubUrl, targetId, remotePath, cursor, limit, query, forceRelay, toolsGeneration) }
         }.getOrElse {
             "{\"error\":\"${it.message ?: "列表读取失败"}\",\"error_kind\":\"io_error\"}"
         }
@@ -293,12 +360,12 @@ class QlinkNative(identityPath: String?) {
 
     fun enableFileHost(hubUrl: String, fileRoot: String, stunAddr: String? = null): Boolean {
         if (!isReady()) return false
-        return runCatching { nativeEnableFileHost(handle, hubUrl, fileRoot, stunAddr) == 0 }
+        return runCatching { withToolHandle { h -> nativeEnableFileHost(h, hubUrl, fileRoot, stunAddr) } == 0 }
             .getOrDefault(false)
     }
 
     fun disableFileHost() {
-        if (isReady()) runCatching { nativeDisableFileHost(handle) }
+        if (isReady()) runCatching { withToolHandle { h -> nativeDisableFileHost(h) } }
     }
 
     fun fileDownload(
@@ -306,10 +373,9 @@ class QlinkNative(identityPath: String?) {
         targetId: String,
         remotePath: String,
         localPath: String,
-        forceRelay: Boolean = false,
-    ): Result<Long> {
-        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
-        val res = runCatching { nativeFileDownload(handle, hubUrl, targetId, remotePath, localPath, forceRelay) }
+        forceRelay: Boolean = false, toolsGeneration: Long): Result<Long> {
+        if (toolsGeneration < 0L || !isReady()) return Result.failure(IllegalStateException("工具会话已失效"))
+        val res = runCatching { withToolHandle { h -> nativeFileDownloadForToolsGeneration(h, hubUrl, targetId, remotePath, localPath, forceRelay, toolsGeneration) } }
             .getOrElse { return Result.failure(it) }
         return when {
             res.startsWith("OK:") -> Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
@@ -323,10 +389,9 @@ class QlinkNative(identityPath: String?) {
         targetId: String,
         localPath: String,
         remotePath: String,
-        forceRelay: Boolean = false,
-    ): Result<Long> {
-        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
-        val res = runCatching { nativeFileUpload(handle, hubUrl, targetId, localPath, remotePath, forceRelay) }
+        forceRelay: Boolean = false, toolsGeneration: Long): Result<Long> {
+        if (toolsGeneration < 0L || !isReady()) return Result.failure(IllegalStateException("工具会话已失效"))
+        val res = runCatching { withToolHandle { h -> nativeFileUploadForToolsGeneration(h, hubUrl, targetId, localPath, remotePath, forceRelay, toolsGeneration) } }
             .getOrElse { return Result.failure(it) }
         return when {
             res.startsWith("OK:") -> Result.success(res.removePrefix("OK:").toLongOrNull() ?: 0L)
@@ -335,8 +400,8 @@ class QlinkNative(identityPath: String?) {
         }
     }
 
-    fun pauseFileTransfer() {
-        if (isReady()) runCatching { nativeFilePause(handle) }
+    fun pauseFileTransfer(toolsGeneration: Long) {
+        if (toolsGeneration >= 0L && isReady()) runCatching { withToolHandle { h -> nativeFilePauseForToolsGeneration(h, toolsGeneration) } }
     }
 
     fun ptyOpen(
@@ -346,15 +411,16 @@ class QlinkNative(identityPath: String?) {
         cols: Int = 80,
         rows: Int = 24,
         forceRelay: Boolean = false,
+        requestTicket: Long,
     ): Int {
-        if (!isReady()) return -1
-        return runCatching { nativePtyOpen(handle, hubUrl, targetId, sessionId, cols, rows, forceRelay) }
+        if (!isReady() || requestTicket <= 0) return -1
+        return runCatching { withToolHandle { h -> nativePtyOpenWithTicket(h, hubUrl, targetId, sessionId, cols, rows, forceRelay, requestTicket) } }
             .getOrDefault(-1)
     }
 
-    fun ptyWrite(data: String): Int = if (isReady()) runCatching { nativePtyWrite(handle, data) }.getOrDefault(-1) else -1
-    fun ptyResize(cols: Int, rows: Int): Int = if (isReady()) runCatching { nativePtyResize(handle, cols, rows) }.getOrDefault(-1) else -1
-    fun ptyClose() { if (isReady()) runCatching { nativePtyClose(handle) } }
+    fun ptyWrite(data: String, ticket: Long): Int = if (ticket > 0 && isReady()) runCatching { withToolHandle { h -> nativePtyWriteWithTicket(h, data, ticket) } }.getOrDefault(-1) else -1
+    fun ptyResize(cols: Int, rows: Int, ticket: Long): Int = if (ticket > 0 && isReady()) runCatching { withToolHandle { h -> nativePtyResizeWithTicket(h, cols, rows, ticket) } }.getOrDefault(-1) else -1
+    fun ptyClose(ticket: Long) { if (ticket > 0L && isReady()) runCatching { withToolHandle { h -> nativePtyCloseWithTicket(h, ticket) } } }
 
     fun portForwardStart(
         hubUrl: String,
@@ -362,11 +428,10 @@ class QlinkNative(identityPath: String?) {
         localPort: Int,
         remoteHost: String,
         remotePort: Int,
-        forceRelay: Boolean = false,
-    ): Result<Pair<Int, String>> {
-        if (!isReady()) return Result.failure(IllegalStateException("底层通信引擎未就绪"))
+        forceRelay: Boolean = false, toolsGeneration: Long): Result<Pair<Int, String>> {
+        if (toolsGeneration < 0L || !isReady()) return Result.failure(IllegalStateException("工具会话已失效"))
         val res = runCatching {
-            nativePortForwardStart(handle, hubUrl, targetId, localPort, remoteHost, remotePort, forceRelay)
+            withToolHandle { h -> nativePortForwardStartForToolsGeneration(h, hubUrl, targetId, localPort, remoteHost, remotePort, forceRelay, toolsGeneration) }
         }.getOrElse { return Result.failure(it) }
         return if (res.startsWith("OK:")) {
             val rest = res.removePrefix("OK:")
@@ -382,9 +447,9 @@ class QlinkNative(identityPath: String?) {
         }
     }
 
-    fun portForwardStop(localPort: Int): Boolean {
-        if (!isReady()) return false
-        return runCatching { nativePortForwardStop(handle, localPort) == 0 }.getOrDefault(false)
+    fun portForwardStop(localPort: Int, toolsGeneration: Long): Boolean {
+        if (toolsGeneration < 0L || !isReady()) return false
+        return runCatching { withToolHandle { h -> nativePortForwardStopForToolsGeneration(h, localPort, toolsGeneration) } == 0 }.getOrDefault(false)
     }
 
     fun startAutoTest(): Int {
@@ -408,12 +473,21 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) runCatching { nativeRecordDecodePresent(handle, decMs, presentMs) }
     }
 
-    private fun disconnectLocked() {
+    private fun disconnectLocked(desktopOnly: Boolean = false, allowClosing: Boolean = false) {
         val oldCtx = cbCtx
-        if (isReady() && oldCtx != 0L) {
-            cbCtx = 0L
-            DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
-            runCatching { nativeDisconnect(handle, oldCtx) }
+        if (!nativeLoaded || handle == 0L || (!allowClosing && feedbackLifetime.isClosing) || (desktopOnly && oldCtx == 0L)) return
+        cbCtx = 0L
+        if (oldCtx != 0L) DevTelemetry.log("INFO", "ffi.session", "disconnect", "ok", phase = "DISCONNECTING")
+        if (desktopOnly) nativeDisconnectDesktop(handle, oldCtx) else {
+            // A delayed IO task from before log-out must not reopen a terminal after global teardown.
+            nativePtyCloseWithTicket(handle, PtyEventGate.nextBarrier())
+            nativeDisconnect(handle, oldCtx)
+        }
+    }
+
+    fun disconnectIfCurrent(expectedGeneration: Long) {
+        synchronized(nativeLock) {
+            if (connectionGeneration == expectedGeneration) disconnectLocked(desktopOnly = true)
         }
     }
 
@@ -425,20 +499,32 @@ class QlinkNative(identityPath: String?) {
 
     fun destroy() {
         synchronized(nativeLock) {
-            disconnectLocked()
-            val oldEvt = eventCtx
-            eventCtx = 0L
-            if (isReady() && oldEvt != 0L) {
-                runCatching { nativeClearEventListener(handle, oldEvt) }
-            }
-            val oldHandle = handle
-            if (nativeLoaded && oldHandle != 0L) {
-                handle = 0L
-                runCatching { nativeDestroy(oldHandle) }
-            }
+            val original = handle
+            feedbackLifetime.close(original, cancel = {
+                try {
+                    disconnectLocked(allowClosing = true)
+                } finally {
+                    val oldEvt = eventCtx
+                    eventCtx = 0L
+                    if (nativeLoaded && original != 0L && oldEvt != 0L) {
+                        runCatching { nativeClearEventListener(original, oldEvt) }
+                    }
+                    handle = 0L
+                }
+            }, enqueue = { cleanup ->
+                Thread(cleanup, "qlink-native-retire").apply { isDaemon = true }.start()
+            }, destroy = { old -> runCatching { nativeDestroy(old) } })
         }
     }
 
+    private external fun nativeDisconnectDesktop(handle: Long, ctx: Long)
+    private external fun nativeSubmitAssistCodeForTransport(handle: Long, code: String, epoch: Long, attempt: Long, challenge: Long): Int
+    private external fun nativeTransportAttempt(handle: Long, epoch: Long): Long
+    private external fun nativeScopedIdr(handle: Long, epoch: Long, attempt: Long)
+    private external fun nativeScopedFallback(handle: Long, from: Int, to: Int, reason: String, epoch: Long, attempt: Long)
+    private external fun nativeScopedOutput(handle: Long, event: Int, age: Long, epoch: Long, attempt: Long)
+    private external fun nativeScopedTiming(handle: Long, dec: Float, present: Float, epoch: Long, attempt: Long)
+    private external fun nativeConnectionEpoch(handle: Long): Long
     private external fun nativeCreate(idPath: String?): Long
     private external fun nativeSetEventListener(handle: Long, listener: QlinkListener): Long
     private external fun nativeClearEventListener(handle: Long, evtCtx: Long)
@@ -472,6 +558,22 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendHostCommand(handle: Long, action: Int, enabled: Boolean, arg: String)
     private external fun nativeSendAnnotationStroke(handle: Long, strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray)
     private external fun nativeClearAnnotations(handle: Long)
+    private external fun nativeToolsGeneration(handle: Long): Long
+    private external fun nativeFileListForToolsGeneration(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean, toolsGeneration: Long): String
+    private external fun nativeListDirPageForToolsGeneration(
+        handle: Long,
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        cursor: Int,
+        limit: Int,
+        query: String,
+        forceRelay: Boolean, toolsGeneration: Long): String
+    private external fun nativeFileDownloadForToolsGeneration(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean, toolsGeneration: Long): String
+    private external fun nativeFileUploadForToolsGeneration(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean, toolsGeneration: Long): String
+    private external fun nativeFilePauseForToolsGeneration(handle: Long, toolsGeneration: Long): Int
+    private external fun nativePortForwardStartForToolsGeneration(handle: Long, hubUrl: String, targetId: String, localPort: Int, remoteHost: String, remotePort: Int, forceRelay: Boolean, toolsGeneration: Long): String
+    private external fun nativePortForwardStopForToolsGeneration(handle: Long, localPort: Int, toolsGeneration: Long): Int
     private external fun nativeFileList(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean): String
     private external fun nativeListDirPage(
         handle: Long,
@@ -488,10 +590,10 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeFileDownload(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean): String
     private external fun nativeFileUpload(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean): String
     private external fun nativeFilePause(handle: Long)
-    private external fun nativePtyOpen(handle: Long, hubUrl: String, targetId: String, sessionId: String, cols: Int, rows: Int, forceRelay: Boolean): Int
-    private external fun nativePtyWrite(handle: Long, data: String): Int
-    private external fun nativePtyResize(handle: Long, cols: Int, rows: Int): Int
-    private external fun nativePtyClose(handle: Long)
+    private external fun nativePtyOpenWithTicket(handle: Long, hubUrl: String, targetId: String, sessionId: String, cols: Int, rows: Int, forceRelay: Boolean, requestTicket: Long): Int
+    private external fun nativePtyWriteWithTicket(handle: Long, data: String, ticket: Long): Int
+    private external fun nativePtyResizeWithTicket(handle: Long, cols: Int, rows: Int, ticket: Long): Int
+    private external fun nativePtyCloseWithTicket(handle: Long, ticket: Long)
     private external fun nativePortForwardStart(handle: Long, hubUrl: String, targetId: String, localPort: Int, remoteHost: String, remotePort: Int, forceRelay: Boolean): String
     private external fun nativePortForwardStop(handle: Long, localPort: Int): Int
     private external fun nativeDisconnect(handle: Long, ctx: Long)

@@ -41,6 +41,7 @@ import {
   X,
 } from "./components/AnimatedIcons";
 import { getVersion } from "@tauri-apps/api/app";
+import { controlDirectoryBlockReason } from "./utils/controlDirectoryEligibility";
 import {
   AccountDevice,
   AccountUser,
@@ -219,6 +220,7 @@ export default function App() {
   const [localProfile, setLocalProfile] = useState<SystemProfile | null>(null);
   const [devicesLoaded, setDevicesLoaded] = useState(false);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const desktopLaunchInFlight = useRef(false);
   const devicesSigRef = useRef<string>("");
   const lastTokenRefreshAtRef = useRef<number>(0);
   const hostStartInFlightRef = useRef<boolean>(false);
@@ -301,7 +303,7 @@ export default function App() {
 
   // Dedicated sidebar File Transfer state
   const [fileTransferDeviceId, setFileTransferDeviceId] = useState<string>("");
-  const [pendingDropPaths, setPendingDropPaths] = useState<string[]>([]);
+  const [pendingDrop, setPendingDrop] = useState<{ targetId: string; paths: string[] } | null>(null);
 
   // Popovers & Modals
   const [activePopover, setActivePopover] = useState<null | "user" | "notices">(null);
@@ -520,8 +522,8 @@ export default function App() {
             return;
           }
           setFileTransferDeviceId(preferredTarget);
-          setPendingDropPaths(p.paths);
-          if (curRoute.kind !== "files") {
+          setPendingDrop({ targetId: preferredTarget, paths: p.paths });
+          if (curRoute.kind !== "files" || curRoute.deviceId !== preferredTarget) {
             setRoute({ kind: "files", deviceId: preferredTarget });
           }
         }
@@ -1610,14 +1612,22 @@ export default function App() {
       showToast(`本机正在被「${holder}」远程控制中，禁止在被控期间操控其他设备`);
       return;
     }
-    const existingViewers = await native.getActiveViewerTargets().catch(() => []);
-    if (existingViewers.length > 0) {
-      showToast("当前已有正在进行的远程控制会话（含最小化窗口），请先退出当前远控后再操控其他设备");
+    const knownDevice = devices.find(d => d.device_id === idCheck.value || d.short_id === idCheck.value);
+    const blocked = controlDirectoryBlockReason(knownDevice, Boolean(knownDevice && isMobileOs(knownDevice.os_name)));
+    if (blocked) {
+      showToast(blocked === "control-disabled" ? "目标设备已关闭远程控制" : "目标设备远控服务未就绪");
       return;
     }
+    if (desktopLaunchInFlight.current) return;
+    desktopLaunchInFlight.current = true;
     setConnectingId(idCheck.value);
     let acquiredLease = false;
     try {
+      const existingViewers = await native.getActiveViewerTargets().catch(() => []);
+      if (existingViewers.length > 0) {
+        showToast("当前已有正在进行的远程控制会话（含最小化窗口），请先退出当前远控后再操控其他设备");
+        return;
+      }
       // Acquire exclusive control lease before spawning viewer (blocks Device C if A is controlling B!)
       if (token && localInfo?.device_id) {
         if (opts?.forceTakeover) {
@@ -1638,7 +1648,7 @@ export default function App() {
           localInfo.device_id,
           localDisplayName
         );
-        if (!opts?.forceTakeover && lease && lease.busy) {
+        if (lease && lease.busy) {
           showToast(
             lease.error ||
               (lease.controlled_by_name
@@ -1646,6 +1656,10 @@ export default function App() {
                 : "当前设备繁忙（仅支持一对一远控）")
           );
           void refreshDevices(false);
+          return;
+        }
+        if (knownDevice && lease?.ok !== true) {
+          showToast(lease?.error || "控制授权尚未确认");
           return;
         }
         acquiredLease = Boolean(lease?.ok);
@@ -1717,6 +1731,7 @@ export default function App() {
       }
       showToast(`连接失败: ${String(e)}`);
     } finally {
+      desktopLaunchInFlight.current = false;
       setTimeout(() => setConnectingId((cur) => (cur === idCheck.value ? null : cur)), 900);
     }
   };
@@ -2810,12 +2825,17 @@ export default function App() {
                     localDeviceId={localInfo?.device_id}
                     authToken={token}
                     selectedDeviceId={route.deviceId || fileTransferDeviceId}
-                    onSelectDevice={(id) => setFileTransferDeviceId(id)}
+                    onSelectDevice={(id) => {
+                      setFileTransferDeviceId(id);
+                      setRoute(current => current.kind === "files" && current.deviceId !== id
+                        ? { kind: "files", deviceId: id }
+                        : current);
+                    }}
                     initialRemoteDir={route.initialDir}
                     prefs={prefs}
                     dropHover={dropHover}
-                    pendingDropPaths={pendingDropPaths}
-                    onConsumePendingDrops={() => setPendingDropPaths([])}
+                    pendingDrop={pendingDrop}
+                    onConsumePendingDrops={() => setPendingDrop(null)}
                     onToast={showToast}
                     onPushNotice={pushNotice}
                   />

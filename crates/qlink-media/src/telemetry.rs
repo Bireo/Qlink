@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const RING_CAP: usize = 128;
 const SAMPLE_TTL: Duration = Duration::from_secs(2);
 const OFFSET_WINDOW: usize = 120;
+// After a long capture pause, 16-bit peer timestamps can no longer reliably
+// identify continuous clock movement. Begin a new diagnostic window.
+const TRANSIT_MAX_SAMPLE_GAP: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LatencySnapshot {
@@ -100,6 +103,7 @@ pub struct SkewSafeTransitFilter {
     anchor_recv_low: Option<u16>,
     anchor_send_low: Option<u16>,
     min_rtt_ms: f32,
+    last_observed: Option<Instant>,
 }
 
 impl SkewSafeTransitFilter {
@@ -118,6 +122,22 @@ impl SkewSafeTransitFilter {
         fec_span_ms: f32,
         rtt_ms: f32,
     ) -> f32 {
+        self.observe_at(protocol_v2, send_ts_ms_low, recv_mono_ms_low, fec_span_ms, rtt_ms, Instant::now())
+    }
+
+    fn observe_at(
+        &mut self,
+        protocol_v2: bool,
+        send_ts_ms_low: u16,
+        recv_mono_ms_low: u16,
+        fec_span_ms: f32,
+        rtt_ms: f32,
+        now: Instant,
+    ) -> f32 {
+        if self.last_observed.is_some_and(|last| now.saturating_duration_since(last) >= TRANSIT_MAX_SAMPLE_GAP) {
+            *self = Self::default();
+        }
+        self.last_observed = Some(now);
         let rtt_clean = if rtt_ms.is_finite() && rtt_ms >= 0.0 {
             rtt_ms
         } else {
@@ -136,7 +156,11 @@ impl SkewSafeTransitFilter {
         } else {
             rtt_clean
         }) * 0.5;
-        let fec_clean = fec_span_ms.clamp(0.0, 1000.0);
+        let fec_clean = if fec_span_ms.is_finite() {
+            fec_span_ms.clamp(0.0, 1000.0)
+        } else {
+            0.0
+        };
 
         if !protocol_v2 {
             return (base_one_way + fec_clean).max(fec_clean);
@@ -155,14 +179,20 @@ impl SkewSafeTransitFilter {
         let d_send = Self::diff_u16(send_ts_ms_low, a_send);
         let rel_offset = d_recv - d_send;
 
-        // Re-anchor cleanly if >20s elapsed (avoid i16 wrap at 32.7s)
-        if d_recv.abs() > 20_000 || d_send.abs() > 20_000 {
+        // Re-anchor before the i16 wrap. Shift the existing window to the
+        // new origin rather than forgetting a still-valid clean baseline:
+        // a queue that persists across this boundary must not appear to
+        // disappear until old samples naturally expire.
+        let rel_offset = if d_recv.abs() > 20_000 || d_send.abs() > 20_000 {
             self.anchor_recv_low = Some(recv_mono_ms_low);
             self.anchor_send_low = Some(send_ts_ms_low);
-            self.samples.clear();
-            self.samples.push_back(0);
-            return (base_one_way + fec_clean).max(fec_clean);
-        }
+            for sample in &mut self.samples {
+                *sample = sample.saturating_sub(rel_offset);
+            }
+            0
+        } else {
+            rel_offset
+        };
 
         if self.samples.len() >= OFFSET_WINDOW {
             self.samples.pop_front();
@@ -403,6 +433,14 @@ pub struct SegmentedLatencyTracker {
 }
 
 impl SegmentedLatencyTracker {
+    /// A path migration changes the network RTT and clock-offset baseline.
+    /// Keep local capture/decode/output measurements, but never compare
+    /// completed frames on the new route to the previous route's transit.
+    pub fn reset_network_path(&mut self) {
+        self.transit = SkewSafeTransitFilter::default();
+        self.net_fec = SampleRing::default();
+    }
+
     pub fn record_host_and_net(
         &mut self,
         protocol_v2: bool,
@@ -438,6 +476,17 @@ impl SegmentedLatencyTracker {
         }
     }
 
+    /// True only after an actual display receipt in this renderer/session.
+    /// A subsequent empty observation window then means zero, not a fallback to decode.
+    pub fn has_display_observation(&self) -> bool {
+        !self.output.displayed.is_empty()
+    }
+
+    /// The old renderer cannot prove the new renderer is measurable.
+    pub fn reset_display_observation(&mut self) {
+        self.output.displayed.clear();
+    }
+
     pub fn record_merged_output(&mut self) {
         let now = Instant::now();
         record_output(&mut self.output.decoded, now);
@@ -454,7 +503,10 @@ impl SegmentedLatencyTracker {
         let count = |q: &VecDeque<Instant>| q.iter().filter(|&&at| recent(at)).count() as u32;
         let mut timings: Vec<_> = self.dec.buf.iter()
             .filter_map(|&(ts, ms)| recent(ts).then_some(ms)).collect();
-        let p95 = timings.len().saturating_sub(1) * 95 / 100;
+        // Conservative upper sample, consistent with the existing P99.
+        // With only two measurements an isolated slow decode must not
+        // disappear from a deadline-reserve estimate.
+        let p95 = (timings.len().saturating_sub(1) * 95).div_ceil(100);
         let decode_p95_ms = if timings.is_empty() { 0.0 } else {
             *timings.select_nth_unstable_by(p95, f32::total_cmp).1
         };
@@ -534,6 +586,23 @@ impl SegmentedLatencyTracker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_receipt_distinguishes_unknown_measured_zero_and_renderer_reset() {
+        let mut t = super::SegmentedLatencyTracker::default();
+        assert!(!t.has_display_observation());
+        t.record_decode_ms(2.0);
+        t.record_present_ms(1.0, None);
+        assert!(!t.has_display_observation());
+        t.record_displayed(std::time::Duration::ZERO);
+        assert!(t.has_display_observation());
+        assert_eq!(t.frame_rates().displayed, 1);
+        t.output.displayed.clear();
+        t.output.displayed.push_back(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        assert!(t.has_display_observation());
+        assert_eq!(t.frame_rates().displayed, 0);
+        t.reset_display_observation();
+        assert!(!t.has_display_observation());
+    }
     use super::*;
 
     #[test]
@@ -624,6 +693,70 @@ mod tests {
             last.filtered_queue_delay_ms >= 80.0,
             "10s bucketed base delay must retain +100ms standing queue at 1000 pps, got {last:?}"
         );
+    }
+
+    #[test]
+    fn transit_estimate_keeps_valid_baseline_across_timestamp_reanchor() {
+        let mut filter = SkewSafeTransitFilter::default();
+        let host = 48_000u16;
+        let viewer = 9_000u16;
+        assert_eq!(filter.observe(true, host, viewer.wrapping_add(5), 0.0, 10.0), 5.0);
+        // Keep the initial baseline inside the rolling sample window.
+        for ms in [19_900u16, 20_100, 20_200] {
+            let estimate = filter.observe(
+                true,
+                host.wrapping_add(ms),
+                viewer.wrapping_add(ms).wrapping_add(105),
+                2.0,
+                10.0,
+            );
+            assert_eq!(estimate, 105.0, "standing queue lost at {ms}ms");
+        }
+        // The same stream can recover without a fictitious negative delay.
+        let estimate = filter.observe(
+            true, host.wrapping_add(20_300), viewer.wrapping_add(20_305), 0.0, 10.0,
+        );
+        assert_eq!(estimate, 5.0);
+    }
+
+    #[test]
+    fn network_path_reset_keeps_local_timings_and_discards_old_route() {
+        let mut tracker = SegmentedLatencyTracker::default();
+        tracker.record_host_and_net(false, 0, 0, 0, 0, 5.0, 200.0);
+        tracker.record_decode_ms(7.0);
+        assert_eq!(tracker.snapshot().net_fec_p50_ms, 105.0);
+        tracker.reset_network_path();
+        assert_eq!(tracker.snapshot().net_fec_p50_ms, 0.0);
+        assert_eq!(tracker.snapshot().dec_p50_ms, 7.0);
+        let (_, _, transit) = tracker.record_host_and_net(true, 0, 0, 1, 2, 0.0, 8.0);
+        assert_eq!(transit, 4.0);
+    }
+
+    #[test]
+    fn transit_idle_gap_discards_stale_baseline_across_full_timestamp_wrap() {
+        let mut filter = SkewSafeTransitFilter::default();
+        let t = Instant::now();
+        assert_eq!(filter.observe_at(true, 1, 20, 0.0, 10.0, t), 5.0);
+        assert_eq!(filter.observe_at(true, 11, 130, 0.0, 10.0, t + Duration::from_millis(10)), 105.0);
+        // The modular clock appears to have moved only 25ms despite a full
+        // 65.5s pause. Do not reuse the previous route/queue's offset window.
+        assert_eq!(filter.observe_at(true, 26, 240, 3.0, 8.0, t + Duration::from_millis(65_561)), 7.0);
+    }
+
+    #[test]
+    fn malformed_fec_span_does_not_poison_legacy_latency() {
+        let mut filter = SkewSafeTransitFilter::default();
+        for span in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(filter.observe(false, 0, 0, span, 10.0), 5.0);
+        }
+    }
+
+    #[test]
+    fn decode_deadline_p95_preserves_short_window_slow_tail() {
+        let mut tracker = SegmentedLatencyTracker::default();
+        tracker.record_decode_ms(4.0);
+        tracker.record_decode_ms(24.0);
+        assert_eq!(tracker.frame_rates().decode_p95_ms, 24.0);
     }
 
     #[test]

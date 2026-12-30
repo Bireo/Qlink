@@ -889,15 +889,34 @@ final class QlinkMacFeatureTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testHostUpdateVersionAndUnsolicitedStatusGuards() {
+        XCTAssertEqual(MacRemoteSessionState.updateVersionComponents("v2.3.2"), [2, 3, 2, 0])
+        XCTAssertEqual(MacRemoteSessionState.updateVersionComponents("2.10"), [2, 10, 0, 0])
+        XCTAssertNil(MacRemoteSessionState.updateVersionComponents("unknown"))
+        XCTAssertNil(MacRemoteSessionState.updateVersionComponents("2..2"))
+        XCTAssertNil(MacRemoteSessionState.updateVersionComponents("2.3.2-dev"))
+        let state = MacRemoteSessionState()
+        XCTAssertFalse(state.isHostUpdateVersionVerified("2.3.2"))
+        state.handleHostStatusMessage("host_update:installing:96:2.3.2")
+        XCTAssertFalse(state.hostUpdateActive)
+        XCTAssertFalse(state.hostUpdateAwaitingReconnect)
+    }
+
     func testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency() {
         var t = RemoteTelemetry()
         t.fps = 58.0
         t.submittedFps = 0
         t.renderedFps = nil
-        XCTAssertEqual(t.displayFps, 58.0, accuracy: 0.01)
+        XCTAssertNil(t.renderedFps)
+        XCTAssertEqual(t.displayFps, 0, accuracy: 0.01)
 
         t.submittedFps = 118.0
-        XCTAssertEqual(t.displayFps, 118.0, accuracy: 0.01)
+        XCTAssertNil(t.renderedFps)
+        XCTAssertEqual(t.displayFps, 0, accuracy: 0.01)
+        t.renderedFps = 0
+        XCTAssertEqual(t.renderedFps, 0)
+        XCTAssertEqual(t.displayFps, 0, accuracy: 0.01)
 
         t.renderedFps = 120.0
         XCTAssertEqual(t.displayFps, 120.0, accuracy: 0.01)

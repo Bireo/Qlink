@@ -28,6 +28,7 @@ class LowLatencyAudioPlayer {
     private val queueLock = Object()
     private val queue = ArrayDeque<PcmChunk>(6)
     private val running = AtomicBoolean(false)
+    private val retired = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
     private var worker: Thread? = null
     @Volatile
@@ -51,8 +52,9 @@ class LowLatencyAudioPlayer {
 
     fun writePcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
         if (pcm.isEmpty()) return
-        ensureStarted()
         synchronized(queueLock) {
+            if (retired.get()) return
+            ensureStarted()
             if (queue.size >= MAX_QUEUED_CHUNKS) {
                 while (queue.size >= TRIM_TARGET_CHUNKS) {
                     queue.pollFirst()
@@ -211,9 +213,10 @@ class LowLatencyAudioPlayer {
     }
 
     fun release() {
-        running.set(false)
-        generation.incrementAndGet()
         synchronized(queueLock) {
+            if (!retired.compareAndSet(false, true)) return
+            running.set(false)
+            generation.incrementAndGet()
             queue.clear()
             primed = false
             queueLock.notifyAll()

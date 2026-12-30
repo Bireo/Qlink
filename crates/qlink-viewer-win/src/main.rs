@@ -8,6 +8,7 @@
 
 #[cfg(feature = "dev-telemetry")]
 mod autotest;
+mod decode_session;
 mod hw_cursor;
 #[cfg(windows)]
 mod presenter;
@@ -480,7 +481,7 @@ fn resolve_hud_frame_delay_ms(
 
 /// Resolves HUD FPS from true DXGI-confirmed `displayed` presents when >0, falling back cleanly
 /// to `submitted`, then `decoded` / window decoded FPS (or `rx_fps` in headless mode).
-fn resolve_hud_fps(
+fn resolve_control_feedback_fps(
     headless: bool,
     rx_fps: f64,
     decoded_window_fps: f64,
@@ -498,6 +499,17 @@ fn resolve_hud_fps(
     } else {
         decoded_window_fps
     }
+}
+
+fn resolve_display_fps(
+    headless: bool,
+    rx_fps: f64,
+    rates: qlink_media::telemetry::FrameRates,
+    observed: bool,
+) -> Option<f64> {
+    if headless { Some(rx_fps) }
+    else if observed && (rates.displayed > 0 || rates.submitted == 0) { Some(f64::from(rates.displayed)) }
+    else { None }
 }
 
 /// Builds the bidirectional `HostCommand` control message instructing Host to enable or disable
@@ -717,8 +729,7 @@ async fn main() -> Result<()> {
     }
 
     // Shared A/V sync clock (audio_pts_us, audio_wall_us) so video presentation stays within ±45ms of audio.
-    let av_audio_pts_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let av_audio_wall_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let av_audio_clock = std::sync::Arc::new(std::sync::Mutex::new(None::<decode_session::AudioClockReceipt>));
     let av_clock_origin = std::sync::Arc::new(qlink_media::av_sync::SessionClock::new());
     let is_lan_route_live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -1065,25 +1076,25 @@ async fn main() -> Result<()> {
     drop(shortcut_tx);
 
     // Dedicated OS thread for GPU DXVA Media Foundation decoding with 8-slot keyframe-priority queue
-    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<ReconstructedFrame>(8);
-    let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<u32>(8);
-    let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u32, u32)>(8);
+    let decode_enabled = !is_one_shot_cli && !args.headless;
+    let (dec_in_tx, mut dec_in_rx) = qlink_media::pipeline::frame_queue::<(u64, ReconstructedFrame)>(decode_session::RECEIVE_BURST);
+    let (idr_req_tx, mut idr_req_rx) = mpsc::channel::<(u64, u32)>(8);
+    let (hud_res_tx, mut hud_res_rx) = mpsc::channel::<(u64, (u32, u32))>(8);
     let dec_ms_tenths = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let dec_ms_tenths_for_dec = dec_ms_tenths.clone();
     let decoded_frames_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let decoded_frames_for_dec = decoded_frames_counter.clone();
-    let decoder_reset_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let decoder_reset_for_dec = decoder_reset_flag.clone();
+    let decode_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let live_epoch_for_dec = decode_epoch.clone();
     let latency_slot_for_dec = active_latency_slot.clone();
-    let av_audio_pts_for_dec = av_audio_pts_us.clone();
-    let av_audio_wall_for_dec = av_audio_wall_us.clone();
+    let av_audio_clock_for_dec = av_audio_clock.clone();
     let av_clock_for_dec = av_clock_origin.clone();
     let is_lan_for_dec = is_lan_route_live.clone();
     #[cfg(windows)]
     let gui_for_dec = gui.clone();
     #[cfg(windows)]
     let shared_d3d11_for_dec = shared_d3d11.clone();
-    if !is_one_shot_cli && !args.headless {
+    if decode_enabled {
         std::thread::spawn(move || {
             #[cfg(windows)]
             qlink_win_codec::timer::boost_media_thread_priority();
@@ -1107,7 +1118,8 @@ async fn main() -> Result<()> {
             let mut zero_copy_stalls: u32 = 0;
             let mut force_cpu_decode = false;
             let mut last_size = (0u32, 0u32);
-            let mut video_pts_origin: Option<u32> = None;
+            let mut video_clock = decode_session::Unwrap32::default();
+            let mut use_video_microseconds: Option<bool> = None;
             let mut last_video_pts_us: u64 = 0;
             let mut consecutive_av_drops: u32 = 0;
             #[cfg(windows)]
@@ -1117,12 +1129,25 @@ async fn main() -> Result<()> {
                 tracing::error!("Failed to build decode wakeup runtime");
                 return;
             };
-            while let Some(first) = rt_dec.block_on(dec_in_rx.recv()) {
-                if decoder_reset_for_dec.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut active_decode_epoch = 0;
+            let mut pending_first: Option<(u64, ReconstructedFrame)> = None;
+            loop {
+                let Some((incoming_epoch, first)) = pending_first.take().or_else(|| rt_dec.block_on(dec_in_rx.recv())) else { break };
+                if incoming_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                if active_decode_epoch != incoming_epoch {
+                    active_decode_epoch = incoming_epoch;
                     waiting_keyframe = true;
                     fed_since_output = 0;
                     last_output_at = Instant::now();
                     scheduler.clear();
+                    video_clock = decode_session::Unwrap32::default();
+                    use_video_microseconds = None;
+                    last_video_pts_us = 0;
+                    last_size = (0, 0);
+                    zero_copy_stalls = 0;
+                    consecutive_av_drops = 0;
                     #[cfg(windows)]
                     if let Some(dec) = decoder.as_mut() {
                         dec.flush();
@@ -1131,13 +1156,11 @@ async fn main() -> Result<()> {
                 let mut overflowed = false;
                 let mut push_checked = |unit: ReconstructedFrame| {
                     let is_kf = unit.keyframe;
-                    // While waiting for a recovery IDR, discard trailing P-frames BEFORE the scheduler
-                    // so high-FPS (120-165fps) P-frames can NEVER fill/overflow the queue and wipe out
-                    // the incoming recovery IDR!
-                    if waiting_keyframe && !is_kf {
+                    // Keep the contiguous dependent frames AFTER a queued recovery IDR.
+                    if !decode_session::can_buffer(waiting_keyframe, scheduler.front_is_keyframe(), is_kf) {
                         if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
                             last_kf_idr_req = Instant::now();
-                            let _ = idr_req_tx.try_send(unit.frame_id);
+                            let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
                         }
                         return;
                     }
@@ -1146,8 +1169,17 @@ async fn main() -> Result<()> {
                     }
                 };
                 push_checked(first);
-                while let Ok(more) = dec_in_rx.try_recv() {
-                    push_checked(more);
+                for _ in 1..decode_session::RECEIVE_BURST {
+                    let Ok((epoch, more)) = dec_in_rx.try_recv() else { break };
+                    match decode_session::classify(epoch, active_decode_epoch, live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire)) {
+                        decode_session::Ingress::Stale => continue,
+                        decode_session::Ingress::Current => push_checked(more),
+                        decode_session::Ingress::Next => { pending_first = Some((epoch, more)); break; }
+                    }
+                }
+                if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                    scheduler.clear();
+                    continue;
                 }
                 if overflowed && !scheduler.front_is_keyframe() {
                     waiting_keyframe = true;
@@ -1159,18 +1191,25 @@ async fn main() -> Result<()> {
                     }
                     if last_kf_idr_req.elapsed() >= Duration::from_millis(250) {
                         last_kf_idr_req = Instant::now();
-                        let _ = idr_req_tx.try_send(0);
+                        let _ = idr_req_tx.try_send((active_decode_epoch, 0));
                     }
                 }
 
                 #[cfg(windows)]
                 {
                     loop {
-                        while let Ok(more) = dec_in_rx.try_recv() {
-                            if waiting_keyframe && !more.keyframe {
+                        // A continually refilling input queue must not starve decode/present.
+                        for _ in 0..decode_session::RECEIVE_BURST {
+                            let Ok((epoch, more)) = dec_in_rx.try_recv() else { break };
+                            match decode_session::classify(epoch, active_decode_epoch, live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire)) {
+                                decode_session::Ingress::Stale => continue,
+                                decode_session::Ingress::Next => { pending_first = Some((epoch, more)); break; }
+                                decode_session::Ingress::Current => {}
+                            }
+                            if !decode_session::can_buffer(waiting_keyframe, scheduler.front_is_keyframe(), more.keyframe) {
                                 if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
                                     last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send(more.frame_id);
+                                    let _ = idr_req_tx.try_send((active_decode_epoch, more.frame_id));
                                 }
                             } else {
                                 let is_kf = more.keyframe;
@@ -1183,15 +1222,22 @@ async fn main() -> Result<()> {
                                     }
                                     if last_kf_idr_req.elapsed() >= Duration::from_millis(250) {
                                         last_kf_idr_req = Instant::now();
-                                        let _ = idr_req_tx.try_send(0);
+                                        let _ = idr_req_tx.try_send((active_decode_epoch, 0));
                                     }
                                 }
                             }
+                        }
+                        if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                            scheduler.clear();
+                            break;
                         }
                         if scheduler.is_empty() {
                             break;
                         }
                         let newest = scheduler.drain_tick(|unit| {
+                        if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                            return None;
+                        }
                         let Some(incoming_codec) =
                             qlink_win_codec::codec::VideoCodecKind::from_wire_u8(unit.codec)
                         else {
@@ -1232,7 +1278,7 @@ async fn main() -> Result<()> {
                                 // infinite-GOP / Intra-Refresh Hosts NEVER leave Viewer frozen at high FPS!
                                 if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
                                     last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
                                 }
                                 return None;
                             }
@@ -1241,13 +1287,11 @@ async fn main() -> Result<()> {
                             last_output_at = Instant::now();
                         }
                         let dec_t0 = Instant::now();
-                        let raw_pts = if unit.session_clock_us != 0 {
-                            unit.session_clock_us
-                        } else {
-                            ((u64::from(unit.rtp_ts_90k) * 1_000) / 90) as u32
-                        };
-                        let v0 = *video_pts_origin.get_or_insert(raw_pts);
-                        last_video_pts_us = u64::from(raw_pts.wrapping_sub(v0));
+                        let micros = *use_video_microseconds.get_or_insert(unit.protocol_v2 && unit.session_clock_us != 0);
+                        let timestamp = if micros { unit.session_clock_us } else { unit.rtp_ts_90k };
+                        last_video_pts_us = video_clock.push(timestamp).map(|ticks| {
+                            if micros { ticks } else { ticks.saturating_mul(1_000_000) / 90_000 }
+                        }).unwrap_or(0);
                         let frame_flags = unit.flags;
                         let cursor_omitted = (frame_flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
                         if let Some(ref w) = gui_for_dec {
@@ -1269,9 +1313,11 @@ async fn main() -> Result<()> {
                                     let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
                                     dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
                                     if let Ok(slot) = latency_slot_for_dec.lock() {
-                                        if let Some(ref lt) = *slot {
-                                            if let Ok(mut g) = lt.lock() {
-                                                g.record_decode_ms(dec_ms);
+                                        if live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) == active_decode_epoch {
+                                            if let Some(ref lt) = *slot {
+                                                if let Ok(mut g) = lt.lock() {
+                                                    g.record_decode_ms(dec_ms);
+                                                }
                                             }
                                         }
                                     }
@@ -1289,7 +1335,7 @@ async fn main() -> Result<()> {
                                     waiting_keyframe = true;
                                     dec.flush();
                                     last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
                                     None
                                 }
                             }
@@ -1303,9 +1349,11 @@ async fn main() -> Result<()> {
                                     dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
                                     // 软解回退路径同步写入分段延迟遥测，保证 HUD 与分段统计真实准确
                                     if let Ok(slot) = latency_slot_for_dec.lock() {
-                                        if let Some(ref lt) = *slot {
-                                            if let Ok(mut g) = lt.lock() {
-                                                g.record_decode_ms(dec_ms);
+                                        if live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) == active_decode_epoch {
+                                            if let Some(ref lt) = *slot {
+                                                if let Ok(mut g) = lt.lock() {
+                                                    g.record_decode_ms(dec_ms);
+                                                }
                                             }
                                         }
                                     }
@@ -1316,7 +1364,7 @@ async fn main() -> Result<()> {
                                     waiting_keyframe = true;
                                     dec.flush();
                                     last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send(unit.frame_id);
+                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
                                     None
                                 }
                             }
@@ -1346,7 +1394,7 @@ async fn main() -> Result<()> {
                                 fed_since_output = 0;
                                 last_output_at = Instant::now();
                                 last_kf_idr_req = Instant::now();
-                                let _ = idr_req_tx.try_send(unit.frame_id);
+                                let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
                                 if use_zero_copy {
                                     zero_copy_stalls = zero_copy_stalls.saturating_add(1);
                                     if zero_copy_stalls >= 3 {
@@ -1366,18 +1414,20 @@ async fn main() -> Result<()> {
                         }
                         decoded_opt
                     });
+                    if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                        scheduler.clear();
+                        break;
+                    }
                     if let Some(out) = newest {
                         // A/V Phase Gate (±45ms): hold slightly if video runs ahead of audio, or skip
                         // heavy presentation when lagging >45ms and a newer frame is already waiting.
-                        let a_pts = av_audio_pts_for_dec.load(std::sync::atomic::Ordering::Relaxed);
-                        let a_wall = av_audio_wall_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                        let est_audio_us = av_audio_clock_for_dec.lock().ok().and_then(|receipt| {
+                            (*receipt).and_then(|sample| decode_session::estimate_audio_us(sample, active_decode_epoch, av_clock_for_dec.now_us()))
+                        });
                         if !is_lan_for_dec.load(std::sync::atomic::Ordering::Relaxed)
-                            && a_pts > 0
-                            && a_wall > 0
                             && last_video_pts_us > 0
                         {
-                            let now_wall = av_clock_for_dec.now_us();
-                            let est_audio_us = a_pts.saturating_add(now_wall.saturating_sub(a_wall).min(80_000));
+                            if let Some(est_audio_us) = est_audio_us {
                             match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
                                     if !dec_in_rx.is_empty() && consecutive_av_drops < 2 =>
@@ -1387,29 +1437,37 @@ async fn main() -> Result<()> {
                                 }
                                 _ => {}
                             }
+                            }
                         }
                         consecutive_av_drops = 0;
-                        decoded_frames_for_dec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                            scheduler.clear();
+                            break;
+                        }
                         let sz = out.dimensions();
                         if sz != last_size {
                             last_size = sz;
-                            let _ = hud_res_tx.try_send(last_size);
+                            let _ = hud_res_tx.try_send((active_decode_epoch, last_size));
                         }
-                        match out {
+                        let accepted = match out {
                             qlink_win_codec::mf_h264::DecodedOutput::Gpu(surf) => {
                                 if let Some(ref w) = gui_for_dec {
-                                    w.present_gpu(surf);
-                                }
+                                    w.present_gpu_for_epoch(active_decode_epoch, surf)
+                                } else { true }
                             }
                             qlink_win_codec::mf_h264::DecodedOutput::Cpu(pic) => {
                                 if let Some(ref w) = gui_for_dec {
-                                    if let Some(old_buf) = w.present_recycle(pic.width, pic.height, pic.bgra) {
-                                        recycle_bgra = Some(old_buf);
-                                    }
+                                    let (accepted, old_buf) = w.present_recycle_for_epoch(active_decode_epoch, pic.width, pic.height, pic.bgra);
+                                    if let Some(old_buf) = old_buf { recycle_bgra = Some(old_buf); }
+                                    accepted
                                 } else {
                                     recycle_bgra = Some(pic.bgra);
+                                    true
                                 }
                             }
+                        };
+                        if accepted && active_decode_epoch == live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
+                            decoded_frames_for_dec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     if scheduler.is_empty() {
@@ -1421,9 +1479,16 @@ async fn main() -> Result<()> {
         });
     }
 
+    let mut remote_update = decode_session::RemoteUpdateTracker::default();
     'session_loop: loop {
-    // Force H.264 decoder flush + keyframe gate on every new/reconnected session
-    decoder_reset_flag.store(true, std::sync::atomic::Ordering::Release);
+    // Bind queued frame and decoder feedback to this transport session.
+    let session_decode_epoch = decode_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+    dec_in_tx.require_idr();
+    #[cfg(windows)]
+    if let Some(ref w) = gui { w.set_video_epoch(session_decode_epoch); }
+    if let Ok(mut receipt) = av_audio_clock.lock() {
+        *receipt = None;
+    }
     println!("Connecting to {} via {} (relay_assist={}, force_relay={}) ...", target, args.hub_url, relay_assist_session, cli_force_relay_active);
     let is_bulk_cli = args.file_ipc
         || args.ls.is_some()
@@ -1459,6 +1524,7 @@ async fn main() -> Result<()> {
                             reconnect_attempts += 1;
                             #[cfg(windows)]
                             if let Some(ref w) = gui {
+                                w.set_video_epoch(0);
                                 w.clear_frame_for_reconnect(format!("网络切换/波动，正在自动重连 ({reconnect_attempts}/6)..."));
                             }
                             let wait_ms = if reconnect_attempts <= 2 { 450 } else { 900 };
@@ -1809,8 +1875,8 @@ async fn main() -> Result<()> {
         if let Some(mut audio_rx) = session.take_audio_rx() {
             let muted_flag = local_audio_muted.clone();
             let mut dsp_for_play = audio_dsp_render.take();
-            let av_pts_pub = av_audio_pts_us.clone();
-            let av_wall_pub = av_audio_wall_us.clone();
+            let av_clock_pub = av_audio_clock.clone();
+            let audio_live_epoch = decode_epoch.clone();
             let av_clk_play = av_clock_origin.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
@@ -1830,6 +1896,7 @@ async fn main() -> Result<()> {
                     let mut drift_resampler = qlink_media::av_sync::DriftAdaptiveResampler::new();
                     let mut resampled_buf = Vec::<i16>::with_capacity(2048);
                     let mut sync_anchor: Option<(u64, u64)> = None;
+                    let mut audio_clock = decode_session::Unwrap32::default();
                     let mut last_ts_48k: u32 = 0;
                     let Ok(rt_aud) = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
@@ -1843,6 +1910,7 @@ async fn main() -> Result<()> {
                         drain_tick
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
+                            if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
                             let (playable, pkt_ts) = tokio::select! {
                                 maybe = audio_rx.recv() => {
                                     let Some(pkt) = maybe else { break; };
@@ -1862,6 +1930,7 @@ async fn main() -> Result<()> {
                                     (frames, last_ts_48k)
                                 }
                             };
+                            if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
                             if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
                                 continue;
                             }
@@ -1876,8 +1945,9 @@ async fn main() -> Result<()> {
                                 }
                             }
                             for chunk in playable {
+                                if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
                                 drift_resampler.process_stereo(&chunk, &mut resampled_buf);
-                                let _ = player.write_samples(&resampled_buf);
+                                if player.write_samples(&resampled_buf).is_err() { continue; }
                                 if let Some(ref mut d) = dsp_for_play {
                                     let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
                                     for slice in resampled_buf.chunks_exact(aec_n * 2) {
@@ -1891,13 +1961,17 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 let wall_us = av_clk_play.now_us();
-                                let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(
-                                    u64::from(pkt_ts),
-                                );
+                                let Some(ticks) = audio_clock.push(pkt_ts) else { continue };
+                                let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(ticks);
                                 let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
                                 let rel_audio_us = media_us.saturating_sub(media0);
-                                av_pts_pub.store(rel_audio_us, std::sync::atomic::Ordering::Relaxed);
-                                av_wall_pub.store(wall_us, std::sync::atomic::Ordering::Relaxed);
+                                if let Ok(mut receipt) = av_clock_pub.lock() {
+                                    if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch {
+                                        *receipt = Some(decode_session::AudioClockReceipt {
+                                            epoch: session_decode_epoch, pts_us: media_us, wall_us,
+                                        });
+                                    }
+                                }
                                 if matches!(
                                     qlink_media::av_sync::evaluate_av_sync(
                                         wall_us.saturating_sub(wall0),
@@ -1926,6 +2000,8 @@ async fn main() -> Result<()> {
     let mut user_closed_window = false;
     let mut switch_relay_requested = false;
     let mut auth_rejected_fatal = false;
+    let mut capture_failure: Option<&'static str> = None;
+    let mut current_host_version = String::new();
     let mut frames = 0u64;
     let mut dropped_frames = 0u64;
     let mut last_frame_id: Option<u32> = None;
@@ -1977,12 +2053,12 @@ async fn main() -> Result<()> {
                    enc_hw: bool| {
         #[cfg(windows)]
         if let Some(ref w) = gui_opt {
-            let (snap, rates) = session_latency
+            let (snap, rates, observed) = session_latency
                 .lock()
-                .map(|lt| (lt.snapshot(), lt.frame_rates()))
+                .map(|lt| (lt.snapshot(), lt.frame_rates(), lt.has_display_observation()))
                 .unwrap_or_default();
             let resolved_frame_delay = resolve_hud_frame_delay_ms(&snap, frame_delay_ms);
-            let resolved_fps = resolve_hud_fps(args.headless, fps, fps, rates);
+            let resolved_fps = resolve_display_fps(false, fps, rates, observed && w.has_active_presenter());
             w.update_ui_state(window::ViewerUiState {
                 view_only,
                 muted,
@@ -2002,7 +2078,8 @@ async fn main() -> Result<()> {
                 relay_assist,
                 is_relay_only: session.current_route_live().is_relay(),
                 route_label: session.current_route_label(),
-                fps: resolved_fps,
+                fps: resolved_fps.unwrap_or_default(),
+                fps_known: resolved_fps.is_some(),
                 mbps,
                 rtt_ms,
                 frame_delay_ms: resolved_frame_delay,
@@ -2850,6 +2927,7 @@ async fn main() -> Result<()> {
                             );
                             #[cfg(windows)]
                             if let Some(ref w) = gui {
+                                w.set_video_epoch(0);
                                 w.clear_frame_for_reconnect("正在切换回常规直连模式...");
                             }
                             break;
@@ -3023,16 +3101,20 @@ async fn main() -> Result<()> {
                         }
                     }
                     ViewerShortcutAction::UpdateHost => {
-                        if !live_view_only {
-                            #[cfg(windows)]
-                            if let Some(ref w) = gui {
-                                w.clear_frame_for_reconnect("正在向被控端请求更新...");
-                            }
-                            let _ = session.send_control(ControlPayload::HostCommand(HostCommand {
+                        if !live_view_only && !remote_update.active() {
+                            let sent = session.send_control(ControlPayload::HostCommand(HostCommand {
                                 action: HostActionKind::UpdateHost as i32,
                                 enabled: true,
                                 arg: String::new(),
-                            })).await;
+                            })).await.is_ok();
+                            if sent {
+                                remote_update.begin(session_decode_epoch, &current_host_version, Instant::now());
+                            }
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                if sent { w.clear_frame_for_reconnect("正在向被控端请求更新..."); }
+                                else { w.show_nudge_pill("更新指令未送达"); }
+                            }
                         }
                     }
                     ViewerShortcutAction::RequestIdr => {
@@ -3156,16 +3238,16 @@ async fn main() -> Result<()> {
                 }
                 let _ = session.send_control(ControlPayload::Annotation(ann)).await;
             }
-            Some(last_id) = idr_req_rx.recv() => {
-                if last_idr_sent.elapsed() >= Duration::from_millis(350) {
+            Some((request_epoch, last_id)) = idr_req_rx.recv() => {
+                if request_epoch == session_decode_epoch && last_idr_sent.elapsed() >= Duration::from_millis(350) {
                     last_idr_sent = Instant::now();
                     let _ = session.send_control(ControlPayload::RequestIdr(RequestIdr {
                         last_received_frame_id: last_id,
                     })).await;
                 }
             }
-            Some(res) = hud_res_rx.recv() => {
-                current_res = res;
+            Some((resolution_epoch, res)) = hud_res_rx.recv() => {
+                if resolution_epoch == session_decode_epoch { current_res = res; }
             }
             ctrl = control_rx.recv() => {
                 let Some(msg) = ctrl else { break };
@@ -3289,16 +3371,38 @@ async fn main() -> Result<()> {
                             auth_rejected_fatal = true;
                             break;
                         }
+                        if !st.host_app_version.is_empty() {
+                            current_host_version = st.host_app_version.clone();
+                            if remote_update.confirm_reconnected_version(session_decode_epoch, &current_host_version) {
+                                #[cfg(windows)]
+                                if let Some(ref w) = gui { w.show_nudge_pill("被控端更新版本已核验"); }
+                            }
+                        }
+                        let failure = decode_session::capture_failure_message(&st.capture_blocked_reason);
+                        if failure != capture_failure {
+                            capture_failure = failure;
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                if let Some(message) = capture_failure {
+                                    w.clear_frame_for_reconnect(message);
+                                } else {
+                                    w.set_connection_status("正在加载桌面画面...");
+                                }
+                            }
+                        }
                         if st.auth_message.starts_with("host_update:") {
                             let parts: Vec<&str> = st.auth_message.splitn(4, ':').collect();
                             let phase = parts.get(1).copied().unwrap_or("");
-                            let pct = parts.get(2).copied().unwrap_or("0");
+                            let raw_pct = parts.get(2).and_then(|s| s.parse::<f64>().ok()).filter(|p| p.is_finite()).unwrap_or(0.0);
+                            let pct = raw_pct.clamp(0.0, 100.0);
                             let detail = parts.get(3).copied().unwrap_or("");
+                            if remote_update.observe(session_decode_epoch, phase, pct, detail, Instant::now()) {
                             #[cfg(windows)]
                             if let Some(ref w) = gui {
                                 match phase {
                                     "checking" => w.clear_frame_for_reconnect("正在检查被控端最新版本..."),
                                     "up_to_date" => {
+                                        w.set_video_epoch(session_decode_epoch);
                                         w.show_nudge_pill(if detail.is_empty() {
                                             "被控端已是最新版本".to_string()
                                         } else {
@@ -3314,13 +3418,20 @@ async fn main() -> Result<()> {
                                         format!("正在下载被控端更新 v{detail} ({pct}%)")
                                     }),
                                     "verifying" => w.clear_frame_for_reconnect("正在校验安装包完整性..."),
-                                    "installing" => w.clear_frame_for_reconnect(if detail.is_empty() {
-                                        "正在安装被控端更新...".to_string()
-                                    } else {
-                                        format!("正在安装被控端更新 v{detail}...")
-                                    }),
-                                    "restarting" => w.clear_frame_for_reconnect("被控端重启中，完成后自动恢复连接..."),
+                                    "installing" => {
+                                        w.set_video_epoch(0);
+                                        w.clear_frame_for_reconnect(if detail.is_empty() {
+                                            "正在安装被控端更新...".to_string()
+                                        } else {
+                                            format!("正在安装被控端更新 v{detail}...")
+                                        });
+                                    }
+                                    "restarting" => {
+                                        w.set_video_epoch(0);
+                                        w.clear_frame_for_reconnect("被控端重启中，完成后自动恢复连接...");
+                                    }
                                     "error" => {
+                                        w.set_video_epoch(session_decode_epoch);
                                         w.show_nudge_pill(if detail.is_empty() {
                                             "被控端更新失败".to_string()
                                         } else {
@@ -3332,6 +3443,12 @@ async fn main() -> Result<()> {
                                     }
                                     _ => {}
                                 }
+                            }
+                            }
+                        } else if let Some(message) = decode_session::input_handoff_message(&st.auth_message) {
+                            #[cfg(windows)]
+                            if let Some(ref w) = gui {
+                                w.show_nudge_pill(message);
                             }
                         } else if let Some(err_reason) = st.auth_message.strip_prefix("resolution_error:") {
                             #[cfg(windows)]
@@ -3518,8 +3635,8 @@ async fn main() -> Result<()> {
                     3 => "AV1".to_string(),
                     _ => "H.264".to_string(),
                 };
-                if matches!(
-                    dec_in_tx.push(frame, keyframe),
+                if decode_enabled && matches!(
+                    dec_in_tx.push((session_decode_epoch, frame), keyframe),
                     qlink_media::pipeline::PushOutcome::Overflow
                 ) {
                     session.record_local_drop();
@@ -3534,19 +3651,31 @@ async fn main() -> Result<()> {
                 }
             }
             _ = hud_tick.tick() => {
+                if remote_update.expire(Instant::now()) {
+                    #[cfg(windows)]
+                    if let Some(ref w) = gui {
+                        w.set_video_epoch(session_decode_epoch);
+                        w.show_nudge_pill("被控端更新结果未确认");
+                    }
+                }
                 let secs = last_report.elapsed().as_secs_f64();
                 if secs >= 0.5 {
                     if session_started.elapsed() >= Duration::from_secs(15) {
                         reconnect_attempts = 0;
                     }
-                    let (lat_snap, lat_rates) = session_latency
+                    let (lat_snap, lat_rates, mut display_observed) = session_latency
                         .lock()
-                        .map(|lt| (lt.snapshot(), lt.frame_rates()))
+                        .map(|lt| (lt.snapshot(), lt.frame_rates(), lt.has_display_observation()))
                         .unwrap_or_default();
+                    #[cfg(windows)]
+                    {
+                        display_observed = display_observed && gui.as_ref().is_some_and(|w| w.has_active_presenter());
+                    }
                     let decoded_in_window = decoded_frames_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
                     let rx_fps = frames as f64 / secs;
                     let decoded_window_fps = decoded_in_window as f64 / secs;
-                    let fps = resolve_hud_fps(args.headless, rx_fps, decoded_window_fps, lat_rates);
+                    let fps = resolve_control_feedback_fps(args.headless, rx_fps, decoded_window_fps, lat_rates);
+                    let shown_fps = resolve_display_fps(args.headless, rx_fps, lat_rates, display_observed);
                     let mbps = (bytes as f64 * 8.0) / (secs * 1_000_000.0);
                     let rtt = session.conn.rtt().as_secs_f64() * 1000.0;
                     mouse_pace_us.store(
@@ -3562,6 +3691,7 @@ async fn main() -> Result<()> {
                     let qpath = session.conn.stats().path;
                     // 0-FPS Stall Auto-Recovery Watchdog for PC Viewer (network switch / lost IDR)
                     if frames == 0
+                        && capture_failure.is_none()
                         && session_started.elapsed() >= Duration::from_millis(2000)
                         && last_idr_sent.elapsed() >= Duration::from_millis(1500)
                     {
@@ -3580,8 +3710,9 @@ async fn main() -> Result<()> {
                         "dec_ms": dec_ms,
                         "frame_delay_ms": frame_delay,
                         "total_p50_ms": lat_snap.total_p50_ms,
-                        "fps": fps,
-                        "displayed_fps": lat_rates.displayed,
+                        "fps": shown_fps,
+                        "fps_source": if args.headless { "received" } else if shown_fps.is_some() { "dxgi_confirmed_min" } else { "unknown" },
+                        "displayed_fps": resolve_display_fps(false, rx_fps, lat_rates, display_observed),
                         "submitted_fps": lat_rates.submitted,
                         "decoded_fps": lat_rates.decoded,
                         "rx_fps": rx_fps,
@@ -3641,10 +3772,13 @@ async fn main() -> Result<()> {
                     let live_route_label = session.current_route_label();
                     let live_is_relay_only = live_route_now.is_relay();
                     let relay_tag = if live_is_relay_only { " [⚠纯中转]" } else { "" };
+                    let fps_label = shown_fps.map(|value| {
+                        if args.headless { format!("RX {:.1} FPS", value) } else if value > 0.0 { format!("≥{:.1} FPS", value) } else { "0 FPS".to_string() }
+                    }).unwrap_or_else(|| "— FPS".to_string());
                     let hud = if show_net_hud {
                         format!(
-                            "Qlink — {} [{}]{}{}{} | {}x{} | {:.1} FPS | {:.2} Mbps | RTT {:.1}ms | 丢包 {:.1}% | 丢帧 {} | FEC {} | {}",
-                            target, live_route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps, mbps, rtt, loss_pct, dropped_frames, fec_frames, active_codec_label
+                            "Qlink — {} [{}]{}{}{} | {}x{} | {} | {:.2} Mbps | RTT {:.1}ms | 丢包 {:.1}% | 丢帧 {} | FEC {} | {}",
+                            target, live_route_label, relay_tag, mode_tag, mute_tag, current_res.0, current_res.1, fps_label, mbps, rtt, loss_pct, dropped_frames, fec_frames, active_codec_label
                         )
                     } else {
                         format!("Qlink — {}{}{}", target, mode_tag, mute_tag)
@@ -3748,7 +3882,8 @@ async fn main() -> Result<()> {
         reconnect_attempts += 1;
         #[cfg(windows)]
         if let Some(ref w) = gui {
-            w.clear_frame_for_reconnect(format!("网络切换或连接中断，正在自动重连 ({reconnect_attempts}/6)..."));
+            w.set_video_epoch(0);
+                                w.clear_frame_for_reconnect(format!("网络切换或连接中断，正在自动重连 ({reconnect_attempts}/6)..."));
         }
         let wait_ms = if reconnect_attempts <= 2 { 350 } else { 800 };
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -4094,7 +4229,18 @@ mod tests {
     }
 
     #[test]
-    fn hud_fps_prefers_dxgi_displayed_then_submitted_then_decoded() {
+    fn hud_never_substitutes_decode_or_receive_for_display_measurement() {
+        let rates = FrameRates { displayed: 0, submitted: 60, decoded: 90, ..Default::default() };
+        assert_eq!(resolve_display_fps(false, 120.0, rates, false), None);
+        assert_eq!(resolve_display_fps(false, 120.0, rates, true), None);
+        assert_eq!(resolve_display_fps(false, 120.0, FrameRates::default(), true), Some(0.0));
+        assert_eq!(resolve_display_fps(true, 120.0, rates, false), Some(120.0));
+        let rates = FrameRates { displayed: 59, ..rates };
+        assert_eq!(resolve_display_fps(false, 120.0, rates, true), Some(59.0));
+    }
+
+    #[test]
+    fn control_feedback_prefers_dxgi_displayed_then_submitted_then_decoded() {
         let displayed = FrameRates {
             decoded: 62,
             submitted: 61,
@@ -4102,8 +4248,8 @@ mod tests {
             merged: 0,
             decode_p95_ms: 1.2,
         };
-        assert_eq!(resolve_hud_fps(false, 63.0, 62.0, displayed), 59.0);
-        assert_eq!(resolve_hud_fps(true, 63.0, 62.0, displayed), 63.0);
+        assert_eq!(resolve_control_feedback_fps(false, 63.0, 62.0, displayed), 59.0);
+        assert_eq!(resolve_control_feedback_fps(true, 63.0, 62.0, displayed), 63.0);
 
         let submitted_only = FrameRates {
             decoded: 62,
@@ -4111,7 +4257,7 @@ mod tests {
             displayed: 0,
             ..Default::default()
         };
-        assert_eq!(resolve_hud_fps(false, 63.0, 62.0, submitted_only), 58.0);
+        assert_eq!(resolve_control_feedback_fps(false, 63.0, 62.0, submitted_only), 58.0);
 
         let decoded_only = FrameRates {
             decoded: 55,
@@ -4119,12 +4265,49 @@ mod tests {
             displayed: 0,
             ..Default::default()
         };
-        assert_eq!(resolve_hud_fps(false, 63.0, 55.0, decoded_only), 55.0);
+        assert_eq!(resolve_control_feedback_fps(false, 63.0, 55.0, decoded_only), 55.0);
 
         assert_eq!(
-            resolve_hud_fps(false, 63.0, 48.5, FrameRates::default()),
+            resolve_control_feedback_fps(false, 63.0, 48.5, FrameRates::default()),
             48.5
         );
+    }
+
+    #[test]
+    fn recovery_gop_batch_preserves_contiguous_reference_chain() {
+        // Real scheduler, deterministic synthetic access units with explicit reference IDs.
+        // The old intake gate rejected P-frames until the queued IDR was decoded.
+        fn run(legacy: bool) -> (usize, usize) {
+            let mut scheduler = BatchDecodeScheduler::<(u32, bool)>::default();
+            for id in 0..8 {
+                let key = id == 0;
+                let accepted = if legacy { key } else {
+                    decode_session::can_buffer(true, scheduler.front_is_keyframe(), key)
+                };
+                if accepted { assert!(!scheduler.push_unit((id, key), key)); }
+            }
+            let mut reference = None;
+            let mut decoded = 0;
+            let mut broken = 0;
+            while !scheduler.is_empty() {
+                let _ = scheduler.drain_tick(|(id, key)| {
+                    if key || reference == Some(id - 1) {
+                        reference = Some(id); decoded += 1; Some(id)
+                    } else {
+                        broken += 1; None
+                    }
+                });
+            }
+            assert!(!scheduler.push_unit((8, false), false));
+            let _ = scheduler.drain_tick(|(id, _)| {
+                if reference == Some(id - 1) {
+                    decoded += 1; Some(id)
+                } else { broken += 1; None }
+            });
+            (decoded, broken)
+        }
+        assert_eq!(run(true), (1, 1)); // original source gate loses the reference chain
+        assert_eq!(run(false), (9, 0)); // no valid dependent picture omitted on intake
     }
 
     #[test]

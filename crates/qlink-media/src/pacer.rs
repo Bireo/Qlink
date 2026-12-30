@@ -237,8 +237,8 @@ struct PacerShared {
     stats: PacerStats,
 }
 
-/// Stamps the live wire-emission timestamp (`send_ts_ms_low`, u16 BE) into `0x11` RS-FEC or
-/// `0x12` RLNC headers right before transmitting over UDP/QUIC so local `MicroPacer` dispersion
+/// Stamps application-to-transport handoff time (`send_ts_ms_low`, u16 BE) into `0x11` RS-FEC or
+/// `0x12` RLNC immediately before QUIC datagram admission (not NIC transmission), so local pacing
 /// (e.g. 20–55ms IDR spread) never pollutes the receiver's `DelayGradientEstimator`.
 pub fn stamp_wire_send_ts_ms_low(pkt: Bytes, origin: Instant, now: Instant) -> Bytes {
     let ts_offset = match pkt.first().copied() {
@@ -266,6 +266,16 @@ pub fn stamp_wire_send_ts_ms_low(pkt: Bytes, origin: Instant, now: Instant) -> B
     mut_buf[off] = be[0];
     mut_buf[off + 1] = be[1];
     mut_buf.freeze()
+}
+
+/// Stamp after releasing the queue lock, just before the sink is invoked.
+/// Every original or retransmitted datagram shares the same clock origin.
+#[inline]
+pub fn stamp_transport_handoff(pkt: Bytes, origin: Option<Instant>) -> Bytes {
+    match origin {
+        Some(origin) => stamp_wire_send_ts_ms_low(pkt, origin, Instant::now()),
+        None => pkt,
+    }
 }
 
 /// Callback invoked by the Micro-Pacer to emit one QUIC datagram payload.
@@ -344,13 +354,27 @@ impl MicroPacer {
         self.external_budget_kbps.load(Ordering::Acquire)
     }
 
-    /// Configures the monotonic clock origin used to stamp `send_ts_ms_low` at exact wire-emission
-    /// time so receiver delay-gradient estimation measures true network queuing instead of pacer spread.
+    /// Effective application pacing-rate reference, before route burst and time limits.
+    /// Not a measured physical wire rate or guaranteed throughput ceiling.
+    #[inline]
+    pub fn effective_wire_budget_kbps(&self, hinted_wire_kbps: u32) -> u32 {
+        let ceiling = self.single_loop_budget_kbps();
+        if ceiling > 0 { hinted_wire_kbps.min(ceiling) } else { hinted_wire_kbps }
+    }
+
+    /// Configures the monotonic clock origin for application-to-transport handoff timestamps
+    /// so receiver delay-gradient estimation excludes application pacing (but not QUIC queueing).
     pub fn set_wire_clock_origin(&self, origin: Instant) {
         let (lock, _) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             st.wire_clock_origin = Some(origin);
         }
+    }
+
+    /// Same origin for bypass paths that call the QUIC datagram API directly.
+    pub fn wire_clock_origin(&self) -> Option<Instant> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|st| st.wire_clock_origin)
     }
 
     /// Drops all unsent queued shards belonging to stale frames (preserving any currently in-flight
@@ -590,17 +614,17 @@ impl MicroPacer {
 
         let (lock, cv) = &*self.shared;
         let mut outcome = EnqueueOutcome::Queued;
-        let direct_send_shards: Option<Vec<Bytes>> = {
+        let direct_send_shards: Option<(Vec<Bytes>, Option<Instant>)> = {
             let mut st = lock.lock().unwrap();
-            st.retransmit_ring
-                .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
-            st.stats.frames_enqueued += 1;
 
             if low_rtt_bypass && st.paced_queue.is_empty() && st.high_prio_nack.is_empty() {
+                st.retransmit_ring
+                    .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
+                st.stats.frames_enqueued += 1;
                 st.stats.lan_bypass_frames += 1;
                 st.stats.shards_sent += shards.len() as u64;
                 outcome = EnqueueOutcome::DirectSent;
-                Some(shards)
+                Some((shards, st.wire_clock_origin))
             } else {
                 let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
                 let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
@@ -611,12 +635,7 @@ impl MicroPacer {
                 } else if is_lan {
                     Self::compute_lan_light_spread_window_for_fps_kind(shards.len(), fps, is_keyframe)
                 } else {
-                    let ext_kbps = self.external_budget_kbps.load(Ordering::Acquire);
-                    let eff_wire_kbps = if ext_kbps > 0 {
-                        wire_kbps.min(ext_kbps)
-                    } else {
-                        wire_kbps
-                    };
+                    let eff_wire_kbps = self.effective_wire_budget_kbps(wire_kbps);
                     let route_spread = Self::compute_spread_window_for_route(
                         total_bytes,
                         eff_wire_kbps,
@@ -736,6 +755,11 @@ impl MicroPacer {
                     }
                 }
 
+                // Only cache admitted frames. An overflow-dropped P-frame must not
+                // consume repair-cache bytes or later be reintroduced by a NACK.
+                st.retransmit_ring
+                    .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
+                st.stats.frames_enqueued += 1;
                 let mut last_ts = base;
                 for (i, payload) in shards.into_iter().enumerate() {
                     let release_at = base + step.saturating_mul(i as u32);
@@ -755,9 +779,9 @@ impl MicroPacer {
         };
 
         // Direct 0-sleep fast path outside mutex lock!
-        if let Some(fast_shards) = direct_send_shards {
+        if let Some((fast_shards, origin)) = direct_send_shards {
             for shard in fast_shards {
-                (self.sink)(shard);
+                (self.sink)(stamp_transport_handoff(shard, origin));
             }
         }
         outcome
@@ -871,7 +895,7 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                 if let Some(nack_pkt) = st.high_prio_nack.pop_front() {
                     st.stats.nack_shards_sent += 1;
                     st.stats.shards_sent += 1;
-                    break PacerAction::SendNow(nack_pkt);
+                    break PacerAction::SendNow(nack_pkt, st.wire_clock_origin);
                 }
                 if st.shutdown {
                     break PacerAction::Exit;
@@ -891,12 +915,7 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                             None
                         };
                         st.stats.shards_sent += 1;
-                        let wire_pkt = if let Some(origin) = st.wire_clock_origin {
-                            stamp_wire_send_ts_ms_low(item.payload, origin, now)
-                        } else {
-                            item.payload
-                        };
-                        break PacerAction::SendNow(wire_pkt);
+                        break PacerAction::SendNow(item.payload, st.wire_clock_origin);
                     }
                     let wait_for = front.release_at.saturating_duration_since(now);
                     // For short waits (<= 1.5ms), release lock and use HiResWaiter to avoid OS condvar jitter;
@@ -917,7 +936,7 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
 
         match next_action {
             PacerAction::Exit => break,
-            PacerAction::SendNow(pkt) => (sink)(pkt),
+            PacerAction::SendNow(pkt, origin) => (sink)(stamp_transport_handoff(pkt, origin)),
             PacerAction::WaitUntil(deadline) => {
                 waiter.wait_until(deadline);
             }
@@ -927,7 +946,7 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
 
 enum PacerAction {
     Exit,
-    SendNow(Bytes),
+    SendNow(Bytes, Option<Instant>),
     WaitUntil(Instant),
 }
 
@@ -1253,7 +1272,14 @@ mod tests {
         // upstream halts dependent P-frames and emits a recovery IDR instead of breaking DPB!
         let overflow_pf: Vec<Bytes> = (0..1024).map(|i| Bytes::from(vec![(i & 0xFF) as u8; 1000])).collect();
         let outcome = pacer.enqueue_frame_routed_checked(6, false, overflow_pf, 2_000, 120.0, false, false);
+        // The rejected frame was never put on the transport. Do not
+        // let its data evict valid repair data or bypass the recovery IDR.
+        let rejected_nack = NackShardsDatagram::from_missing_indices(6, false, &[0]).unwrap();
+        let cached_rejected = pacer.handle_nack(rejected_nack);
+        let admitted = pacer.stats().frames_enqueued;
         drop(release);
+        assert_eq!(cached_rejected, 0);
+        assert_eq!(admitted, 5);
         assert_eq!(
             outcome,
             EnqueueOutcome::DroppedOverflow,
@@ -1484,6 +1510,43 @@ mod tests {
             got_seqs, expected,
             "MicroPacer must deliver 100% of keyframe shards including tail shards without dropping"
         );
+    }
+
+    #[test]
+    fn external_wire_budget_reference_binds_pacing_and_diagnostics() {
+        let p = MicroPacer::new(Arc::new(|_| {}));
+        assert_eq!(p.effective_wire_budget_kbps(10_000), 10_000);
+        p.sync_single_loop_budget_kbps(6_500);
+        assert_eq!(p.effective_wire_budget_kbps(10_000), 6_500);
+        p.sync_single_loop_budget_kbps(20_000);
+        assert_eq!(p.effective_wire_budget_kbps(10_000), 10_000);
+        p.sync_single_loop_budget_kbps(0);
+        assert_eq!(p.effective_wire_budget_kbps(10_000), 10_000);
+    }
+
+    #[test]
+    fn direct_and_retransmitted_shards_stamp_the_same_transport_clock() {
+        let (tx, rx) = std::sync::mpsc::channel::<Bytes>();
+        let pacer = MicroPacer::new(Arc::new(move |pkt| { let _ = tx.send(pkt); }));
+        let origin = Instant::now() - Duration::from_secs(2);
+        pacer.set_wire_clock_origin(origin);
+        assert_eq!(pacer.wire_clock_origin(), Some(origin));
+        let start_ms = origin.elapsed().as_millis() as u16;
+        let mut raw = vec![0u8; 40];
+        raw[0] = MEDIA_VIDEO_SHARD_V2;
+        raw[27] = 5; // Deliberately stale frame-creation timestamp.
+        assert_eq!(
+            pacer.enqueue_frame_routed_checked(9, true, vec![Bytes::from(raw)], 10_000, 5.0, true, false),
+            EnqueueOutcome::DirectSent,
+        );
+        let sent = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let first = u16::from_be_bytes([sent[26], sent[27]]);
+        assert!(first >= start_ms && first <= origin.elapsed().as_millis() as u16);
+        let nack = NackShardsDatagram::from_missing_indices(9, true, &[0]).unwrap();
+        assert_eq!(pacer.handle_nack(nack), 1);
+        let repaired = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let repair_stamp = u16::from_be_bytes([repaired[26], repaired[27]]);
+        assert!(repair_stamp >= first && repair_stamp <= origin.elapsed().as_millis() as u16);
     }
 
     #[test]

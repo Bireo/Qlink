@@ -74,6 +74,7 @@ export interface AccountDevice {
   hardware?: DeviceHardware | null;
   installed_apps?: InstalledDesktopApp[];
   online: boolean;
+  host_online?: boolean;
   in_control?: boolean;
   controlled_by_id?: string;
   controlled_by_name?: string;

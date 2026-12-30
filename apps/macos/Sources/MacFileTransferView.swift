@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 struct MacFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
+    @State private var viewToolsReceipt: ToolRequestReceipt
     var account: MacAccountStore?
     var hostManager: MacHostManager? = nil
     let palette: QPalette
@@ -35,6 +36,9 @@ struct MacFileTransferView: View {
     @State private var remoteInput: String = "DESKTOP"
     @State private var remoteEntries: [RemoteDirEntry] = []
     @State private var remoteLoading: Bool = false
+    @State private var remoteReady = false
+    @State private var remoteRequestId = UUID()
+    @State private var transferAuthGeneration = UUID()
     @State private var remoteError: String? = nil
     @State private var remotePermissionBanner: String? = nil
     @State private var mkdirOpen: Bool = false
@@ -45,7 +49,27 @@ struct MacFileTransferView: View {
     // Transfer Activity Log
     @State private var transfers: [MacTransferRecord] = []
     @State private var busyTransferKey: String? = nil
-    @State private var pausedTransferContext: (remotePath: String, localPath: String, direction: String, name: String)? = nil
+    private struct TransferContext {
+        let targetId: String
+        let hubWs: String
+        let forceRelay: Bool
+        let remotePath: String
+        let localPath: String
+        let direction: String
+        let name: String
+        let recordId: String
+        let authGeneration: UUID
+        let toolsReceipt: ToolRequestReceipt
+        let deviceLabel: String
+        let directory: String
+        let mobile: Bool
+        let remaining: [URL]
+        func matches(_ progress: FileTransferProgress) -> Bool {
+            remotePath == progress.remotePath && localPath == progress.localPath && direction == progress.direction
+        }
+    }
+    @State private var activeTransferContext: TransferContext?
+    @State private var pausedTransferContext: TransferContext?
 
     /// Full main-console initializer
     init(
@@ -58,6 +82,7 @@ struct MacFileTransferView: View {
     ) {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
         self.account = account
         self.hostManager = hostManager
         self.palette = palette
@@ -76,6 +101,7 @@ struct MacFileTransferView: View {
     ) {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
+        self._viewToolsReceipt = State(initialValue: bridge.captureToolsRequestReceipt())
         self.account = nil
         self.hostManager = nil
         self.palette = QPalette(isDark: false)
@@ -107,8 +133,9 @@ struct MacFileTransferView: View {
     }
 
     private var activeDevice: AccountDevice? {
-        if let exact = remoteCandidates.first(where: { $0.device_id == selectedDeviceId }) {
-            return exact
+        let requested = selectedDeviceId.isEmpty ? initialDeviceId : selectedDeviceId
+        if !requested.isEmpty {
+            return remoteCandidates.first(where: { $0.device_id == requested })
         }
         return remoteCandidates.first(where: { $0.online }) ?? remoteCandidates.first
     }
@@ -132,7 +159,7 @@ struct MacFileTransferView: View {
 
     private var isTargetOnline: Bool {
         if let dev = activeDevice { return dev.online }
-        return !effectiveTargetId.isEmpty
+        return account == nil && !effectiveTargetId.isEmpty
     }
 
     var body: some View {
@@ -148,7 +175,7 @@ struct MacFileTransferView: View {
                 dualPaneWorkspace
             }
 
-            if !transfers.isEmpty || telemetryStore.activeFileTransfer != nil {
+            if !transfers.isEmpty || (bridge.isToolsRequestCurrent(viewToolsReceipt) && telemetryStore.activeFileTransfer != nil) {
                 transferActivityBar
                     .padding(.top, 10)
             }
@@ -164,7 +191,7 @@ struct MacFileTransferView: View {
                 let startDir = account?.defaultDownloadDir ?? localPathFor(.downloadsDirectory)
                 loadLocalDir(startDir)
             }
-            if !effectiveTargetId.isEmpty && isTargetOnline && remoteEntries.isEmpty {
+            if !effectiveTargetId.isEmpty && isTargetOnline && !remoteReady {
                 let startRemote = activeIsMobile ? "" : "DESKTOP"
                 loadRemoteDir(startRemote)
             }
@@ -178,6 +205,41 @@ struct MacFileTransferView: View {
             if !nextId.isEmpty && nextId != selectedDeviceId {
                 selectDevice(nextId)
             }
+        }
+        .onChange(of: isTargetOnline) { online in
+            if online && remoteLoading { return }
+            remoteRequestId = UUID()
+            remoteReady = false
+            remoteLoading = false
+            remoteEntries = []
+            remotePermissionBanner = nil
+            if online {
+                loadRemoteDir(remoteDir)
+            }
+        }
+        .onChange(of: effectiveHubWs) { _ in
+            transferAuthGeneration = UUID()
+            if let paused = pausedTransferContext {
+                updateRecord(id: paused.recordId, status: "error", detail: "连接服务已变更，请重新发起传输")
+                pausedTransferContext = nil
+            }
+            if isTargetOnline { loadRemoteDir(remoteDir) }
+        }
+        .onChange(of: effectiveForceRelay) { _ in
+            if isTargetOnline { loadRemoteDir(remoteDir) }
+        }
+        .onChange(of: account?.token) { _ in
+            transferAuthGeneration = UUID()
+            if let paused = pausedTransferContext {
+                updateRecord(id: paused.recordId, status: "error", detail: "账号已变更，请重新发起传输")
+                pausedTransferContext = nil
+                account?.showToast("账号已变更，已取消续传；原文件保留")
+            }
+            if isTargetOnline { loadRemoteDir(remoteDir) }
+        }
+        .onDisappear {
+            remoteRequestId = UUID()
+            remoteReady = false
         }
     }
 
@@ -644,7 +706,7 @@ struct MacFileTransferView: View {
                         .foregroundStyle(palette.textTertiary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if remoteLoading && remoteEntries.isEmpty {
+            } else if remoteLoading || (!remoteReady && remoteError == nil) {
                 ProgressView("正在读取远端目录...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let err = remoteError {
@@ -667,7 +729,7 @@ struct MacFileTransferView: View {
                     Image(systemName: "folder")
                         .font(.system(size: 24))
                         .foregroundStyle(palette.textTertiary)
-                    Text("远端当前目录为空")
+                    Text(remotePermissionBanner == nil ? "远端当前目录为空" : "Qlink 接收目录为空")
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.textTertiary)
                 }
@@ -805,7 +867,7 @@ struct MacFileTransferView: View {
                 }
             }
 
-            if let prog = telemetryStore.activeFileTransfer {
+            if bridge.isToolsRequestCurrent(viewToolsReceipt), let prog = telemetryStore.activeFileTransfer {
                 HStack(spacing: 10) {
                     Image(systemName: prog.direction == "upload" ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                         .foregroundStyle(palette.accent)
@@ -823,20 +885,27 @@ struct MacFileTransferView: View {
                         ProgressView(value: prog.fraction)
                     }
                     if prog.state == "running" {
-                        Button("暂停") {
-                            pausedTransferContext = (prog.remotePath, prog.localPath, prog.direction, prog.name)
-                            bridge.pauseFileTransfer()
+                        if let ctx = activeTransferContext, ctx.matches(prog) {
+                            Button("暂停") {
+                                bridge.pauseFileTransfer(prog)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(prog.toolsGeneration == nil || !bridge.isToolsRequestCurrent(ctx.toolsReceipt))
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    } else if prog.state == "paused", let ctx = pausedTransferContext {
+                    } else if (prog.state == "paused" || prog.state == "error"),
+                              let ctx = pausedTransferContext, ctx.matches(prog) {
                         Button("恢复") {
                             resumePausedTransfer(ctx)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
+                        .disabled(!canResume(ctx) || busyTransferKey != nil)
+                        .help(canResume(ctx) ? "恢复传输" : "切回原设备后恢复")
                         Button("取消") {
+                            if !ctx.remaining.isEmpty { account?.showToast("已取消，剩余文件未发送") }
                             pausedTransferContext = nil
+                            activeTransferContext = nil
                             bridge.activeFileTransfer = nil
                         }
                         .buttonStyle(.bordered)
@@ -910,6 +979,10 @@ struct MacFileTransferView: View {
     }
 
     private func selectDevice(_ id: String) {
+        remoteRequestId = UUID()
+        remoteReady = false
+        remoteLoading = false
+        remoteEntries = []
         selectedDeviceId = id
         mkdirOpen = false
         mkdirName = ""
@@ -920,7 +993,7 @@ struct MacFileTransferView: View {
         let startDir = isMob ? "" : "DESKTOP"
         remoteDir = startDir
         remoteInput = startDir
-        if account?.devices.first(where: { $0.device_id == id })?.online == true {
+        if isTargetOnline {
             loadRemoteDir(startDir)
         } else {
             remoteEntries = []
@@ -986,7 +1059,11 @@ struct MacFileTransferView: View {
 
     private func loadRemoteDir(_ path: String) {
         let tid = effectiveTargetId
-        guard !tid.isEmpty else { return }
+        guard !tid.isEmpty, isTargetOnline else { return }
+        let request = UUID()
+        remoteRequestId = request
+        remoteReady = false
+        remoteEntries = []
         remoteLoading = true
         remoteError = nil
         remotePermissionBanner = nil
@@ -994,17 +1071,26 @@ struct MacFileTransferView: View {
         remoteDir = path
         remoteInput = path
         let isMob = activeIsMobile
+        let hubWs = effectiveHubWs
+        let hubHttp = effectiveHubHttp
+        let relay = effectiveForceRelay
+        let token = account?.token
+        let toolsReceipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
         let reqPath = isMob ? ((path.isEmpty || path == "DESKTOP" || path == "DRIVES") ? "/" : path) : path
 
         Task {
             do {
                 let listing = try await bridge.listRemoteDir(
-                    hubUrl: effectiveHubWs,
+                    hubUrl: hubWs,
                     targetId: tid,
                     remotePath: reqPath,
-                    forceRelay: effectiveForceRelay
+                    forceRelay: relay,
+                    receipt: toolsReceipt
                 )
                 await MainActor.run {
+                    guard request == remoteRequestId, effectiveTargetId == tid,
+                          effectiveHubWs == hubWs, effectiveForceRelay == relay,
+                          account?.token == token, isTargetOnline, bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                     let resolved = listing.path.isEmpty ? reqPath : listing.path
                     self.remoteDir = resolved
                     self.remoteInput = resolved
@@ -1012,20 +1098,33 @@ struct MacFileTransferView: View {
                         if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
                         return a.name.localizedStandardCompare(b.name) == .orderedAscending
                     }
+                    self.remoteReady = true
                     self.remoteLoading = false
                 }
             } catch let p2pError {
                 // For legacy mobile peers without native P2P file_host, fall back to lightweight
                 // metadata-only directory listing (file download/upload always stays pure P2P QUIC).
-                if isMob, let tok = account?.token, !tok.isEmpty {
+                let message = p2pError.localizedDescription
+                let denied = message.contains("权限") || message.contains("允许")
+                    || message.lowercased().contains("permission") || message.lowercased().contains("disabled")
+                let stillCurrent = await MainActor.run {
+                    request == remoteRequestId && effectiveTargetId == tid && isTargetOnline
+                        && effectiveHubWs == hubWs && effectiveForceRelay == relay && account?.token == token
+                        && bridge.isToolsRequestCurrent(toolsReceipt)
+                }
+                guard stillCurrent, !(p2pError is CancellationError) else { return }
+                if !denied, isMob, let tok = token, !tok.isEmpty {
                     do {
                         let res = try await MobileFileAgent.listRemoteMobileDir(
-                            hubHttp: effectiveHubHttp,
+                            hubHttp: hubHttp,
                             token: tok,
                             targetDeviceId: tid,
                             path: reqPath
                         )
                         await MainActor.run {
+                            guard request == remoteRequestId, effectiveTargetId == tid,
+                                  effectiveHubWs == hubWs, effectiveForceRelay == relay,
+                                  account?.token == token, isTargetOnline, bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                             self.remoteDir = res.path
                             self.remoteInput = res.path
                             self.remotePermissionBanner = res.permissionNeeded
@@ -1035,14 +1134,18 @@ struct MacFileTransferView: View {
                                 if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
                                 return a.name.localizedStandardCompare(b.name) == .orderedAscending
                             }
+                            self.remoteReady = true
                             self.remoteLoading = false
                         }
                         return
                     } catch {}
                 }
                 await MainActor.run {
-                    let msg = p2pError.localizedDescription
-                    if msg.contains("权限") || msg.contains("允许") || msg.lowercased().contains("permission") || msg.lowercased().contains("disabled") {
+                    guard request == remoteRequestId, effectiveTargetId == tid,
+                          effectiveHubWs == hubWs, effectiveForceRelay == relay,
+                          account?.token == token, isTargetOnline, bridge.isToolsRequestCurrent(toolsReceipt) else { return }
+                    let msg = message
+                    if denied {
                         self.remotePermissionBanner = "远端设备文件访问受限或已关闭协同文件传输：\(msg)"
                     }
                     self.remoteError = msg
@@ -1054,6 +1157,7 @@ struct MacFileTransferView: View {
     }
 
     private func openRemoteDirectory(_ entry: RemoteDirEntry) {
+        guard remoteReady, !remoteLoading else { return }
         if activeIsMobile {
             let next = joinMobilePath(base: remoteDir, child: entry.name)
             loadRemoteDir(next)
@@ -1121,7 +1225,9 @@ struct MacFileTransferView: View {
 
     private func createMobileMkdir() {
         let tid = effectiveTargetId
-        guard !tid.isEmpty, activeIsMobile, let tok = account?.token, !tok.isEmpty else { return }
+        guard !tid.isEmpty, remoteReady, !remoteLoading, activeIsMobile, let tok = account?.token, !tok.isEmpty else { return }
+        let request = remoteRequestId
+        let hub = effectiveHubHttp
         guard let safe = qSanitizeRemoteFilename(mkdirName) else {
             account?.showToast("文件夹名称不合法")
             return
@@ -1131,17 +1237,19 @@ struct MacFileTransferView: View {
         Task {
             do {
                 try await MobileFileAgent.mkdirRemoteMobile(
-                    hubHttp: effectiveHubHttp,
+                    hubHttp: hub,
                     token: tok,
                     targetDeviceId: tid,
                     path: targetPath
                 )
                 await MainActor.run {
                     mkdirBusy = false
-                    mkdirOpen = false
-                    mkdirName = ""
                     account?.showToast("已新建文件夹「\(safe)」")
-                    loadRemoteDir(remoteDir)
+                    if request == remoteRequestId, effectiveTargetId == tid {
+                        mkdirOpen = false
+                        mkdirName = ""
+                        loadRemoteDir(remoteDir)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -1154,22 +1262,26 @@ struct MacFileTransferView: View {
 
     private func deleteMobileEntry(_ entry: RemoteDirEntry) {
         let tid = effectiveTargetId
-        guard !tid.isEmpty, activeIsMobile, let tok = account?.token, !tok.isEmpty else { return }
+        guard !tid.isEmpty, remoteReady, !remoteLoading, activeIsMobile, let tok = account?.token, !tok.isEmpty else { return }
+        let request = remoteRequestId
+        let hub = effectiveHubHttp
         let targetPath = joinMobilePath(base: remoteDir, child: entry.name)
         busyTransferKey = "del:\(entry.name)"
         Task {
             do {
                 try await MobileFileAgent.deleteRemoteMobileFile(
-                    hubHttp: effectiveHubHttp,
+                    hubHttp: hub,
                     token: tok,
                     targetDeviceId: tid,
                     path: targetPath
                 )
                 await MainActor.run {
                     busyTransferKey = nil
-                    confirmDeleteName = nil
                     account?.showToast("已删除「\(entry.name)」")
-                    loadRemoteDir(remoteDir)
+                    if request == remoteRequestId, effectiveTargetId == tid {
+                        confirmDeleteName = nil
+                        loadRemoteDir(remoteDir)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -1182,7 +1294,12 @@ struct MacFileTransferView: View {
 
     private func downloadRemoteEntry(_ entry: RemoteDirEntry, saveToCurrentLocalDir: Bool) {
         let tid = effectiveTargetId
-        guard !tid.isEmpty else { return }
+        guard !tid.isEmpty, remoteReady, !remoteLoading, busyTransferKey == nil, pausedTransferContext == nil else { return }
+        let request = remoteRequestId
+        let toolsReceipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        let deviceLabel = activeDeviceLabel
+        let hub = effectiveHubWs
+        let relay = effectiveForceRelay
         guard let safeName = qSanitizeRemoteFilename(entry.name) else {
             account?.showToast("检测到不安全的远端文件名")
             return
@@ -1199,55 +1316,86 @@ struct MacFileTransferView: View {
             destUrl = picked
         }
 
+        guard request == remoteRequestId, effectiveTargetId == tid, remoteReady,
+              bridge.isToolsRequestCurrent(toolsReceipt) else { return }
         let remotePath = activeIsMobile
             ? joinMobilePath(base: remoteDir, child: safeName)
             : joinDesktopPath(base: remoteDir, child: safeName)
         let recId = "dl_\(UUID().uuidString.prefix(8))"
         addRecord(direction: "download", fileName: safeName, status: "running", detail: "正在下载至 \(destUrl.deletingLastPathComponent().lastPathComponent)", id: recId)
         busyTransferKey = "dl:\(entry.name)"
+        let owner = TransferContext(targetId: tid, hubWs: hub, forceRelay: relay, remotePath: remotePath,
+                                    localPath: destUrl.path, direction: "download", name: safeName,
+                                    recordId: recId, authGeneration: transferAuthGeneration, toolsReceipt: toolsReceipt,
+                                    deviceLabel: deviceLabel, directory: remoteDir, mobile: activeIsMobile, remaining: [])
+        activeTransferContext = owner
 
         Task {
             do {
                 let rc = try await bridge.downloadRemoteFile(
-                    hubUrl: effectiveHubWs,
-                    targetId: tid,
-                    remotePath: remotePath,
-                    localPath: destUrl.path,
-                    forceRelay: effectiveForceRelay
+                    hubUrl: owner.hubWs,
+                    targetId: owner.targetId,
+                    remotePath: owner.remotePath,
+                    localPath: owner.localPath,
+                    forceRelay: owner.forceRelay, receipt: owner.toolsReceipt
                 )
                 if rc == -2 {
                     await MainActor.run {
+                        guard bridge.isToolsRequestCurrent(owner.toolsReceipt) else { return }
                         busyTransferKey = nil
-                        updateRecord(id: recId, status: "paused", detail: "已暂停下载")
+                        if transferAuthGeneration == owner.authGeneration {
+                            pausedTransferContext = owner
+                            updateRecord(id: recId, status: "paused", detail: "已暂停下载")
+                        } else {
+                            activeTransferContext = nil
+                            updateRecord(id: recId, status: "error", detail: "账号已变更，请重新发起传输")
+                        }
                     }
                     return
                 }
                 let bytes = UInt64(max(0, rc))
                 await MainActor.run {
+                    guard bridge.isToolsRequestCurrent(owner.toolsReceipt) else { return }
                     busyTransferKey = nil
                     updateRecord(id: recId, status: "done", detail: "已保存 (\(qFormatBytes(bytes)))")
                     account?.showToast("已下载「\(safeName)」")
-                    account?.pushNotice(title: "文件下载完成", detail: "\(activeDeviceLabel) → \(safeName)", tone: "ok")
+                    account?.pushNotice(title: "文件下载完成", detail: "\(deviceLabel) → \(safeName)", tone: "ok")
+                    activeTransferContext = nil
                     if !localDir.isEmpty { loadLocalDir(localDir) }
                 }
             } catch {
                 await MainActor.run {
+                    guard bridge.isToolsRequestCurrent(owner.toolsReceipt) else { return }
                     busyTransferKey = nil
                     recordLocalFilePermissionWarningIfNeeded(error, path: destUrl.path)
                     updateRecord(id: recId, status: "error", detail: error.localizedDescription)
-                    remoteError = "下载失败：\(error.localizedDescription)"
+                    activeTransferContext = nil
+                    if request == remoteRequestId, effectiveTargetId == tid {
+                        remoteError = "下载失败：\(error.localizedDescription)"
+                    } else {
+                        account?.showToast("下载失败：\(error.localizedDescription)")
+                    }
                 }
             }
         }
     }
 
     private func pickFilesAndUpload() {
+        guard remoteReady, !remoteLoading, busyTransferKey == nil, pausedTransferContext == nil else { return }
+        let request = remoteRequestId
+        let target = effectiveTargetId
+        let toolsReceipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        uploadLocalFiles(panel.urls)
+        guard request == remoteRequestId, target == effectiveTargetId,
+              bridge.isToolsRequestCurrent(toolsReceipt) else {
+            account?.showToast("目标或目录已变更，请重新选择文件")
+            return
+        }
+        uploadLocalFiles(panel.urls, receipt: toolsReceipt)
     }
 
     private func uploadSelectedLocalFiles() {
@@ -1256,16 +1404,34 @@ struct MacFileTransferView: View {
         uploadLocalFiles(urls)
     }
 
-    private func uploadLocalFiles(_ urls: [URL]) {
-        let tid = effectiveTargetId
-        guard !tid.isEmpty, isTargetOnline else {
-            account?.showToast("请先选择一台在线远端设备")
+    private func uploadLocalFiles(_ urls: [URL], continuing previous: TransferContext? = nil, receipt: ToolRequestReceipt? = nil) {
+        let tid = previous?.targetId ?? effectiveTargetId
+        let auth = previous?.authGeneration ?? transferAuthGeneration
+        let toolsReceipt = previous?.toolsReceipt ?? receipt ?? bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        guard !tid.isEmpty, auth == transferAuthGeneration, bridge.isToolsRequestCurrent(toolsReceipt) else { return }
+        guard busyTransferKey == nil, pausedTransferContext == nil else {
+            account?.showToast("请先恢复或取消当前传输")
             return
         }
-        let isMob = activeIsMobile
-        let targetRemoteDir = remoteDir
+        if case nil = previous {
+            guard isTargetOnline, remoteReady, !remoteLoading else {
+                account?.showToast("请先完成远端目录读取")
+                return
+            }
+        }
+        let request = remoteRequestId
+        let isMob = previous?.mobile ?? activeIsMobile
+        let targetRemoteDir = previous?.directory ?? remoteDir
+        let deviceLabel = previous?.deviceLabel ?? activeDeviceLabel
+        let hub = previous?.hubWs ?? effectiveHubWs
+        let relay = previous?.forceRelay ?? effectiveForceRelay
+        busyTransferKey = "up:pending"
         Task {
-            for srcUrl in urls {
+            for (index, srcUrl) in urls.enumerated() {
+                guard await MainActor.run(body: { auth == transferAuthGeneration && bridge.isToolsRequestCurrent(toolsReceipt) }) else {
+                    await MainActor.run { account?.showToast("账号已变更，剩余文件未发送") }
+                    break
+                }
                 var isDir: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: srcUrl.path, isDirectory: &isDir), !isDir.boolValue else {
                     continue
@@ -1274,7 +1440,7 @@ struct MacFileTransferView: View {
                 let recId = "up_\(UUID().uuidString.prefix(8))"
                 await MainActor.run {
                     busyTransferKey = "up:\(srcUrl.path)"
-                    addRecord(direction: "upload", fileName: safeName, status: "running", detail: "正在上传至 \(activeDeviceLabel)", id: recId)
+                    addRecord(direction: "upload", fileName: safeName, status: "running", detail: "正在上传至 \(deviceLabel)", id: recId, deviceName: deviceLabel)
                 }
                 do {
                     let remoteDest: String
@@ -1285,98 +1451,162 @@ struct MacFileTransferView: View {
                             ? safeName
                             : joinDesktopPath(base: targetRemoteDir, child: safeName)
                     }
+                    let owner = TransferContext(targetId: tid, hubWs: hub, forceRelay: relay, remotePath: remoteDest,
+                                                localPath: srcUrl.path, direction: "upload", name: safeName,
+                                                recordId: recId, authGeneration: auth, toolsReceipt: toolsReceipt, deviceLabel: deviceLabel,
+                                                directory: targetRemoteDir, mobile: isMob,
+                                                remaining: Array(urls.dropFirst(index + 1)))
+                    await MainActor.run { activeTransferContext = owner }
                     let rc = try await bridge.uploadLocalFile(
-                        hubUrl: effectiveHubWs,
-                        targetId: tid,
-                        localPath: srcUrl.path,
-                        remotePath: remoteDest,
-                        forceRelay: effectiveForceRelay
+                        hubUrl: owner.hubWs, targetId: owner.targetId,
+                        localPath: owner.localPath, remotePath: owner.remotePath,
+                        forceRelay: owner.forceRelay, receipt: owner.toolsReceipt
                     )
                     if rc == -2 {
                         await MainActor.run {
-                            updateRecord(id: recId, status: "paused", detail: "已暂停上传")
+                            guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
+                            if auth == transferAuthGeneration {
+                                pausedTransferContext = owner
+                                updateRecord(id: recId, status: "paused", detail: "已暂停上传")
+                            } else {
+                                activeTransferContext = nil
+                                updateRecord(id: recId, status: "error", detail: "账号已变更，请重新发起传输")
+                            }
                         }
-                        continue
+                        break
                     }
                     let bytes = UInt64(max(0, rc))
                     await MainActor.run {
+                        guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                         updateRecord(id: recId, status: "done", detail: "上传完成 (\(qFormatBytes(bytes)))")
-                        account?.showToast("已发送「\(safeName)」至 \(activeDeviceLabel)")
-                        account?.pushNotice(title: "文件上传完成", detail: "\(safeName) → \(activeDeviceLabel)", tone: "ok")
+                        account?.showToast("已发送「\(safeName)」至 \(deviceLabel)")
+                        account?.pushNotice(title: "文件上传完成", detail: "\(safeName) → \(deviceLabel)", tone: "ok")
+                        activeTransferContext = nil
                     }
                 } catch {
                     await MainActor.run {
+                        guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                         recordLocalFilePermissionWarningIfNeeded(error, path: srcUrl.path)
                         updateRecord(id: recId, status: "error", detail: error.localizedDescription)
-                        remoteError = "上传失败：\(error.localizedDescription)"
+                        activeTransferContext = nil
+                        if request == remoteRequestId, effectiveTargetId == tid {
+                            remoteError = "上传失败：\(error.localizedDescription)"
+                        } else {
+                            account?.showToast("上传失败：\(error.localizedDescription)")
+                        }
                     }
                 }
             }
             await MainActor.run {
+                guard bridge.isToolsRequestCurrent(toolsReceipt) else { return }
                 busyTransferKey = nil
-                localSelectedNames.removeAll()
-                loadRemoteDir(targetRemoteDir)
+                if request == remoteRequestId, effectiveTargetId == tid, remoteDir == targetRemoteDir {
+                    if pausedTransferContext == nil {
+                        localSelectedNames.removeAll()
+                        loadRemoteDir(targetRemoteDir)
+                    }
+                }
             }
         }
     }
 
-    private func resumePausedTransfer(_ ctx: (remotePath: String, localPath: String, direction: String, name: String)) {
-        let tid = effectiveTargetId
-        guard !tid.isEmpty else { return }
+    private func canResume(_ ctx: TransferContext) -> Bool {
+        effectiveTargetId == ctx.targetId && effectiveHubWs == ctx.hubWs
+            && effectiveForceRelay == ctx.forceRelay && isTargetOnline
+            && ctx.authGeneration == transferAuthGeneration && bridge.isToolsRequestCurrent(ctx.toolsReceipt)
+    }
+
+    private func resumePausedTransfer(_ ctx: TransferContext) {
+        guard canResume(ctx), busyTransferKey == nil else { return }
+        let request = remoteRequestId
         pausedTransferContext = nil
+        activeTransferContext = ctx
+        busyTransferKey = "resume:\(ctx.name)"
         Task {
             do {
+                let result: Int64
                 if ctx.direction == "download" {
-                    _ = try await bridge.downloadRemoteFile(
-                        hubUrl: effectiveHubWs,
-                        targetId: tid,
-                        remotePath: ctx.remotePath,
-                        localPath: ctx.localPath,
-                        forceRelay: effectiveForceRelay
+                    result = try await bridge.downloadRemoteFile(
+                        hubUrl: ctx.hubWs, targetId: ctx.targetId,
+                        remotePath: ctx.remotePath, localPath: ctx.localPath, forceRelay: ctx.forceRelay, receipt: ctx.toolsReceipt
                     )
                 } else {
-                    _ = try await bridge.uploadLocalFile(
-                        hubUrl: effectiveHubWs,
-                        targetId: tid,
-                        localPath: ctx.localPath,
-                        remotePath: ctx.remotePath,
-                        forceRelay: effectiveForceRelay
+                    result = try await bridge.uploadLocalFile(
+                        hubUrl: ctx.hubWs, targetId: ctx.targetId,
+                        localPath: ctx.localPath, remotePath: ctx.remotePath, forceRelay: ctx.forceRelay, receipt: ctx.toolsReceipt
                     )
                 }
                 await MainActor.run {
-                    account?.showToast("已完成续传「\(ctx.name)」")
+                    guard bridge.isToolsRequestCurrent(ctx.toolsReceipt) else { return }
+                    busyTransferKey = nil
+                    if result == -2 && ctx.authGeneration == transferAuthGeneration {
+                        pausedTransferContext = ctx
+                        updateRecord(id: ctx.recordId, status: "paused", detail: "已暂停")
+                    } else if result >= 0 {
+                        activeTransferContext = nil
+                        updateRecord(id: ctx.recordId, status: "done", detail: "续传完成")
+                        account?.showToast("已完成续传「\(ctx.name)」")
+                        if !ctx.remaining.isEmpty, ctx.authGeneration == transferAuthGeneration {
+                            uploadLocalFiles(ctx.remaining, continuing: ctx)
+                        } else if !ctx.remaining.isEmpty {
+                            account?.showToast("账号已变更，剩余文件未发送")
+                        }
+                    } else {
+                        activeTransferContext = nil
+                        updateRecord(id: ctx.recordId, status: "error", detail: "账号已变更")
+                    }
                 }
             } catch {
                 await MainActor.run {
-                    remoteError = error.localizedDescription
+                    guard bridge.isToolsRequestCurrent(ctx.toolsReceipt) else { return }
+                    busyTransferKey = nil
+                    activeTransferContext = nil
+                    pausedTransferContext = ctx.authGeneration == transferAuthGeneration ? ctx : nil
+                    updateRecord(id: ctx.recordId, status: "error", detail: error.localizedDescription)
+                    account?.showToast("恢复失败：\(error.localizedDescription)")
+                    if request == remoteRequestId, effectiveTargetId == ctx.targetId {
+                        remoteError = error.localizedDescription
+                    }
                 }
             }
         }
     }
 
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            accepted = true
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data,
-                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                Task { @MainActor in
-                    uploadLocalFiles([url])
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty, remoteReady, !remoteLoading, busyTransferKey == nil else { return false }
+        let request = remoteRequestId
+        let target = effectiveTargetId
+        let toolsReceipt = bridge.captureToolsRequestReceipt(ownedBy: viewToolsReceipt)
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in fileProviders {
+                let url: URL? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        let value = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                        continuation.resume(returning: value)
+                    }
                 }
+                if let url, url.isFileURL { urls.append(url) }
             }
+            guard request == remoteRequestId, target == effectiveTargetId,
+                  bridge.isToolsRequestCurrent(toolsReceipt) else {
+                account?.showToast("目标或目录已变更，请重新拖入文件")
+                return
+            }
+            if !urls.isEmpty { uploadLocalFiles(urls, receipt: toolsReceipt) }
         }
-        return accepted
+        return true
     }
 
-    private func addRecord(direction: String, fileName: String, status: String, detail: String, id: String) {
+    private func addRecord(direction: String, fileName: String, status: String, detail: String, id: String, deviceName: String? = nil) {
         let df = DateFormatter()
         df.dateFormat = "HH:mm"
         let rec = MacTransferRecord(
             id: id,
             direction: direction,
             fileName: fileName,
-            deviceName: activeDeviceLabel,
+            deviceName: deviceName ?? activeDeviceLabel,
             status: status,
             detail: detail,
             time: df.string(from: Date())

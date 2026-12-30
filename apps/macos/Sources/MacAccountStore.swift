@@ -811,6 +811,7 @@ final class MacAccountStore: ObservableObject {
         stopDevicePolling()
         stopControlHeartbeat()
         hostManagerRef?.stopHosting()
+        bridgeRef?.disconnectAll()
         let prevTarget = activeControlTargetId
         let prevToken = token
         let prevHub = hubHttp

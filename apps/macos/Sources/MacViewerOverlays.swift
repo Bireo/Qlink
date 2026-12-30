@@ -190,9 +190,9 @@ struct MacRemoteNetHudOverlay: View {
         isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : telemetryStore.telemetry.rttMs
     }
 
-    private var effectiveFps: Float {
-        let live = telemetryStore.telemetry.displayFps
-        return isAuditMode && live == 0 ? 60 : live
+    private var effectiveFpsText: String {
+        if isAuditMode { return "60fps" }
+        return telemetryStore.telemetry.renderedFps.map { String(format: "%.0ffps", $0) } ?? "— fps"
     }
 
     private var effectiveFrameDelayMs: Float {
@@ -237,6 +237,7 @@ struct MacRemoteNetHudOverlay: View {
 
     private var dotColor: Color {
         if telemetryStore.telemetry.isRelayOnly { return .orange }
+        if effectiveRtt <= 0 { return Color.white.opacity(0.4) }
         if effectiveRtt < 25 { return Color(hex: 0x30D158) }
         if effectiveRtt < 70 { return Color(hex: 0x64D2FF) }
         return .orange
@@ -255,7 +256,7 @@ struct MacRemoteNetHudOverlay: View {
                         .fill(dotColor)
                         .frame(width: 6.8, height: 6.8)
 
-                    Text("\(routeTag) · \(Int(effectiveRtt.rounded()))ms · 帧\(String(format: "%.1f", effectiveFrameDelayMs))ms · \(Int(effectiveFps.rounded()))fps · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
+                    Text("\(routeTag) · \(effectiveRtt > 0 ? String(format: "%.0fms", effectiveRtt) : "— ms") · 帧估\(effectiveFrameDelayMs > 0 ? String(format: "%.1fms", effectiveFrameDelayMs) : "— ms") · \(effectiveFpsText) · \(String(format: "%.1f%%", telemetryStore.telemetry.lossPct)) · \(rateLabel) · \(telemetryStore.telemetry.codecName.uppercased())")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.95))
                         .lineLimit(1)
@@ -585,9 +586,10 @@ struct MacFloatingControlBar: View {
             .buttonStyle(.plain)
             .help("虚拟屏独占并熄灭远端物理屏幕")
         case .netStats:
-            let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs.rounded())
-            let liveFps = telemetryStore.telemetry.displayFps
-            let fps = isAuditMode && liveFps == 0 ? 60 : Int(liveFps.rounded())
+            let rtt = isAuditMode ? Float(14) : telemetryStore.telemetry.rttMs
+            let rttText = rtt > 0 ? String(format: "%.0fms", rtt) : "— ms"
+            let liveFps = telemetryStore.telemetry.renderedFps
+            let fps = isAuditMode ? "60fps" : (liveFps.map { String(format: "%.0ffps", $0) } ?? "— fps")
             let mbps = isAuditMode && telemetryStore.telemetry.kbps == 0 ? 12.4 : Double(telemetryStore.telemetry.kbps / 1000.0)
             let netOpen: Bool = {
                 if case .controlHub(.network) = session.activePopup { return true }
@@ -598,9 +600,9 @@ struct MacFloatingControlBar: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : ((isAuditMode || telemetryStore.telemetry.rttMs > 0) ? Color(hex: 0x30D158) : Color.white.opacity(0.4)))
                         .frame(width: 6, height: 6)
-                    Text(String(format: "%dms · %dfps · %.1fM", rtt, fps, mbps))
+                    Text(String(format: "%@ · %@ · %.1fM", rttText, fps, mbps))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(telemetryStore.telemetry.isRelayOnly ? Color.yellow : Color.white.opacity(0.92))
                 }
@@ -774,7 +776,7 @@ struct MacFloatingControlBar: View {
                         .foregroundStyle(popupActive ? Color(hex: 0x6EBEFF) : Color.white.opacity(0.95))
 
                     Circle()
-                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                        .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : ((isAuditMode || telemetryStore.telemetry.rttMs > 0) ? Color(hex: 0x30D158) : Color.white.opacity(0.4)))
                         .frame(width: 6.5, height: 6.5)
                         .offset(x: isLeft ? 11 : -11, y: -11)
                 }
@@ -830,16 +832,17 @@ struct MacFloatingControlBar: View {
 
     private var quickCapsuleView: some View {
         let shown = Array(session.visibleToolbarItems.prefix(16))
-        let rtt = isAuditMode && telemetryStore.telemetry.rttMs == 0 ? 14 : Int(telemetryStore.telemetry.rttMs.rounded())
-        let liveFps = telemetryStore.telemetry.displayFps
-        let fps = isAuditMode && liveFps == 0 ? 60 : Int(liveFps.rounded())
+        let rtt = isAuditMode ? Float(14) : telemetryStore.telemetry.rttMs
+        let rttText = rtt > 0 ? String(format: "%.0fms", rtt) : "— ms"
+        let liveFps = telemetryStore.telemetry.renderedFps
+        let fps = isAuditMode ? "60fps" : (liveFps.map { String(format: "%.0ffps", $0) } ?? "— fps")
 
         return VStack(spacing: 10) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : Color(hex: 0x30D158))
+                    .fill(telemetryStore.telemetry.isRelayOnly ? Color.orange : ((isAuditMode || telemetryStore.telemetry.rttMs > 0) ? Color(hex: 0x30D158) : Color.white.opacity(0.4)))
                     .frame(width: 6.5, height: 6.5)
-                Text("\(rtt)ms · \(fps)fps")
+                Text("\(rttText) · \(fps)")
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.92))
                 Spacer()
@@ -1285,11 +1288,11 @@ struct MacSessionInfoModal: View {
                         infoRow("连接路径", t.routeName)
                         infoRow("视频编解码", t.codecName.uppercased())
                         infoRow("远端采集模式", t.captureMode)
-                        infoRow("实时画面", "\(t.activeWidth)×\(t.activeHeight) · \(Int(t.displayFps.rounded())) fps")
+                        infoRow("实时画面", "\(t.activeWidth)×\(t.activeHeight) · \(t.renderedFps.map { String(format: "%.0f fps", $0) } ?? "— fps")")
                         if let activeDisp, activeDisp.refresh_hz > 0 {
                             infoRow("远端显示器刷新率", "\(activeDisp.refresh_hz) Hz")
                         }
-                        infoRow("端到端帧延迟", String(format: "%.1f ms (RTT %.1f ms)", t.displayFrameDelayMs, t.rttMs))
+                        infoRow("估算帧延迟", "\(t.displayFrameDelayMs > 0 ? String(format: "%.1f ms", t.displayFrameDelayMs) : "—") (RTT \(t.rttMs > 0 ? String(format: "%.1f ms", t.rttMs) : "—"))")
                         if t.segmentedSumMs > 0.1 {
                             infoRow(
                                 "分项 (采/编/网/提/显)",

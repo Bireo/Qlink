@@ -4,6 +4,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val releaseKeystorePath = System.getenv("QLINK_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val releaseKeystore = releaseKeystorePath.takeIf { it.isNotEmpty() }?.let { file(it) }
+val releaseStorePassword = System.getenv("QLINK_ANDROID_KEYSTORE_PASSWORD").orEmpty()
+val releaseKeyAlias = System.getenv("QLINK_ANDROID_KEY_ALIAS").orEmpty().ifBlank { "qlink" }
+val releaseKeyPassword = System.getenv("QLINK_ANDROID_KEY_PASSWORD").orEmpty().ifBlank { releaseStorePassword }
+val persistentSigningConfigured = releaseKeystore?.isFile == true && releaseStorePassword.isNotBlank()
+
 android {
     namespace = "io.qlink.viewer"
     compileSdk = 35
@@ -21,12 +28,11 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("QLINK_ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
-            if (ksPath.isNotEmpty() && file(ksPath).exists()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("QLINK_ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("QLINK_ANDROID_KEY_ALIAS") ?: "qlink"
-                keyPassword = System.getenv("QLINK_ANDROID_KEY_PASSWORD") ?: storePassword
+            if (persistentSigningConfigured) {
+                storeFile = releaseKeystore
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -34,10 +40,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Use persistent release keystore when configured so in-app APK updates overwrite cleanly;
-            // otherwise fall back to debug key so local/CI builds remain immediately installable.
-            val relCfg = signingConfigs.getByName("release")
-            signingConfig = if (relCfg.storeFile != null) relCfg else signingConfigs.getByName("debug")
+            // Signing is selected by the channel below. No global debug fallback.
         }
     }
 
@@ -57,12 +60,15 @@ android {
     productFlavors {
         create("prod") {
             dimension = "channel"
+            signingConfig = signingConfigs.getByName("release")
             resValue("string", "app_name", "Qlink 远程")
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "false")
             buildConfigField("String", "QLINK_CHANNEL", "\"prod\"")
         }
         create("dev") {
             dimension = "channel"
+            // Keep previous dev/lab signing behavior; only isolated packages allow debug fallback.
+            signingConfig = signingConfigs.getByName(if (persistentSigningConfigured) "release" else "debug")
             applicationIdSuffix = ".dev"
             versionCode = 23200
             versionName = "2.3.2"
@@ -73,6 +79,8 @@ android {
         }
         create("lab") {
             dimension = "channel"
+            // Keep previous dev/lab signing behavior; only isolated packages allow debug fallback.
+            signingConfig = signingConfigs.getByName(if (persistentSigningConfigured) "release" else "debug")
             applicationIdSuffix = ".lab"
             versionNameSuffix = "-lab"
             resValue("string", "app_name", "Qlink Lab")
@@ -102,6 +110,20 @@ android {
     }
     kotlinOptions {
         jvmTarget = "17"
+    }
+}
+
+// Fail closed for packaging tasks, while still allowing keyless prod unit tests.
+val requireProdReleaseSigning by tasks.registering {
+    doLast {
+        check(persistentSigningConfigured) {
+            "Production Android release requires the persistent signing keystore and store password; use the isolated dev or lab channel for testing."
+        }
+    }
+}
+tasks.configureEach {
+    if (name in setOf("assembleProdRelease", "packageProdRelease", "packageProdReleaseBundle", "bundleProdRelease", "signProdReleaseBundle")) {
+        dependsOn(requireProdReleaseSigning)
     }
 }
 

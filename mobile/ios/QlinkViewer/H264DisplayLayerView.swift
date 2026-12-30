@@ -7,19 +7,33 @@ import UIKit
 import AppKit
 #endif
 
+/// Last encoded sample successfully submitted to AVFoundation, not a physical scan-out.
+struct SubmittedVideoReceipt: Equatable {
+    let submittedAt: Date
+    let width: UInt32
+    let height: UInt32
+}
+
 /// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
 /// Supports native 120Hz ProMotion displays, CMTimebase monotonic sync, strict IDR gating,
 /// bounded anti-backlog dropping, foreground auto-recovery, and thread-safe aspect ratio reporting.
 final class H264DisplayLayerController {
     private(set) var displayLayer = AVSampleBufferDisplayLayer()
     private var formatDesc: CMVideoFormatDescription?
+    // Cached on the decoder queue from the exact CMVideoFormatDescription, not geometry.
+    private var encodedFormatSize: (width: UInt32, height: UInt32)?
     private var activeCodec: UInt8 = 1 // 1 = H.264, 2 = HEVC
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
     private let queue = DispatchQueue(label: "io.qlink.ios.h264", qos: .userInteractive)
     private let stateLock = NSLock()
-    private var pendingUnits: [(Data, Bool, UInt32, UInt64, UInt8)] = []
+    private var pendingUnits: [(Data, Bool, UInt32, UInt64, UInt8, DesktopMediaLane)] = []
+    // Active lane is guarded by stateLock; consumer context never crosses decoder queue.
+    private var activeMediaLane: DesktopMediaLane?
+    private var submittedMediaLane: DesktopMediaLane?
+    private var consumerMediaLane: DesktopMediaLane?
+    private var consumerGeneration: UInt64 = 0
     private var pumpScheduled = false
     private var admissionNeedsKeyframe = true
     private var recoveryRequested = false
@@ -30,6 +44,7 @@ final class H264DisplayLayerController {
     private var isBackgrounded = false
     private var _allowBackgroundDecode = false
     private var _lastSubmittedFrameAt: Date? = nil
+    private var _submittedVideoReceipt: SubmittedVideoReceipt? = nil
     private var _submittedFrameCount: UInt64 = 0
     private var _submittedFps: Float = 0
     private var generation: UInt64 = 0
@@ -45,7 +60,6 @@ final class H264DisplayLayerController {
     private var hevcLayerFailCount: Int = 0
     private var hevcLayerFailWindowStart = Date.distantPast
     private var notReadyBackpressureStreak: Int = 0
-    private var _viewportGestureActive: Bool = false
     private var lastIdrRecovery = Date.distantPast
     private var lastRtpTs90k: UInt32?
     private var monotonicPts90k: Int64 = 0
@@ -68,10 +82,35 @@ final class H264DisplayLayerController {
     private var emaFrameInterval: Double = 1.0 / 60.0
     private var lastDisplayRateUpdate: CFAbsoluteTime = 0
 
+    func activateMediaLane(_ lane: DesktopMediaLane) {
+        stateLock.lock()
+        activeMediaLane = lane
+        stateLock.unlock()
+    }
+
+    func hasSubmittedFrame(on lane: DesktopMediaLane) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return activeMediaLane === lane && submittedMediaLane === lane && _lastSubmittedFrameAt != nil
+    }
+
+    private func isCurrentMediaLane(_ lane: DesktopMediaLane) -> Bool {
+        stateLock.lock()
+        let current = activeMediaLane === lane
+        stateLock.unlock()
+        return current && lane.isActive
+    }
+
     /// Timestamp of the last frame cleanly enqueued into a healthy AVSampleBufferDisplayLayer.
     var lastSubmittedFrameAt: Date? {
         stateLock.lock()
         let v = _lastSubmittedFrameAt
+        stateLock.unlock()
+        return v
+    }
+
+    var submittedVideoReceipt: SubmittedVideoReceipt? {
+        stateLock.lock()
+        let v = _submittedVideoReceipt
         stateLock.unlock()
         return v
     }
@@ -112,12 +151,12 @@ final class H264DisplayLayerController {
         return v
     }
 
-    var onNeedIdr: (() -> Void)?
-    var onFirstFrameSubmitted: (() -> Void)?
+    var onNeedIdr: ((DesktopMediaLane) -> Void)?
+    var onFirstFrameSubmitted: ((DesktopMediaLane) -> Void)?
     var onVideoAspectChanged: ((CGFloat) -> Void)?
-    var onRequestCodecFallback: ((UInt8, UInt8, String) -> Void)?
-    var onDecodeSubmit: ((Float, Float) -> Void)?
-    var onLocalFrameDropped: ((UInt32) -> Void)?
+    var onRequestCodecFallback: ((DesktopMediaLane, UInt8, UInt8, String) -> Void)?
+    var onDecodeSubmit: ((DesktopMediaLane, Float, Float) -> Void)?
+    var onLocalFrameDropped: ((DesktopMediaLane, UInt32) -> Void)?
     private var lastSubmitAt: CFAbsoluteTime = 0
 
     private func configureDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
@@ -148,22 +187,21 @@ final class H264DisplayLayerController {
     }
     #endif
 
-    /// Marks an active pinch/pan viewport transform so decode backpressure immediately
-    /// triggers `flush() + IDR` without letting broken P-frame references smear macroblocks.
-    func setViewportGestureActive(_ active: Bool) {
-        stateLock.lock()
-        _viewportGestureActive = active
-        stateLock.unlock()
-    }
-
     /// Tears down a poisoned/background-invalidated `AVSampleBufferDisplayLayer` and installs a
     /// brand-new healthy layer on the host view so iOS foreground resume NEVER stays black!
-    func recreateDisplayLayer() {
+    @discardableResult
+    func recreateDisplayLayer(expectedLane: DesktopMediaLane? = nil) -> Bool {
         stateLock.lock()
+        if let expectedLane, activeMediaLane !== expectedLane {
+            stateLock.unlock()
+            return false
+        }
         generation &+= 1
         pendingUnits.removeAll(keepingCapacity: true)
         admissionNeedsKeyframe = true
         recreateResetRequested = true
+        submittedMediaLane = nil
+        _submittedVideoReceipt = nil
         _submittedFps = 0
         let shouldSwap = !layerRecreateInFlight
         if shouldSwap {
@@ -185,6 +223,7 @@ final class H264DisplayLayerController {
         if schedule {
             queue.async { [weak self] in self?.drainPendingUnits() }
         }
+        return true
     }
 
     private func performMainThreadLayerSwap() {
@@ -230,15 +269,17 @@ final class H264DisplayLayerController {
             let want = self.proMotionWanted
             let fps = self.userPreferredFps
             let allowBg = self._allowBackgroundDecode
+            let lane = self.activeMediaLane
             self.stateLock.unlock()
+            guard let lane else { return }
             if !allowBg {
-                self.recreateDisplayLayer()
-                self.requestIdrThrottled(force: true)
+                self.recreateDisplayLayer(expectedLane: lane)
+                self.queue.async { [weak self] in self?.requestIdrThrottled(force: true, lane: lane) }
             } else {
-                self.recoverAfterInterruption()
+                self.recoverAfterInterruption(expectedLane: lane)
             }
             if want {
-                self.setProMotionActive(true, preferredFps: fps)
+                self.setProMotionActive(true, preferredFps: fps, lane: lane)
             }
         }
         backgroundObserver = NotificationCenter.default.addObserver(
@@ -253,6 +294,8 @@ final class H264DisplayLayerController {
                 self.generation &+= 1
                 self.pendingUnits.removeAll(keepingCapacity: true)
                 self.admissionNeedsKeyframe = true
+                self.submittedMediaLane = nil
+                self._submittedVideoReceipt = nil
                 self._submittedFps = 0
             }
             self.stateLock.unlock()
@@ -293,7 +336,7 @@ final class H264DisplayLayerController {
     /// (`CAFrameRateRange(minimum: 80, maximum: hwMax, preferred: hwMax)`). When `preferredFps <= 68`
     /// or paused/inactive, invalidates and nils `proMotionLink` so iPadOS drives UI/scrolls/drawers
     /// at native 120Hz without holding a 60Hz/30Hz CADisplayLink clamp on `.main`.
-    private func setProMotionActive(_ active: Bool, preferredFps: Float = 60) {
+    private func setProMotionActive(_ active: Bool, preferredFps: Float = 60, lane: DesktopMediaLane? = nil) {
         #if os(iOS)
         let hwMax = Float(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
         let shouldRunLink = active && preferredFps > 68 && hwMax > 68
@@ -302,6 +345,7 @@ final class H264DisplayLayerController {
         // `setProMotionActive(false)` (e.g. backgrounding/reset) can NEVER be overridden by an
         // earlier queued `setProMotionActive(true)` block!
         stateLock.lock()
+        if let lane, activeMediaLane !== lane { stateLock.unlock(); return }
         let prevDesired = proMotionDesiredFps
         proMotionDesiredFps = nextDesired
         let alreadyMatches = (prevDesired == nextDesired)
@@ -386,6 +430,9 @@ final class H264DisplayLayerController {
         admissionNeedsKeyframe = true
         sessionResetRequested = true
         recoveryRequested = false
+        interruptionRequested = false
+        activeMediaLane = nil
+        submittedMediaLane = nil
         proMotionWanted = false
         proMotionActiveFps = 0
         proMotionDesiredFps = 0
@@ -393,9 +440,9 @@ final class H264DisplayLayerController {
         _videoWidth = 0
         _videoHeight = 0
         _lastSubmittedFrameAt = nil
+        _submittedVideoReceipt = nil
         _submittedFrameCount = 0
         _submittedFps = 0
-        _viewportGestureActive = false
         lastEnqueueWallTime = 0
         let schedule = !pumpScheduled
         pumpScheduled = true
@@ -420,12 +467,15 @@ final class H264DisplayLayerController {
     }
 
     /// Recovers VideoToolbox cleanly after iOS backgrounding, PiP transition, or orientation glitches.
-    func recoverAfterInterruption() {
+    func recoverAfterInterruption(expectedLane: DesktopMediaLane? = nil) {
         stateLock.lock()
+        if let expectedLane, activeMediaLane !== expectedLane { stateLock.unlock(); return }
         generation &+= 1
         pendingUnits.removeAll(keepingCapacity: true)
         admissionNeedsKeyframe = true
         interruptionRequested = true
+        submittedMediaLane = nil
+        _submittedVideoReceipt = nil
         let schedule = !pumpScheduled
         pumpScheduled = true
         stateLock.unlock()
@@ -436,12 +486,12 @@ final class H264DisplayLayerController {
 
     /// Parses H.264/HEVC Annex-B NALUs -> extracts VPS/SPS/PPS -> converts slices to 4-byte AVCC/HVCC -> enqueues to displayLayer.
     /// Smooth 6-slot queue absorbs normal 5G TTI microbursts (2-5 frames) with ZERO frame drops and ZERO IDR storms!
-    func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32, codec: UInt8 = 1) {
+    func enqueueAnnexB(_ annexB: Data, keyframe: Bool, rtpTs90k: UInt32, codec: UInt8 = 1, lane: DesktopMediaLane) {
         guard !annexB.isEmpty else { return }
         // Trust Rust `ReconstructedFrame.keyframe` directly (eliminates duplicate O(N) byte-by-byte Annex-B scan on every P-frame!).
         let independent = keyframe
         stateLock.lock()
-        if isBackgrounded && !_allowBackgroundDecode {
+        if activeMediaLane !== lane || (isBackgrounded && !_allowBackgroundDecode) {
             stateLock.unlock()
             return
         }
@@ -460,13 +510,13 @@ final class H264DisplayLayerController {
             recoveryRequested = true
         }
         if !admissionNeedsKeyframe {
-            pendingUnits.append((annexB, independent, rtpTs90k, generation, codec))
+            pendingUnits.append((annexB, independent, rtpTs90k, generation, codec, lane))
         }
         let schedule = !pumpScheduled
         pumpScheduled = true
         stateLock.unlock()
         if droppedLocally {
-            onLocalFrameDropped?(1)
+            onLocalFrameDropped?(lane, 1)
         }
         // Exactly one dispatch block owns the bounded mailbox, including during an IDR flood.
         if schedule {
@@ -492,12 +542,13 @@ final class H264DisplayLayerController {
             let recover = recoveryRequested
             recoveryRequested = false
             let bgBlocked = isBackgrounded && !_allowBackgroundDecode
-            let viewportGestureActive = _viewportGestureActive
             if bgBlocked {
                 pendingUnits.removeAll(keepingCapacity: true)
             }
             let unit = pendingUnits.isEmpty ? nil : pendingUnits.removeFirst()
             let remaining = pendingUnits.count
+            consumerMediaLane = unit?.5 ?? activeMediaLane
+            consumerGeneration = unit?.3 ?? generation
             if unit == nil { pumpScheduled = false }
             stateLock.unlock()
             let layer = currentDisplayLayer()
@@ -508,6 +559,7 @@ final class H264DisplayLayerController {
                 sps = nil
                 pps = nil
                 formatDesc = nil
+                encodedFormatSize = nil
                 waitingForKeyframe = true
                 hasSubmittedFirstFrame = false
                 hasSubmittedHevcFrame = false
@@ -529,6 +581,7 @@ final class H264DisplayLayerController {
                 sps = nil
                 pps = nil
                 formatDesc = nil
+                encodedFormatSize = nil
                 waitingForKeyframe = true
                 notReadyBackpressureStreak = 0
                 lastRtpTs90k = nil
@@ -549,12 +602,12 @@ final class H264DisplayLayerController {
                 notReadyBackpressureStreak = 0
                 requestIdrThrottled(force: false)
             }
-            guard let (data, keyframe, timestamp, gen, codec) = unit else { return }
-            if !waitingForKeyframe && !keyframe && !layer.isReadyForMoreMediaData && (viewportGestureActive || remaining >= 2) {
+            guard let (data, keyframe, timestamp, gen, codec, lane) = unit else { return }
+            if !waitingForKeyframe && !keyframe && !layer.isReadyForMoreMediaData && remaining >= 2 {
                 handleDecodeBackpressure(layer: layer, isHevc: codec == 2, immediate: true)
                 continue
             }
-            processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec)
+            processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec, lane: lane)
             // Smooth 5G microburst pacing ONLY when 3+ P-frames clump into the exact same burst
             // (`remaining >= 2`); never inject 5.5-7.5ms artificial latency on normal 1-2 frame LAN/5G cadence!
             if remaining >= 2 && remaining <= 4 && !keyframe {
@@ -571,20 +624,25 @@ final class H264DisplayLayerController {
         }
     }
 
-    private func requestIdrThrottled(force: Bool) {
+    // Called on the decoder queue; even a delayed watchdog keeps its original lane.
+    private func requestIdrThrottled(force: Bool, lane: DesktopMediaLane? = nil) {
+        guard let lane = lane ?? consumerMediaLane, isCurrentMediaLane(lane) else { return }
         let now = Date()
         if force || now.timeIntervalSince(lastIdrRecovery) > 0.15 {
             lastIdrRecovery = now
-            onNeedIdr?()
+            onNeedIdr?(lane)
         }
     }
 
     private func handleDecodeBackpressure(layer: AVSampleBufferDisplayLayer, isHevc: Bool, immediate: Bool) {
+        guard let lane = consumerMediaLane, isCurrentMediaLane(lane) else { return }
         notReadyBackpressureStreak += 1
         guard immediate || notReadyBackpressureStreak >= 2 else { return }
         notReadyBackpressureStreak = 0
         stateLock.lock()
+        guard activeMediaLane === lane, generation == consumerGeneration else { stateLock.unlock(); return }
         generation &+= 1
+        consumerGeneration = generation
         pendingUnits.removeAll(keepingCapacity: true)
         admissionNeedsKeyframe = true
         stateLock.unlock()
@@ -595,8 +653,8 @@ final class H264DisplayLayerController {
             hevcStallSince = Date()
             armHevcWatchdogIfNeeded()
         }
-        onLocalFrameDropped?(1)
-        requestIdrThrottled(force: false)
+        onLocalFrameDropped?(lane, 1)
+        requestIdrThrottled(force: false, lane: lane)
     }
 
     private func cancelHevcWatchdogLocked() {
@@ -606,21 +664,21 @@ final class H264DisplayLayerController {
     }
 
     private func triggerHevcFallback(reason: String, alreadyRecreated: Bool = false) {
-        guard !hevcFallbackSent else { return }
+        guard let lane = consumerMediaLane, isCurrentMediaLane(lane), !hevcFallbackSent else { return }
         hevcFallbackSent = true
         cancelHevcWatchdogLocked()
         waitingForKeyframe = true
         if !alreadyRecreated {
-            recreateDisplayLayer()
+            guard recreateDisplayLayer(expectedLane: lane) else { return }
         }
-        onRequestCodecFallback?(2, 1, reason)
+        onRequestCodecFallback?(lane, 2, 1, reason)
         if !alreadyRecreated {
-            requestIdrThrottled(force: true)
+            requestIdrThrottled(force: true, lane: lane)
         }
     }
 
     private func armHevcWatchdogIfNeeded(markStartupIdr: Bool = false) {
-        guard !hevcFallbackSent else { return }
+        guard let lane = consumerMediaLane, isCurrentMediaLane(lane), !hevcFallbackSent else { return }
         if markStartupIdr && firstHevcIdrAt == nil {
             firstHevcIdrAt = Date()
         }
@@ -631,7 +689,11 @@ final class H264DisplayLayerController {
             guard let self,
                   self.hevcWatchdogSessionGen == token,
                   self.activeCodec == 2,
+                  self.isCurrentMediaLane(lane),
                   !self.hevcFallbackSent else { return }
+            let savedLane = self.consumerMediaLane
+            self.consumerMediaLane = lane
+            defer { self.consumerMediaLane = savedLane }
             self.hevcWatchdogWork = nil
             self.stateLock.lock()
             let bgBlocked = self.isBackgrounded && !self._allowBackgroundDecode
@@ -656,9 +718,10 @@ final class H264DisplayLayerController {
     }
 
     private func recoverFailedLayer(isHevc: Bool) {
-        onLocalFrameDropped?(1)
+        guard let lane = consumerMediaLane, isCurrentMediaLane(lane) else { return }
+        onLocalFrameDropped?(lane, 1)
         waitingForKeyframe = true
-        recreateDisplayLayer()
+        guard recreateDisplayLayer(expectedLane: lane) else { return }
         if isHevc && !hevcFallbackSent {
             let now = Date()
             if now.timeIntervalSince(hevcLayerFailWindowStart) > 5.0 {
@@ -679,25 +742,29 @@ final class H264DisplayLayerController {
         requestIdrThrottled(force: true)
     }
 
-    private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64, codec: UInt8) {
+    private func processAnnexB(_ data: Data, keyframeHint: Bool, rtpTs90k: UInt32, expectedGen: UInt64, codec: UInt8, lane: DesktopMediaLane) {
         stateLock.lock()
         let curGen = generation
         let bgBlocked = isBackgrounded && !_allowBackgroundDecode
-        let viewportGestureActive = _viewportGestureActive
+        let laneMatches = activeMediaLane === lane
         let layer = displayLayer
         stateLock.unlock()
         // Never feed VideoToolbox while backgrounded or when a newer keyframe/reset has superseded this unit!
-        if bgBlocked || expectedGen != curGen {
+        if bgBlocked || expectedGen != curGen || !laneMatches || !lane.isActive {
             return
         }
 
         let isHevc = (codec == 2)
         if codec != activeCodec {
+            stateLock.lock()
+            if generation == expectedGen && activeMediaLane === lane { _submittedVideoReceipt = nil; submittedMediaLane = nil }
+            stateLock.unlock()
             activeCodec = codec
             vps = nil
             sps = nil
             pps = nil
             formatDesc = nil
+            encodedFormatSize = nil
             waitingForKeyframe = true
             hasSubmittedHevcFrame = false
             firstHevcIdrAt = nil
@@ -829,7 +896,7 @@ final class H264DisplayLayerController {
             }
         }
 
-        if paramChanged {
+        if paramChanged || formatDesc == nil {
             let newDesc: CMVideoFormatDescription?
             if isHevc, let vps, let sps, let pps {
                 newDesc = createHevcFormatDescription(vps: vps, sps: sps, pps: pps)
@@ -840,6 +907,18 @@ final class H264DisplayLayerController {
             }
             if let desc = newDesc {
                 formatDesc = desc
+                // CoreMedia's coded width/height can include alignment padding (1088 vs 1080).
+                // Measure the valid sample raster with clean aperture but no display pixel-aspect
+                // conversion. This is computed only when parameter sets change, not per frame.
+                let pixels = CMVideoFormatDescriptionGetPresentationDimensions(
+                    desc, usePixelAspectRatio: false, useCleanAperture: true
+                )
+                if let width = UInt32(exactly: Double(pixels.width.rounded())), width > 0,
+                   let height = UInt32(exactly: Double(pixels.height.rounded())), height > 0 {
+                    encodedFormatSize = (width: width, height: height)
+                } else {
+                    encodedFormatSize = nil
+                }
                 let pres = CMVideoFormatDescriptionGetPresentationDimensions(
                     desc,
                     usePixelAspectRatio: true,
@@ -850,6 +929,10 @@ final class H264DisplayLayerController {
                     let newH = Int(pres.height.rounded())
                     let aspect = CGFloat(pres.width) / CGFloat(pres.height)
                     stateLock.lock()
+                    guard generation == expectedGen, activeMediaLane === lane, displayLayer === layer, !sessionResetRequested else {
+                        stateLock.unlock()
+                        return
+                    }
                     let aspectChanged = abs(_videoAspect - aspect) > 0.005
                     let dimsChanged = (_videoWidth > 0 && _videoHeight > 0)
                         && (newW != _videoWidth || newH != _videoHeight)
@@ -866,6 +949,12 @@ final class H264DisplayLayerController {
                     if aspectChanged {
                         DispatchQueue.main.async { [weak self] in
                             guard let self else { return }
+                            self.stateLock.lock()
+                            let stillCurrent = self.activeMediaLane === lane
+                                && self._videoWidth == newW && self._videoHeight == newH
+                                && abs(self._videoAspect - aspect) <= 0.005
+                            self.stateLock.unlock()
+                            guard stillCurrent else { return }
                             #if os(iOS)
                             self.attachedHostView?.syncVideoClipBoundsIfNeeded()
                             #endif
@@ -873,6 +962,15 @@ final class H264DisplayLayerController {
                         }
                     }
                 }
+            } else {
+                formatDesc = nil
+                encodedFormatSize = nil
+                stateLock.lock()
+                if generation == expectedGen && activeMediaLane === lane { _submittedVideoReceipt = nil; submittedMediaLane = nil }
+                stateLock.unlock()
+                waitingForKeyframe = true
+                requestIdrThrottled(force: false)
+                return
             }
         }
 
@@ -931,12 +1029,6 @@ final class H264DisplayLayerController {
                     }
                 }
             } else {
-                // During active pinch/pan GPU transforms, never stall on usleep or risk DPB corruption:
-                // immediately flush + gate on a clean IDR.
-                if viewportGestureActive {
-                    handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
-                    return
-                }
                 // Brief 1.5ms yield for VSync handoff, then NEVER force-enqueue a P-frame into
                 // a non-ready AVSampleBufferDisplayLayer (which causes silent HW slice/frame skips
                 // and persistent HEVC DPB macroblock corruption!). Flush cleanly and request IDR.
@@ -945,11 +1037,8 @@ final class H264DisplayLayerController {
                     handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
                     return
                 }
-                notReadyBackpressureStreak += 1
-                if notReadyBackpressureStreak >= 3 {
-                    handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
-                    return
-                }
+                // The layer recovered during the bounded wait. Preserve the reference chain.
+                notReadyBackpressureStreak = 0
             }
         } else {
             notReadyBackpressureStreak = 0
@@ -1032,7 +1121,7 @@ final class H264DisplayLayerController {
         }
 
         stateLock.lock()
-        guard generation == expectedGen, displayLayer === layer,
+        guard generation == expectedGen, activeMediaLane === lane, displayLayer === layer,
               !sessionResetRequested, !isBackgrounded || _allowBackgroundDecode else {
             stateLock.unlock()
             return
@@ -1057,13 +1146,18 @@ final class H264DisplayLayerController {
         let liveFps = Float(1.0 / max(0.006, emaFrameInterval))
         lastSubmitAt = afterEnqueue
         lastEnqueueWallTime = afterEnqueue
-        _lastSubmittedFrameAt = Date()
+        let submittedAt = Date()
+        _lastSubmittedFrameAt = submittedAt
+        submittedMediaLane = lane
+        _submittedVideoReceipt = encodedFormatSize.map {
+            SubmittedVideoReceipt(submittedAt: submittedAt, width: $0.width, height: $0.height)
+        }
         _submittedFrameCount &+= 1
         _submittedFps = liveFps
         let currentActiveFps = proMotionActiveFps
         stateLock.unlock()
         // AVSampleBufferDisplayLayer supplies submission timing.
-        onDecodeSubmit?(0, handoffMs)
+        onDecodeSubmit?(lane, 0, handoffMs)
         if isHevc {
             hasSubmittedHevcFrame = true
             hevcCleanSubmitCount += 1
@@ -1080,8 +1174,8 @@ final class H264DisplayLayerController {
             let floorFps = userPreferredFps
             stateLock.unlock()
             lastDisplayRateUpdate = afterEnqueue
-            setProMotionActive(true, preferredFps: max(liveFps, floorFps))
-            onFirstFrameSubmitted?()
+            setProMotionActive(true, preferredFps: max(liveFps, floorFps), lane: lane)
+            onFirstFrameSubmitted?(lane)
         } else if (afterEnqueue - lastDisplayRateUpdate >= 0.75)
             || (currentActiveFps > 0 && liveFps > currentActiveFps + 15)
             || (currentActiveFps == 0 && liveFps > 68) {
@@ -1091,7 +1185,7 @@ final class H264DisplayLayerController {
             let targetFps = max(liveFps, floorFps)
             lastDisplayRateUpdate = afterEnqueue
             if targetFps > 68 || currentActiveFps > 0 {
-                setProMotionActive(true, preferredFps: targetFps)
+                setProMotionActive(true, preferredFps: targetFps, lane: lane)
             }
         }
     }
@@ -1264,9 +1358,10 @@ struct H264DisplayLayerView: UIViewRepresentable {
             uiView.lastResetTick = resetZoomTick
             uiView.resetZoom(animated: true)
         } else {
+            // Rebase native geometry before accepting SwiftUI's previous-size pan snapshot.
+            uiView.reclampPanIfNeeded()
             uiView.applyExternalScaleIfNeeded(zoomScale)
             uiView.applyExternalPanIfNeeded(panOffset)
-            uiView.reclampPanIfNeeded()
         }
         uiView.setKeyboardPanY(keyboardPanY)
     }
@@ -1585,14 +1680,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             tabletViewportOwned = false
             twoFingerChordValid = false
             twoFingerMode = .undecided
-            controller.setViewportGestureActive(false)
             reportCanvasTouchActive(false)
         }
 
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
             if newWindow == nil {
-                controller.setViewportGestureActive(false)
                 stopScrollInertia()
                 cancelPencil()
                 cancelActiveSingleTouch()
@@ -1655,36 +1748,49 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            if bounds.width > 0 && bounds.height > 0 {
-                lastLayoutBounds = bounds.size
-                lastLayoutAspect = controller.videoAspect
-                if scale > 1.01 {
-                    let prev = panOffset
-                    clampPan()
-                    if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
-                        publishViewport()
-                    }
-                }
-            }
+            _ = refreshLayoutGeometry()
             ensureDisplayLayerAttached()
         }
 
-        func reclampPanIfNeeded() {
-            guard bounds.width > 0 && bounds.height > 0 else { return }
+        /// Keep the same normalized focal point when orientation, toolbar reserves or
+        /// source aspect changes. A stale SwiftUI echo is ignored while publishing the new pan.
+        @discardableResult
+        private func refreshLayoutGeometry() -> Bool {
+            guard bounds.width > 0 && bounds.height > 0 else { return false }
             let aspect = controller.videoAspect
             let boundsChanged = abs(bounds.width - lastLayoutBounds.width) > 0.5 || abs(bounds.height - lastLayoutBounds.height) > 0.5
             let aspectChanged = abs(aspect - lastLayoutAspect) > 0.002
-            guard boundsChanged || aspectChanged else { return }
+            guard boundsChanged || aspectChanged else { return false }
+
+            let previousSize = lastLayoutBounds
+            let previousAspect = lastLayoutAspect
+            let previousPan = panOffset
             lastLayoutBounds = bounds.size
             lastLayoutAspect = aspect
-            if scale > 1.01 {
-                let prev = panOffset
-                clampPan()
-                syncVideoClipGeometry(animated: false)
-                if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
-                    publishViewport()
+            if scale > 1.01 && previousSize.width > 0 && previousSize.height > 0 && previousAspect > 0 {
+                let old = IOSRemoteViewportGeometry(size: previousSize, aspect: previousAspect, zoom: scale, pan: panOffset, keyboardY: keyboardPanY)
+                let next = IOSRemoteViewportGeometry(size: bounds.size, aspect: aspect, zoom: scale, keyboardY: keyboardPanY)
+                let anchorNorm = old.normalizedPoint(pinchAnchor)
+                panOffset = next.rebasedPan(from: old)
+                pinchStartPan = panOffset
+                if let pinch = gestureRecognizers?.compactMap({ $0 as? UIPinchGestureRecognizer }).first(where: { $0.state == .began || $0.state == .changed }) {
+                    pinchAnchor = pinch.location(in: self)
+                    previousPinchScale = max(0.001, pinch.scale)
+                    rawPinchScale = scale
+                } else {
+                    pinchAnchor = viewportGeometry().screenPoint(anchorNorm)
                 }
-            } else {
+            } else if scale > 1.01 {
+                clampPan()
+            }
+            if hypot(previousPan.x - panOffset.x, previousPan.y - panOffset.y) > 0.25 {
+                publishViewport()
+            }
+            return true
+        }
+
+        func reclampPanIfNeeded() {
+            if refreshLayoutGeometry() {
                 syncVideoClipGeometry(animated: false)
             }
         }
@@ -1818,7 +1924,6 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func finishMultiTouchSafely(remainingTouches: Int = 0) {
-            controller.setViewportGestureActive(false)
             // A simultaneous recognizer may still own the pinch. Keep ownership
             // until the next fresh touch so the remaining finger cannot start a scroll.
             if remainingTouches == 0 && trackedTouchStarts.isEmpty {
@@ -1893,7 +1998,6 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                     twoFingerMode = .pinch
                     twoFingerChordValid = false
-                    controller.setViewportGestureActive(true)
                 }
                 twoFingerMoved = true
                 twoFingerChordValid = false
@@ -1944,7 +2048,6 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 }
                 guard twoFingerMode == .scrollOrPan else { return }
                 if scale > 1.01 {
-                    controller.setViewportGestureActive(true)
                     takeTabletViewport()
                     let stepX = tr.x - lastTwoFingerPt.x
                     let stepY = tr.y - lastTwoFingerPt.y
@@ -2002,17 +2105,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
             }
         }
 
+        private func viewportGeometry() -> IOSRemoteViewportGeometry {
+            IOSRemoteViewportGeometry(size: bounds.size, aspect: controller.videoAspect, zoom: scale,
+                                      pan: panOffset, keyboardY: keyboardPanY)
+        }
+
         private func clampPan() {
-            let (_, _, vidW, vidH) = fittedVideoSize()
-            let maxX = max(0, vidW * (scale - 1.0) * 0.5)
-            let maxY = max(0, vidH * (scale - 1.0) * 0.5)
-            panOffset.x = min(max(-maxX, panOffset.x), maxX)
-            panOffset.y = min(max(-maxY, panOffset.y), maxY)
+            panOffset = viewportGeometry().clampedPan(panOffset)
         }
 
         private func fittedClipRect() -> CGRect {
-            let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            return CGRect(x: vx0, y: vy0 + keyboardPanY, width: vidW, height: vidH)
+            viewportGeometry().shiftedClip
         }
 
         private func syncVideoClipGeometry(animated: Bool) {
@@ -2058,19 +2161,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func fittedVideoSize() -> (vx0: CGFloat, vy0: CGFloat, vidW: CGFloat, vidH: CGFloat) {
-            let bw = max(1, bounds.width)
-            let bh = max(1, bounds.height)
-            let aspect = max(0.3, min(4.0, controller.videoAspect))
-            let vidW: CGFloat
-            let vidH: CGFloat
-            if bw / bh > aspect {
-                vidH = bh
-                vidW = bh * aspect
-            } else {
-                vidW = bw
-                vidH = bw / aspect
-            }
-            return ((bw - vidW) * 0.5, (bh - vidH) * 0.5, max(1, vidW), max(1, vidH))
+            let rect = viewportGeometry().fittedRect
+            return (rect.minX, rect.minY, max(1, rect.width), max(1, rect.height))
         }
 
         /// Maps touch point through inverse zoom/pan (+ keyboard auto-pan) into true normalized [0..1] desktop coords.
@@ -2095,22 +2187,17 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func normalizedDesktopPoint(from viewPoint: CGPoint, exact: Bool = false) -> (Float, Float) {
-            let bw = max(1, bounds.width)
-            let bh = max(1, bounds.height)
-            let z = max(1.0, scale)
-            let unzoomedX = (viewPoint.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
-            let unzoomedY = (viewPoint.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
-            let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            let hardSnap = 2.0 / z
-            let easeBand = 4.0 / z
-            let relX = unzoomedX - vx0
-            let relY = unzoomedY - vy0
+            let viewport = viewportGeometry()
             if exact {
-                return (Float(min(1, max(0, relX / max(1, vidW)))),
-                        Float(min(1, max(0, relY / max(1, vidH)))))
+                let norm = viewport.normalizedPoint(viewPoint)
+                return (Float(norm.x), Float(norm.y))
             }
-            let nx = Self.ergonomicEdgeAxis(relX, span: vidW, hardSnap: hardSnap, easeBand: easeBand)
-            let ny = Self.ergonomicEdgeAxis(relY, span: vidH, hardSnap: hardSnap, easeBand: easeBand)
+            let unzoomed = viewport.unzoomedPoint(viewPoint)
+            let rect = viewport.fittedRect
+            let hardSnap = 2.0 / viewport.zoom
+            let easeBand = 4.0 / viewport.zoom
+            let nx = Self.ergonomicEdgeAxis(unzoomed.x - rect.minX, span: rect.width, hardSnap: hardSnap, easeBand: easeBand)
+            let ny = Self.ergonomicEdgeAxis(unzoomed.y - rect.minY, span: rect.height, hardSnap: hardSnap, easeBand: easeBand)
             return (nx, ny)
         }
 
@@ -2131,7 +2218,8 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func videoContentRect() -> CGRect {
-            fittedClipRect()
+            let visible = viewportGeometry().visibleClip
+            return visible.isEmpty ? .null : visible
         }
 
         private func takeTabletViewport() {

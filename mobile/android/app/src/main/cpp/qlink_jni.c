@@ -482,8 +482,8 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMicPcm(JNIEnv 
     }
 }
 
-JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyOpen(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jSid, jint cols, jint rows, jboolean forceRelay
+static jint pty_open_impl(
+    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jSid, jint cols, jint rows, jboolean forceRelay, uint64_t ticket
 ) {
     (void)t;
     if (!h || !jHub || !jTarget) return -1;
@@ -496,11 +496,23 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyOpen(
         if (jSid && sid) (*env)->ReleaseStringUTFChars(env, jSid, sid);
         return -1;
     }
-    int32_t rc = qlink_client_pty_open((QlinkClient *)(uintptr_t)h, hub, target, sid, (uint16_t)cols, (uint16_t)rows, forceRelay == JNI_TRUE);
+    int32_t rc = qlink_client_pty_open_with_ticket((QlinkClient *)(uintptr_t)h, hub, target, sid, (uint16_t)cols, (uint16_t)rows, forceRelay == JNI_TRUE, ticket);
     (*env)->ReleaseStringUTFChars(env, jHub, hub);
     (*env)->ReleaseStringUTFChars(env, jTarget, target);
     if (jSid) (*env)->ReleaseStringUTFChars(env, jSid, sid);
     return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyOpen(
+    JNIEnv *env, jobject t, jlong h, jstring hub, jstring target, jstring sid, jint cols, jint rows, jboolean relay
+) { return pty_open_impl(env, t, h, hub, target, sid, cols, rows, relay, 0); }
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyOpenWithTicket(
+    JNIEnv *env, jobject t, jlong h, jstring hub, jstring target, jstring sid, jint cols, jint rows,
+    jboolean relay, jlong ticket
+) {
+    if (ticket <= 0) return -1;
+    return pty_open_impl(env, t, h, hub, target, sid, cols, rows, relay, (uint64_t)ticket);
 }
 
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyWrite(JNIEnv *env, jobject t, jlong h, jstring jData) {
@@ -519,14 +531,33 @@ JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyResize(JNIEnv *
     return qlink_client_pty_resize((QlinkClient *)(uintptr_t)h, (uint16_t)cols, (uint16_t)rows);
 }
 
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyWriteWithTicket(JNIEnv *env, jobject t, jlong h, jstring data, jlong ticket) {
+    (void)t;
+    if (!h || !data || ticket <= 0) return -1;
+    const char *utf = (*env)->GetStringUTFChars(env, data, NULL);
+    if (!utf) return -1;
+    int32_t rc = qlink_client_pty_write_with_ticket((QlinkClient *)(uintptr_t)h, utf, (uint64_t)ticket);
+    (*env)->ReleaseStringUTFChars(env, data, utf);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyResizeWithTicket(JNIEnv *e, jobject t, jlong h, jint cols, jint rows, jlong ticket) {
+    (void)e; (void)t;
+    if (!h || ticket <= 0) return -1;
+    return qlink_client_pty_resize_with_ticket((QlinkClient *)(uintptr_t)h, (uint16_t)cols, (uint16_t)rows, (uint64_t)ticket);
+}
+
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyClose(JNIEnv *e, jobject t, jlong h) {
     (void)e; (void)t;
     if (h) qlink_client_pty_close((QlinkClient *)(uintptr_t)h);
 }
 
-JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStart(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jint localPort, jstring jRemoteHost, jint remotePort, jboolean forceRelay
-) {
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativePtyCloseWithTicket(JNIEnv *e, jobject t, jlong h, jlong ticket) {
+    (void)e; (void)t;
+    if (h && ticket > 0) qlink_client_pty_close_with_ticket((QlinkClient *)(uintptr_t)h, (uint64_t)ticket);
+}
+
+static jstring jni_tools_port_forward_start(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jint localPort, jstring jRemoteHost, jint remotePort, jboolean forceRelay, bool scoped, jlong generation) {
     (void)t;
     if (!h || !jHub || !jTarget) return (*env)->NewStringUTF(env, "ERR:invalid arguments");
     const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
@@ -539,9 +570,9 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStar
         return (*env)->NewStringUTF(env, "ERR:out of memory");
     }
     char buf[512] = {0};
-    int32_t rc = qlink_client_port_forward_start(
+    int32_t rc = (scoped ? qlink_client_port_forward_start_for_tools_generation((QlinkClient *)(uintptr_t)h, hub, target, (uint16_t)localPort, rhost, (uint16_t)remotePort, forceRelay == JNI_TRUE, buf, sizeof(buf), (uint64_t)generation) : qlink_client_port_forward_start(
         (QlinkClient *)(uintptr_t)h, hub, target, (uint16_t)localPort, rhost, (uint16_t)remotePort, forceRelay == JNI_TRUE, buf, sizeof(buf)
-    );
+    ));
     (*env)->ReleaseStringUTFChars(env, jHub, hub);
     (*env)->ReleaseStringUTFChars(env, jTarget, target);
     if (jRemoteHost) (*env)->ReleaseStringUTFChars(env, jRemoteHost, rhost);
@@ -553,11 +584,25 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStar
     }
     return new_jstring_from_utf8(env, out);
 }
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStart(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jint localPort, jstring jRemoteHost, jint remotePort, jboolean forceRelay) {
+    return jni_tools_port_forward_start(env, t, h, jHub, jTarget, localPort, jRemoteHost, remotePort, forceRelay, false, 0);
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStartForToolsGeneration(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jint localPort, jstring jRemoteHost, jint remotePort, jboolean forceRelay, jlong generation) {
+    if (generation < 0) return (*env)->NewStringUTF(env, "ERR:scope changed");
+    return jni_tools_port_forward_start(env, t, h, jHub, jTarget, localPort, jRemoteHost, remotePort, forceRelay, true, generation);
+}
 
-JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStop(JNIEnv *e, jobject t, jlong h, jint localPort) {
+static jint jni_tools_port_forward_stop(JNIEnv *e, jobject t, jlong h, jint localPort, bool scoped, jlong generation) {
     (void)e; (void)t;
     if (!h) return -1;
-    return qlink_client_port_forward_stop((QlinkClient *)(uintptr_t)h, (uint16_t)localPort);
+    return (scoped ? qlink_client_port_forward_stop_for_tools_generation((QlinkClient *)(uintptr_t)h, (uint16_t)localPort, (uint64_t)generation) : qlink_client_port_forward_stop((QlinkClient *)(uintptr_t)h, (uint16_t)localPort));
+}
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStop(JNIEnv *e, jobject t, jlong h, jint localPort) {
+    return jni_tools_port_forward_stop(e, t, h, localPort, false, 0);
+}
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativePortForwardStopForToolsGeneration(JNIEnv *e, jobject t, jlong h, jint localPort, jlong generation) {
+    if (generation < 0) return -6;
+    return jni_tools_port_forward_stop(e, t, h, localPort, true, generation);
 }
 
 static void json_escape_string(const char *src, char *dst, size_t dst_cap) {
@@ -602,9 +647,7 @@ static void json_escape_string(const char *src, char *dst, size_t dst_cap) {
     dst[j] = '\0';
 }
 
-JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath, jboolean forceRelay
-) {
+static jstring jni_tools_file_list(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath, jboolean forceRelay, bool scoped, jlong generation) {
     (void)t;
     if (!h || !jHub || !jTarget) return (*env)->NewStringUTF(env, "{\"error\":\"invalid arguments\"}");
     const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
@@ -620,9 +663,9 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
     char *buf = (char *)calloc(1, cap);
     jstring result = NULL;
     if (buf) {
-        int32_t rc = qlink_client_file_list(
+        int32_t rc = (scoped ? qlink_client_file_list_for_tools_generation((QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap, (uint64_t)generation) : qlink_client_file_list(
             (QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap
-        );
+        ));
         if (rc < -4) {
             // Rust signalled exact required capacity (-required_bytes) without truncating JSON!
             size_t needed = (size_t)(-(int64_t)rc);
@@ -656,11 +699,16 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
     if (jPath) (*env)->ReleaseStringUTFChars(env, jPath, path);
     return result;
 }
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath, jboolean forceRelay) {
+    return jni_tools_file_list(env, t, h, jHub, jTarget, jPath, forceRelay, false, 0);
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileListForToolsGeneration(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath, jboolean forceRelay, jlong generation) {
+    if (generation < 0) return (*env)->NewStringUTF(env, "{\"error\":\"scope changed\",\"error_kind\":\"scope_changed\"}");
+    return jni_tools_file_list(env, t, h, jHub, jTarget, jPath, forceRelay, true, generation);
+}
 
-JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath,
-    jint cursor, jint limit, jstring jQuery, jboolean forceRelay
-) {
+static jstring jni_tools_list_dir_page(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath,
+    jint cursor, jint limit, jstring jQuery, jboolean forceRelay, bool scoped, jlong generation) {
     (void)t;
     if (!h || !jHub || !jTarget) {
         return (*env)->NewStringUTF(env, "{\"error\":\"invalid arguments\",\"error_kind\":\"io_error\"}");
@@ -676,7 +724,14 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(
         if (jQuery && query) (*env)->ReleaseStringUTFChars(env, jQuery, query);
         return (*env)->NewStringUTF(env, "{\"error\":\"out of memory\",\"error_kind\":\"io_error\"}");
     }
-    char *json_ptr = qlink_client_list_dir_page(
+    char *json_ptr = (scoped ? qlink_client_list_dir_page_for_tools_generation((QlinkClient *)(uintptr_t)h,
+        hub,
+        target,
+        path,
+        cursor < 0 ? 0u : (uint32_t)cursor,
+        limit < 0 ? 0u : (uint32_t)limit,
+        query,
+        forceRelay == JNI_TRUE, (uint64_t)generation) : qlink_client_list_dir_page(
         (QlinkClient *)(uintptr_t)h,
         hub,
         target,
@@ -685,7 +740,7 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(
         limit < 0 ? 0u : (uint32_t)limit,
         query,
         forceRelay == JNI_TRUE
-    );
+    ));
     jstring result = NULL;
     if (json_ptr) {
         result = new_jstring_from_utf8(env, json_ptr);
@@ -698,6 +753,15 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(
     if (jPath) (*env)->ReleaseStringUTFChars(env, jPath, path);
     if (jQuery) (*env)->ReleaseStringUTFChars(env, jQuery, query);
     return result;
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath,
+    jint cursor, jint limit, jstring jQuery, jboolean forceRelay) {
+    return jni_tools_list_dir_page(env, t, h, jHub, jTarget, jPath, cursor, limit, jQuery, forceRelay, false, 0);
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPageForToolsGeneration(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath,
+    jint cursor, jint limit, jstring jQuery, jboolean forceRelay, jlong generation) {
+    if (generation < 0) return (*env)->NewStringUTF(env, "{\"error\":\"scope changed\",\"error_kind\":\"scope_changed\"}");
+    return jni_tools_list_dir_page(env, t, h, jHub, jTarget, jPath, cursor, limit, jQuery, forceRelay, true, generation);
 }
 
 JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeEnableFileHost(
@@ -727,9 +791,7 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisableFileHost(
     qlink_client_disable_file_host((QlinkClient *)(uintptr_t)h);
 }
 
-JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jRemote, jstring jLocal, jboolean forceRelay
-) {
+static jstring jni_tools_file_download(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jRemote, jstring jLocal, jboolean forceRelay, bool scoped, jlong generation) {
     (void)t;
     if (!h || !jHub || !jTarget || !jRemote || !jLocal) return (*env)->NewStringUTF(env, "ERR:invalid arguments");
     const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
@@ -744,9 +806,9 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
         return (*env)->NewStringUTF(env, "ERR:out of memory");
     }
     char err[1024] = {0};
-    int64_t bytes = qlink_client_file_download(
+    int64_t bytes = (scoped ? qlink_client_file_download_for_tools_generation((QlinkClient *)(uintptr_t)h, hub, target, rpath, lpath, forceRelay == JNI_TRUE, err, sizeof(err), (uint64_t)generation) : qlink_client_file_download(
         (QlinkClient *)(uintptr_t)h, hub, target, rpath, lpath, forceRelay == JNI_TRUE, err, sizeof(err)
-    );
+    ));
     (*env)->ReleaseStringUTFChars(env, jHub, hub);
     (*env)->ReleaseStringUTFChars(env, jTarget, target);
     (*env)->ReleaseStringUTFChars(env, jRemote, rpath);
@@ -761,10 +823,15 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(
     }
     return new_jstring_from_utf8(env, out);
 }
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jRemote, jstring jLocal, jboolean forceRelay) {
+    return jni_tools_file_download(env, t, h, jHub, jTarget, jRemote, jLocal, forceRelay, false, 0);
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownloadForToolsGeneration(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jRemote, jstring jLocal, jboolean forceRelay, jlong generation) {
+    if (generation < 0) return (*env)->NewStringUTF(env, "ERR:scope changed");
+    return jni_tools_file_download(env, t, h, jHub, jTarget, jRemote, jLocal, forceRelay, true, generation);
+}
 
-JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
-    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jLocal, jstring jRemote, jboolean forceRelay
-) {
+static jstring jni_tools_file_upload(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jLocal, jstring jRemote, jboolean forceRelay, bool scoped, jlong generation) {
     (void)t;
     if (!h || !jHub || !jTarget || !jLocal || !jRemote) return (*env)->NewStringUTF(env, "ERR:invalid arguments");
     const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
@@ -779,9 +846,9 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
         return (*env)->NewStringUTF(env, "ERR:out of memory");
     }
     char err[1024] = {0};
-    int64_t bytes = qlink_client_file_upload(
+    int64_t bytes = (scoped ? qlink_client_file_upload_for_tools_generation((QlinkClient *)(uintptr_t)h, hub, target, lpath, rpath, forceRelay == JNI_TRUE, err, sizeof(err), (uint64_t)generation) : qlink_client_file_upload(
         (QlinkClient *)(uintptr_t)h, hub, target, lpath, rpath, forceRelay == JNI_TRUE, err, sizeof(err)
-    );
+    ));
     (*env)->ReleaseStringUTFChars(env, jHub, hub);
     (*env)->ReleaseStringUTFChars(env, jTarget, target);
     (*env)->ReleaseStringUTFChars(env, jLocal, lpath);
@@ -796,18 +863,39 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(
     }
     return new_jstring_from_utf8(env, out);
 }
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUpload(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jLocal, jstring jRemote, jboolean forceRelay) {
+    return jni_tools_file_upload(env, t, h, jHub, jTarget, jLocal, jRemote, forceRelay, false, 0);
+}
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileUploadForToolsGeneration(JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jLocal, jstring jRemote, jboolean forceRelay, jlong generation) {
+    if (generation < 0) return (*env)->NewStringUTF(env, "ERR:scope changed");
+    return jni_tools_file_upload(env, t, h, jHub, jTarget, jLocal, jRemote, forceRelay, true, generation);
+}
 
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeFilePause(JNIEnv *env, jobject t, jlong h) {
     (void)env;
     (void)t;
     if (h) qlink_client_file_pause((QlinkClient *)(uintptr_t)h);
 }
-JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv *env, jobject t, jlong h, jlong ctxPtr) {
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeToolsGeneration(JNIEnv *e, jobject t, jlong h) {
+    (void)e; (void)t;
+    return h ? (jlong)qlink_client_tools_generation((QlinkClient *)(uintptr_t)h) : (jlong)-1;
+}
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeFilePauseForToolsGeneration(JNIEnv *e, jobject t, jlong h, jlong generation) {
+    (void)e; (void)t;
+    return h && generation >= 0 ? qlink_client_file_pause_for_tools_generation((QlinkClient *)(uintptr_t)h, (uint64_t)generation) : -6;
+}
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeConnectionEpoch(JNIEnv *env, jobject self, jlong h) {
+    (void)env; (void)self;
+    return h ? (jlong)qlink_client_connection_epoch((QlinkClient *)(uintptr_t)h) : 0;
+}
+
+static void jni_disconnect(JNIEnv *env, jobject t, jlong h, jlong ctxPtr, bool desktop_only) {
     (void)t;
     if (h) {
         // Keep persistent event callback registered for standalone tools (Terminal / File Transfer);
         // it is explicitly released via `nativeClearEventListener` on `QlinkNative.destroy()`.
-        qlink_client_disconnect((QlinkClient *)(uintptr_t)h);
+        if (desktop_only) qlink_client_disconnect_desktop((QlinkClient *)(uintptr_t)h);
+        else qlink_client_disconnect((QlinkClient *)(uintptr_t)h);
     }
     if (ctxPtr != 0) {
         AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)(uintptr_t)ctxPtr;
@@ -817,6 +905,13 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv 
         free(ctx);
     }
 }
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnect(JNIEnv *e, jobject t, jlong h, jlong ctx) {
+    jni_disconnect(e, t, h, ctx, false);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisconnectDesktop(JNIEnv *e, jobject t, jlong h, jlong ctx) {
+    jni_disconnect(e, t, h, ctx, true);
+}
+
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDestroy(JNIEnv *e, jobject t, jlong h) {
     (void)e; (void)t; if (h) qlink_client_destroy((QlinkClient *)(uintptr_t)h);
 }
@@ -983,4 +1078,44 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeSignBindPop(
     (*env)->ReleaseStringUTFChars(env, jAccountId, acct);
     if (n <= 0) return NULL;
     return (*env)->NewStringUTF(env, buf);
+}
+
+
+JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeTransportAttempt(JNIEnv *e,jobject t,jlong h,jlong epoch) {
+    (void)e; (void)t;
+    return h && epoch > 0 ? (jlong)qlink_client_transport_attempt((QlinkClient *)(uintptr_t)h,(uint64_t)epoch) : 0;
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeScopedIdr(JNIEnv *e,jobject t,jlong h,jlong epoch,jlong attempt) {
+    (void)e; (void)t;
+    if (h && epoch > 0 && attempt > 0)
+        qlink_client_request_idr_for_transport((QlinkClient *)(uintptr_t)h,(uint64_t)epoch,(uint64_t)attempt);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeScopedFallback(JNIEnv *e,jobject t,jlong h,jint from,jint to,jstring reason,jlong epoch,jlong attempt) {
+    (void)t;
+    if (!h || !reason || epoch <= 0 || attempt <= 0) return;
+    const char *r = (*e)->GetStringUTFChars(e,reason,NULL);
+    if (!r) return;
+    qlink_client_request_codec_fallback_for_transport((QlinkClient *)(uintptr_t)h,(uint8_t)from,(uint8_t)to,r,(uint64_t)epoch,(uint64_t)attempt);
+    (*e)->ReleaseStringUTFChars(e,reason,r);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeScopedOutput(JNIEnv *e,jobject t,jlong h,jint event,jlong age,jlong epoch,jlong attempt) {
+    (void)e; (void)t;
+    if (!h || epoch <= 0 || attempt <= 0) return;
+    if (event == 4) qlink_client_record_local_drop_for_transport((QlinkClient *)(uintptr_t)h,1,(uint64_t)epoch,(uint64_t)attempt);
+    else if (age >= 0) qlink_client_record_output_for_transport((QlinkClient *)(uintptr_t)h,(uint32_t)event,(uint64_t)age,(uint64_t)epoch,(uint64_t)attempt);
+}
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeScopedTiming(JNIEnv *e,jobject t,jlong h,jfloat dec,jfloat present,jlong epoch,jlong attempt) {
+    (void)e; (void)t;
+    if (h && epoch > 0 && attempt > 0)
+        qlink_client_record_decode_present_for_transport((QlinkClient *)(uintptr_t)h,dec,present,(uint64_t)epoch,(uint64_t)attempt);
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSubmitAssistCodeForTransport(JNIEnv *e,jobject t,jlong h,jstring code,jlong epoch,jlong attempt,jlong challenge) {
+    (void)t;
+    if (!h || !code || epoch <= 0 || attempt <= 0 || challenge <= 0) return 1;
+    const char *utf = (*e)->GetStringUTFChars(e,code,NULL);
+    if (!utf) return -1;
+    int32_t rc = qlink_client_submit_assist_code_for_transport((QlinkClient *)(uintptr_t)h,utf,(uint64_t)epoch,(uint64_t)attempt,(uint64_t)challenge);
+    (*e)->ReleaseStringUTFChars(e,code,utf);
+    return rc;
 }

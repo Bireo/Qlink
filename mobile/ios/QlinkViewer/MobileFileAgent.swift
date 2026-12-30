@@ -425,6 +425,9 @@ enum MobileFileAgent {
         if let err = decoded.error, !err.isEmpty {
             throw makeError(err)
         }
+        guard decoded.entries != nil || decoded.permission_needed == true else {
+            throw makeError("目录数据解析失败")
+        }
         let entries = (decoded.entries ?? []).map { dto in
             RemoteDirEntry(
                 name: dto.name,

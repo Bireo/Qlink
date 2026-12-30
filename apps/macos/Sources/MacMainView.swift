@@ -2361,12 +2361,25 @@ struct MacMainView: View {
             return
         }
 
+        let knownDevice = account.devices.first(where: { $0.device_id == clean || $0.short_id == clean })
+        if let knownDevice {
+            if knownDevice.allow_control == false {
+                account.showToast("目标设备已关闭远程控制")
+                return
+            }
+            if knownDevice.host_online == false || (!knownDevice.online && knownDevice.host_online != true)
+                || (knownDevice.host_online == nil && qIsMobileOs(knownDevice.os_name)) {
+                account.showToast("目标设备远控服务未就绪")
+                return
+            }
+        }
+        guard connectingDeviceId == nil else { return }
         connectingDeviceId = clean
         Task {
             let lease = await account.acquireControlSession(targetDeviceId: clean, forceTakeover: forceTakeover)
             await MainActor.run {
                 connectingDeviceId = nil
-                if !forceTakeover, let lease, lease.busy == true {
+                if let lease, lease.busy == true {
                     account.busyConflict = MacBusyConflictInfo(
                         targetDeviceId: clean,
                         targetDisplayName: name,
@@ -2377,6 +2390,10 @@ struct MacMainView: View {
                     return
                 }
 
+                if knownDevice != nil && lease?.ok != true {
+                    account.showToast(lease?.error ?? "控制授权尚未确认")
+                    return
+                }
                 bridge.setAssistCode(assistCode ?? "")
                 bridge.setSenderName(account.localDeviceName.isEmpty ? (Host.current().localizedName ?? "Mac") : account.localDeviceName)
                 account.recordRecent(deviceId: clean, displayName: name, assistCode: assistCode)

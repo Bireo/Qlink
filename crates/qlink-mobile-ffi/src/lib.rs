@@ -9,7 +9,9 @@
 //! in 0 RTT, decodes 48kHz stereo IMA-ADPCM audio into ready-to-play PCM i16 buffers, and
 //! provides non-blocking UI-thread-safe input injection.
 
-use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
+use qlink_core::viewer::{
+    viewer_connect_failure_retryable, ViewerConnectOptions, ViewerSession, VIEWER_CONNECT_BUDGET,
+};
 use qlink_core::{DeviceIdentity, RouteKind};
 use qlink_media::audio::{
     StereoAdpcmEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
@@ -34,6 +36,8 @@ pub const QLINK_STATE_CONNECTING: i32 = 0;
 pub const QLINK_STATE_CONNECTED: i32 = 1;
 pub const QLINK_STATE_DISCONNECTED: i32 = 2;
 pub const QLINK_STATE_ERROR: i32 = 3;
+/// Informational stage only; does not mark a new media/session lifecycle.
+pub const QLINK_STATE_CONNECTING_PROGRESS: i32 = 4;
 
 pub const QLINK_ROUTE_LAN_DIRECT: i32 = 0;
 pub const QLINK_ROUTE_IPV6_DIRECT: i32 = 1;
@@ -52,6 +56,7 @@ pub type QlinkOnEventJsonFn = Option<unsafe extern "C" fn(*mut c_void, *const c_
 
 #[derive(Clone, Copy)]
 struct EventCallbackSlot {
+    generation: u64,
     user_data: usize,
     cb: QlinkOnEventJsonFn,
 }
@@ -242,9 +247,268 @@ enum PtyOutbound {
     Close,
 }
 
+struct AbortTaskOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 struct ActivePtySession {
+    request_ticket: u64,
     tx: mpsc::Sender<PtyOutbound>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl ActivePtySession {
+    // The caller holds active_pty across both the comparison and enqueue.
+    // A queued operation for an old target cannot be sent into a replacement session.
+    fn send_if_matches(&self, ticket: u64, cmd: PtyOutbound) -> bool {
+        self.request_ticket == ticket && self.tx.try_send(cmd).is_ok()
+    }
+}
+
+/// All transient input belongs to exactly one successful QUIC transport.
+/// A caller that captured an old sender/motion mailbox can only reach that
+/// retired transport; a replacement never consumes its queued commands.
+#[derive(Clone)]
+struct PendingAuthChallenge {
+    generation: u64,
+    challenge: qlink_proto::control::AuthChallenge,
+}
+
+fn selected_auth_challenge(
+    pending: &Option<PendingAuthChallenge>, generation: u64,
+) -> Option<qlink_proto::control::AuthChallenge> {
+    pending.as_ref().filter(|challenge| generation != 0 && challenge.generation == generation)
+        .map(|challenge| challenge.challenge.clone())
+}
+
+#[cfg(test)]
+#[test]
+fn old_auth_dialog_cannot_answer_rotated_challenge() {
+    let mut pending = Some(PendingAuthChallenge {
+        generation: 1,
+        challenge: qlink_proto::control::AuthChallenge::default(),
+    });
+    assert!(selected_auth_challenge(&pending, 1).is_some());
+    pending = Some(PendingAuthChallenge {
+        generation: 2,
+        challenge: qlink_proto::control::AuthChallenge::default(),
+    });
+    assert!(selected_auth_challenge(&pending, 1).is_none());
+    assert!(selected_auth_challenge(&pending, 0).is_none());
+    assert!(selected_auth_challenge(&pending, 2).is_some());
+    pending = None;
+    assert!(selected_auth_challenge(&pending, 2).is_none());
+}
+
+#[derive(Clone)]
+struct TransportCommandLane {
+    attempt: u64,
+    session_id: String,
+    conn: Option<quinn::Connection>,
+    latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
+    local_drops: Option<Arc<std::sync::atomic::AtomicU32>>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+    cmd_tx: mpsc::Sender<OutboundCmd>,
+    motion: Arc<MotionCoalescer>,
+    pending_challenge: Arc<Mutex<Option<PendingAuthChallenge>>>,
+}
+impl TransportCommandLane {
+    fn new(attempt: u64, session_id: String, conn: Option<quinn::Connection>)
+        -> (Self, mpsc::Receiver<OutboundCmd>)
+    {
+        let (cmd_tx, cmd_rx) = mpsc::channel(512);
+        (Self {
+            attempt, session_id, conn, latency: None, local_drops: None,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            cmd_tx,
+            motion: Arc::new(MotionCoalescer::default()),
+            pending_challenge: Arc::new(Mutex::new(None)),
+        }, cmd_rx)
+    }
+    fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn retire(&self) {
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut challenge) = self.pending_challenge.lock() {
+            *challenge = None;
+        }
+    }
+}
+
+/// Only a durable user selection survives transport retries of a single request.
+/// All other control, input, microphone, clipboard and autotest commands use the
+/// ephemeral lane. Each new target/user connect gets a new mailbox.
+struct SessionCommandMailbox {
+    current: Mutex<Option<TransportCommandLane>>,
+    quality: tokio::sync::watch::Sender<Option<qlink_proto::control::QualityIntent>>,
+}
+impl SessionCommandMailbox {
+    fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+            quality: tokio::sync::watch::channel(None).0,
+        }
+    }
+    fn snapshot(&self) -> Option<TransportCommandLane> {
+        self.current.lock().ok().and_then(|lane| lane.clone()).filter(|lane| lane.is_active())
+    }
+    fn install(&self, lane: TransportCommandLane) {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = current.replace(lane) { old.retire(); }
+    }
+    fn retire(&self, attempt: Option<u64>) -> Option<TransportCommandLane> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = current.as_ref().is_some_and(|lane| attempt.is_none_or(|a| a == lane.attempt));
+        if !matches { return None; }
+        let lane = current.take()?;
+        lane.retire();
+        Some(lane)
+    }
+    fn set_quality(&self, intent: qlink_proto::control::QualityIntent) {
+        self.quality.send_replace(Some(intent));
+    }
+}
+
+type AutoTestOwner = Arc<Mutex<Option<(u64, u64)>>>;
+
+fn cancel_autotest_if_owner(
+    owner: &AutoTestOwner,
+    cancel: &std::sync::atomic::AtomicBool,
+    stamp: (u64, u64),
+) {
+    let current = owner.lock().unwrap_or_else(|e| e.into_inner());
+    if *current == Some(stamp) {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct AutoTestRunRetirement {
+    owner: AutoTestOwner,
+    stamp: (u64, u64),
+    running: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for AutoTestRunRetirement {
+    fn drop(&mut self) {
+        let mut current = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == Some(self.stamp) {
+            *current = None;
+            self.running.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+struct TransportLaneRetirement {
+    mailbox: Arc<SessionCommandMailbox>,
+    attempt: u64,
+    connection_epoch: u64,
+    autotest_owner: AutoTestOwner,
+    cancel_autotest: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for TransportLaneRetirement {
+    fn drop(&mut self) {
+        if self.mailbox.retire(Some(self.attempt)).is_some() {
+            cancel_autotest_if_owner(
+                &self.autotest_owner, &self.cancel_autotest, (self.connection_epoch, self.attempt),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_transport_cannot_cancel_new_autotest_owner() {
+    let owner: AutoTestOwner = Arc::new(Mutex::new(Some((7, 2))));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    cancel_autotest_if_owner(&owner, &cancel, (7, 1));
+    cancel_autotest_if_owner(&owner, &cancel, (6, 2));
+    assert!(!cancel.load(std::sync::atomic::Ordering::Acquire));
+    cancel_autotest_if_owner(&owner, &cancel, (7, 2));
+    assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let old = AutoTestRunRetirement {
+        owner: owner.clone(), stamp: (7, 1), running: running.clone(),
+    };
+    drop(old);
+    assert!(running.load(std::sync::atomic::Ordering::Acquire));
+    let current = AutoTestRunRetirement { owner: owner.clone(), stamp: (7, 2), running: running.clone() };
+    drop(current);
+    assert!(!running.load(std::sync::atomic::Ordering::Acquire));
+    assert!(owner.lock().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn transport_mailbox_retires_every_ephemeral_input_without_replay() {
+    let mailbox = Arc::new(SessionCommandMailbox::new());
+    let (old, mut old_rx) = TransportCommandLane::new(1, "old-session".into(), None);
+    mailbox.install(old.clone());
+    assert!(old.cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+        event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true, input_seq: 0 })),
+    })).is_ok());
+    assert!(old.cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+        event: Some(InputKind::Key(KeyEvent { vk_code: 16, scan_code: 42, pressed: false, extended: false, input_seq: 0 })),
+    })).is_ok());
+    assert!(old.cmd_tx.try_send(OutboundCmd::HostCommand(qlink_proto::control::HostCommand {
+        action: qlink_proto::control::HostActionKind::Reboot as i32, enabled: true, arg: String::new(),
+    })).is_ok());
+    assert!(old.cmd_tx.try_send(OutboundCmd::Clipboard("old clipboard".into())).is_ok());
+    assert!(old.cmd_tx.try_send(OutboundCmd::MouseButtonAt {
+        x: 0.1, y: 0.9, button: 1, pressed: false,
+    }).is_ok());
+    assert!(old.cmd_tx.try_send(OutboundCmd::MicPcm(vec![0; 16])).is_ok());
+    old.motion.set_mouse_abs(0.2, 0.3);
+    old.motion.add_mouse_rel(50, 20);
+    assert!(mailbox.retire(Some(1)).is_some());
+    assert!(!old.is_active());
+    assert!(mailbox.snapshot().is_none());
+
+    // Simulate the old writer being cancelled with the retired transport.
+    old_rx.close();
+    let (new, mut new_rx) = TransportCommandLane::new(2, "new-session".into(), None);
+    mailbox.install(new.clone());
+    assert!(mailbox.retire(Some(1)).is_none()); // late teardown can't unpublish attempt 2
+    assert_eq!(mailbox.snapshot().unwrap().attempt, 2);
+    assert!(matches!(new_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    assert_eq!(new.motion.drain_mouse(), (None, (0, 0)));
+    // An old async producer that held an old sender cannot acquire attempt 2.
+    assert!(old.cmd_tx.try_send(OutboundCmd::Clipboard("late clipboard".into())).is_err());
+    old.motion.add_mouse_rel(200, 100);
+    assert_eq!(new.motion.drain_mouse(), (None, (0, 0)));
+    assert!(matches!(new_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    // New actions still go to the correct target in order.
+    assert!(new.cmd_tx.try_send(OutboundCmd::Clipboard("fresh".into())).is_ok());
+    assert!(new.cmd_tx.try_send(OutboundCmd::MouseButtonAt {
+        x: 0.5, y: 0.5, button: 1, pressed: true,
+    }).is_ok());
+    assert!(matches!(new_rx.try_recv(), Ok(OutboundCmd::Clipboard(value)) if value == "fresh"));
+    assert!(matches!(new_rx.try_recv(), Ok(OutboundCmd::MouseButtonAt { pressed: true, .. })));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn durable_quality_is_latest_per_user_request_not_replayed_input() {
+    let mailbox = SessionCommandMailbox::new();
+    let intent = |fps| qlink_proto::control::QualityIntent {
+        mode: 1, max_fps: fps, manual_bitrate_kbps: 8000, allow_444: false, manual_scale_pct: 100,
+    };
+    mailbox.set_quality(intent(30));
+    mailbox.set_quality(intent(60));
+    let (one, _) = TransportCommandLane::new(1, "old".into(), None);
+    mailbox.install(one);
+    let mut observer = mailbox.quality.subscribe();
+    assert_eq!(observer.borrow_and_update().as_ref().unwrap().max_fps, 60);
+    assert!(mailbox.retire(Some(1)).is_some());
+    mailbox.set_quality(intent(45)); // user changed selection while retrying
+    let (two, mut receiver) = TransportCommandLane::new(2, "new".into(), None);
+    mailbox.install(two);
+    assert!(observer.changed().await.is_ok());
+    assert_eq!(observer.borrow_and_update().as_ref().unwrap().max_fps, 45);
+    assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    let new_user_request = SessionCommandMailbox::new();
+    assert!(new_user_request.quality.borrow().is_none());
 }
 
 struct ActiveSession {
@@ -255,9 +519,7 @@ struct ActiveSession {
     raw_target_device_id: String,
     #[allow(dead_code)]
     force_relay: bool,
-    cmd_tx: mpsc::Sender<OutboundCmd>,
-    motion: Arc<MotionCoalescer>,
-    pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>>,
+    mailbox: Arc<SessionCommandMailbox>,
     live_cb: Arc<Mutex<Option<QlinkCallbacks>>>,
     live_conn: Arc<Mutex<Option<quinn::Connection>>>,
     live_session_id: Arc<Mutex<Option<String>>>,
@@ -271,14 +533,127 @@ struct ActiveSession {
 
 const FILE_CONN_P2P_GRACE: Duration = Duration::from_millis(3000);
 
-fn file_conn_pool_key(norm_target: &str, force_relay: bool) -> String {
-    format!("{norm_target}|{}", if force_relay { 1 } else { 0 })
+fn file_conn_pool_key(norm_target: &str, force_relay: bool, hub: &str) -> String {
+    // The identical device id on another Hub is not the same security context.
+    format!("{norm_target}|{}|{hub}", if force_relay { 1 } else { 0 })
+}
+
+#[cfg(test)]
+#[test]
+fn tools_scope_separates_hub_and_relay_policy() {
+    assert_ne!(file_conn_pool_key("Q1", false, "wss://a"), file_conn_pool_key("Q1", false, "wss://b"));
+    assert_ne!(file_conn_pool_key("Q1", false, "wss://a"), file_conn_pool_key("Q1", true, "wss://a"));
+}
+
+struct ActivePortForward {
+    handle: qlink_tools::port_forward::PortForwardHandle,
+    bound_primary_sid: Option<String>,
+}
+
+fn close_forwards_bound_to(
+    forwards: &Mutex<HashMap<u16, ActivePortForward>>, retired_sid: &str,
+) {
+    let stale = {
+        let mut guard = forwards.lock().unwrap_or_else(|e| e.into_inner());
+        let ports: Vec<_> = guard.iter()
+            .filter(|(_, entry)| tools_scope_retired(entry.bound_primary_sid.as_deref(), retired_sid))
+            .map(|(port, _)| *port).collect();
+        ports.into_iter().filter_map(|port| guard.remove(&port)).collect::<Vec<_>>()
+    };
+    for entry in stale { entry.handle.stop(); }
 }
 
 struct CachedFileSession {
     target_device_id: String,
+    context_key: String,
+    bound_primary_sid: Option<String>,
     bound_path_epoch: u64,
     session: ViewerSession,
+}
+
+/// A primary desktop grant is scoped to its actual SID. Standalone tool
+/// sessions (bound_primary_sid==None) are independent and stay authorized only
+/// under their own Host grant.
+fn tools_scope_retired(bound_primary_sid: Option<&str>, retired_sid: &str) -> bool {
+    bound_primary_sid == Some(retired_sid)
+}
+
+fn stale_bound_tools_scope(
+    bound_primary_sid: Option<&str>,
+    bound_epoch: u64,
+    current_sid: Option<&str>,
+    current_epoch: u64,
+) -> bool {
+    bound_primary_sid.is_some()
+        && (bound_primary_sid != current_sid || bound_epoch != current_epoch)
+}
+
+fn forward_scope_can_install(
+    expected_generation: u64, current_generation: u64,
+    bound_sid: Option<&str>, bound_epoch: u64,
+    current_sid: Option<&str>, current_epoch: u64,
+) -> bool {
+    expected_generation == current_generation
+        && !stale_bound_tools_scope(bound_sid, bound_epoch, current_sid, current_epoch)
+}
+
+#[cfg(test)]
+#[test]
+fn late_port_forward_install_rejects_old_account_and_primary_scope() {
+    // Even an independently authenticated forward that finished binding must
+    // not be installed under a new full-account generation.
+    assert!(!forward_scope_can_install(4, 5, None, 0, None, 0));
+    assert!(!forward_scope_can_install(4, 5, Some("same"), 1, Some("same"), 1));
+    assert!(!forward_scope_can_install(5, 5, Some("old"), 1, Some("new"), 1));
+    assert!(!forward_scope_can_install(5, 5, Some("old"), 1, Some("old"), 2));
+    assert!(forward_scope_can_install(5, 5, None, 0, Some("new"), 3));
+    assert!(forward_scope_can_install(5, 5, Some("new"), 3, Some("new"), 3));
+}
+
+fn close_tools_bound_to(
+    pool: &FileConnPool<quinn::Connection, CachedFileSession>,
+    retired_sid: &str,
+) {
+    for stale in pool.invalidate_if(|entry|
+        tools_scope_retired(entry.bound_primary_sid.as_deref(), retired_sid)
+    ) {
+        stale.session.conn.close(0u32.into(), b"primary desktop retired");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tools_logout_generation_rejects_queued_old_dial_before_it_can_start() {
+    let pool = FileConnPool::<u32, u32>::new();
+    let before = pool.disconnect_generation();
+    assert_eq!(before, 0);
+    pool.drain_all_sessions();
+    let after = pool.disconnect_generation();
+    assert_ne!(before, after);
+    let old = pool.get_or_dial_at_generation("same", Some(before), |v| Some(*v), |_| {}, || async {
+        panic!("stale account dial must not run");
+        #[allow(unreachable_code)]
+        Ok((1, Some(1)))
+    }).await;
+    assert!(old.is_err());
+    let fresh = pool.get_or_dial_at_generation("same", Some(after), |v| Some(*v), |_| {}, || async {
+        Ok((2, Some(2)))
+    }).await;
+    assert_eq!(fresh.unwrap(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_desktop_tools_scope_preserves_independent_tools_and_other_grants() {
+    assert!(tools_scope_retired(Some("old"), "old"));
+    assert!(!tools_scope_retired(Some("new"), "old"));
+    assert!(!tools_scope_retired(None, "old"));
+    assert!(stale_bound_tools_scope(Some("old"), 1, Some("new"), 1));
+    assert!(stale_bound_tools_scope(Some("old"), 1, Some("old"), 2));
+    assert!(stale_bound_tools_scope(Some("old"), 1, None, 0));
+    assert!(!stale_bound_tools_scope(Some("new"), 2, Some("new"), 2));
+    assert!(!stale_bound_tools_scope(None, 0, Some("new"), 7));
+    assert!(!stale_bound_tools_scope(None, 0, None, 0));
 }
 
 struct InFlightSlot<C: Clone> {
@@ -298,6 +673,7 @@ struct FileConnPool<C: Clone, S> {
 }
 
 enum AcquireStep<C: Clone> {
+    Rejected,
     Hit(C),
     Wait(tokio::sync::watch::Receiver<Option<Result<C, String>>>),
     Leader {
@@ -403,11 +779,14 @@ impl<C: Clone, S> FileConnPool<C, S> {
         }
     }
 
-    fn begin_acquire<Check>(&self, key: &str, check_cached: Check) -> (AcquireStep<C>, Option<S>)
+    fn begin_acquire<Check>(&self, key: &str, expected: Option<u64>, check_cached: Check) -> (AcquireStep<C>, Option<S>)
     where
         Check: Fn(&S) -> Option<C>,
     {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|generation| generation != g.disconnect_gen) {
+            return (AcquireStep::Rejected, None);
+        }
         let mut evicted = None;
         if let Some(cached) = g.sessions.get(key) {
             if let Some(conn) = check_cached(cached) {
@@ -441,11 +820,29 @@ impl<C: Clone, S> FileConnPool<C, S> {
         Dial: FnOnce() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(C, Option<S>)>>,
     {
-        let (step, evicted) = self.begin_acquire(key, check_cached);
+        self.get_or_dial_at_generation(key, None, check_cached, on_evict, dial).await
+    }
+
+    async fn get_or_dial_at_generation<Check, Evict, Dial, Fut>(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        check_cached: Check,
+        on_evict: Evict,
+        dial: Dial,
+    ) -> anyhow::Result<C>
+    where
+        Check: Fn(&S) -> Option<C>,
+        Evict: Fn(S),
+        Dial: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<(C, Option<S>)>>,
+    {
+        let (step, evicted) = self.begin_acquire(key, expected, check_cached);
         if let Some(old) = evicted {
             on_evict(old);
         }
         match step {
+            AcquireStep::Rejected => Err(anyhow::anyhow!("client disconnected")),
             AcquireStep::Hit(conn) => Ok(conn),
             AcquireStep::Wait(rx) => wait_in_flight(rx).await,
             AcquireStep::Leader { id, start_gen, tx } => {
@@ -470,11 +867,33 @@ impl<C: Clone, S> FileConnPool<C, S> {
         }
     }
 
+    fn disconnect_generation(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).disconnect_gen
+    }
+
+    /// Serialize an account-local side effect with the same pool generation
+    /// changed by full disconnect. Never execute the closure for a stale caller.
+    fn with_generation<T>(&self, expected: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.disconnect_gen != expected { return None; }
+        Some(effect())
+    }
+
     fn invalidate_if<Pred>(&self, pred: Pred) -> Vec<S>
     where
         Pred: Fn(&S) -> bool,
     {
+        self.invalidate_if_at_generation(None, pred)
+    }
+
+    fn invalidate_if_at_generation<Pred>(&self, expected: Option<u64>, pred: Pred) -> Vec<S>
+    where
+        Pred: Fn(&S) -> bool,
+    {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|generation| generation != g.disconnect_gen) {
+            return Vec::new();
+        }
         let keys: Vec<String> = g
             .sessions
             .iter()
@@ -565,11 +984,32 @@ impl MobileVideoCaps {
     }
 }
 
+struct FileTransferCancellation {
+    generation: u64,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+impl FileTransferCancellation {
+    fn new() -> Self {
+        Self { generation: 0, flag: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+    }
+    /// Called only for an accepted current pool generation. Logout cancels the
+    /// previous flag and installs a fresh one; a new account cannot revive it.
+    fn for_generation(&mut self, generation: u64) -> Arc<std::sync::atomic::AtomicBool> {
+        if self.generation != generation {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+            self.generation = generation;
+            self.flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        }
+        self.flag.clone()
+    }
+}
+
 pub struct QlinkClient {
     rt: tokio::runtime::Runtime,
     identity: DeviceIdentity,
     telemetry_data_dir: Option<std::path::PathBuf>,
     active: Mutex<Option<ActiveSession>>,
+    connection_epoch: Arc<std::sync::atomic::AtomicU64>,
     assist_code: Arc<Mutex<Option<String>>>,
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
     allow_cf_relay: Arc<std::sync::atomic::AtomicBool>,
@@ -582,17 +1022,25 @@ pub struct QlinkClient {
     /// 0 = SubbandAec3 software DSP, 1 = Native platform hardware DSP passthrough (iOS VoiceProcessingIO / Android AcousticEchoCanceler).
     audio_dsp_mode: Arc<std::sync::atomic::AtomicU32>,
     file_cache: Arc<FileConnPool<quinn::Connection, CachedFileSession>>,
-    file_transfer_cancel: Arc<std::sync::atomic::AtomicBool>,
+    file_transfer_cancel: Mutex<FileTransferCancellation>,
     file_host: Mutex<Option<mobile_host::PureFileHostHandle>>,
     event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
+    event_registration_generation: std::sync::atomic::AtomicU64,
     active_pty: Mutex<Option<ActivePtySession>>,
-    port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
+    // Mutate only while holding active_pty. The caller assigns tickets before
+    // scheduling IO, so execution order must not allow a delayed old open/close
+    // to replace the latest request. Once ticketed, zero-ticket legacy calls
+    // cannot affect this client's PTY lifetime.
+    pty_request_high_water: std::sync::atomic::AtomicU64,
+    pty_epoch: tokio::sync::watch::Sender<u64>,
+    port_forwards: Arc<Mutex<HashMap<u16, ActivePortForward>>>,
     latest_snap: Arc<Mutex<Option<serde_json::Value>>>,
     work_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     #[allow(dead_code)]
     auto_test_running: Arc<std::sync::atomic::AtomicBool>,
     #[allow(dead_code)]
     auto_test_cancel: Arc<std::sync::atomic::AtomicBool>,
+    auto_test_owner: AutoTestOwner,
     #[allow(dead_code)]
     auto_test_status: Arc<Mutex<String>>,
 }
@@ -610,6 +1058,7 @@ fn emit_event_json(
     if let Some(EventCallbackSlot {
         user_data,
         cb: Some(f),
+        ..
     }) = *guard
     {
         if let Ok(c_json) = CString::new(value.to_string()) {
@@ -618,6 +1067,70 @@ fn emit_event_json(
             }
         }
     }
+}
+
+/// Background file progress can carry private paths. Capture only registration
+/// identity, never a raw C callback pointer; a replacement/clear drains earlier
+/// calls under the same RwLock and rejects future old deliveries.
+fn capture_event_registration(
+    slot: &Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
+) -> Option<u64> {
+    slot.read().ok().and_then(|g| g.as_ref().map(|cb| cb.generation))
+}
+
+fn emit_event_json_for_registration(
+    slot: &Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
+    expected: Option<u64>,
+    value: &serde_json::Value,
+) {
+    let Some(expected) = expected else { return; };
+    let Ok(guard) = slot.read() else { return; };
+    let Some(cb) = guard.as_ref().filter(|cb| cb.generation == expected) else { return; };
+    let Some(f) = cb.cb else { return; };
+    if let Ok(c_json) = CString::new(value.to_string()) {
+        // Keep guard across the foreign callback, exactly like ordinary events.
+        unsafe { f(cb.user_data as *mut c_void, c_json.as_ptr()); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn file_event_registration_rejects_late_delivery_after_replace_or_clear() {
+    use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+    unsafe extern "C" fn count(user: *mut c_void, _: *const c_char) {
+        (&*(user as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed);
+    }
+    let old_count = Arc::new(AtomicUsize::new(0));
+    let new_count = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(std::sync::RwLock::new(Some(EventCallbackSlot {
+        generation: 1, user_data: Arc::as_ptr(&old_count) as usize, cb: Some(count),
+    })));
+    let old_registration = capture_event_registration(&slot);
+    emit_event_json_for_registration(&slot, old_registration, &serde_json::json!({"type":"file_progress"}));
+    assert_eq!(old_count.load(Ordering::Relaxed), 1);
+
+    let delayed_slot = slot.clone();
+    let start = Arc::new(Barrier::new(2));
+    let delayed_start = start.clone();
+    let delayed = std::thread::spawn(move || {
+        delayed_start.wait();
+        emit_event_json_for_registration(&delayed_slot, old_registration, &serde_json::json!({"type":"file_progress"}));
+    });
+    *slot.write().unwrap() = Some(EventCallbackSlot {
+        generation: 2, user_data: Arc::as_ptr(&new_count) as usize, cb: Some(count),
+    });
+    start.wait();
+    delayed.join().unwrap();
+    assert_eq!(old_count.load(Ordering::Relaxed), 1);
+    assert_eq!(new_count.load(Ordering::Relaxed), 0);
+    let current = capture_event_registration(&slot);
+    emit_event_json_for_registration(&slot, None, &serde_json::json!({"type":"file_progress"}));
+    assert_eq!(new_count.load(Ordering::Relaxed), 0);
+    emit_event_json_for_registration(&slot, current, &serde_json::json!({"type":"file_progress"}));
+    assert_eq!(new_count.load(Ordering::Relaxed), 1);
+    *slot.write().unwrap() = None;
+    emit_event_json_for_registration(&slot, current, &serde_json::json!({"type":"file_progress"}));
+    assert_eq!(new_count.load(Ordering::Relaxed), 1);
 }
 
 fn route_code(r: RouteKind) -> i32 {
@@ -675,17 +1188,76 @@ fn stop_active_session(old: ActiveSession) {
             conn.close(0u32.into(), b"client disconnect");
         }
     }
-    let _ = old.cmd_tx.try_send(OutboundCmd::Disconnect);
+    old.mailbox.retire(None);
     if let Some(tx_task) = old.tx_task {
         tx_task.abort();
     }
     old.task.abort();
 }
 
+fn stop_desktop_session(client: &QlinkClient, old: ActiveSession) {
+    // Revoke only tools actually bound to the retiring desktop grant. This also
+    // closes an active bound PTY/file stream while preserving independently
+    // authenticated standalone tools. A fallback sharing live_conn closes below.
+    if let Some(sid) = old.live_session_id.lock().ok().and_then(|g| g.clone()) {
+        close_tools_bound_to(&client.file_cache, &sid);
+        close_forwards_bound_to(&client.port_forwards, &sid);
+    }
+    stop_active_session(old);
+}
+
+fn matches_transport_stamp(
+    current_epoch: u64, connection_epoch: u64, lane: &TransportCommandLane, transport_attempt: u64,
+) -> bool {
+    connection_epoch != 0 && current_epoch == connection_epoch && transport_attempt != 0
+        && lane.attempt == transport_attempt && lane.is_active()
+}
+
+/// Validate the caller's original decoder/transport stamp while both the
+/// active request and current lane are stable. A cloned tracker belongs only
+/// to this lane and remains the old tracker even if replacement wins next.
+fn with_scoped_transport<T>(
+    client: &QlinkClient, connection_epoch: u64, transport_attempt: u64,
+    f: impl FnOnce(&TransportCommandLane) -> T,
+) -> Option<T> {
+    let desktop = client.active.lock().ok()?;
+    let active = desktop.as_ref()?;
+    let current = active.mailbox.current.lock().ok()?;
+    let lane = current.as_ref()?;
+    let epoch = client.connection_epoch.load(std::sync::atomic::Ordering::Acquire);
+    matches_transport_stamp(epoch, connection_epoch, lane, transport_attempt).then(|| f(lane))
+}
+
+#[cfg(test)]
+#[test]
+fn transport_stamp_rejects_older_request_and_attempt_without_new_counter_mutation() {
+    let (mut old, _) = TransportCommandLane::new(1, "old".into(), None);
+    old.local_drops = Some(Arc::new(std::sync::atomic::AtomicU32::new(7)));
+    old.latency = Some(Arc::new(Mutex::new(qlink_media::telemetry::SegmentedLatencyTracker::default())));
+    let mailbox = SessionCommandMailbox::new();
+    mailbox.install(old.clone());
+    assert!(matches_transport_stamp(42, 42, &old, 1));
+    mailbox.retire(Some(1));
+    assert!(!matches_transport_stamp(42, 42, &old, 1));
+    let (mut new, _) = TransportCommandLane::new(2, "new".into(), None);
+    new.local_drops = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
+    new.latency = Some(Arc::new(Mutex::new(qlink_media::telemetry::SegmentedLatencyTracker::default())));
+    mailbox.install(new.clone());
+    assert!(!matches_transport_stamp(42, 42, &new, 1)); // reconnect, same request
+    assert!(!matches_transport_stamp(42, 41, &new, 2)); // reused attempt number, old request
+    assert!(!matches_transport_stamp(42, 0, &new, 2)); // unknown identity
+    assert!(!matches_transport_stamp(42, 42, &new, 0)); // non-connected identity
+    assert!(matches_transport_stamp(42, 42, &new, 2));
+    assert!(!Arc::ptr_eq(old.latency.as_ref().unwrap(), new.latency.as_ref().unwrap()));
+    assert_eq!(new.local_drops.as_ref().unwrap().load(std::sync::atomic::Ordering::Relaxed), 0);
+    old.local_drops.as_ref().unwrap().fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(new.local_drops.as_ref().unwrap().load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
 fn try_send_cmd(client: &QlinkClient, cmd: OutboundCmd) {
     let tx_opt = {
         let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|a| a.cmd_tx.clone())
+        guard.as_ref().and_then(|a| a.mailbox.snapshot()).map(|lane| lane.cmd_tx)
     };
     if let Some(tx) = tx_opt {
         let _ = tx.try_send(cmd);
@@ -699,7 +1271,7 @@ fn with_motion<F: FnOnce(&MotionCoalescer)>(client: *mut QlinkClient, f: F) {
     let client = unsafe { &*client };
     let motion_opt = {
         let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|a| a.motion.clone())
+        guard.as_ref().and_then(|a| a.mailbox.snapshot()).map(|lane| lane.motion)
     };
     if let Some(motion) = motion_opt {
         f(&motion);
@@ -740,11 +1312,19 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         .await;
     });
 
+    new_ffi_client(rt, identity, telemetry_data_dir)
+}
+
+fn new_ffi_client(
+    rt: tokio::runtime::Runtime, identity: DeviceIdentity,
+    telemetry_data_dir: Option<std::path::PathBuf>,
+) -> *mut QlinkClient {
     Box::into_raw(Box::new(QlinkClient {
         rt,
         identity,
         telemetry_data_dir,
         active: Mutex::new(None),
+        connection_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         assist_code: Arc::new(Mutex::new(None)),
         allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         allow_cf_relay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -764,15 +1344,19 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         live_thermal: Arc::new(Mutex::new(None)),
         audio_dsp_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         file_cache: Arc::new(FileConnPool::new()),
-        file_transfer_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        file_transfer_cancel: Mutex::new(FileTransferCancellation::new()),
         file_host: Mutex::new(None),
         event_cb: Arc::new(std::sync::RwLock::new(None)),
+        event_registration_generation: std::sync::atomic::AtomicU64::new(0),
         active_pty: Mutex::new(None),
-        port_forwards: Mutex::new(HashMap::new()),
+        pty_request_high_water: std::sync::atomic::AtomicU64::new(0),
+        pty_epoch: tokio::sync::watch::channel(0).0,
+        port_forwards: Arc::new(Mutex::new(HashMap::new())),
         latest_snap: Arc::new(Mutex::new(None)),
         work_dir: Arc::new(Mutex::new(None)),
         auto_test_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         auto_test_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        auto_test_owner: Arc::new(Mutex::new(None)),
         auto_test_status: Arc::new(Mutex::new(
             r#"{"running":false,"stage_idx":0,"stage_total":14,"stage_id":"","stage_name":"就绪","progress_pct":0}"#.to_string(),
         )),
@@ -899,12 +1483,9 @@ pub unsafe extern "C" fn qlink_client_submit_assist_code(
     }
     let ch_opt = {
         let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().and_then(|a| {
-            a.pending_challenge
-                .lock()
-                .ok()
-                .and_then(|cg| cg.clone())
-                .map(|ch| (a.cmd_tx.clone(), ch))
+        guard.as_ref().and_then(|a| a.mailbox.snapshot()).and_then(|lane| {
+            let challenge = lane.pending_challenge.lock().ok().and_then(|cg| cg.clone());
+            challenge.map(|ch| (lane.cmd_tx.clone(), ch.challenge))
         })
     };
     if let Some((tx, challenge)) = ch_opt {
@@ -914,6 +1495,39 @@ pub unsafe extern "C" fn qlink_client_submit_assist_code(
     } else {
         1
     }
+}
+
+/// User-entered assist codes belong to the challenge originally shown to the
+/// user. Do not store or send a code from an old dialog to a replacement Host
+/// or to a refreshed challenge on the same transport.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_submit_assist_code_for_transport(
+    client: *mut QlinkClient,
+    code_utf8: *const c_char,
+    connection_epoch: u64,
+    transport_attempt: u64,
+    challenge_generation: u64,
+) -> i32 {
+    let Some(client) = client.as_ref() else { return -1; };
+    let Some(code) = read_c_str(code_utf8).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    else { return -2; };
+    let challenge = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        lane.pending_challenge.lock().ok()
+            .and_then(|pending| selected_auth_challenge(&pending, challenge_generation))
+    }).flatten();
+    let Some(challenge) = challenge else { return 1; };
+    // Cryptographic computation need not hold session locks. Re-check the same
+    // request and challenge afterwards before any side effect.
+    let resp = qlink_advanced::assist_auth::answer_challenge(&challenge, &code);
+    with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        let Ok(pending) = lane.pending_challenge.lock() else { return 1; };
+        if selected_auth_challenge(&pending, challenge_generation).is_none() { return 1; }
+        if lane.cmd_tx.try_send(OutboundCmd::AuthResponse(resp)).is_err() { return -3; }
+        // Only an accepted submission to the exact live challenge may become
+        // the preset for this user's ongoing reconnect flow.
+        if let Ok(mut preset) = client.assist_code.lock() { *preset = Some(code); }
+        0
+    }).unwrap_or(1)
 }
 
 #[no_mangle]
@@ -927,7 +1541,9 @@ pub unsafe extern "C" fn qlink_client_set_event_callback(
     }
     let client = &*client;
     if let Ok(mut guard) = client.event_cb.write() {
+        let generation = client.event_registration_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         *guard = cb.map(|f| EventCallbackSlot {
+            generation,
             user_data: user_data as usize,
             cb: Some(f),
         });
@@ -1002,6 +1618,28 @@ pub unsafe extern "C" fn qlink_client_sign_bind_pop(
     bytes.len() as i32
 }
 
+/// Current desktop request generation for matching asynchronous events to
+/// the accepted native connect. Zero means no request has been made.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_connection_epoch(client: *mut QlinkClient) -> u64 {
+    client.as_ref().map_or(0, |c| c.connection_epoch.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Return the active transport attempt only for the specified user request.
+/// Callers capture this once at the original decoder/control lifecycle boundary.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_transport_attempt(
+    client: *mut QlinkClient, connection_epoch: u64,
+) -> u64 {
+    let Some(client) = client.as_ref() else { return 0; };
+    let Some(desktop) = client.active.lock().ok() else { return 0; };
+    let Some(active) = desktop.as_ref() else { return 0; };
+    let Some(current) = active.mailbox.current.lock().ok() else { return 0; };
+    let Some(lane) = current.as_ref() else { return 0; };
+    let epoch = client.connection_epoch.load(std::sync::atomic::Ordering::Acquire);
+    if matches_transport_stamp(epoch, connection_epoch, lane, lane.attempt) { lane.attempt } else { 0 }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_connect(
     client: *mut QlinkClient,
@@ -1046,18 +1684,19 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
 
     // Stop any previous session cleanly: release `client.active` lock BEFORE invalidating `live_cb`
     // so an in-flight callback calling `qlink_client_request_idr` / `send_*` can NEVER AB-BA deadlock!
-    let prev = {
+    let (prev, connection_epoch) = {
         let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
+        let epoch = client.connection_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        if guard.is_some() {
+            client.auto_test_cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        (guard.take(), epoch)
     };
     if let Some(old) = prev {
-        stop_active_session(old);
+        stop_desktop_session(client, old);
     }
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCmd>(512);
-    let motion = Arc::new(MotionCoalescer::default());
-    let pending_challenge: Arc<Mutex<Option<qlink_proto::control::AuthChallenge>>> =
-        Arc::new(Mutex::new(None));
+    let mailbox = Arc::new(SessionCommandMailbox::new());
     let identity = client.identity.clone();
     let live_cb = Arc::new(Mutex::new(Some(callbacks)));
     let live_conn: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
@@ -1084,6 +1723,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_link_coord = link_coord.clone();
     let task_event_cb = client.event_cb.clone();
     let task_latest_snap = client.latest_snap.clone();
+    let task_connection_epoch = client.connection_epoch.clone();
     let task_assist_code = client.assist_code.clone();
     let task_video_caps = client.video_caps.clone();
     let task_thermal = client.thermal_level.clone();
@@ -1095,9 +1735,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let task_cellular = client.cellular_network.clone();
     let task_force_takeover = client.force_takeover.clone();
     let task_sender_name = client.sender_name.clone();
-    let task_pending_ch = pending_challenge.clone();
-    let task_cmd_tx = cmd_tx.clone();
-    let task_motion = motion.clone();
+    let task_mailbox = mailbox.clone();
+    let task_autotest_cancel = client.auto_test_cancel.clone();
+    let task_autotest_owner = client.auto_test_owner.clone();
+    let task_file_cache = client.file_cache.clone();
+    let task_port_forwards = client.port_forwards.clone();
     let local_device_id = client.identity.device_id.clone();
     let hub_for_active = hub_ws_url.clone();
     let raw_target_for_active = target_device_id.clone();
@@ -1105,22 +1747,47 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let rt_handle = client.rt.handle().clone();
 
     let telemetry_data_dir = client.telemetry_data_dir.clone();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
     let task = client.rt.spawn(async move {
+        // The active slot must already own this task before a CONNECTING callback can
+        // synchronously enqueue a command or a later connect/disconnect can cancel it.
+        if start_rx.await.is_err() {
+            return;
+        }
         let attempt = qlink_core::viewer::ViewerConnectAttempt::new(
             &hub_ws_url,
             task_cellular.load(std::sync::atomic::Ordering::Acquire),
             force_relay,
             telemetry_data_dir.as_deref(),
         );
-        let cmd_rx_shared = Arc::new(tokio::sync::Mutex::new(cmd_rx));
         let user_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut reconnect_attempts = 0u32;
+        let mut transport_attempt = 0u64;
+        let mut connect_deadline = tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET;
         let mut last_route_label: &str = "";
+        let emit_lifecycle = |phase: &str, transport: u64, sid: Option<&str>| {
+            if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) == connection_epoch {
+                emit_event_json(&task_event_cb, &serde_json::json!({
+                    "type": "connection_lifecycle",
+                    "phase": phase,
+                    "connection_epoch": connection_epoch,
+                    "transport_attempt": transport,
+                    "session_id": sid,
+                }));
+            }
+        };
 
         loop {
             if user_disconnected.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
+            if tokio::time::Instant::now() >= connect_deadline {
+                emit_lifecycle("closed", transport_attempt, None);
+                emit_state(&task_cb, QLINK_STATE_ERROR, "", "连接超时（总时限）");
+                return;
+            }
+            transport_attempt += 1;
+            emit_lifecycle("connecting", transport_attempt, None);
             if reconnect_attempts == 0 {
                 emit_state(&task_cb, QLINK_STATE_CONNECTING, "", "连接信令服务...");
             } else {
@@ -1135,25 +1802,40 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             // Keep explicit user/CLI STUN override if provided; otherwise pass `None` so `ViewerSession`
             // runs `derive_hub_stun_addrs` dual-stack IPv4+IPv6 STUN resolution instead of collapsing
             // mobile/macOS connections to an IPv4-only single address.
-            let stun_addr = resolve_viewer_stun_override(stun_addr_spec.as_deref()).await;
+            let stun_addr = match tokio::time::timeout_at(
+                connect_deadline, resolve_viewer_stun_override(stun_addr_spec.as_deref()),
+            ).await {
+                Ok(addr) => addr,
+                Err(_) => {
+                    emit_lifecycle("closed", transport_attempt, None);
+                    emit_state(&task_cb, QLINK_STATE_ERROR, "", "连接超时（总时限）");
+                    return;
+                }
+            };
             // User's explicit "中转优化辅助" toggle controls persistent `0x06` BGP Assist only;
             // connection-time hole-punch assist runs automatically and releases once P2P wins.
             let effective_relay_assist = relay_assist && !force_relay;
             let stage_cb_live = task_cb.clone();
             let stage_attempt = reconnect_attempts;
+            let last_stage = Mutex::new(None::<&'static str>);
             let stage_cb: qlink_core::viewer::StageCallback = Arc::new(move |stage: &'static str| {
+                {
+                    let mut previous = last_stage.lock().unwrap_or_else(|e| e.into_inner());
+                    if *previous == Some(stage) { return; }
+                    *previous = Some(stage);
+                }
                 if stage_attempt == 0 {
-                    emit_state(&stage_cb_live, QLINK_STATE_CONNECTING, "", stage);
+                    emit_state(&stage_cb_live, QLINK_STATE_CONNECTING_PROGRESS, "", stage);
                 } else {
                     emit_state(
                         &stage_cb_live,
-                        QLINK_STATE_CONNECTING,
+                        QLINK_STATE_CONNECTING_PROGRESS,
                         "",
                         &format!("重连({stage_attempt}/5) · {stage}"),
                     );
                 }
             });
-            let session = ViewerSession::connect_for_attempt(
+            let session = ViewerSession::connect_for_attempt_until(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
@@ -1170,6 +1852,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 Some(stage_cb),
                 task_cellular.load(std::sync::atomic::Ordering::Acquire),
                 &attempt,
+                connect_deadline,
             )
             .await;
 
@@ -1181,18 +1864,30 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     const BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
                     if reconnect_attempts > 0
                         && reconnect_attempts < 5
+                        && viewer_connect_failure_retryable(&e)
                         && !user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                     {
                         let idx = (reconnect_attempts as usize).saturating_sub(1).min(BACKOFF_MS.len() - 1);
                         reconnect_attempts += 1;
-                        tokio::time::sleep(Duration::from_millis(BACKOFF_MS[idx])).await;
-                        continue;
+                        let wake = tokio::time::Instant::now() + Duration::from_millis(BACKOFF_MS[idx]);
+                        if wake < connect_deadline {
+                            tokio::time::sleep_until(wake).await;
+                            continue;
+                        }
+                        emit_lifecycle("closed", transport_attempt, None);
+                        emit_state(&task_cb, QLINK_STATE_ERROR, "", "连接超时（总时限）");
+                        return;
                     }
+                    emit_lifecycle("closed", transport_attempt, None);
                     emit_state(&task_cb, QLINK_STATE_ERROR, "", &e.to_string());
                     return;
                 }
             };
 
+            if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) != connection_epoch {
+                session.close();
+                return;
+            }
             if let Ok(mut g) = task_conn.lock() {
                 *g = Some(session.conn.clone());
             }
@@ -1227,8 +1922,25 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 };
                 coord.set_route(b_route);
             }
+            let (mut lane, mut cmd_rx) = TransportCommandLane::new(
+                transport_attempt, session.session_id.clone(), Some(session.conn.clone()),
+            );
+            lane.latency = Some(session.latency_tracker());
+            lane.local_drops = Some(session.local_drop_counter());
+            let task_cmd_tx = lane.cmd_tx.clone();
+            let task_motion = lane.motion.clone();
+            let task_pending_ch = lane.pending_challenge.clone();
+            let tx_lane_active = lane.active.clone();
+            let mut quality_rx = task_mailbox.quality.subscribe();
+            task_mailbox.install(lane);
+            let _retirement = TransportLaneRetirement {
+                mailbox: task_mailbox.clone(), attempt: transport_attempt,
+                connection_epoch, autotest_owner: task_autotest_owner.clone(),
+                cancel_autotest: task_autotest_cancel.clone(),
+            };
             let connected_route_label = session.current_route_label();
             last_route_label = session.current_route_live().label();
+            emit_lifecycle("connected", transport_attempt, Some(&session.session_id));
             emit_state(&task_cb, QLINK_STATE_CONNECTED, &connected_route_label, &target_device_id);
 
             let mut video_rx = session.take_video_rx();
@@ -1359,10 +2071,14 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let tx_session = session.clone();
             let tx_local_id = local_device_id.clone();
             let tx_motion = task_motion.clone();
-            let tx_cmd_rx = cmd_rx_shared.clone();
             let tx_user_disc = user_disconnected.clone();
             let outbound_task = rt_handle.spawn(async move {
-                let mut rx = tx_cmd_rx.lock().await;
+                // Fresh native writer, no receiver shared with earlier attempts.
+                let initial_quality = quality_rx.borrow_and_update().clone();
+                if let Some(qi) = initial_quality {
+                    let _ = tx_session.send_control(ControlPayload::QualityIntent(qi)).await;
+                }
+                let mut quality_watch_open = true;
                 let mut mic_seq = 1u32;
                 let mut mic_ts_48k = 0u32;
                 let mut mic_pcm_buf: Vec<i16> = Vec::with_capacity(960 * 2 * 4);
@@ -1378,7 +2094,19 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 loop {
                     tokio::select! {
                         biased;
-                        cmd = rx.recv() => {
+                        changed = quality_rx.changed(), if quality_watch_open => {
+                            if !tx_lane_active.load(std::sync::atomic::Ordering::Acquire) { break; }
+                            if changed.is_err() {
+                                quality_watch_open = false;
+                            } else {
+                                let intent = quality_rx.borrow_and_update().clone();
+                                if let Some(qi) = intent {
+                                    let _ = tx_session.send_control(ControlPayload::QualityIntent(qi)).await;
+                                }
+                            }
+                        }
+                        cmd = cmd_rx.recv() => {
+                            if !tx_lane_active.load(std::sync::atomic::Ordering::Acquire) { break; }
                             match cmd {
                                 Some(OutboundCmd::Input(mut ev)) => {
                                     if let Some(InputKind::MouseAbs(ref mut m)) = ev.event {
@@ -1554,6 +2282,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }
                         }
                         _ = &mut tail_sleep, if pending_tail.is_some() => {
+                            if !tx_lane_active.load(std::sync::atomic::Ordering::Acquire) { break; }
                             if let Some((seq, x, y)) = pending_tail.take() {
                                 last_reliable_mouse = Instant::now();
                                 if tx_session
@@ -1569,6 +2298,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             tail_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
                         }
                         _ = tx_motion.notify.notified() => {
+                            if !tx_lane_active.load(std::sync::atomic::Ordering::Acquire) { break; }
                             match flush_pending_mouse(
                                 &tx_session,
                                 &tx_motion,
@@ -1600,12 +2330,16 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut hud_ema_kbps: f32 = 0.0;
             let mut audio_drain_tick = tokio::time::interval(Duration::from_millis(10));
             audio_drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let _outbound_lifetime = AbortTaskOnDrop(outbound_task.abort_handle());
             let connected_at = Instant::now();
             let mut first_frame_at: Option<Instant> = None;
             let mut last_stats = Instant::now();
             let mut last_frame_at: Option<Instant> = None;
             let mut last_stall_idr_at = Instant::now() - Duration::from_secs(5);
             let mut max_frame_gap_ms: f32 = 0.0;
+            let mut rx_queue_wait_ms: Option<f32> = None;
+            let mut rx_queue_wait_max_ms: Option<f32> = None;
+            let mut rx_queue_wait_samples = 0u32;
             let mut frames = 0u64;
             let mut bytes = 0u64;
             let mut total_rx_bytes = 0u64;
@@ -1622,7 +2356,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut prev_lost_pkts = init_qpath.lost_packets;
             let mut prev_sent_pkts = init_qpath.sent_packets;
             let mut auth_rejected = false;
+            let mut auth_pending = false;
+            let mut auth_challenge_generation = 0u64;
+            let mut quality_reapplied_after_auth = false;
+            let mut capture_blocked = false;
             let mut last_emitted_cursor_omitted: Option<bool> = None;
+            let mut rendered_observed = false;
+            let emit_desktop_event = |mut event: serde_json::Value| {
+                if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) != connection_epoch {
+                    return;
+                }
+                event["connection_epoch"] = serde_json::json!(connection_epoch);
+                event["transport_attempt"] = serde_json::json!(transport_attempt);
+                event["session_id"] = serde_json::json!(&session.session_id);
+                emit_event_json(&task_event_cb, &event);
+            };
             let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
 
             loop {
@@ -1631,17 +2379,22 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                         let Some(msg) = ctrl else { break };
                         match msg.payload {
                             Some(ControlPayload::AuthChallenge(ch)) => {
+                                auth_pending = true;
+                                auth_challenge_generation = auth_challenge_generation.saturating_add(1);
                                 if let Ok(mut g) = task_pending_ch.lock() {
-                                    *g = Some(ch.clone());
+                                    *g = Some(PendingAuthChallenge {
+                                        generation: auth_challenge_generation, challenge: ch.clone(),
+                                    });
                                 }
                                 let preset = task_assist_code.lock().ok().and_then(|g| g.clone());
                                 if let Some(code) = preset {
                                     let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
                                     let _ = task_cmd_tx.try_send(OutboundCmd::AuthResponse(resp));
                                 } else {
-                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                    emit_desktop_event(serde_json::json!({
                                         "type": "auth_challenge",
                                         "required": ch.required,
+                                        "challenge_generation": auth_challenge_generation,
                                     }));
                                 }
                             }
@@ -1662,16 +2415,30 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     });
                                 }
                                 if st.auth_accepted {
+                                    auth_pending = false;
+                                    auth_rejected = false; // same-transport retry may be genuinely accepted
+                                    // A pre-auth host may ignore initial control requests. Re-send
+                                    // the latest durable quality selection once after real auth.
+                                    if !quality_reapplied_after_auth {
+                                        quality_reapplied_after_auth = true;
+                                        // Wake the latest-value watch, not a copy of an old
+                                        // quality selection that could race a newer one.
+                                        task_mailbox.quality.send_modify(|_| {});
+                                    }
                                     if let Ok(mut g) = task_pending_ch.lock() {
                                         *g = None;
                                     }
                                 } else {
                                     auth_rejected = true;
-                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                    let reported_challenge = task_pending_ch.lock().ok()
+                                        .and_then(|g| g.as_ref().map(|pending| pending.generation)).unwrap_or(0);
+                                    emit_desktop_event(serde_json::json!({
                                         "type": "auth_rejected",
                                         "message": st.auth_message,
+                                        "challenge_generation": reported_challenge,
                                     }));
                                 }
+                                capture_blocked = !st.capture_blocked_reason.trim().is_empty();
                                 if !st.capture_mode.is_empty() {
                                     last_capture_mode = st.capture_mode.clone();
                                 }
@@ -1693,7 +2460,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                                 let displays_val: serde_json::Value = serde_json::from_str(&st.displays_json)
                                     .unwrap_or_else(|_| serde_json::json!([]));
-                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                emit_desktop_event(serde_json::json!({
                                     "type": "host_status",
                                     "auth_accepted": st.auth_accepted,
                                     "auth_message": st.auth_message,
@@ -1711,6 +2478,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     "active_width": last_active_w,
                                     "active_height": last_active_h,
                                     "encoder_name": last_encoder_name,
+                                    // Current HostStatus receipt, never a value from an earlier snapshot.
+                                    "host_reported_active_width": st.active_width,
+                                    "host_reported_active_height": st.active_height,
+                                    "host_reported_encoder_name": st.encoder_name,
+                                    "host_reported_active_display": st.active_display,
                                     "encoder_hw": st.encoder_hw,
                                     "vdd_status": st.vdd_status,
                                     "vdd_backend": st.vdd_backend,
@@ -1726,7 +2498,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }
                             Some(ControlPayload::Clipboard(clip)) => {
                                 if clip.source_id != local_device_id {
-                                    emit_event_json(&task_event_cb, &serde_json::json!({
+                                    emit_desktop_event(serde_json::json!({
                                         "type": "clipboard",
                                         "text": clip.text,
                                         "seq": clip.seq,
@@ -1734,7 +2506,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                             }
                             Some(ControlPayload::Rumble(r)) => {
-                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                emit_desktop_event(serde_json::json!({
                                     "type": "rumble",
                                     "slot": r.slot,
                                     "large_motor": r.left_motor,
@@ -1742,7 +2514,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }));
                             }
                             Some(ControlPayload::Cursor(c)) => {
-                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                emit_desktop_event(serde_json::json!({
                                     "type": "cursor_shape",
                                     "shape_id": c.shape_id,
                                     "visible": c.visible,
@@ -1755,13 +2527,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             _ => {}
                         }
                     }
-                    v = video_rx.recv() => {
+                    v = video_rx.recv_timed() => {
                         let Some(first_frame) = v else { break };
                         let mut batch = vec![first_frame];
                         for _ in 0..32 {
-                            match video_rx.try_recv() {
+                            match video_rx.try_recv_timed() {
                                 Ok(next) => {
-                                    if next.keyframe {
+                                    if next.0.keyframe {
                                         batch.clear();
                                     }
                                     batch.push(next);
@@ -1770,17 +2542,24 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             }
                         }
                         let caps_now = task_video_caps.lock().map(|g| *g).unwrap_or_default();
-                        for frame in batch {
+                        for (frame, queue_wait) in batch {
                             if !caps_now.accepts_wire_codec(frame.codec) {
                                 // Only pass codecs advertised by this mobile device (H.264, and HEVC when HW probed).
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                                 continue;
                             }
+                            // This is residence in the Rust receiver queue only,
+                            // measured between enqueue and dequeue of a delivered
+                            // complete frame. It is neither A/V decode latency nor display age.
+                            let wait_ms = queue_wait.as_secs_f32() * 1000.0;
+                            rx_queue_wait_ms = Some(wait_ms);
+                            rx_queue_wait_max_ms = Some(rx_queue_wait_max_ms.map_or(wait_ms, |old| old.max(wait_ms)));
+                            rx_queue_wait_samples = rx_queue_wait_samples.saturating_add(1);
                             let cursor_omitted =
                                 (frame.flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
                             if last_emitted_cursor_omitted != Some(cursor_omitted) {
                                 last_emitted_cursor_omitted = Some(cursor_omitted);
-                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                emit_desktop_event(serde_json::json!({
                                     "type": "cursor_omitted_state",
                                     "cursor_omitted": cursor_omitted,
                                 }));
@@ -1887,7 +2666,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     connected_at.elapsed() >= Duration::from_millis(600),
                                     |t| t.elapsed() >= Duration::from_millis(1000),
                                 );
-                            if stalled && last_stall_idr_at.elapsed() >= Duration::from_millis(900) {
+                            if stalled && !auth_pending && !auth_rejected && !capture_blocked
+                                && last_stall_idr_at.elapsed() >= Duration::from_millis(900) {
                                 last_stall_idr_at = Instant::now();
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                             }
@@ -2004,16 +2784,29 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 };
                                 coord.update_delta_rtt(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
+                            rendered_observed |= nm.frame_rates.displayed > 0;
+                            let queue_snapshot = video_rx.snapshot();
                             let snap_payload = serde_json::json!({
                                 "type": "telemetry_ex",
                                 "session_id": session.session_id,
+                                "connection_epoch": connection_epoch,
+                                "transport_attempt": transport_attempt,
+                                "complete_video_received": first_frame_at.is_some(),
+                                "first_complete_video_ms": first_frame_at.map(|t| t.saturating_duration_since(connected_at).as_millis() as u64),
+                                "complete_video_age_ms": last_frame_at.map(|t| t.elapsed().as_millis() as u64),
+                                "rx_queue_wait_ms": rx_queue_wait_ms,
+                                "rx_queue_wait_max_ms": rx_queue_wait_max_ms,
+                                "rx_queue_wait_samples": rx_queue_wait_samples,
+                                "rx_queue_depth": queue_snapshot.depth,
+                                "rx_queue_head_age_ms": queue_snapshot.oldest_age.map(|age| age.as_secs_f32() * 1000.0),
+                                "capture_blocked": capture_blocked,
                                 "rtt_ms": rtt_ms,
                                 "frame_delay_ms": frame_delay_ms,
                                 "fps": fps,
                                 "rx_fps": nm.rx_fps,
                                 "decoded_fps": nm.frame_rates.decoded,
                                 "submitted_fps": nm.frame_rates.submitted,
-                                "rendered_fps": (nm.frame_rates.displayed > 0).then_some(nm.frame_rates.displayed),
+                                "rendered_fps": rendered_observed.then_some(nm.frame_rates.displayed),
                                 "merged_outputs": nm.frame_rates.merged,
                                 "kbps": kbps,
                                 "loss_pct": loss_pct,
@@ -2060,7 +2853,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "exp_flag_triggers": qlink_proto::exp_flags::ExpFlagTriggerSnapshot::capture().delta_since(exp_flags_start),
                             });
                             if let Ok(mut ls) = task_latest_snap.lock() {
-                                *ls = Some(snap_payload.clone());
+                                if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) == connection_epoch {
+                                    *ls = Some(snap_payload.clone());
+                                }
                             }
                             qlink_media::diagnostics::dev_telemetry().emit(
                                 if loss_pct >= 8.0 || nm.local_drop_frames > 0 || nm.fec_unrecoverable_frames > 0 || max_frame_gap_ms >= 300.0 { "WARN" } else { "INFO" },
@@ -2089,23 +2884,43 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     ),
                                 );
                             }
-                            emit_event_json(&task_event_cb, &snap_payload);
+                            if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) == connection_epoch {
+                                emit_event_json(&task_event_cb, &snap_payload);
+                            }
                             frames = 0;
                             bytes = 0;
                             fec_rec = 0;
                             max_frame_gap_ms = 0.0;
+                            rx_queue_wait_ms = None;
+                            rx_queue_wait_max_ms = None;
+                            rx_queue_wait_samples = 0;
                             last_stats = Instant::now();
                         }
                     }
                 }
             }
 
+            // Unpublish the dead transport before backoff/clearing other live
+            // metadata. Old caller clones retain no path into a new receiver.
+            task_mailbox.retire(Some(transport_attempt));
+            cancel_autotest_if_owner(
+                &task_autotest_owner, &task_autotest_cancel, (connection_epoch, transport_attempt),
+            );
             outbound_task.abort();
             let _ = outbound_task.await;
             if let Ok(mut g) = task_conn.lock() {
                 *g = None;
             }
             if let Ok(mut g) = task_session_id.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = task_path_epoch.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = task_pending_ch.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = task_local_drops.lock() {
                 *g = None;
             }
             if let Ok(mut g) = task_latency.lock() {
@@ -2138,6 +2953,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 })
                 .to_string(),
             );
+            emit_lifecycle("closed", transport_attempt, Some(&session.session_id));
+            close_tools_bound_to(&task_file_cache, &session.session_id);
+            close_forwards_bound_to(&task_port_forwards, &session.session_id);
             session.close();
 
             if host_kicked {
@@ -2160,11 +2978,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             {
                 break;
             }
+            if reconnect_attempts == 0 {
+                // Established sessions are not time-limited. A new outage gets its own
+                // budget; short-lived reconnects share it rather than multiplying deadlines.
+                connect_deadline = tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET;
+            }
             reconnect_attempts += 1;
             const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
             let wait_ms = DISCONNECT_BACKOFF_MS
                 [(reconnect_attempts as usize).saturating_sub(1).min(DISCONNECT_BACKOFF_MS.len() - 1)];
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let wake = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            if wake >= connect_deadline {
+                emit_state(&task_cb, QLINK_STATE_ERROR, "", "连接超时（总时限）");
+                return;
+            }
+            tokio::time::sleep_until(wake).await;
         }
 
         emit_state(&task_cb, QLINK_STATE_DISCONNECTED, last_route_label, "Closed");
@@ -2172,14 +3000,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
 
     let replaced = {
         let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.replace(ActiveSession {
+        let new_active = ActiveSession {
             hub_ws_url: hub_for_active,
             target_device_id: target_for_active,
             raw_target_device_id: raw_target_for_active,
             force_relay,
-            cmd_tx,
-            motion,
-            pending_challenge,
+            mailbox,
             live_cb,
             live_conn,
             live_session_id,
@@ -2189,11 +3015,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             link_coord,
             task,
             tx_task: None,
-        })
+        };
+        if client.connection_epoch.load(std::sync::atomic::Ordering::Acquire) != connection_epoch {
+            drop(guard);
+            stop_active_session(new_active);
+            return -4; // superseded by connect/disconnect before installation
+        }
+        if let Ok(mut snap) = client.latest_snap.lock() {
+            *snap = None;
+        }
+        guard.replace(new_active)
     };
     if let Some(old) = replaced {
         stop_active_session(old);
     }
+    let _ = start_tx.send(());
     0
 }
 
@@ -2222,9 +3058,9 @@ pub unsafe extern "C" fn qlink_client_send_pen_sample(client: *mut QlinkClient, 
     }
     let client = &*client;
     let active = client.active.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(session) = active.as_ref() {
-        if session.cmd_tx.capacity() > 32 {
-            let _ = session.cmd_tx.try_send(OutboundCmd::Input(InputEvent {
+    if let Some(lane) = active.as_ref().and_then(|s| s.mailbox.snapshot()) {
+        if lane.cmd_tx.capacity() > 32 {
+            let _ = lane.cmd_tx.try_send(OutboundCmd::Input(InputEvent {
                 event: Some(InputKind::MouseAbs(MouseMoveAbs {
                     x: x.clamp(0.0, 1.0),
                     y: y.clamp(0.0, 1.0),
@@ -2271,8 +3107,8 @@ pub unsafe extern "C" fn qlink_client_send_mouse_button_at(
     }
     let client = &*client;
     let active = client.active.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(session) = active.as_ref() {
-        session.motion.queue_positioned_button(&session.cmd_tx, x, y, button, pressed);
+    if let Some(lane) = active.as_ref().and_then(|s| s.mailbox.snapshot()) {
+        lane.motion.queue_positioned_button(&lane.cmd_tx, x, y, button, pressed);
     }
 }
 
@@ -2422,7 +3258,7 @@ pub unsafe extern "C" fn qlink_client_try_send_text(
         return -1;
     }
     let active = (*client).active.lock().unwrap_or_else(|e| e.into_inner());
-    i32::from(active.as_ref().is_some_and(|s| queue_text(&s.cmd_tx, text)))
+    i32::from(active.as_ref().and_then(|s| s.mailbox.snapshot()).is_some_and(|lane| queue_text(&lane.cmd_tx, text)))
 }
 
 #[no_mangle]
@@ -2469,6 +3305,16 @@ pub unsafe extern "C" fn qlink_client_request_idr(client: *mut QlinkClient) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qlink_client_request_idr_for_transport(
+    client: *mut QlinkClient, connection_epoch: u64, transport_attempt: u64,
+) {
+    let Some(client) = client.as_ref() else { return; };
+    let _ = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        let _ = lane.cmd_tx.try_send(OutboundCmd::RequestIdr);
+    });
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qlink_client_set_video_caps(
     client: *mut QlinkClient,
     codec_mask: u32,
@@ -2507,16 +3353,16 @@ pub unsafe extern "C" fn qlink_client_set_quality_intent(
         return;
     }
     let client = &*client;
-    try_send_cmd(
-        client,
-        OutboundCmd::QualityIntent(qlink_proto::control::QualityIntent {
+    let mailbox = client.active.lock().ok().and_then(|a| a.as_ref().map(|s| s.mailbox.clone()));
+    if let Some(mailbox) = mailbox {
+        mailbox.set_quality(qlink_proto::control::QualityIntent {
             mode: mode.clamp(0, 3),
             manual_bitrate_kbps,
             max_fps,
             manual_scale_pct,
             allow_444,
-        }),
-    );
+        });
+    }
 }
 
 #[no_mangle]
@@ -2904,51 +3750,46 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         return -1;
     }
     let client = &*client;
-    let (cmd_tx, motion, sid, hub_ws_url, target_id, force_relay, live_conn_opt, link_coord) = {
+    let (cmd_tx, motion, sid, hub_ws_url, target_id, force_relay, live_conn_opt, link_coord, test_lane_active, quality_watch, test_stamp) = {
         let guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.as_ref() else {
-            return -1;
-        };
-        let sid = active
-            .live_session_id
-            .lock()
-            .ok()
-            .and_then(|s| s.clone())
-            .unwrap_or_default();
-        if sid.is_empty() {
-            return -1;
+        let Some(active) = guard.as_ref() else { return -1; };
+        let current = active.mailbox.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lane) = current.as_ref().filter(|lane| lane.is_active()) else { return -1; };
+        let conn_opt = lane.conn.clone().filter(|c| c.close_reason().is_none());
+        if lane.session_id.is_empty() || conn_opt.is_none() { return -1; }
+        if client.auto_test_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return -2;
         }
-        let conn_opt = active
-            .live_conn
-            .lock()
-            .ok()
-            .and_then(|c| c.clone())
-            .filter(|c| c.close_reason().is_none());
+        // Serialized with mailbox retirement, so a just-retired autotest cannot
+        // clear the cancellation flag after the transport has invalidated it.
+        let stamp = (client.connection_epoch.load(Ordering::Acquire), lane.attempt);
+        {
+            let mut owner = client.auto_test_owner.lock().unwrap_or_else(|e| e.into_inner());
+            *owner = Some(stamp);
+            client.auto_test_cancel.store(false, Ordering::Release);
+        }
         (
-            active.cmd_tx.clone(),
-            active.motion.clone(),
-            sid,
+            lane.cmd_tx.clone(),
+            lane.motion.clone(),
+            lane.session_id.clone(),
             active.hub_ws_url.clone(),
             active.raw_target_device_id.clone(),
             active.force_relay,
             conn_opt,
             active.link_coord.clone(),
+            lane.active.clone(),
+            active.mailbox.quality.clone(),
+            stamp,
         )
     };
-    if client
-        .auto_test_running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return -2;
-    }
-    client.auto_test_cancel.store(false, Ordering::Release);
 
     let running_flag = client.auto_test_running.clone();
     let cancel_flag = client.auto_test_cancel.clone();
+    let run_owner = client.auto_test_owner.clone();
     let status_slot = client.auto_test_status.clone();
     let latest_snap = client.latest_snap.clone();
     let event_cb = client.event_cb.clone();
+    let event_registration = capture_event_registration(&event_cb);
     let video_caps = client.video_caps.clone();
     let identity = client.identity.clone();
     let allow_pure_relay = client.allow_pure_relay.load(Ordering::Acquire);
@@ -2962,6 +3803,9 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         .unwrap_or_else(std::env::temp_dir);
 
     client.rt.spawn(async move {
+        let _run_retirement = AutoTestRunRetirement {
+            owner: run_owner, stamp: test_stamp, running: running_flag,
+        };
         const TOTAL_STAGES: u32 = 10;
         let run_id = format!(
             "at3-{}",
@@ -2995,7 +3839,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             if let Ok(mut st) = status_slot.lock() {
                 *st = obj.to_string();
             }
-            emit_event_json(&event_cb, &obj);
+            emit_event_json_for_registration(&event_cb, event_registration, &obj);
         };
 
         qlink_media::diagnostics::dev_telemetry().emit(
@@ -3947,7 +4791,14 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             enabled: true,
             arg: String::new(),
         }));
-        send_intent_ex(0, 0, 60, 100, false);
+        if test_lane_active.load(Ordering::Acquire) {
+            let have_user_quality = quality_watch.borrow().is_some();
+            if have_user_quality {
+                quality_watch.send_modify(|_| {});
+            } else {
+                send_intent_ex(0, 0, 60, 100, false);
+            }
+        }
 
         let cancelled = cancel_flag.load(Ordering::Acquire);
         let passed_count = stage_reports
@@ -3974,7 +4825,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             &sid,
             &suite_summary.to_string(),
         );
-        running_flag.store(false, Ordering::Release);
+        // The guard clears only this run, after its final status has been posted.
         update_status(
             TOTAL_STAGES,
             "DONE",
@@ -4063,6 +4914,33 @@ pub unsafe extern "C" fn qlink_client_request_codec_fallback(
             reason,
         }),
     );
+}
+
+/// A prior decoder cannot request fallback (including changing the global
+/// hardware capability mask) on a replacement transport.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_request_codec_fallback_for_transport(
+    client: *mut QlinkClient,
+    from_codec: u8,
+    to_codec: u8,
+    reason_utf8: *const c_char,
+    connection_epoch: u64,
+    transport_attempt: u64,
+) {
+    let Some(client) = client.as_ref() else { return; };
+    let reason = read_c_str(reason_utf8).unwrap_or_else(|| "mobile_decoder_fallback".into());
+    let _ = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        if from_codec == qlink_proto::control::VideoCodec::H265 as u8 {
+            if let Ok(mut g) = client.video_caps.lock() {
+                g.codec_mask &= !QLINK_CODEC_MASK_HEVC;
+            }
+        }
+        let _ = lane.cmd_tx.try_send(OutboundCmd::CodecFallback(qlink_proto::control::CodecFallback {
+            from_codec: i32::from(from_codec),
+            to_codec: i32::from(to_codec),
+            reason,
+        }));
+    });
 }
 
 /// Sends a Phase 4 Host security/utility command from mobile (`1=Lock`, `2=PrivacyScreen`, `3=MuteHost`, `4=SendWol`, ..., `19=UnlockSession`, `20=UpdateHost`).
@@ -4330,61 +5208,94 @@ impl BindBulkBarrierState {
     }
 }
 
+/// Snapshot the active desktop scope, if it belongs to this Hub and target.
+/// An explicit relay mode may only use a matching active connection as fallback.
+fn active_tools_scope(
+    client: &QlinkClient, hub: &str, norm_target: &str, force_relay: bool,
+) -> (Option<String>, u64, Option<quinn::Connection>) {
+    client.active.lock().ok().and_then(|guard| {
+        let active = guard.as_ref()?;
+        if active.target_device_id != norm_target || active.hub_ws_url != hub {
+            return None;
+        }
+        let conn = active.live_conn.lock().ok().and_then(|g| g.clone())
+            .filter(|c| c.close_reason().is_none())?;
+        let sid = active.live_session_id.lock().ok().and_then(|g| g.clone())?;
+        let epoch = active.live_path_epoch.lock().ok()
+            .and_then(|g| g.as_ref().map(|a| a.load(std::sync::atomic::Ordering::Acquire)))
+            .unwrap_or(0);
+        Some((Some(sid), epoch, (active.force_relay == force_relay).then_some(conn)))
+    }).unwrap_or((None, 0, None))
+}
+
+struct ScopedToolsConnection {
+    conn: quinn::Connection,
+    bound_primary_sid: Option<String>,
+    bound_path_epoch: u64,
+}
+
 async fn resolve_file_conn(
     client: &QlinkClient,
     hub_ws_url: &str,
     target_device_id: &str,
     force_relay: bool,
+    generation: u64,
 ) -> anyhow::Result<quinn::Connection> {
+    resolve_file_conn_with_scope(client, hub_ws_url, target_device_id, force_relay, generation)
+        .await.map(|resolved| resolved.conn)
+}
+
+async fn resolve_file_conn_with_scope(
+    client: &QlinkClient,
+    hub_ws_url: &str,
+    target_device_id: &str,
+    force_relay: bool,
+    generation: u64,
+) -> anyhow::Result<ScopedToolsConnection> {
+    if client.file_cache.disconnect_generation() != generation {
+        anyhow::bail!("client disconnected");
+    }
     let norm_target = canonical_device_id(target_device_id);
-    // Extract active primary session metadata (for Ed25519-signed `BindBulk`, path-migration sync & fallback).
-    let (active_primary_sid, active_path_epoch, fallback_live_conn) = client
-        .active
-        .lock()
-        .ok()
-        .and_then(|guard| {
-            let active = guard.as_ref()?;
-            if active.target_device_id != norm_target {
-                return None;
-            }
-            let sid = active.live_session_id.lock().ok().and_then(|g| g.clone());
-            let epoch = active
-                .live_path_epoch
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|a| a.load(std::sync::atomic::Ordering::Acquire)))
-                .unwrap_or(0);
-            let conn = active
-                .live_conn
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|c| c.close_reason().is_none());
-            Some((sid, epoch, conn))
-        })
-        .unwrap_or((None, 0, None));
+    let (active_primary_sid, active_path_epoch, fallback_live_conn) =
+        active_tools_scope(client, hub_ws_url, &norm_target, force_relay);
+    let expected_primary_sid = active_primary_sid.clone();
+    let cached_primary_sid = active_primary_sid.clone();
 
     // 1. Short-lock cache lookup + per-`(norm_target, force_relay)` singleflight coalescing:
     //    - Healthy cached `qlink-bulk/2` with matching path epoch returns immediately without blocking.
     //    - Concurrent callers for the same `(target, force_relay)` coalesce onto the leader's dial
     //      (protected by RAII Drop Guard against errors, cancellation, disconnect, or panics).
     //    - Distinct targets or relay modes dial concurrently with zero cross-key lock contention.
-    let pool_key = file_conn_pool_key(&norm_target, force_relay);
+    let context_key = file_conn_pool_key(&norm_target, force_relay, hub_ws_url);
+    let pool_key = format!("{context_key}|{:?}|{active_path_epoch}", active_primary_sid);
+    // New path/session callers must not join a flight still being established for
+    // the previous desktop session; old cached scopes are reclaimed outside locks.
+    for stale in client.file_cache.invalidate_if_at_generation(Some(generation), |entry|
+        entry.context_key == context_key &&
+            stale_bound_tools_scope(
+                entry.bound_primary_sid.as_deref(), entry.bound_path_epoch,
+                cached_primary_sid.as_deref(), active_path_epoch,
+            )
+    ) {
+        stale.session.conn.close(0u32.into(), b"tools scope changed");
+    }
     let norm_target_check = norm_target.clone();
     let norm_target_store = norm_target.clone();
-    client
+    let conn = client
         .file_cache
-        .get_or_dial(
-            &pool_key,
+        .get_or_dial_at_generation(
+            &pool_key, Some(generation),
             |cached| {
                 if cached.target_device_id == norm_target_check
                     && cached.session.conn.close_reason().is_none()
                     && cached.bound_path_epoch == active_path_epoch
+                    && cached.bound_primary_sid == cached_primary_sid
                 {
                     Some(cached.session.conn.clone())
                 } else {
                     if cached.target_device_id == norm_target_check
-                        && cached.bound_path_epoch != active_path_epoch
+                        && (cached.bound_path_epoch != active_path_epoch
+                            || cached.bound_primary_sid != cached_primary_sid)
                     {
                         tracing::info!(
                             old_epoch = cached.bound_path_epoch,
@@ -4532,13 +5443,32 @@ async fn resolve_file_conn(
                     conn,
                     Some(CachedFileSession {
                         target_device_id: norm_target_store,
+                        context_key,
+                        bound_primary_sid: active_primary_sid,
                         bound_path_epoch: active_path_epoch,
                         session,
                     }),
                 ))
             },
         )
-        .await
+        .await?;
+    // A coalesced dial might have started just before a desktop reconnect/path
+    // change. Never return the old primary's bound tools session to this caller.
+    if client.file_cache.disconnect_generation() != generation {
+        anyhow::bail!("client disconnected");
+    }
+    let (current_sid, current_path_epoch, _) =
+        active_tools_scope(client, hub_ws_url, &norm_target, force_relay);
+    if stale_bound_tools_scope(
+        expected_primary_sid.as_deref(), active_path_epoch,
+        current_sid.as_deref(), current_path_epoch,
+    ) {
+        invalidate_file_cache_if_matches(client, &conn).await;
+        anyhow::bail!("file connection path changed; retry");
+    }
+    Ok(ScopedToolsConnection {
+        conn, bound_primary_sid: expected_primary_sid, bound_path_epoch: active_path_epoch,
+    })
 }
 
 fn is_transport_error(err: &anyhow::Error) -> bool {
@@ -4564,6 +5494,112 @@ async fn invalidate_file_cache_if_matches(client: &QlinkClient, conn: &quinn::Co
     }
 }
 
+/// Current native full-account tools generation (zero is a valid initial value).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_tools_generation(client: *mut QlinkClient) -> u64 {
+    client.as_ref().map_or(u64::MAX, |c| c.file_cache.disconnect_generation())
+}
+
+fn begin_file_transfer(
+    client: &QlinkClient, generation: u64,
+) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    client.file_cache.with_generation(generation, || {
+        let mut current = client.file_transfer_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = current.for_generation(generation);
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        flag
+    })
+}
+
+const STALE_TOOLS_SCOPE: &str = "工具账号已切换，请重新发起操作";
+
+#[cfg(test)]
+#[test]
+fn caller_tools_generation_fences_queued_bulk_entries_at_actual_c_abi_after_logout() {
+    // Deliberately construct the client without the public DNS/STUN warm-up.
+    // No socket, account, Host, real path, or network dial is needed for this test.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = new_ffi_client(rt, DeviceIdentity::generate(), None);
+    let invalid_hub = CString::new("invalid-hub-no-network").unwrap();
+    let target = CString::new("synthetic-old-account-target").unwrap();
+    let null = std::ptr::null::<c_char>();
+    let mut out = [0 as c_char; 256];
+    unsafe {
+        let old_gen = qlink_client_tools_generation(client);
+        assert_eq!(old_gen, 0);
+        let old_cancel = begin_file_transfer(&*client, old_gen).unwrap();
+        assert!(!old_cancel.load(std::sync::atomic::Ordering::Acquire));
+        qlink_client_disconnect(client);
+        let current_gen = qlink_client_tools_generation(client);
+        assert_eq!(current_gen, 1);
+        assert!(old_cancel.load(std::sync::atomic::Ordering::Acquire));
+        let new_cancel = begin_file_transfer(&*client, current_gen).unwrap();
+        assert!(!Arc::ptr_eq(&old_cancel, &new_cancel));
+        assert!(!new_cancel.load(std::sync::atomic::Ordering::Acquire));
+
+        // Old global worker was queued before logout but only now enters the
+        // actual C APIs. Invalid path/bind args prove stale scope is rejected
+        // before path validation, file creation, dial or listening is attempted.
+        assert_eq!(qlink_client_file_upload_for_tools_generation(
+            client, invalid_hub.as_ptr(), target.as_ptr(), null, null, false,
+            out.as_mut_ptr(), out.len(), old_gen,
+        ), -3);
+        assert_eq!(qlink_client_file_download_for_tools_generation(
+            client, invalid_hub.as_ptr(), target.as_ptr(), null, null, false,
+            out.as_mut_ptr(), out.len(), old_gen,
+        ), -3);
+        assert_eq!(qlink_client_port_forward_start_for_tools_generation(
+            client, invalid_hub.as_ptr(), target.as_ptr(), 0, null, 0, false,
+            out.as_mut_ptr(), out.len(), old_gen,
+        ), -6);
+        assert_eq!(qlink_client_file_list_for_tools_generation(
+            client, invalid_hub.as_ptr(), target.as_ptr(), null, false,
+            out.as_mut_ptr(), out.len(), old_gen,
+        ), -6);
+        let page = qlink_client_list_dir_page_for_tools_generation(
+            client, invalid_hub.as_ptr(), target.as_ptr(), null, 0, 20, null, false, old_gen,
+        );
+        assert!(!page.is_null());
+        let error: serde_json::Value = serde_json::from_str(CStr::from_ptr(page).to_str().unwrap()).unwrap();
+        qlink_string_free(page);
+        assert_eq!(error["error_kind"], "scope_changed");
+        assert_eq!(error["path"], ""); // never echo a retired account's path
+        assert_eq!(qlink_client_port_forward_stop_for_tools_generation(client, 54321, old_gen), -6);
+        assert_eq!(qlink_client_file_pause_for_tools_generation(client, old_gen), -6);
+        assert!(!new_cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!((&*client).port_forwards.lock().unwrap().is_empty());
+        assert_eq!((&*client).file_cache.sessions_len(), 0);
+        assert_eq!((&*client).file_cache.in_flight_len(), 0);
+
+        // Current and legacy callers still reach ordinary argument validation
+        // without dialing: null hub is intentionally rejected by that path.
+        assert_eq!(qlink_client_file_list_for_tools_generation(
+            client, null, target.as_ptr(), null, false, out.as_mut_ptr(), out.len(), current_gen,
+        ), -2);
+        assert_eq!(qlink_client_file_list(
+            client, null, target.as_ptr(), null, false, out.as_mut_ptr(), out.len(),
+        ), -2);
+        assert_eq!(qlink_client_file_upload_for_tools_generation(
+            client, null, target.as_ptr(), null, null, false, out.as_mut_ptr(), out.len(), current_gen,
+        ), -1);
+        assert_eq!(qlink_client_file_download(
+            client, null, target.as_ptr(), null, null, false, out.as_mut_ptr(), out.len(),
+        ), -1);
+        assert_eq!(qlink_client_port_forward_start_for_tools_generation(
+            client, null, target.as_ptr(), 0, null, 0, false, out.as_mut_ptr(), out.len(), current_gen,
+        ), -2);
+        assert_eq!(qlink_client_port_forward_stop_for_tools_generation(client, 54321, current_gen), -2);
+        assert_eq!(qlink_client_file_pause_for_tools_generation(client, current_gen), 0);
+        assert!(new_cancel.load(std::sync::atomic::Ordering::Acquire));
+        let again = begin_file_transfer(&*client, current_gen).unwrap();
+        assert!(!again.load(std::sync::atomic::Ordering::Acquire));
+        qlink_client_file_pause(client); // legacy-only caller behavior remains valid
+        assert!(again.load(std::sync::atomic::Ordering::Acquire));
+        assert!(old_cancel.load(std::sync::atomic::Ordering::Acquire));
+        qlink_client_destroy(client);
+    }
+}
+
 /// Lists a remote directory over dedicated QUIC Bi-Stream (`0x03`).
 /// Writes UTF-8 JSON `{"path":"...","entries":[...]}` into `out_buf` and returns byte length (>=0),
 /// or negative error code with UTF-8 error text in `out_buf`. Call from a background thread.
@@ -4577,10 +5613,25 @@ pub unsafe extern "C" fn qlink_client_file_list(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> i32 {
+    qlink_client_file_list_for_tools_generation(client, hub_ws_url, target_device_id, remote_path, force_relay, out_buf, out_cap, qlink_client_tools_generation(client))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_list_for_tools_generation(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    force_relay: bool,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    tools_generation: u64,
+) -> i32 {
     if client.is_null() || out_buf.is_null() || out_cap == 0 {
         return -1;
     }
     let client = &*client;
+    if client.file_cache.disconnect_generation() != tools_generation { write_c_buf(out_buf, out_cap, STALE_TOOLS_SCOPE); return -6; }
     let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
         write_c_buf(out_buf, out_cap, "missing hub url");
         return -2;
@@ -4593,7 +5644,7 @@ pub unsafe extern "C" fn qlink_client_file_list(
 
     let t0 = Instant::now();
     let res = client.rt.block_on(async {
-        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let conn = resolve_file_conn(client, &hub, &target, force_relay, tools_generation).await?;
         let listed = tokio::time::timeout(
             Duration::from_secs(20),
             qlink_tools::file_transfer::list_remote_dir_with_path(&conn, &path),
@@ -4662,6 +5713,21 @@ pub unsafe extern "C" fn qlink_client_list_dir_page(
     query_utf8: *const c_char,
     force_relay: bool,
 ) -> *mut c_char {
+    qlink_client_list_dir_page_for_tools_generation(client, hub_ws_url, target_device_id, remote_path, cursor, limit, query_utf8, force_relay, qlink_client_tools_generation(client))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_list_dir_page_for_tools_generation(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    cursor: u32,
+    limit: u32,
+    query_utf8: *const c_char,
+    force_relay: bool,
+    tools_generation: u64,
+) -> *mut c_char {
     let make_err = |path: &str, kind: &str, msg: &str| -> *mut c_char {
         let payload = serde_json::json!({
             "path": path,
@@ -4679,6 +5745,7 @@ pub unsafe extern "C" fn qlink_client_list_dir_page(
         return make_err("", "io_error", "invalid client handle");
     }
     let client = &*client;
+    if client.file_cache.disconnect_generation() != tools_generation { return make_err("", "scope_changed", STALE_TOOLS_SCOPE); }
     let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.trim().is_empty()) else {
         return make_err("", "io_error", "missing hub url");
     };
@@ -4690,7 +5757,7 @@ pub unsafe extern "C" fn qlink_client_list_dir_page(
     let t0 = Instant::now();
 
     let res = client.rt.block_on(async {
-        let conn = resolve_file_conn(client, &hub, &target, force_relay)
+        let conn = resolve_file_conn(client, &hub, &target, force_relay, tools_generation)
             .await
             .map_err(|e| {
                 let msg = e.to_string();
@@ -4864,13 +5931,20 @@ pub unsafe extern "C" fn qlink_client_disable_file_host(client: *mut QlinkClient
 /// Partial data is flushed to disk so calling download/upload again resumes via BLAKE3 prefix verification.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_file_pause(client: *mut QlinkClient) {
-    if client.is_null() {
-        return;
+    let _ = qlink_client_file_pause_for_tools_generation(client, qlink_client_tools_generation(client));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_pause_for_tools_generation(
+    client: *mut QlinkClient, tools_generation: u64,
+) -> i32 {
+    let Some(client) = client.as_ref() else { return -1; };
+    match client.file_cache.with_generation(tools_generation, || {
+        let mut state = client.file_transfer_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        state.for_generation(tools_generation).store(true, std::sync::atomic::Ordering::Release);
+    }) {
+        Some(()) => 0, None => -6,
     }
-    let client = &*client;
-    client
-        .file_transfer_cancel
-        .store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Returns transferred bytes (>= 0) on success, -2 when paused (partial preserved), or -1 with UTF-8 error text in `err_buf`.
@@ -4885,10 +5959,26 @@ pub unsafe extern "C" fn qlink_client_file_download(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> i64 {
+    qlink_client_file_download_for_tools_generation(client, hub_ws_url, target_device_id, remote_path, local_path, force_relay, err_buf, err_cap, qlink_client_tools_generation(client))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_download_for_tools_generation(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    local_path: *const c_char,
+    force_relay: bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+    tools_generation: u64,
+) -> i64 {
     if client.is_null() {
         return -1;
     }
     let client = &*client;
+    if client.file_cache.disconnect_generation() != tools_generation { write_c_buf(err_buf, err_cap, STALE_TOOLS_SCOPE); return -3; }
     let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
         write_c_buf(err_buf, err_cap, "missing hub url");
         return -1;
@@ -4906,11 +5996,14 @@ pub unsafe extern "C" fn qlink_client_file_download(
         return -1;
     };
 
-    client
-        .file_transfer_cancel
-        .store(false, std::sync::atomic::Ordering::Release);
-    let cancel_flag = client.file_transfer_cancel.clone();
+    // Capture registration before accepting this generation. A concurrent logout
+    // that changes it first also makes begin_file_transfer reject the old caller.
     let event_cb = client.event_cb.clone();
+    let event_registration = capture_event_registration(&event_cb);
+    let Some(cancel_flag) = begin_file_transfer(client, tools_generation) else {
+        write_c_buf(err_buf, err_cap, STALE_TOOLS_SCOPE);
+        return -3;
+    };
     let display_name = rpath
         .rsplit(['\\', '/'])
         .next()
@@ -4924,7 +6017,7 @@ pub unsafe extern "C" fn qlink_client_file_download(
     let mut initial_offset: Option<u64> = None;
 
     let res = client.rt.block_on(async {
-        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let conn = resolve_file_conn(client, &hub, &target, force_relay, tools_generation).await?;
         let report = match qlink_tools::file_transfer::download_file_resumable_cancellable(
             &conn,
             &rpath,
@@ -4941,10 +6034,10 @@ pub unsafe extern "C" fn qlink_client_file_download(
                     last_emit = now;
                     let elapsed = now.saturating_duration_since(t0).as_secs_f64().max(0.05);
                     let speed_bps = (done.saturating_sub(base_off) as f64 / elapsed) as u64;
-                    emit_event_json(
-                        &event_cb,
+                    emit_event_json_for_registration(
+                        &event_cb, event_registration,
                         &serde_json::json!({
-                            "type": "file_progress",
+                            "type": "file_progress", "tools_generation": tools_generation,
                             "direction": "download",
                             "name": display_name,
                             "remote_path": rpath,
@@ -4976,10 +6069,10 @@ pub unsafe extern "C" fn qlink_client_file_download(
 
     match res {
         Ok(total) => {
-            emit_event_json(
-                &event_cb,
+            emit_event_json_for_registration(
+                &event_cb, event_registration,
                 &serde_json::json!({
-                    "type": "file_progress",
+                    "type": "file_progress", "tools_generation": tools_generation,
                     "direction": "download",
                     "name": display_name,
                     "remote_path": rpath,
@@ -5001,10 +6094,10 @@ pub unsafe extern "C" fn qlink_client_file_download(
         Err(e) => {
             let msg = e.to_string();
             if msg.contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR) {
-                emit_event_json(
-                    &event_cb,
+                emit_event_json_for_registration(
+                    &event_cb, event_registration,
                     &serde_json::json!({
-                        "type": "file_progress",
+                        "type": "file_progress", "tools_generation": tools_generation,
                         "direction": "download",
                         "name": display_name,
                         "remote_path": rpath,
@@ -5019,10 +6112,10 @@ pub unsafe extern "C" fn qlink_client_file_download(
                 write_c_buf(err_buf, err_cap, "PAUSED");
                 return -2;
             }
-            emit_event_json(
-                &event_cb,
+            emit_event_json_for_registration(
+                &event_cb, event_registration,
                 &serde_json::json!({
-                    "type": "file_progress",
+                    "type": "file_progress", "tools_generation": tools_generation,
                     "direction": "download",
                     "name": display_name,
                     "remote_path": rpath,
@@ -5059,10 +6152,26 @@ pub unsafe extern "C" fn qlink_client_file_upload(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> i64 {
+    qlink_client_file_upload_for_tools_generation(client, hub_ws_url, target_device_id, local_path, remote_path, force_relay, err_buf, err_cap, qlink_client_tools_generation(client))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_file_upload_for_tools_generation(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    local_path: *const c_char,
+    remote_path: *const c_char,
+    force_relay: bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+    tools_generation: u64,
+) -> i64 {
     if client.is_null() {
         return -1;
     }
     let client = &*client;
+    if client.file_cache.disconnect_generation() != tools_generation { write_c_buf(err_buf, err_cap, STALE_TOOLS_SCOPE); return -3; }
     let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
         write_c_buf(err_buf, err_cap, "missing hub url");
         return -1;
@@ -5080,11 +6189,14 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         return -1;
     };
 
-    client
-        .file_transfer_cancel
-        .store(false, std::sync::atomic::Ordering::Release);
-    let cancel_flag = client.file_transfer_cancel.clone();
+    // Capture registration before accepting this generation. A concurrent logout
+    // that changes it first also makes begin_file_transfer reject the old caller.
     let event_cb = client.event_cb.clone();
+    let event_registration = capture_event_registration(&event_cb);
+    let Some(cancel_flag) = begin_file_transfer(client, tools_generation) else {
+        write_c_buf(err_buf, err_cap, STALE_TOOLS_SCOPE);
+        return -3;
+    };
     let display_name = rpath
         .rsplit(['\\', '/'])
         .next()
@@ -5110,7 +6222,7 @@ pub unsafe extern "C" fn qlink_client_file_upload(
     let mut initial_offset: Option<u64> = None;
 
     let res = client.rt.block_on(async {
-        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
+        let conn = resolve_file_conn(client, &hub, &target, force_relay, tools_generation).await?;
         let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(&conn);
         let upload_pacer: Option<qlink_tools::BulkPaceFn> = active_coord.map(|coord| {
             Arc::new(move |bytes: usize| {
@@ -5146,10 +6258,10 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                     last_emit = now;
                     let elapsed = now.saturating_duration_since(t0).as_secs_f64().max(0.05);
                     let speed_bps = (done.saturating_sub(base_off) as f64 / elapsed) as u64;
-                    emit_event_json(
-                        &event_cb,
+                    emit_event_json_for_registration(
+                        &event_cb, event_registration,
                         &serde_json::json!({
-                            "type": "file_progress",
+                            "type": "file_progress", "tools_generation": tools_generation,
                             "direction": "upload",
                             "name": display_name,
                             "remote_path": rpath,
@@ -5181,10 +6293,10 @@ pub unsafe extern "C" fn qlink_client_file_upload(
 
     match res {
         Ok(total) => {
-            emit_event_json(
-                &event_cb,
+            emit_event_json_for_registration(
+                &event_cb, event_registration,
                 &serde_json::json!({
-                    "type": "file_progress",
+                    "type": "file_progress", "tools_generation": tools_generation,
                     "direction": "upload",
                     "name": display_name,
                     "remote_path": rpath,
@@ -5206,10 +6318,10 @@ pub unsafe extern "C" fn qlink_client_file_upload(
         Err(e) => {
             let msg = e.to_string();
             if msg.contains(qlink_tools::file_transfer::TRANSFER_PAUSED_ERR) {
-                emit_event_json(
-                    &event_cb,
+                emit_event_json_for_registration(
+                    &event_cb, event_registration,
                     &serde_json::json!({
-                        "type": "file_progress",
+                        "type": "file_progress", "tools_generation": tools_generation,
                         "direction": "upload",
                         "name": display_name,
                         "remote_path": rpath,
@@ -5224,10 +6336,10 @@ pub unsafe extern "C" fn qlink_client_file_upload(
                 write_c_buf(err_buf, err_cap, "PAUSED");
                 return -2;
             }
-            emit_event_json(
-                &event_cb,
+            emit_event_json_for_registration(
+                &event_cb, event_registration,
                 &serde_json::json!({
-                    "type": "file_progress",
+                    "type": "file_progress", "tools_generation": tools_generation,
                     "direction": "upload",
                     "name": display_name,
                     "remote_path": rpath,
@@ -5294,104 +6406,137 @@ pub unsafe extern "C" fn qlink_client_pty_open(
     rows: u16,
     force_relay: bool,
 ) -> i32 {
+    qlink_client_pty_open_with_ticket(
+        client, hub_ws_url, target_device_id, session_id, cols, rows, force_relay, 0,
+    )
+}
+
+/// The caller allocates a strictly increasing positive ticket synchronously when
+/// opening or closing a terminal (per client). Zero is for legacy-only callers.
+/// Every resulting PTY event echoes it verbatim. This lets the caller reject old
+/// events already queued for UI delivery before the native epoch was invalidated.
+/// The ticket is local correlation only, never a Host capability or session id.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_open_with_ticket(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    session_id: *const c_char,
+    cols: u16,
+    rows: u16,
+    force_relay: bool,
+    request_ticket: u64,
+) -> i32 {
     if client.is_null() {
         return -1;
     }
     let client = &*client;
-    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
-        return -2;
-    };
-    let Some(target) = read_c_str(target_device_id).filter(|s| !s.is_empty()) else {
-        return -3;
-    };
-    let sid = read_c_str(session_id)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "mobile-main".into());
+    let tools_generation = client.file_cache.disconnect_generation();
+    let hub = read_c_str(hub_ws_url).filter(|s| !s.is_empty());
+    let target = read_c_str(target_device_id).filter(|s| !s.is_empty());
+    // A new caller ticket supersedes its predecessor even if input validation
+    // ultimately fails. Legacy-only invalid calls retain their old no-op semantics.
+    if request_ticket == 0 {
+        if hub.is_none() { return -2; }
+        if target.is_none() { return -3; }
+    }
 
-    // Close any prior PTY session
-    if let Some(old) = client.active_pty.lock().unwrap().take() {
+    // Linearize close/reopen against the currently blocked dial and running reader.
+    let (old, mut epoch_rx, epoch) = {
+        let mut active = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
+        if !accept_pty_request_ticket(client, request_ticket) {
+            return -6; // older/duplicate call; MUST NOT cancel the accepted PTY
+        }
+        client.pty_epoch.send_modify(|e| *e = e.saturating_add(1));
+        let rx = client.pty_epoch.subscribe();
+        let epoch = *rx.borrow();
+        (active.take(), rx, epoch)
+    };
+    if let Some(old) = old {
         let _ = old.tx.try_send(PtyOutbound::Close);
         old.task.abort();
     }
+    let Some(hub) = hub else { return -2; };
+    let Some(target) = target else { return -3; };
+    let sid = read_c_str(session_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mobile-main".into());
 
     let (tx, mut rx) = mpsc::channel::<PtyOutbound>(128);
     let event_cb = client.event_cb.clone();
     let cols_c = cols.clamp(40, 240);
     let rows_c = rows.clamp(12, 80);
-
-    // Resolve QUIC connection (reusing active desktop/bulk session, with stale-cache recovery + 10s attach timeout)
     let sid_task = sid.clone();
-    let hub_c = hub.clone();
-    let target_c = target.clone();
-    let conn_first = match client
-        .rt
-        .block_on(resolve_file_conn(client, &hub, &target, force_relay))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            emit_event_json(
-                &event_cb,
-                &serde_json::json!({
-                    "type": "pty_error",
-                    "session_id": sid,
-                    "error": e.to_string(),
-                }),
-            );
-            return -4;
-        }
-    };
-    let attach_first = client.rt.block_on(async {
-        match tokio::time::timeout(
-            Duration::from_secs(10),
-            qlink_tools::terminal::RemoteTerminalClient::attach(&conn_first, &sid_task, cols_c, rows_c, None),
-        )
-        .await
-        {
-            Ok(Ok(t)) => Ok(t),
-            first_fail => {
-                // Stale cached bulk connection or missing BindBulk capability -> invalidate & retry once
-                invalidate_file_cache_if_matches(client, &conn_first).await;
-                let fresh_conn = resolve_file_conn(client, &hub_c, &target_c, force_relay).await?;
+    emit_pty_event(&event_cb, &epoch_rx, epoch, request_ticket, serde_json::json!({
+        "type": "pty_opening", "session_id": sid,
+    }));
+
+    // All dial and attach phases share one deadline, including the sole retry.
+    // A new open or explicit close cancels an in-flight operation without installing
+    // its task or broadcasting stale ready/error events.
+    let deadline = tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET;
+    let attach = client.rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = epoch_rx.changed() => None,
+            result = tokio::time::timeout_at(deadline, async {
+                let conn = resolve_file_conn(client, &hub, &target, force_relay, tools_generation).await
+                    .map_err(|e| ("connection_failed", e))?;
+                let first = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    qlink_tools::terminal::RemoteTerminalClient::attach(&conn, &sid_task, cols_c, rows_c, None),
+                ).await;
+                match first {
+                    Ok(Ok(term)) => return Ok(term),
+                    Ok(Err(e)) if e.downcast_ref::<qlink_tools::terminal::TerminalAttachRejected>().is_some() =>
+                        return Err(("terminal_attach_rejected", e)),
+                    _ => {},
+                }
+
+                invalidate_file_cache_if_matches(client, &conn).await;
+                let fresh = resolve_file_conn(client, &hub, &target, force_relay, tools_generation).await
+                    .map_err(|e| ("connection_failed", e))?;
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    qlink_tools::terminal::RemoteTerminalClient::attach(&fresh_conn, &sid_task, cols_c, rows_c, None),
-                )
-                .await
-                {
-                    Ok(Ok(t)) => Ok(t),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err(anyhow::anyhow!("连接远程终端超时（10s），请确认被控端已允许远程终端")),
+                    qlink_tools::terminal::RemoteTerminalClient::attach(&fresh, &sid_task, cols_c, rows_c, None),
+                ).await {
+                    Ok(Ok(term)) => Ok(term),
+                    Ok(Err(e)) if e.downcast_ref::<qlink_tools::terminal::TerminalAttachRejected>().is_some() =>
+                        Err(("terminal_attach_rejected", e)),
+                    Ok(Err(e)) => Err(("terminal_attach_failed", e)),
+                    Err(_) => Err(("terminal_attach_failed", anyhow::anyhow!("连接远程终端超时，请确认被控端已允许远程终端"))),
                 }
-                .or_else(|e2| match first_fail {
-                    Ok(Err(e1)) => Err(anyhow::anyhow!("{e2} (初次: {e1})")),
-                    _ => Err(e2),
-                })
-            }
+            }) => Some(result),
         }
     });
-    let mut term = match attach_first {
-        Ok(t) => t,
-        Err(e) => {
-            emit_event_json(
-                &event_cb,
-                &serde_json::json!({
-                    "type": "pty_error",
-                    "session_id": sid_task,
-                    "error": e.to_string(),
-                }),
-            );
+
+    let mut term = match attach {
+        None => return -6,
+        Some(Ok(Ok(term))) => term,
+        Some(Ok(Err((kind, error)))) => {
+            emit_pty_event(&event_cb, &epoch_rx, epoch, request_ticket, serde_json::json!({
+                "type": "pty_error", "session_id": sid_task,
+                "error_kind": kind, "error": error.to_string(),
+            }));
+            return if kind == "connection_failed" { -4 } else { -5 };
+        }
+        Some(Err(_)) => {
+            emit_pty_event(&event_cb, &epoch_rx, epoch, request_ticket, serde_json::json!({
+                "type": "pty_error", "session_id": sid_task,
+                "error_kind": "terminal_timeout", "error": "远程终端连接超时（总时限）",
+            }));
             return -5;
         }
     };
 
+    let current_epoch = epoch_rx.clone();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
     let task = client.rt.spawn(async move {
-        emit_event_json(
-            &event_cb,
-            &serde_json::json!({
-                "type": "pty_ready",
-                "session_id": sid_task,
-            }),
-        );
+        if start_rx.await.is_err() { return; }
+        // RemoteTerminalClient::attach returns only after OP_ATTACHED (server ACK).
+        emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+            "type": "pty_ready", "session_id": sid_task,
+        }));
 
         loop {
             tokio::select! {
@@ -5400,66 +6545,238 @@ pub unsafe extern "C" fn qlink_client_pty_open(
                         Ok(Some(qlink_tools::terminal::TerminalEvent::Scrollback(bytes)))
                         | Ok(Some(qlink_tools::terminal::TerminalEvent::Output(bytes))) => {
                             let text = strip_ansi_csi(&String::from_utf8_lossy(&bytes));
-                            emit_event_json(&event_cb, &serde_json::json!({
-                                "type": "pty_output",
-                                "session_id": sid_task,
+                            emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                                "type": "pty_output", "session_id": sid_task,
                                 "data": text,
                             }));
                         }
                         Ok(Some(qlink_tools::terminal::TerminalEvent::Error(err))) => {
-                            emit_event_json(&event_cb, &serde_json::json!({
-                                "type": "pty_error",
-                                "session_id": sid_task,
-                                "error": err,
+                            emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                                "type": "pty_error", "session_id": sid_task,
+                                "error_kind": "terminal_remote_error", "error": err,
                             }));
                             break;
                         }
                         Ok(Some(qlink_tools::terminal::TerminalEvent::Exited(code))) => {
-                            emit_event_json(&event_cb, &serde_json::json!({
-                                "type": "pty_exit",
-                                "session_id": sid_task,
+                            // The process explicitly exited; only this opcode supplies an exit code.
+                            emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                                "type": "pty_exit", "session_id": sid_task,
                                 "code": code,
                             }));
                             break;
                         }
-                        Ok(None) | Err(_) => {
-                            emit_event_json(&event_cb, &serde_json::json!({
-                                "type": "pty_exit",
-                                "session_id": sid_task,
-                                "code": 0,
+                        Ok(None) => {
+                            emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                                "type": "pty_error", "session_id": sid_task,
+                                "error_kind": "terminal_stream_closed", "error": "远程终端连接已关闭",
+                            }));
+                            break;
+                        }
+                        Err(e) => {
+                            emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                                "type": "pty_error", "session_id": sid_task,
+                                "error_kind": "terminal_stream_failed", "error": e.to_string(),
                             }));
                             break;
                         }
                     }
                 }
                 cmd = rx.recv() => {
-                    match cmd {
-                        Some(PtyOutbound::Write(data)) => {
-                            if term.write_input(&data).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(PtyOutbound::Resize(c, r)) => {
-                            let _ = term.resize(c, r).await;
-                        }
+                    let result = match cmd {
+                        Some(PtyOutbound::Write(data)) => term.write_input(&data).await,
+                        Some(PtyOutbound::Resize(c, r)) => term.resize(c, r).await,
                         Some(PtyOutbound::Close) | None => {
                             let _ = term.detach().await;
                             break;
                         }
+                    };
+                    if let Err(e) = result {
+                        emit_pty_event(&event_cb, &current_epoch, epoch, request_ticket, serde_json::json!({
+                            "type": "pty_error", "session_id": sid_task,
+                            "error_kind": "terminal_stream_failed", "error": e.to_string(),
+                        }));
+                        break;
                     }
                 }
             }
         }
     });
 
-    *client.active_pty.lock().unwrap() = Some(ActivePtySession { tx, task });
+    {
+        let mut active = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
+        if *epoch_rx.borrow() != epoch {
+            task.abort();
+            return -6;
+        }
+        *active = Some(ActivePtySession { request_ticket, tx, task });
+    }
+    let _ = start_tx.send(());
     0
+}
+
+/// Caller must hold active_pty for the ticket update and subsequent epoch change
+/// as one transaction. Zero preserves legacy-only clients but never cancels a
+/// ticketed request (including one explicitly closed before its IO starts).
+fn accept_pty_request_ticket(client: &QlinkClient, ticket: u64) -> bool {
+    let mut high = client.pty_request_high_water.load(std::sync::atomic::Ordering::Relaxed);
+    if !advance_pty_request_ticket(&mut high, ticket) { return false; }
+    client.pty_request_high_water.store(high, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+fn advance_pty_request_ticket(high: &mut u64, ticket: u64) -> bool {
+    if ticket == 0 { return *high == 0; }
+    if ticket <= *high { return false; }
+    *high = ticket;
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn pty_request_tickets_preserve_caller_order_and_reject_legacy_interference() {
+    let mut high = 0;
+    assert!(advance_pty_request_ticket(&mut high, 0)); // old API, before any ticket
+    assert!(advance_pty_request_ticket(&mut high, 0));
+    // New open B arrives before old open A.
+    assert!(advance_pty_request_ticket(&mut high, 2));
+    assert!(!advance_pty_request_ticket(&mut high, 1));
+    assert!(!advance_pty_request_ticket(&mut high, 2)); // duplicate
+    assert!(!advance_pty_request_ticket(&mut high, 0)); // old ABI cannot close/replace B
+    // Close is itself a new request: old queued open cannot resurrect afterwards.
+    assert!(advance_pty_request_ticket(&mut high, 4));
+    assert!(!advance_pty_request_ticket(&mut high, 3));
+    assert!(!advance_pty_request_ticket(&mut high, 0));
+    assert!(advance_pty_request_ticket(&mut high, 5)); // next real open works
+    assert!(!advance_pty_request_ticket(&mut high, 4)); // delayed close cannot kill it
+    assert_eq!(high, 5);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn delayed_pty_input_and_resize_cannot_cross_target_ticket() {
+    let (old_tx, mut old_rx) = mpsc::channel(4);
+    let old = ActivePtySession {
+        request_ticket: 10,
+        tx: old_tx,
+        task: tokio::spawn(std::future::pending::<()>()),
+    };
+    let active = Arc::new(Mutex::new(old));
+    let captured_old = active.clone();
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    let late = tokio::spawn(async move {
+        wait.await.unwrap();
+        // The operation captured ticket 10 before the user switched targets.
+        let pty = captured_old.lock().unwrap();
+        (
+            pty.send_if_matches(10, PtyOutbound::Write(b"old command".to_vec())),
+            pty.send_if_matches(10, PtyOutbound::Resize(111, 33)),
+            pty.send_if_matches(0, PtyOutbound::Write(b"legacy command".to_vec())),
+            pty.send_if_matches(0, PtyOutbound::Resize(99, 22)),
+        )
+    });
+    let (new_tx, mut new_rx) = mpsc::channel(4);
+    let previous = {
+        let mut slot = active.lock().unwrap();
+        std::mem::replace(&mut *slot, ActivePtySession {
+            request_ticket: 12,
+            tx: new_tx,
+            task: tokio::spawn(std::future::pending::<()>()),
+        })
+    };
+    previous.task.abort();
+    drop(previous);
+    go.send(()).unwrap();
+    assert_eq!(late.await.unwrap(), (false, false, false, false));
+    assert!(old_rx.try_recv().is_err());
+    assert!(matches!(new_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    {
+        let pty = active.lock().unwrap();
+        assert!(pty.send_if_matches(12, PtyOutbound::Write(b"new command".to_vec())));
+        assert!(pty.send_if_matches(12, PtyOutbound::Resize(80, 24)));
+        pty.task.abort();
+    }
+    assert!(matches!(new_rx.try_recv(), Ok(PtyOutbound::Write(data)) if data.as_slice() == b"new command"));
+    assert!(matches!(new_rx.try_recv(), Ok(PtyOutbound::Resize(80, 24))));
+
+    // Legacy-only callers still have their original write/resize behavior.
+    let (legacy_tx, mut legacy_rx) = mpsc::channel(2);
+    let legacy = ActivePtySession {
+        request_ticket: 0,
+        tx: legacy_tx,
+        task: tokio::spawn(std::future::pending::<()>()),
+    };
+    assert!(!legacy.send_if_matches(12, PtyOutbound::Write(b"reject".to_vec())));
+    assert!(legacy.send_if_matches(0, PtyOutbound::Write(b"legacy".to_vec())));
+    assert!(legacy.send_if_matches(0, PtyOutbound::Resize(80, 24)));
+    assert!(matches!(legacy_rx.try_recv(), Ok(PtyOutbound::Write(data)) if data.as_slice() == b"legacy"));
+    assert!(matches!(legacy_rx.try_recv(), Ok(PtyOutbound::Resize(80, 24))));
+    legacy.task.abort();
+}
+
+fn emit_pty_event(
+    callback: &Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
+    current: &tokio::sync::watch::Receiver<u64>,
+    epoch: u64,
+    request_ticket: u64,
+    mut event: serde_json::Value,
+) {
+    if *current.borrow() != epoch { return; }
+    event["pty_epoch"] = serde_json::json!(epoch);
+    event["request_ticket"] = serde_json::json!(request_ticket);
+    emit_event_json(callback, &event);
+}
+
+#[cfg(test)]
+#[test]
+fn pty_epoch_rejects_superseded_events() {
+    let (epoch_tx, epoch_rx) = tokio::sync::watch::channel(1u64);
+    let received = Mutex::new(Vec::<serde_json::Value>::new());
+    unsafe extern "C" fn capture(user: *mut c_void, event: *const c_char) {
+        let received = &*(user as *const Mutex<Vec<serde_json::Value>>);
+        let event: serde_json::Value = serde_json::from_str(CStr::from_ptr(event).to_str().unwrap()).unwrap();
+        received.lock().unwrap().push(event);
+    }
+    let cb = Arc::new(std::sync::RwLock::new(Some(EventCallbackSlot {
+        generation: 1,
+        user_data: (&received as *const _) as usize,
+        cb: Some(capture),
+    })));
+    emit_pty_event(&cb, &epoch_rx, 1, 101, serde_json::json!({"type":"pty_opening"}));
+    epoch_tx.send_replace(2);
+    emit_pty_event(&cb, &epoch_rx, 1, 101, serde_json::json!({"type":"pty_ready"}));
+    emit_pty_event(&cb, &epoch_rx, 2, 102, serde_json::json!({"type":"pty_ready"}));
+    // The older opening was already delivered and cannot be revoked. Its
+    // original ticket lets the UI distinguish it from the next request even
+    // if UI dispatch is delayed. Neither remote event data nor epoch overwrites it.
+    emit_pty_event(&cb, &epoch_rx, 2, 102, serde_json::json!({
+        "type":"pty_output", "request_ticket":999, "pty_epoch":999,
+    }));
+    emit_pty_event(&cb, &epoch_rx, 2, 0, serde_json::json!({"type":"pty_ready"}));
+    let events = received.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["pty_epoch"], 1);
+    assert_eq!(events[0]["request_ticket"], 101);
+    assert_eq!(events[1]["pty_epoch"], 2);
+    assert_eq!(events[1]["request_ticket"], 102);
+    assert_eq!(events[2]["request_ticket"], 102);
+    assert_eq!(events[2]["pty_epoch"], 2);
+    assert_eq!(events[3]["request_ticket"], 0);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_pty_write(
     client: *mut QlinkClient,
     utf8_data: *const c_char,
+) -> i32 {
+    qlink_client_pty_write_with_ticket(client, utf8_data, 0)
+}
+
+/// Apply input only to the exact open ticket captured when the user sent it.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_write_with_ticket(
+    client: *mut QlinkClient,
+    utf8_data: *const c_char,
+    request_ticket: u64,
 ) -> i32 {
     if client.is_null() {
         return -1;
@@ -5469,7 +6786,7 @@ pub unsafe extern "C" fn qlink_client_pty_write(
     };
     let client = &*client;
     if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
-        if pty.tx.try_send(PtyOutbound::Write(data.into_bytes())).is_ok() {
+        if pty.send_if_matches(request_ticket, PtyOutbound::Write(data.into_bytes())) {
             return 0;
         }
     }
@@ -5482,16 +6799,25 @@ pub unsafe extern "C" fn qlink_client_pty_resize(
     cols: u16,
     rows: u16,
 ) -> i32 {
+    qlink_client_pty_resize_with_ticket(client, cols, rows, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_resize_with_ticket(
+    client: *mut QlinkClient,
+    cols: u16,
+    rows: u16,
+    request_ticket: u64,
+) -> i32 {
     if client.is_null() {
         return -1;
     }
     let client = &*client;
     if let Some(pty) = client.active_pty.lock().unwrap().as_ref() {
-        if pty
-            .tx
-            .try_send(PtyOutbound::Resize(cols.clamp(40, 240), rows.clamp(12, 80)))
-            .is_ok()
-        {
+        if pty.send_if_matches(
+            request_ticket,
+            PtyOutbound::Resize(cols.clamp(40, 240), rows.clamp(12, 80)),
+        ) {
             return 0;
         }
     }
@@ -5500,11 +6826,28 @@ pub unsafe extern "C" fn qlink_client_pty_resize(
 
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_pty_close(client: *mut QlinkClient) {
+    qlink_client_pty_close_with_ticket(client, 0);
+}
+
+/// Explicit PTY cancellation is a caller-ordered request too. A delayed close
+/// cannot take the place of a newer open; a close arriving before an older
+/// queued open advances the fence so that old open never starts.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_pty_close_with_ticket(
+    client: *mut QlinkClient,
+    request_ticket: u64,
+) {
     if client.is_null() {
         return;
     }
     let client = &*client;
-    if let Some(pty) = client.active_pty.lock().unwrap().take() {
+    let active = {
+        let mut guard = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
+        if !accept_pty_request_ticket(client, request_ticket) { return; }
+        client.pty_epoch.send_modify(|e| *e = e.saturating_add(1));
+        guard.take()
+    };
+    if let Some(pty) = active {
         let _ = pty.tx.try_send(PtyOutbound::Close);
         pty.task.abort();
     }
@@ -5524,10 +6867,27 @@ pub unsafe extern "C" fn qlink_client_port_forward_start(
     out_buf: *mut c_char,
     out_cap: usize,
 ) -> i32 {
+    qlink_client_port_forward_start_for_tools_generation(client, hub_ws_url, target_device_id, local_port, remote_host, remote_port, force_relay, out_buf, out_cap, qlink_client_tools_generation(client))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_port_forward_start_for_tools_generation(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    local_port: u16,
+    remote_host: *const c_char,
+    remote_port: u16,
+    force_relay: bool,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    tools_generation: u64,
+) -> i32 {
     if client.is_null() {
         return -1;
     }
     let client = &*client;
+    if client.file_cache.disconnect_generation() != tools_generation { write_c_buf(out_buf, out_cap, STALE_TOOLS_SCOPE); return -6; }
     let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.is_empty()) else {
         write_c_buf(out_buf, out_cap, "missing hub url");
         return -2;
@@ -5546,15 +6906,41 @@ pub unsafe extern "C" fn qlink_client_port_forward_start(
 
     let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
     let res = client.rt.block_on(async {
-        let conn = resolve_file_conn(client, &hub, &target, force_relay).await?;
-        qlink_tools::port_forward::start_local_port_forward(conn, bind, rhost, remote_port).await
+        let resolved = resolve_file_conn_with_scope(client, &hub, &target, force_relay, tools_generation).await?;
+        if client.file_cache.disconnect_generation() != tools_generation {
+            anyhow::bail!("client disconnected");
+        }
+        let handle = qlink_tools::port_forward::start_local_port_forward(resolved.conn, bind, rhost, remote_port).await?;
+        Ok::<_, anyhow::Error>((handle, resolved.bound_primary_sid, resolved.bound_path_epoch))
     });
 
     match res {
-        Ok(handle) => {
+        Ok((handle, bound_primary_sid, bound_path_epoch)) => {
             let bound_port = handle.local_addr().port();
             let info = format!("127.0.0.1:{} -> {}", bound_port, handle.remote_target());
-            client.port_forwards.lock().unwrap().insert(bound_port, handle);
+            let old = {
+                // Hold desktop and forward map locks in the same order as full
+                // disconnect so generation check + installation is atomic.
+                let desktop = client.active.lock().unwrap_or_else(|e| e.into_inner());
+                let mut forwards = client.port_forwards.lock().unwrap_or_else(|e| e.into_inner());
+                let current_sid = desktop.as_ref()
+                    .and_then(|active| active.live_session_id.lock().ok().and_then(|g| g.clone()));
+                let current_epoch = desktop.as_ref().and_then(|active| active.live_path_epoch.lock().ok()
+                    .and_then(|g| g.as_ref().map(|epoch| epoch.load(std::sync::atomic::Ordering::Acquire))))
+                    .unwrap_or(0);
+                if !forward_scope_can_install(
+                    tools_generation, client.file_cache.disconnect_generation(),
+                    bound_primary_sid.as_deref(), bound_path_epoch, current_sid.as_deref(), current_epoch,
+                ) {
+                    drop(forwards);
+                    drop(desktop);
+                    handle.stop();
+                    write_c_buf(out_buf, out_cap, "client disconnected or desktop path changed");
+                    return -5;
+                }
+                forwards.insert(bound_port, ActivePortForward { handle, bound_primary_sid })
+            };
+            if let Some(old) = old { old.handle.stop(); }
             write_c_buf(out_buf, out_cap, &info);
             bound_port as i32
         }
@@ -5570,42 +6956,97 @@ pub unsafe extern "C" fn qlink_client_port_forward_stop(
     client: *mut QlinkClient,
     local_port: u16,
 ) -> i32 {
-    if client.is_null() {
-        return -1;
-    }
-    let client = &*client;
-    if let Some(handle) = client.port_forwards.lock().unwrap().remove(&local_port) {
-        handle.stop();
-        return 0;
-    }
-    -2
+    qlink_client_port_forward_stop_for_tools_generation(client, local_port, qlink_client_tools_generation(client))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qlink_client_disconnect(client: *mut QlinkClient) {
-    if client.is_null() {
-        return;
-    }
+pub unsafe extern "C" fn qlink_client_port_forward_stop_for_tools_generation(
+    client: *mut QlinkClient,
+    local_port: u16,
+    tools_generation: u64,
+) -> i32 {
+    let Some(client) = client.as_ref() else { return -1; };
+    let entry = {
+        // Full logout holds this same map lock while advancing pool generation.
+        let mut forwards = client.port_forwards.lock().unwrap_or_else(|e| e.into_inner());
+        if client.file_cache.disconnect_generation() != tools_generation { return -6; }
+        forwards.remove(&local_port)
+    };
+    if let Some(entry) = entry {
+        entry.handle.stop();
+        0
+    } else { -2 }
+}
+
+/// Stop the desktop without cancelling independently authenticated tools.
+/// Tools bound to this primary SID, or sharing its live QUIC connection, are
+/// invalidated and must obtain a new grant rather than crossing scopes.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_disconnect_desktop(client: *mut QlinkClient) {
+    if client.is_null() { return; }
     let client = &*client;
-    // Release `client.active` lock BEFORE calling `stop_active_session` (which locks `live_cb`),
-    // eliminating AB-BA deadlock when a callback synchronously invokes `qlink_client_request_idr` etc.!
-    let active_opt = {
+    let active = {
         let mut guard = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        client.connection_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        client.auto_test_cancel.store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut snap) = client.latest_snap.lock() {
+            *snap = None;
+        }
         guard.take()
     };
-    if let Some(active) = active_opt {
-        stop_active_session(active);
+    if let Some(old) = active {
+        stop_desktop_session(client, old);
     }
-    let pty_opt = {
-        let mut guard = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
+}
+
+/// Explicit full-client disconnect (logout/dispose). Capture ALL old resources
+/// and advance their generations at one lock-ordered linearization point,
+/// before stopping any possibly blocking callback/task. Delayed cleanup of an
+/// old request cannot take a newer independently opened PTY or cached dial.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_disconnect(client: *mut QlinkClient) {
+    if client.is_null() { return; }
+    let client = &*client;
+    let (active, pty, stale_files, stale_forwards) = {
+        // Lock order: desktop -> PTY -> port forwards -> short-lived file pool state.
+        // Never hold these locks while stopping callbacks or closing connections.
+        let mut desktop = client.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pty_guard = client.active_pty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut forwards = client.port_forwards.lock().unwrap_or_else(|e| e.into_inner());
+        client.connection_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        client.auto_test_cancel.store(true, std::sync::atomic::Ordering::Release);
+        client.pty_epoch.send_modify(|e| *e = e.saturating_add(1));
+        if let Ok(mut snap) = client.latest_snap.lock() {
+            *snap = None;
+        }
+        let old_files = client.file_cache.drain_all_sessions();
+        {
+            let generation = client.file_cache.disconnect_generation();
+            let mut cancel = client.file_transfer_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cancel.for_generation(generation);
+        }
+        let old_forwards = forwards.drain().map(|(_, entry)| entry).collect::<Vec<_>>();
+        (desktop.take(), pty_guard.take(), old_files, old_forwards)
     };
-    if let Some(pty) = pty_opt {
-        let _ = pty.tx.try_send(PtyOutbound::Close);
-        pty.task.abort();
+    // Close the retiring transport (and any fallback tool streams sharing it)
+    // without waiting for callback invalidation. Callbacks remain valid until
+    // stop_active_session finishes below.
+    if let Some(ref old) = active {
+        if let Some(conn) = old.live_conn.lock().ok().and_then(|g| g.clone()) {
+            conn.close(0u32.into(), b"full client disconnect");
+        }
     }
-    for stale in client.file_cache.drain_all_sessions() {
+    if let Some(old) = pty {
+        let _ = old.tx.try_send(PtyOutbound::Close);
+        old.task.abort();
+    }
+    for stale in stale_files {
         stale.session.conn.close(0u32.into(), b"client disconnect");
+    }
+    for entry in stale_forwards { entry.handle.stop(); }
+    if let Some(old) = active {
+        // All captured tools disposed, no late scan of a replacement account.
+        stop_active_session(old);
     }
 }
 
@@ -5627,6 +7068,25 @@ pub unsafe extern "C" fn qlink_client_record_output(client: *mut QlinkClient, ev
         }
     }
 }
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_record_output_for_transport(
+    client: *mut QlinkClient, event: u32, age_ns: u64,
+    connection_epoch: u64, transport_attempt: u64,
+) {
+    let Some(client) = client.as_ref() else { return; };
+    let tracker = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| lane.latency.clone()).flatten();
+    if let Some(tracker) = tracker {
+        if let Ok(mut lt) = tracker.lock() {
+            match event {
+                1 => lt.record_displayed(Duration::from_nanos(age_ns)),
+                2 => lt.record_merged_output(),
+                3 => lt.record_decoded_output(),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Records decoder timing and surface submission timing when available.
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_record_decode_present(
@@ -5656,6 +7116,25 @@ pub unsafe extern "C" fn qlink_client_record_decode_present(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qlink_client_record_decode_present_for_transport(
+    client: *mut QlinkClient, dec_ms: f32, submit_ms: f32,
+    connection_epoch: u64, transport_attempt: u64,
+) {
+    let Some(client) = client.as_ref() else { return; };
+    let tracker = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| lane.latency.clone()).flatten();
+    if let Some(tracker) = tracker {
+        if let Ok(mut lt) = tracker.lock() {
+            if dec_ms.is_finite() && dec_ms > 0.0 {
+                lt.record_decode_ms(dec_ms.clamp(0.05, 500.0));
+            }
+            if submit_ms.is_finite() && submit_ms > 0.0 {
+                lt.record_present_ms(submit_ms.clamp(0.05, 500.0), None);
+            }
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qlink_client_record_local_drop(client: *mut QlinkClient, count: u32) {
     if client.is_null() {
         return;
@@ -5671,6 +7150,21 @@ pub unsafe extern "C" fn qlink_client_record_local_drop(client: *mut QlinkClient
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qlink_client_record_local_drop_for_transport(
+    client: *mut QlinkClient, count: u32, connection_epoch: u64, transport_attempt: u64,
+) {
+    let Some(client) = client.as_ref() else { return; };
+    if count == 0 { return; }
+    let drops = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| lane.local_drops.clone()).flatten();
+    if let Some(counter) = drops {
+        let _ = counter.fetch_update(
+            std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+            |old| Some(old.saturating_add(count)),
+        );
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
     if client.is_null() {
         return;
@@ -5679,11 +7173,6 @@ pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
         let c = &*client;
         if let Ok(mut g) = c.event_cb.write() {
             *g = None;
-        }
-        if let Ok(mut pf) = c.port_forwards.lock() {
-            for (_, h) in pf.drain() {
-                h.stop();
-            }
         }
     }
     qlink_client_disable_file_host(client);
@@ -6595,6 +8084,7 @@ mod tests {
         });
         let ud = &*st as *const State as usize;
         let slot = Arc::new(std::sync::RwLock::new(Some(EventCallbackSlot {
+            generation: 1,
             user_data: ud,
             cb: Some(slow_cb),
         })));
@@ -7553,7 +9043,7 @@ mod tests {
             let release_dial = Arc::new(tokio::sync::Notify::new());
             let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
 
-            let key = file_conn_pool_key("QL-DISC", false);
+            let key = file_conn_pool_key("QL-DISC", false, "test-hub");
 
             // Start leader dial and block it inside network I/O.
             let p_leader = pool.clone();
@@ -7637,8 +9127,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let pool: Arc<FileConnPool<Arc<String>, Arc<String>>> = Arc::new(FileConnPool::new());
-            let direct_key = file_conn_pool_key("QL-SAME", false);
-            let relay_key = file_conn_pool_key("QL-SAME", true);
+            let direct_key = file_conn_pool_key("QL-SAME", false, "test-hub");
+            let relay_key = file_conn_pool_key("QL-SAME", true, "test-hub");
             assert_ne!(direct_key, relay_key);
 
             let barrier = Arc::new(tokio::sync::Barrier::new(2));

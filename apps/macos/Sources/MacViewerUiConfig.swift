@@ -788,11 +788,16 @@ final class MacRemoteSessionState: ObservableObject {
     @Published var hostUpdateFailed: Bool = false
     @Published var hostUpdateAwaitingReconnect: Bool = false
     @Published var hostUpdateSawDisconnect: Bool = false
+    private(set) var hostUpdateStartingVersion: String = ""
+    private(set) var hostUpdateExpectedVersion: String = ""
     private var feedbackClearTask: Task<Void, Never>?
     private var powerConfirmClearTask: Task<Void, Never>?
     private var hostUpdateAckTask: Task<Void, Never>?
 
     func startRemoteHostUpdate(bridge: QlinkBridge) {
+        guard bridge.isConnected, !hostUpdateActive else { return }
+        hostUpdateStartingVersion = bridge.hostAppVersion
+        hostUpdateExpectedVersion = ""
         hostUpdateAckTask?.cancel()
         hostUpdateActive = true
         hostUpdateFailed = false
@@ -821,6 +826,28 @@ final class MacRemoteSessionState: ObservableObject {
         hostUpdateStatusText = ""
         hostUpdateProgress = 0
         hostUpdateStageIndex = 0
+        hostUpdateStartingVersion = ""
+        hostUpdateExpectedVersion = ""
+    }
+
+    // A resumed transport is not evidence that the update installed.
+    static func updateVersionComponents(_ raw: String) -> [Int]? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("v") || value.hasPrefix("V") { value.removeFirst() }
+        let pieces = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard (2...4).contains(pieces.count), pieces.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
+        let nums = pieces.compactMap { Int($0) }
+        guard nums.count == pieces.count else { return nil }
+        return nums + Array(repeating: 0, count: 4 - nums.count)
+    }
+
+    func isHostUpdateVersionVerified(_ current: String) -> Bool {
+        guard let installed = Self.updateVersionComponents(current) else { return false }
+        if let expected = Self.updateVersionComponents(hostUpdateExpectedVersion) {
+            return !installed.lexicographicallyPrecedes(expected)
+        }
+        guard let starting = Self.updateVersionComponents(hostUpdateStartingVersion) else { return false }
+        return starting.lexicographicallyPrecedes(installed)
     }
 
     static func formatUnlockFailureMessage(_ rawDetail: String) -> String {
@@ -847,6 +874,19 @@ final class MacRemoteSessionState: ObservableObject {
     }
 
     func handleHostStatusMessage(_ msg: String) {
+        switch msg {
+        case "input_handoff_pending":
+            showFeedback("等待上一会话安全释放输入，请稍后重试")
+            return
+        case "input_release_pending":
+            showFeedback("正在安全释放按键，暂缓输入")
+            return
+        case "input_handoff_resolved":
+            showFeedback("上一会话输入释放完成")
+            return
+        default: break
+        }
+
         if msg.hasPrefix("unlock_failed:") {
             let detail = String(msg.dropFirst("unlock_failed:".count))
             feedbackClearTask?.cancel()
@@ -871,23 +911,29 @@ final class MacRemoteSessionState: ObservableObject {
             return
         }
         if msg.hasPrefix("host_update:") {
-            hostUpdateAckTask?.cancel()
-            hostUpdateAckTask = nil
+            guard hostUpdateActive, !hostUpdateFailed else { return }
             let parts = msg.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
             let phase = parts.count > 1 ? parts[1] : ""
-            let pct = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+            guard ["checking", "up_to_date", "downloading", "verifying", "installing", "restarting", "error"].contains(phase) else { return }
+            hostUpdateAckTask?.cancel()
+            hostUpdateAckTask = nil
+            let rawPct = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+            let pct = rawPct.isFinite ? min(100, max(0, rawPct)) : 0
             let detail = parts.count > 3 ? parts[3] : ""
             switch phase {
             case "checking":
+                guard hostUpdateStageIndex == 0 else { return }
                 hostUpdateActive = true
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 0
                 hostUpdateProgress = 0.08
                 hostUpdateStatusText = "正在检查最新版本..."
             case "up_to_date":
+                guard hostUpdateStageIndex == 0 else { return }
                 dismissRemoteHostUpdate()
                 showFeedback(detail.isEmpty ? "被控端已是最新版本" : "被控端已是最新版本 v\(detail)")
             case "downloading":
+                guard hostUpdateStageIndex <= 1 else { return }
                 hostUpdateActive = true
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 1
@@ -895,12 +941,15 @@ final class MacRemoteSessionState: ObservableObject {
                 let pctInt = Int(pct.rounded())
                 hostUpdateStatusText = detail.isEmpty ? "正在下载更新包 (\(pctInt)%)" : "正在下载 v\(detail) (\(pctInt)%)"
             case "verifying":
+                guard hostUpdateStageIndex <= 2 else { return }
                 hostUpdateActive = true
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 2
                 hostUpdateProgress = 0.92
                 hostUpdateStatusText = "正在校验安装包..."
             case "installing":
+                guard hostUpdateStageIndex <= 3 else { return }
+                if Self.updateVersionComponents(detail) != nil { hostUpdateExpectedVersion = detail }
                 hostUpdateActive = true
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 3
@@ -908,6 +957,7 @@ final class MacRemoteSessionState: ObservableObject {
                 hostUpdateAwaitingReconnect = true
                 hostUpdateStatusText = detail.isEmpty ? "正在安装更新..." : "正在安装 v\(detail)..."
             case "restarting":
+                if Self.updateVersionComponents(detail) != nil { hostUpdateExpectedVersion = detail }
                 hostUpdateActive = true
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 4

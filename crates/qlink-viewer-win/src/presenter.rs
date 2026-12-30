@@ -884,6 +884,7 @@ struct PresentShared {
     has_ui_layer: bool,
     closed: bool,
     latency: Option<Arc<Mutex<SegmentedLatencyTracker>>>,
+    latency_generation: u64,
 }
 
 unsafe impl Send for PresentShared {}
@@ -977,8 +978,9 @@ impl PendingPresents {
     }
 
     fn confirm(&mut self, id: u32) -> usize {
-        // DXGI PresentCount advances on UI/cursor-only Presents as well; confirm all
-        // pending video frames with wrap-safe `v <= id` so no video scan-out is skipped.
+        // DXGI can discard queued flip-model Presents. A newer PresentCount proves
+        // only that specific present, not all preceding submitted video pictures.
+        // Older IDs are removed as unproven to prevent duplicate/optimistic counts.
         let Some(i) = self
             .ids
             .iter()
@@ -986,9 +988,9 @@ impl PendingPresents {
         else {
             return 0;
         };
-        let count = i + 1;
+        let exact = self.ids[i] == id;
         self.ids.drain(..=i);
-        count
+        usize::from(exact)
     }
 }
 
@@ -1120,6 +1122,7 @@ impl DedicatedPresenter {
             has_ui_layer: false,
             closed: false,
             latency,
+            latency_generation: 0,
         };
         unsafe {
             if let Err(e) = Self::create_size_dependent_resources(&mut state, w, h) {
@@ -1545,7 +1548,10 @@ impl DedicatedPresenter {
     pub fn set_latency_tracker(&self, tracker: Arc<Mutex<SegmentedLatencyTracker>>) {
         let (lock, _) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
-            st.latency = Some(tracker);
+            if !st.latency.as_ref().is_some_and(|old| Arc::ptr_eq(old, &tracker)) {
+                st.latency_generation = st.latency_generation.wrapping_add(1);
+                st.latency = Some(tracker);
+            }
         }
     }
 
@@ -1581,6 +1587,8 @@ impl DedicatedPresenter {
         let mut next_read_gen = 0u64;
         let mut video_presents = PendingPresents::default();
         let mut last_chain = (0usize, 0u32, 0u32);
+        let mut last_latency_generation = 0u64;
+        let mut display_stats_available = false;
         let mut last_present_at: Option<Instant> = None;
         let mut ema_interval_ms: f32 = 0.0;
 
@@ -1600,23 +1608,34 @@ impl DedicatedPresenter {
                         // an extra Present just to advance the statistics.
                         drop(st);
                         let guard = swapchain_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let (chain, size, tracker) = {
+                        let (chain, size, tracker, generation) = {
                             let state = lock.lock().unwrap_or_else(|e| e.into_inner());
                             if state.closed { break 'present; }
-                            (state.swap_chain.clone(), state.swap_size, state.latency.clone())
+                            (state.swap_chain.clone(), state.swap_size, state.latency.clone(), state.latency_generation)
                         };
+                        let mut invalidate = false;
+                        if generation != last_latency_generation {
+                            last_latency_generation = generation;
+                            video_presents = PendingPresents::default();
+                            display_stats_available = false;
+                        }
                         let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
                         let confirmed = if (chain.as_raw() as usize, size.0, size.1) == last_chain
                             && unsafe { chain.GetFrameStatistics(&mut stats) }.is_ok()
                         {
+                            display_stats_available = true;
                             video_presents.confirm(stats.PresentCount)
                         } else {
+                            invalidate = display_stats_available;
+                            display_stats_available = false;
+                            video_presents = PendingPresents::default();
                             0
                         };
                         drop(guard);
-                        if confirmed > 0 {
+                        if confirmed > 0 || invalidate {
                             if let Some(lt) = tracker {
                                 if let Ok(mut g) = lt.lock() {
+                                    if invalidate { g.reset_display_observation(); }
                                     for _ in 0..confirmed {
                                         g.record_displayed(Duration::ZERO);
                                     }
@@ -1684,6 +1703,7 @@ impl DedicatedPresenter {
                 let vsync_enabled = st.vsync_enabled;
                 let has_cpu = st.has_cpu_uploaded;
                 let latency = st.latency.clone();
+                let latency_generation = st.latency_generation;
                 (
                     is_video_update,
                     pending_cpu,
@@ -1700,6 +1720,7 @@ impl DedicatedPresenter {
                     vsync_enabled,
                     has_cpu,
                     latency,
+                    latency_generation,
                 )
             };
 
@@ -1719,11 +1740,19 @@ impl DedicatedPresenter {
                 vsync_enabled,
                 mut has_cpu_uploaded,
                 lat_opt,
+                latency_generation,
             ) = snapshot;
+
+            if latency_generation != last_latency_generation {
+                last_latency_generation = latency_generation;
+                video_presents = PendingPresents::default();
+                display_stats_available = false;
+            }
 
             let use_ctx_lock = present_fences.is_none();
             let mut presented_video = false;
             let mut displayed_video_count = 0usize;
+            let mut invalidate_display_observation = false;
             let present_ok = if let Some(ref rtv) = backbuffer_rtv {
                 let draw_ok = {
                     // Only acquire `d3d_ctx_lock` when this presenter was spawned in locked/fallback
@@ -1828,6 +1857,8 @@ impl DedicatedPresenter {
                         if last_chain != chain {
                             last_chain = chain;
                             video_presents = PendingPresents::default();
+                            invalidate_display_observation = display_stats_available;
+                            display_stats_available = false;
                         }
                         let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
                         if let Ok(id) = unsafe { swap_chain.GetLastPresentCount() } {
@@ -1835,8 +1866,17 @@ impl DedicatedPresenter {
                                 video_presents.submit(id, Instant::now());
                             }
                             if unsafe { swap_chain.GetFrameStatistics(&mut stats) }.is_ok() {
+                                display_stats_available = true;
                                 displayed_video_count = video_presents.confirm(stats.PresentCount);
+                            } else {
+                                invalidate_display_observation |= display_stats_available;
+                                display_stats_available = false;
+                                video_presents = PendingPresents::default();
                             }
+                        } else {
+                            invalidate_display_observation |= display_stats_available;
+                            display_stats_available = false;
+                            video_presents = PendingPresents::default();
                         }
                     } else {
                         presented_video = false;
@@ -1856,9 +1896,10 @@ impl DedicatedPresenter {
                 break;
             }
 
-            if displayed_video_count > 0 {
+            if displayed_video_count > 0 || invalidate_display_observation {
                 if let Some(ref lt) = lat_opt {
                     if let Ok(mut g) = lt.lock() {
+                        if invalidate_display_observation { g.reset_display_observation(); }
                         for _ in 0..displayed_video_count {
                             g.record_displayed(std::time::Duration::ZERO);
                         }
@@ -1939,17 +1980,19 @@ mod tests {
         assert!(frames.pending(now + Duration::from_millis(50)));
         assert_eq!(frames.confirm(7), 1);
         assert_eq!(frames.confirm(7), 0);
-        // An intervening UI/cursor Present (9) must confirm pending video frame 8 without losing 10.
+        // UI-only 9 does not prove 8 was displayed (flip queue can discard it).
         frames.submit(8, now);
         frames.submit(10, now);
-        assert_eq!(frames.confirm(9), 1);
+        assert_eq!(frames.confirm(9), 0);
         assert!(frames.pending(now + Duration::from_millis(50)));
         assert_eq!(frames.confirm(10), 1);
         assert_eq!(frames.confirm(8), 0);
-        // Multiple pending video frames confirmed in a single catch-up stat read.
+        // A catch-up read confirms only the exact ID even across wrap.
         frames.submit(u32::MAX - 1, now);
         frames.submit(u32::MAX, now);
-        assert_eq!(frames.confirm(0), 2);
+        frames.submit(0, now);
+        assert_eq!(frames.confirm(0), 1);
+        assert_eq!(frames.confirm(0), 0);
         assert!(!frames.pending(now + Duration::from_millis(10)));
         // Expiration without another frame.
         frames.submit(11, now);

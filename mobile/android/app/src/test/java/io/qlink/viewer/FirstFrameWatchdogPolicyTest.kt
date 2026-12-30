@@ -169,4 +169,8 @@ class FirstFrameWatchdogPolicyTest {
             evaluate(allowPureRelay = false, allowCfRelay = false),
         )
     }
+    @Test fun captureOpenAndEncoderOpenAreDiagnosedSeparately() {
+        assertEquals("被控端画面采集无法启动", localizeCaptureBlockedReason("capture_start_failed:capture_open:display=0"))
+        assertEquals("被控端视频编码器无法启动", localizeCaptureBlockedReason("capture_start_failed:encoder_open:display=2"))
+    }
 }

@@ -120,6 +120,11 @@ fun AndroidFileTransferScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
+    val toolFence = remoteController?.toolAccount ?: remember { ToolAccountFence() }
+    val fileTicket = remember(remoteController, hubHttp, localDeviceId, remoteController?.transferAccountKey) { toolFence.capture() }
+    val nativeToolsGeneration = remember(toolFence, fileTicket, nativeClient) { toolFence.bindNative(fileTicket, nativeClient::toolsGeneration) }
+    val fileOwner = remoteController?.transferAccountKey ?: remember { "guest:" + java.util.UUID.randomUUID() }
+    fun currentOwner() = toolFence.current(fileTicket) && scope.coroutineContext[kotlinx.coroutines.Job]?.isActive != false
 
     val onlineDevices = remember(devices, localDeviceId) {
         devices.filter { it.deviceId != localDeviceId && it.online }
@@ -173,8 +178,8 @@ fun AndroidFileTransferScreen(
     var errorKind by remember { mutableStateOf("") }
     var loadSeq by remember { mutableIntStateOf(0) }
     var busyText by remember { mutableStateOf<String?>(null) }
-    var pausedTransfer by remember { mutableStateOf<PausedAndroidTransfer?>(null) }
-    var lastCompletedDownload by remember { mutableStateOf<Pair<String, Uri?>?>(null) }
+    var pausedTransfer by remember(fileTicket) { mutableStateOf<PausedAndroidTransfer?>(null) }
+    var lastCompletedDownload by remember(fileTicket) { mutableStateOf<Pair<String, Uri?>?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var localFiles by remember { mutableStateOf<List<DownloadedLocalFile>>(emptyList()) }
 
@@ -373,9 +378,9 @@ fun AndroidFileTransferScreen(
             errorKind = ""
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val raw = withContext(Dispatchers.IO) {
-                nativeClient.listDirPage(wsUrl, targetId, reqPath, 0, 500, "", false)
+                nativeClient.listDirPage(wsUrl, targetId, reqPath, 0, 500, "", false, nativeToolsGeneration)
             }
-            if (loadSeq != reqSeq || activeDeviceId != targetId) {
+            if (!currentOwner() || loadSeq != reqSeq || activeDeviceId != targetId) {
                 return@launch
             }
             var p2pOk = false
@@ -402,11 +407,11 @@ fun AndroidFileTransferScreen(
             }
             // Fallback to lightweight metadata-only mobile listing only for legacy mobile peers
             // that have not yet enabled native pure-P2P file_host (file bodies stay 100% P2P).
-            if (!p2pOk && mobile && authToken.isNotBlank()) {
+            if (currentOwner() && !p2pOk && errorKind != "scope_changed" && mobile && authToken.isNotBlank()) {
                 val res = runCatching {
-                    MobileFileAgent.listRemoteMobileDir(hubHttp, authToken, targetId, reqPath)
+                    MobileFileAgent.listRemoteMobileDir(hubHttp, authToken, targetId, reqPath, ::currentOwner)
                 }
-                if (loadSeq != reqSeq || activeDeviceId != targetId) return@launch
+                if (!currentOwner() || loadSeq != reqSeq || activeDeviceId != targetId) return@launch
                 res.onSuccess { listRes ->
                     errorMsg = null
                     errorKind = ""
@@ -437,9 +442,9 @@ fun AndroidFileTransferScreen(
             loadMoreError = null
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val raw = withContext(Dispatchers.IO) {
-                nativeClient.listDirPage(wsUrl, targetId, reqPath, cursor, 500, "", false)
+                nativeClient.listDirPage(wsUrl, targetId, reqPath, cursor, 500, "", false, nativeToolsGeneration)
             }
-            if (loadSeq != reqSeq || activeDeviceId != targetId) {
+            if (!currentOwner() || loadSeq != reqSeq || activeDeviceId != targetId) {
                 loadingMore = false
                 return@launch
             }
@@ -578,15 +583,20 @@ fun AndroidFileTransferScreen(
         partFile: File,
         expectedSize: Long,
     ) {
-        if (targetId.isBlank()) return
+        if (targetId.isBlank() || !currentOwner()) return
         scope.launch {
+            val writer = IsolatedTransferFiles.acquire(partFile)
+            if (writer == null) { onToast("正在下载此文件"); return@launch }
+            try {
             pausedTransfer = null
             lastCompletedDownload = null
             busyText = "正在下载 $name..."
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
-                nativeClient.fileDownload(wsUrl, targetId, remote, partFile.absolutePath, false)
+                if (currentOwner()) nativeClient.fileDownload(wsUrl, targetId, remote, partFile.absolutePath, false, nativeToolsGeneration)
+                else Result.failure(IllegalStateException("传输已取消"))
             }
+            if (!currentOwner()) return@launch
             res.onSuccess { bytes ->
                 if (bytes == -2L) {
                     val doneNow = activeTransfer?.doneBytes?.takeIf { it > 0L } ?: partFile.length()
@@ -602,13 +612,17 @@ fun AndroidFileTransferScreen(
                     )
                     onToast("已暂停下载，已保留进度（可随时继续）")
                 } else {
-                    val publishedUri = withContext(Dispatchers.IO) {
+                    val published = withContext(Dispatchers.IO) { runCatching {
+                        check(currentOwner()) { "传输已取消" }
                         publishFileToPublicDownloads(ctx, partFile, name, legacyDownloadsDir)
-                    }
+                    } }
+                    if (!currentOwner()) return@launch
                     onClearActiveTransfer()
-                    refreshLocalFiles()
-                    lastCompletedDownload = name to publishedUri
-                    onToast("已保存到 Download/Qlink/$name")
+                    published.onSuccess { item ->
+                        refreshLocalFiles()
+                        lastCompletedDownload = item.name to item.uri
+                        onToast("已保存到 ${item.location}")
+                    }.onFailure { onToast("保存失败，已保留断点") }
                 }
             }.onFailure { err ->
                 val doneNow = partFile.length()
@@ -626,6 +640,7 @@ fun AndroidFileTransferScreen(
                 onToast("下载中断（已保留断点）: ${err.message ?: "未知错误"}")
             }
             busyText = null
+            } finally { writer.close() }
         }
     }
 
@@ -633,7 +648,7 @@ fun AndroidFileTransferScreen(
         if (activeDeviceId.isBlank()) return
         val remote = joinRemotePath(resolvedPath, entry.name, isTargetMobile)
         val safeName = entry.name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
-        val partFile = File(partialsDir, "$safeName.qlinkpart")
+        val partFile = IsolatedTransferFiles.partial(partialsDir, fileOwner, HubAccountClient.httpToWs(hubHttp), activeDeviceId, remote)
         runDownload(activeDeviceId, safeName, remote, partFile, entry.size)
     }
 
@@ -646,7 +661,7 @@ fun AndroidFileTransferScreen(
         deleteLocalAfterUpload: Boolean = true,
         mobileRemoteDir: String = "",
     ) {
-        if (targetId.isBlank()) return
+        if (!currentOwner() || targetId.isBlank()) { if (deleteLocalAfterUpload) IsolatedTransferFiles.discardUpload(localFile); return }
         val mobile = isMobileTarget(targetId)
         val effectiveRemote = if (mobile) joinMobilePath(mobileRemoteDir, name) else remoteTarget
         scope.launch {
@@ -654,8 +669,10 @@ fun AndroidFileTransferScreen(
             busyText = "正在上传 $name..."
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
-                nativeClient.fileUpload(wsUrl, targetId, localFile.absolutePath, effectiveRemote, false)
+                if (currentOwner()) nativeClient.fileUpload(wsUrl, targetId, localFile.absolutePath, effectiveRemote, false, nativeToolsGeneration)
+                else Result.failure(IllegalStateException("传输已取消"))
             }
+            if (!currentOwner()) { if (deleteLocalAfterUpload) IsolatedTransferFiles.discardUpload(localFile); return@launch }
             res.onSuccess { bytes ->
                 if (bytes == -2L) {
                     pausedTransfer = PausedAndroidTransfer(
@@ -671,7 +688,7 @@ fun AndroidFileTransferScreen(
                     onToast("已暂停上传，点击继续可断点续传")
                 } else {
                     if (deleteLocalAfterUpload) {
-                        withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
+                        withContext(Dispatchers.IO) { IsolatedTransferFiles.discardUpload(localFile) }
                     }
                     onClearActiveTransfer()
                     onToast("已上传 $name")
@@ -697,14 +714,19 @@ fun AndroidFileTransferScreen(
     fun deleteRemoteEntry(entry: RemoteFileEntry) {
         if (activeDeviceId.isBlank() || !isTargetMobile) return
         val remote = joinMobilePath(resolvedPath, entry.name)
+        if (!currentOwner()) return
+        val targetAtTap = activeDeviceId
+        val tokenAtTap = authToken
         scope.launch {
             busyText = "正在删除 ${entry.name}..."
             runCatching {
-                MobileFileAgent.deleteRemoteMobileFile(hubHttp, authToken, activeDeviceId, remote)
+                MobileFileAgent.deleteRemoteMobileFile(hubHttp, tokenAtTap, targetAtTap, remote, ::currentOwner)
             }.onSuccess {
+                if (!currentOwner()) return@launch
                 onToast("已删除 ${entry.name}")
                 loadDir(currentPath)
             }.onFailure { err ->
+                if (!currentOwner()) return@launch
                 onToast("删除失败: ${err.message ?: "未知错误"}")
             }
             busyText = null
@@ -715,42 +737,51 @@ fun AndroidFileTransferScreen(
         val clean = folderName.trim().replace('/', '_').replace('\\', '_')
         if (clean.isEmpty() || clean == "." || clean == ".." || activeDeviceId.isBlank() || !isTargetMobile) return
         val targetPath = joinMobilePath(resolvedPath, clean)
+        if (!currentOwner()) return
+        val targetAtTap = activeDeviceId
+        val tokenAtTap = authToken
         scope.launch {
             busyText = "正在创建文件夹..."
             runCatching {
-                MobileFileAgent.mkdirRemoteMobile(hubHttp, authToken, activeDeviceId, targetPath)
+                MobileFileAgent.mkdirRemoteMobile(hubHttp, tokenAtTap, targetAtTap, targetPath, ::currentOwner)
             }.onSuccess {
+                if (!currentOwner()) return@launch
                 onToast("已创建 $clean")
                 loadDir(currentPath)
             }.onFailure { err ->
+                if (!currentOwner()) return@launch
                 onToast("创建失败: ${err.message ?: "未知错误"}")
             }
             busyText = null
         }
     }
 
+    val uploadPickerFence = remember { UploadPickerFence() }
+    fun uploadSelection() = UploadSelection(fileTicket, hubHttp, activeDeviceId, resolvedPath, isTargetMobile)
     val uploadLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null || activeDeviceId.isBlank()) return@rememberLauncherForActivityResult
+        val selection = uploadPickerFence.take(uploadSelection())
+        if (selection == null) {
+            if (uri != null) onToast("上传位置已变更，请重新选文件")
+            return@rememberLauncherForActivityResult
+        }
+        if (uri == null || !currentOwner()) return@rememberLauncherForActivityResult
+        val chosenTarget = selection.target
+        val chosenDir = selection.directory
+        val chosenMobile = selection.mobile
         scope.launch {
-            val name = queryDisplayName(ctx, uri) ?: "upload_${System.currentTimeMillis()}"
+            val name = IsolatedTransferFiles.leaf(withContext(Dispatchers.IO) { queryDisplayName(ctx, uri) } ?: "upload_${System.currentTimeMillis()}")
             busyText = "正在读取 $name..."
-            val tmpFile = File(partialsDir, "up_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
-            val copyOk = withContext(Dispatchers.IO) {
-                runCatching {
-                    ctx.contentResolver.openInputStream(uri)?.use { input ->
-                        tmpFile.outputStream().use { output -> input.copyTo(output) }
-                    }
-                }.isSuccess
-            }
-            if (!copyOk) {
+            val tmpFile = withContext(Dispatchers.IO) {
+                IsolatedTransferFiles.stage(partialsDir, ::currentOwner, providerLength(ctx, uri)) { ctx.contentResolver.openInputStream(uri) }
+            }.getOrElse {
                 busyText = null
-                onToast("读取本地文件失败")
+                if (currentOwner()) onToast("读取本地文件失败")
                 return@launch
             }
-            if (isTargetMobile) {
-                val mobileDir = resolvedPath.trim().replace('\\', '/').trim('/')
+            if (chosenMobile) {
+                val mobileDir = chosenDir.trim().replace('\\', '/').trim('/')
                 runUpload(
-                    targetId = activeDeviceId,
+                    targetId = chosenTarget,
                     name = name,
                     localFile = tmpFile,
                     remoteTarget = joinMobilePath(mobileDir, name),
@@ -759,10 +790,10 @@ fun AndroidFileTransferScreen(
                     mobileRemoteDir = mobileDir,
                 )
             } else {
-                val targetDir = if (resolvedPath.isBlank() || resolvedPath == "DRIVES") "DESKTOP" else resolvedPath
+                val targetDir = if (chosenDir.isBlank() || chosenDir == "DRIVES") "DESKTOP" else chosenDir
                 val remoteTarget = joinWinPath(targetDir, name)
                 runUpload(
-                    targetId = activeDeviceId,
+                    targetId = chosenTarget,
                     name = name,
                     localFile = tmpFile,
                     remoteTarget = remoteTarget,
@@ -819,7 +850,11 @@ fun AndroidFileTransferScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (subTab == 0 && activeDeviceId.isNotBlank()) {
                     Surface(
-                        onClick = { if (busyText == null) uploadLauncher.launch(arrayOf("*/*")) },
+                        onClick = {
+                            if (busyText == null && currentOwner() && uploadPickerFence.begin(uploadSelection())) {
+                                runCatching { uploadLauncher.launch(arrayOf("*/*")) }.onFailure { uploadPickerFence.cancel(); onToast("无法打开文件选择器") }
+                            }
+                        },
                         shape = CircleShape,
                         color = if (busyText == null) FtBrandBlue else FtBrandBlue.copy(alpha = 0.45f),
                         modifier = Modifier.height(36.dp),
@@ -932,7 +967,7 @@ fun AndroidFileTransferScreen(
                             modifier = Modifier.weight(1f),
                         )
                         Surface(
-                            onClick = { nativeClient.pauseFileTransfer() },
+                            onClick = { if (currentOwner()) nativeClient.pauseFileTransfer(nativeToolsGeneration) },
                             shape = CircleShape,
                             color = Color(0xFFFF9500),
                         ) {
@@ -2071,6 +2106,12 @@ fun AndroidFileTransferScreen(
     }
 }
 
+internal fun providerLength(ctx: Context, uri: Uri): Long? = runCatching {
+    ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use {
+        if (it.moveToFirst() && !it.isNull(0)) it.getLong(0).takeIf { size -> size >= 0L } else null
+    }
+}.getOrNull()
+
 private fun queryDisplayName(context: Context, uri: Uri): String? {
     return runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -2082,45 +2123,40 @@ private fun queryDisplayName(context: Context, uri: Uri): String? {
 private fun formatFileSize(bytes: Long): String =
     RemoteSessionController.formatTrafficBytes(bytes)
 
+internal data class PublishedDownload(val name: String, val uri: Uri?, val location: String)
+
 internal fun publishFileToPublicDownloads(
-    ctx: Context,
-    partFile: File,
-    displayName: String,
-    fallbackDir: File,
-): Uri? {
-    val safeName = displayName.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
-    val ext = safeName.substringAfterLast('.', "").lowercase()
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    ctx: Context, partFile: File, displayName: String, fallbackDir: File,
+): PublishedDownload {
+    val safeName = IsolatedTransferFiles.leaf(displayName)
+    require(partFile.isFile) { "下载暂存文件不存在" }
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(safeName.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val uri = runCatching {
-            val resolver = ctx.contentResolver
+        val resolver = ctx.contentResolver
+        var owned: Uri? = null
+        val result = runCatching {
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName); put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Qlink")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
-            resolver.openOutputStream(inserted)?.use { out ->
-                partFile.inputStream().use { inp -> inp.copyTo(out, 64 * 1024) }
-            }
-            val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-            resolver.update(inserted, doneVals, null, null)
-            runCatching { partFile.delete() }
-            inserted
-        }.getOrNull()
-        if (uri != null) return uri
-    }
-    // Legacy Android 8-9 or MediaStore fallback: move cleanly to local downloads dir
-    val dst = File(fallbackDir, safeName)
-    runCatching {
-        if (dst.exists()) dst.delete()
-        if (!partFile.renameTo(dst)) {
-            partFile.copyTo(dst, overwrite = true)
+            val row = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error("无法创建下载")
+            owned = row
+            val expected = partFile.length()
+            val out = resolver.openOutputStream(row) ?: error("下载目录不可写")
+            val n = out.use { dest -> partFile.inputStream().use { it.copyTo(dest, 64 * 1024) } }
+            check(n == expected) { "文件未完整保存" }
+            check(resolver.update(row, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) > 0)
+            val actual = runCatching { queryDisplayName(ctx, row) }.getOrNull()?.takeIf { it.isNotBlank() } ?: safeName
             partFile.delete()
+            PublishedDownload(actual, row, "Download/Qlink/$actual")
         }
+        result.getOrNull()?.let { return it }
+        owned?.let { row -> runCatching { resolver.delete(row, null, null) } }
     }
-    return null
+    val dst = IsolatedTransferFiles.publishLegacy(partFile, fallbackDir, safeName)
+    val uri = runCatching { FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", dst) }.getOrNull()
+    return PublishedDownload(dst.name, uri, "应用下载/${dst.name}")
 }
 
 private fun queryDownloadedFiles(ctx: Context, legacyDir: File): List<DownloadedLocalFile> {

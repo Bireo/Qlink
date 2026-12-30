@@ -228,6 +228,7 @@ internal class ThreeFingerGestureTracker(
 internal enum class HudStreamState {
     ACTIVE,
     STATIC_IDLE,
+    UNKNOWN,
     RECOVERING,
 }
 
@@ -237,13 +238,14 @@ internal enum class HudStreamState {
  */
 internal fun evaluateHudStreamState(
     isConnected: Boolean,
-    displayFps: Float,
+    displayFps: Float?,
     rttMs: Float,
     lossPct: Float,
     fecUnrecFrames: Int,
     lastVideoFrameAtMs: Long,
     lastTelemetryAtMs: Long,
     nowMs: Long,
+    sourceStaticConfirmed: Boolean = false,
 ): HudStreamState {
     if (!isConnected) return HudStreamState.RECOVERING
     val telemetryAgeMs = if (lastTelemetryAtMs > 0L) (nowMs - lastTelemetryAtMs).coerceAtLeast(0L) else Long.MAX_VALUE
@@ -252,11 +254,15 @@ internal fun evaluateHudStreamState(
     }
     val linkHeartbeatAlive = lastTelemetryAtMs > 0L && telemetryAgeMs <= 3_000L && rttMs > 0f
     val frameAgeMs = if (lastVideoFrameAtMs > 0L) (nowMs - lastVideoFrameAtMs).coerceAtLeast(0L) else Long.MAX_VALUE
+    if (displayFps == null) return HudStreamState.UNKNOWN
     if (displayFps < 0.5f) {
-        val healthyStatic = linkHeartbeatAlive && fecUnrecFrames <= 0 && lossPct < 2.0f
-        if (healthyStatic) return HudStreamState.STATIC_IDLE
-        if (frameAgeMs > 2_000L) return HudStreamState.RECOVERING
-        return HudStreamState.STATIC_IDLE
+        // Fresh incoming video with no displayed frames is not a static desktop.
+        if (frameAgeMs < 1500L || lastVideoFrameAtMs == 0L) return HudStreamState.RECOVERING
+        val linkHealthy = linkHeartbeatAlive && fecUnrecFrames <= 0 && lossPct < 2.0f
+        if (linkHealthy && sourceStaticConfirmed) return HudStreamState.STATIC_IDLE
+        if (!linkHealthy && frameAgeMs > 2_000L) return HudStreamState.RECOVERING
+        // A quiet transport says nothing about whether the host's desktop changed.
+        return HudStreamState.UNKNOWN
     }
     return HudStreamState.ACTIVE
 }

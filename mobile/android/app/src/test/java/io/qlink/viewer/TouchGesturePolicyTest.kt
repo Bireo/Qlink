@@ -307,17 +307,26 @@ class TouchGesturePolicyTest {
             presentP50Ms = 2.0f,
             frameDelayMs = 0f,
         )
-        assertEquals(55f, withRendered.displayFps, 0.001f)
+        assertEquals(55f, withRendered.displayFps ?: -1f, 0.001f)
         assertTrue(withRendered.hasLatencyBreakdown)
         assertEquals(23.0f, withRendered.additiveLatencyTotalMs, 0.001f)
         assertEquals(23.0f, withRendered.effectiveFrameDelayMs, 0.001f)
 
         val submittedOnly = withRendered.copy(renderedFps = null, frameDelayMs = 24.2f)
-        assertEquals(58f, submittedOnly.displayFps, 0.001f)
+        assertEquals(null, submittedOnly.displayFps)
         assertEquals(24.2f, submittedOnly.effectiveFrameDelayMs, 0.001f)
 
         val transportOnly = withRendered.copy(renderedFps = 0f, submittedFps = 0f, fps = 45f)
-        assertEquals(45f, transportOnly.displayFps, 0.001f)
+        assertEquals(0f, transportOnly.displayFps ?: -1f, 0.001f)
+    }
+
+    @Test fun quietTransportOrMissingPresentationCannotBeLabeledStatic() {
+        fun state(fps: Float?, age: Long, static: Boolean = false) =
+            evaluateHudStreamState(true, fps, 10f, 0f, 0, 10000L - age, 9900L, 10000L, static)
+        assertEquals(HudStreamState.UNKNOWN, state(null, 6000L))
+        assertEquals(HudStreamState.UNKNOWN, state(0f, 6000L))
+        assertEquals(HudStreamState.RECOVERING, state(0f, 16L, true))
+        assertEquals(HudStreamState.ACTIVE, state(19f, 16L))
     }
 
     @Test fun hudStreamState_distinguishesHealthyStaticDesktopFromTrueRecovery() {
@@ -334,6 +343,7 @@ class TouchGesturePolicyTest {
                 lastVideoFrameAtMs = now - 6_000L,
                 lastTelemetryAtMs = now - 400L,
                 nowMs = now,
+                sourceStaticConfirmed = true,
             ),
         )
         // Active stream

@@ -6,6 +6,82 @@ import QlinkCore
 import SwiftUI
 import UIKit
 
+/// The fitted clip and affine transform shared by the video layer, pointer, keymap and annotation.
+struct IOSRemoteViewportGeometry {
+    let stageSize: CGSize
+    let fittedRect: CGRect
+    let zoom: CGFloat
+    let pan: CGPoint
+    let keyboardY: CGFloat
+
+    init(size: CGSize, aspect: CGFloat, zoom: CGFloat = 1, pan: CGPoint = .zero, keyboardY: CGFloat = 0) {
+        let w = max(1, size.width)
+        let h = max(1, size.height)
+        let ratio = max(0.3, min(4.0, aspect))
+        let imageW = max(1, (w / h > ratio) ? h * ratio : w)
+        let imageH = max(1, (w / h > ratio) ? h : w / ratio)
+        stageSize = CGSize(width: w, height: h)
+        fittedRect = CGRect(x: (w - imageW) * 0.5, y: (h - imageH) * 0.5, width: imageW, height: imageH)
+        self.zoom = max(1, zoom)
+        self.pan = pan
+        self.keyboardY = keyboardY
+    }
+
+    var shiftedClip: CGRect { fittedRect.offsetBy(dx: 0, dy: keyboardY) }
+
+    var visibleClip: CGRect {
+        let left = min(stageSize.width, max(0, shiftedClip.minX))
+        let right = min(stageSize.width, max(left, shiftedClip.maxX))
+        let top = min(stageSize.height, max(0, shiftedClip.minY))
+        let bottom = min(stageSize.height, max(top, shiftedClip.maxY))
+        return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    }
+
+    var panLimits: CGPoint {
+        CGPoint(x: fittedRect.width * (zoom - 1) * 0.5, y: fittedRect.height * (zoom - 1) * 0.5)
+    }
+
+    func clampedPan(_ requested: CGPoint) -> CGPoint {
+        let limits = panLimits
+        return CGPoint(x: min(limits.x, max(-limits.x, requested.x)),
+                       y: min(limits.y, max(-limits.y, requested.y)))
+    }
+
+    /// Preserve the normalized remote focal point when the fitted image shrinks or grows.
+    func rebasedPan(from old: IOSRemoteViewportGeometry) -> CGPoint {
+        clampedPan(CGPoint(x: old.pan.x * fittedRect.width / max(1, old.fittedRect.width),
+                           y: old.pan.y * fittedRect.height / max(1, old.fittedRect.height)))
+    }
+
+    func screenPoint(_ norm: CGPoint) -> CGPoint {
+        CGPoint(x: fittedRect.midX + (norm.x - 0.5) * fittedRect.width * zoom + pan.x,
+                y: fittedRect.midY + (norm.y - 0.5) * fittedRect.height * zoom + pan.y + keyboardY)
+    }
+
+    func unzoomedPoint(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: (point.x - fittedRect.midX - pan.x) / zoom + fittedRect.midX,
+                y: (point.y - fittedRect.midY - pan.y - keyboardY) / zoom + fittedRect.midY)
+    }
+
+    func normalizedPoint(_ point: CGPoint) -> CGPoint {
+        let base = unzoomedPoint(point)
+        return CGPoint(x: min(1, max(0, (base.x - fittedRect.minX) / max(1, fittedRect.width))),
+                       y: min(1, max(0, (base.y - fittedRect.minY) / max(1, fittedRect.height))))
+    }
+
+    func containsVisible(_ point: CGPoint) -> Bool {
+        let clip = visibleClip
+        return !clip.isEmpty && point.x >= clip.minX && point.x <= clip.maxX
+            && point.y >= clip.minY && point.y <= clip.maxY
+    }
+
+    func clampedScreenPoint(_ point: CGPoint) -> CGPoint {
+        let clip = visibleClip
+        return CGPoint(x: min(clip.maxX, max(clip.minX, point.x)),
+                       y: min(clip.maxY, max(clip.minY, point.y)))
+    }
+}
+
 /// Isolated cursor coordinate model so 120Hz touch moves ONLY redraw the tiny cursor arrow view.
 @MainActor
 private final class IOSCursorPositionModel: ObservableObject {
@@ -44,36 +120,13 @@ private struct IOSVirtualCursorOverlay: View {
     var keyboardPanY: CGFloat = 0
 
     var body: some View {
-        let bw = max(1, size.width)
-        let bh = max(1, size.height)
-        let aspect = max(0.3, min(4.0, videoAspect))
-        let vidW = (bw / bh > aspect) ? bh * aspect : bw
-        let vidH = (bw / bh > aspect) ? bh : bw / aspect
-        let vx0 = (bw - vidW) * 0.5
-        let vy0 = (bh - vidH) * 0.5
-        let z = max(1.0, zoomScale)
-
-        let baseX = vx0 + cursor.norm.x * vidW
-        let baseY = vy0 + cursor.norm.y * vidH
-        let rawScreenX = (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x
-        let rawScreenY = (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y + keyboardPanY
-
-        // Strictly clamp & clip projected cursor inside the visible fittedClipRect
-        // [vx0, vx0 + vidW] x [vy0 + keyboardPanY, vy0 + keyboardPanY + vidH] intersected with [0, bw] x [0, bh]
-        // so portrait zooming or keyboard viewport pan NEVER pushes the virtual cursor into letterbox black bars.
-        let clipLeft = min(bw, max(0, vx0))
-        let clipRight = min(bw, max(clipLeft, vx0 + vidW))
-        let clipTop = min(bh, max(0, vy0 + keyboardPanY))
-        let clipBottom = min(bh, max(clipTop, vy0 + keyboardPanY + vidH))
-        let clipRect = CGRect(
-            x: clipLeft,
-            y: clipTop,
-            width: max(0, clipRight - clipLeft),
-            height: max(0, clipBottom - clipTop)
-        )
-
-        let screenX = min(clipRight, max(clipLeft, rawScreenX))
-        let screenY = min(clipBottom, max(clipTop, rawScreenY))
+        let viewport = IOSRemoteViewportGeometry(size: size, aspect: videoAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
+        let clipRect = viewport.visibleClip
+        let point = viewport.clampedScreenPoint(viewport.screenPoint(cursor.norm))
+        let bw = viewport.stageSize.width
+        let bh = viewport.stageSize.height
+        let screenX = point.x
+        let screenY = point.y
         let arrow = RemoteCursorArrowView(shapeId: shapeId, isDragging: isDragging)
         let hs = arrow.hotspotOffset
 
@@ -198,25 +251,19 @@ private final class IOSEdgePanDriver: ObservableObject {
         maxPanX: CGFloat, maxPanY: CGFloat,
         marginX: CGFloat, marginY: CGFloat, screenX: CGFloat, screenY: CGFloat
     ) {
-        let bw = max(1, stageSize.width)
-        let bh = max(1, stageSize.height)
-        let aspect = max(0.3, min(4.0, videoAspect))
-        let vidW = (bw / bh > aspect) ? bh * aspect : bw
-        let vidH = (bw / bh > aspect) ? bh : bw / aspect
-        let vx0 = (bw - vidW) * 0.5
-        let vy0 = (bh - vidH) * 0.5
-        let clipLeft = vx0
-        let clipRight = vx0 + vidW
-        let clipTop = vy0 + keyboardPanY
-        let clipBottom = vy0 + keyboardPanY + vidH
-        let baseX = vx0 + cursorNorm.x * vidW
-        let baseY = vy0 + cursorNorm.y * vidH
-        let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + pan.x
-        let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + pan.y + keyboardPanY
-        let marginX = min(54.0, max(24.0, vidW * 0.08))
-        let marginY = min(54.0, max(24.0, vidH * 0.10))
-        let maxPanX = max(0, vidW * (zoomScale - 1.0) * 0.5)
-        let maxPanY = max(0, vidH * (zoomScale - 1.0) * 0.5)
+        let viewport = IOSRemoteViewportGeometry(size: stageSize, aspect: videoAspect, zoom: zoomScale, pan: pan, keyboardY: keyboardPanY)
+        let clip = viewport.visibleClip
+        let clipLeft = clip.minX
+        let clipRight = clip.maxX
+        let clipTop = clip.minY
+        let clipBottom = clip.maxY
+        let point = viewport.screenPoint(cursorNorm)
+        let screenX = point.x
+        let screenY = point.y
+        let marginX = min(54.0, max(24.0, viewport.fittedRect.width * 0.08))
+        let marginY = min(54.0, max(24.0, viewport.fittedRect.height * 0.10))
+        let maxPanX = viewport.panLimits.x
+        let maxPanY = viewport.panLimits.y
         return (clipLeft, clipRight, clipTop, clipBottom, maxPanX, maxPanY, marginX, marginY, screenX, screenY)
     }
 
@@ -302,11 +349,9 @@ private final class IOSEdgePanDriver: ObservableObject {
         if hypot(deltaPan.x, deltaPan.y) > 0.05 {
             currentPan = nextPan
             if isPointerDown {
-                let bw = max(1, stageSize.width)
-                let bh = max(1, stageSize.height)
-                let aspect = max(0.3, min(4.0, videoAspect))
-                let vidW = max(1, (bw / bh > aspect) ? bh * aspect : bw)
-                let vidH = max(1, (bw / bh > aspect) ? bh : bw / aspect)
+                let fitted = IOSRemoteViewportGeometry(size: stageSize, aspect: videoAspect).fittedRect
+                let vidW = max(1, fitted.width)
+                let vidH = max(1, fitted.height)
                 cursorNorm = CGPoint(
                     x: min(1.0, max(0.0, cursorNorm.x - deltaPan.x / (vidW * zoomScale))),
                     y: min(1.0, max(0.0, cursorNorm.y - deltaPan.y / (vidH * zoomScale)))
@@ -652,9 +697,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var hudTelemetryFallbackTask: Task<Void, Never>? = nil
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
-    @State private var autoResumeSawConnecting = false
     @State private var resumeWatchdogTask: Task<Void, Never>? = nil
-    @State private var hostUpdateVerifyTask: Task<Void, Never>? = nil
     @State private var bgTimeoutTask: Task<Void, Never>? = nil
     @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     @State private var bgEpoch: UInt64 = 0
@@ -675,6 +718,7 @@ struct IOSRemoteWorkspaceShell: View {
 
     @State private var lastUiInteractionTick: Int = 0
     @State private var assistCodeDraft: String = ""
+    @State private var presentedAssistChallenge: AssistChallengeReceipt? = nil
     @State private var lastLocalClipboard: String = ""
     @State private var lastLocalClipboardAt: Date = .distantPast
     @State private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
@@ -983,8 +1027,6 @@ struct IOSRemoteWorkspaceShell: View {
         let shouldSkipAnimation = !bridge.isConnected
             || !bridge.hasFirstVideoFrame
             || store.backgroundSuspendState != .active
-        hostUpdateVerifyTask?.cancel()
-        hostUpdateVerifyTask = nil
         faceIdUnlockWatchdogTask?.cancel()
         faceIdUnlockWatchdogTask = nil
         hudTelemetryFallbackTask?.cancel()
@@ -1009,6 +1051,8 @@ struct IOSRemoteWorkspaceShell: View {
         store.faceIdUnlockErrorHint = nil
         store.hostUpdatePromptInfo = nil
         store.hostUpdateCheckDoneForSession = false
+        store.dismissRemoteHostUpdate()
+        store.cancelSuperResConfirmation()
         store.precisionPointerMode = false
         store.showFloatingHandwriting = false
         QlinkPointerLockManager.setLocked(false)
@@ -1222,7 +1266,6 @@ struct IOSRemoteWorkspaceShell: View {
         store.faceIdUnlockErrorHint = nil
         faceIdUnlockWatchdogTask?.cancel()
         faceIdUnlockWatchdogTask = nil
-        autoResumeSawConnecting = false
         bridge.disconnect()
         store.backgroundSuspendState = .zeroPowerSuspended
     }
@@ -1242,7 +1285,6 @@ struct IOSRemoteWorkspaceShell: View {
         }
         wasBackgrounded = false
         bgEnteredAt = nil
-        autoResumeSawConnecting = false
         firstFrameStallReason = nil
         withAnimation(.easeOut(duration: 0.18)) {
             store.backgroundSuspendState = .autoResuming
@@ -1252,13 +1294,18 @@ struct IOSRemoteWorkspaceShell: View {
         onToggleRelayReconnect(store.forceRelayBoost)
         resumeWatchdogTask?.cancel()
         resumeWatchdogTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard !Task.isCancelled, store.backgroundSuspendState == .autoResuming else { return }
-            if !bridge.isConnected || !bridge.hasFirstVideoFrame {
+            let started = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled, store.backgroundSuspendState == .autoResuming {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, store.backgroundSuspendState == .autoResuming else { return }
+                if bridge.isConnected && bridge.hasFirstVideoFrame { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                if elapsed < 12 || (bridge.connectionAttemptActive && elapsed < 120) { continue }
                 withAnimation(.easeOut(duration: 0.2)) {
                     enterZeroPowerSuspendedState()
                 }
                 store.showTransientToast("恢复连接超时，请点击「立即恢复连接」重试", duration: 3.5)
+                return
             }
         }
     }
@@ -1490,8 +1537,8 @@ struct IOSRemoteWorkspaceShell: View {
         if abs(imeKeyboardHeight - dock) > 0.5 { imeKeyboardHeight = dock }
         let panelPad: CGFloat = dock > 0 ? 8 : max(6, Self.currentWindowSafeInsets().bottom)
         let panel = store.showKeyboard ? customKeyboardHeight + panelPad : 0
-        let covered = min(bh, dock + panel)
-        let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
+        let covered = keyboardStageCoverage(dock: dock, panel: panel, stageHeight: bh)
+        let height = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect, zoom: zoomScale).fittedRect.height * zoomScale
         let center = bh * 0.5 + panOffset.y
         let visible = bh - covered
         // When Windows Lock Screen is active, ensure the centered PIN/password field (around y=0.62)
@@ -1515,16 +1562,26 @@ struct IOSRemoteWorkspaceShell: View {
         if shift == 0 || abs(shift - keyboardPanY) > 0.5 { keyboardPanY = shift }
     }
 
+    // The view may start above a letterbox/notch and end above a reserved toolbar. The
+    // keyboard dock is in window coordinates; only its overlap with video stage is relevant.
+    private func keyboardStageCoverage(dock: CGFloat, panel: CGFloat, stageHeight: CGFloat) -> CGFloat {
+        guard let stage = touchScratch.stage, let win = stage.window, dock + panel > 0 else {
+            return min(stageHeight, dock + panel)
+        }
+        let stageFrame = stage.convert(stage.bounds, to: win)
+        let occlusionTop = win.bounds.maxY - dock - panel
+        return min(stageHeight, max(0, stageFrame.maxY - occlusionTop))
+    }
+
     // A manual pan or a zoom around the center can reduce the available space even
     // when the keyboard frame is unchanged. Do not pull the viewport back to the cursor.
     private func clampKeyboardShift() {
         guard keyboardPanY < 0 else { return }
         let bh = stageSize.height
-        let bw = stageSize.width
-        let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
+        let height = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect, zoom: zoomScale).fittedRect.height * zoomScale
         let panelPad: CGFloat = imeKeyboardHeight > 0 ? 8 : max(6, Self.currentWindowSafeInsets().bottom)
         let panel = store.showKeyboard ? customKeyboardHeight + panelPad : 0
-        let covered = min(bh, imeKeyboardHeight + panel)
+        let covered = keyboardStageCoverage(dock: imeKeyboardHeight, panel: panel, stageHeight: bh)
         let center = bh * 0.5 + panOffset.y
         let visible = bh - covered
         let bottomSlack = max(0, center + height * 0.5 - visible)
@@ -1554,11 +1611,9 @@ struct IOSRemoteWorkspaceShell: View {
                 // While dragging with a stationary finger at the screen edge during zoom,
                 // advance `cursorModel.norm` in lockstep with the revealed desktop viewport!
                 if dragButtonHeld || touchScratch.dragMouseDownSent || !touchScratch.orbButtonsDown.isEmpty {
-                    let bw = max(1, stageSize.width)
-                    let bh = max(1, stageSize.height)
-                    let aspect = max(0.3, min(4.0, liveAspect))
-                    let vidW = max(1, (bw / bh > aspect) ? bh * aspect : bw)
-                    let vidH = max(1, (bw / bh > aspect) ? bh : bw / aspect)
+                    let fitted = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect).fittedRect
+                    let vidW = max(1, fitted.width)
+                    let vidH = max(1, fitted.height)
                     let shifted = CGPoint(
                         x: min(1.0, max(0.0, cursorModel.norm.x - deltaPan.x / (vidW * zoomScale))),
                         y: min(1.0, max(0.0, cursorModel.norm.y - deltaPan.y / (vidH * zoomScale)))
@@ -1989,16 +2044,10 @@ struct IOSRemoteWorkspaceShell: View {
         let bw = stageSize.width
         let bh = stageSize.height
         guard bw > 1, bh > 1 else { return }
-        let aspect = max(0.3, min(4, liveAspect))
-        let width = min(bw, bh * aspect) * zoomScale
-        let height = min(bh, bw / aspect) * zoomScale
-        func axis(_ value: CGFloat, _ extent: CGFloat, _ image: CGFloat, _ pan: CGFloat) -> CGFloat {
-            let start = (extent - image) / 2 + pan
-            return min(1, max(0, min((extent - start) / image, max(-start / image, value))))
-        }
+        let viewport = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
+        guard !viewport.visibleClip.isEmpty else { return }
         let old = cursorModel.norm
-        let visible = CGPoint(x: axis(old.x, bw, width, panOffset.x),
-                              y: axis(old.y, bh, height, panOffset.y + keyboardPanY))
+        let visible = viewport.normalizedPoint(viewport.clampedScreenPoint(viewport.screenPoint(old)))
         if visible != old { cursorModel.norm = visible }
     }
 
@@ -2159,11 +2208,9 @@ struct IOSRemoteWorkspaceShell: View {
         case .moved:
             let dt = max(0.004, min(0.05, timestamp - touchScratch.lastTouchMoveTime))
             touchScratch.lastTouchMoveTime = timestamp
-            let bw = max(1, stageSize.width)
-            let bh = max(1, stageSize.height)
-            let aspect = max(0.3, min(4.0, liveAspect))
-            let vidW = (bw / bh > aspect) ? bh * aspect : bw
-            let vidH = (bw / bh > aspect) ? bh : bw / aspect
+            let fitted = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect).fittedRect
+            let vidW = fitted.width
+            let vidH = fitted.height
             let dxPt = CGFloat(relDx) * vidW * max(1.0, zoomScale)
             let dyPt = CGFloat(relDy) * vidH * max(1.0, zoomScale)
             let stepPt = hypot(dxPt, dyPt)
@@ -2277,12 +2324,11 @@ struct IOSRemoteWorkspaceShell: View {
 
                         if zoomScale > 1.01 {
                             touchScratch.isZoomPanning = true
-                            let maxX = max(0, (vidW * zoomScale - bw) * 0.5)
-                            let maxY = max(0, (vidH * zoomScale - bh) * 0.5)
-                            panOffset = CGPoint(
-                                x: min(max(-maxX, panOffset.x + stepXRaw), maxX),
-                                y: min(max(-maxY, panOffset.y + stepYRaw), maxY)
-                            )
+                            // The layer is clipped to the fitted image, not the entire stage.
+                            // In a tall portrait stage the old formula erroneously disabled vertical pan.
+                            let viewport = IOSRemoteViewportGeometry(size: stageSize, aspect: liveAspect, zoom: zoomScale)
+                            panOffset = viewport.clampedPan(CGPoint(x: panOffset.x + stepXRaw,
+                                                                    y: panOffset.y + stepYRaw))
                         } else {
                             touchScratch.isOneFingerScrolling = true
                             var stepX = stepXRaw
@@ -2575,19 +2621,14 @@ struct IOSRemoteWorkspaceShell: View {
                                 let fullY = CGFloat(viewNormY) * max(1, fullGeo.size.height)
                                 let vx = fullX - notchLead
                                 let vy = fullY - notchTop
-                                let bw = max(1, stageSize.width)
-                                let bh = max(1, stageSize.height)
-                                let unzoomedX = (vx - bw * 0.5 - panOffset.x) / max(1.0, zoomScale) + bw * 0.5
-                                let unzoomedY = (vy - bh * 0.5 - (panOffset.y + keyboardPanY)) / max(1.0, zoomScale) + bh * 0.5
-                                let aspect = max(0.3, min(4.0, effAspect))
-                                let vidW = (bw / bh > aspect) ? bh * aspect : bw
-                                let vidH = (bw / bh > aspect) ? bh : bw / aspect
-                                let vx0 = (bw - vidW) * 0.5
-                                let vy0 = (bh - vidH) * 0.5
-                                let nx = Float(max(0, min(1, (unzoomedX - vx0) / max(1, vidW))))
-                                let ny = Float(max(0, min(1, (unzoomedY - vy0) / max(1, vidH))))
+                                guard stageSize.width > 1, stageSize.height > 1 else { return }
+                                let viewport = IOSRemoteViewportGeometry(size: stageSize, aspect: effAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
+                                let point = CGPoint(x: vx, y: vy)
                                 guard !touchScratch.orbButtonsDown.contains(1), !touchScratch.dragMouseDownSent,
-                                      (vx0...(vx0 + vidW)).contains(unzoomedX), (vy0...(vy0 + vidH)).contains(unzoomedY) else { return }
+                                      viewport.containsVisible(point) else { return }
+                                let normalized = viewport.normalizedPoint(point)
+                                let nx = Float(normalized.x)
+                                let ny = Float(normalized.y)
                                 cursorModel.norm = CGPoint(x: CGFloat(nx), y: CGFloat(ny))
                                 bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: true)
                                 bridge.sendMouseButtonAt(x: nx, y: ny, button: 1, pressed: false)
@@ -3087,77 +3128,9 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Landscape Mid-Right Edge Pull Handle `<` (anchored strictly at vertical midpoint on trailing edge,
-                // completely clear of top iOS Control Center pull-down zone; tap or swipe left to expand controls).
-                let showLandscapeEdgeHandle = !hideOverlayChrome
-                    && effectiveLandscape
-                    && store.toolbarCollapsed
-                    && !store.showKeyboard
-                    && !imeActive
-                    && !store.viewOnly
-                    && !store.showKeymapEditor
-                    && !store.showDrawer
-                    && bridge.isConnected
-                    && bridge.hasFirstVideoFrame
-                if showLandscapeEdgeHandle {
-                    HStack {
-                        Spacer()
-                        VStack {
-                            Spacer()
-                            Button {
-                                store.triggerHapticClick()
-                                if store.autoHideToolbar != .always {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                        store.toolbarCollapsed = false
-                                    }
-                                }
-                                openDrawerSmoothly()
-                            } label: {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(.ultraThinMaterial)
-                                        .environment(\.colorScheme, .dark)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(Color.black.opacity(0.46))
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6)
-                                        )
-                                    Image(systemName: "chevron.left")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Color.white.opacity(0.88))
-                                }
-                                .frame(width: 22, height: 54)
-                                .shadow(color: Color.black.opacity(0.28), radius: 8, y: 2)
-                            }
-                            .buttonStyle(.plain)
-                            .gesture(
-                                DragGesture(minimumDistance: 12)
-                                    .onEnded { val in
-                                        if val.translation.width < -14 {
-                                            store.triggerHapticClick()
-                                            if store.autoHideToolbar != .always {
-                                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                                    store.toolbarCollapsed = false
-                                                }
-                                            }
-                                            openDrawerSmoothly()
-                                        }
-                                    }
-                            )
-                            .padding(.trailing, max(4, safeInsets.trailing > 0 ? 4 : 2))
-                            Spacer()
-                        }
-                    }
-                    .ignoresSafeArea(.keyboard)
-                    .transition(.opacity)
-                }
-
                 // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
-                // Shown in portrait collapsed mode, whenever Keyboard/IME is open, or in Watch-Only Mode.
-                if !hideOverlayChrome && !showLandscapeEdgeHandle && (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                // Shown in either orientation whenever the toolbar is collapsed, keyboard/IME is open, or in Watch-Only Mode.
+                if !hideOverlayChrome && (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
                     let orbSafeInsets = EdgeInsets(
                         top: effectiveLandscape ? max(safeInsets.top, 68) : safeInsets.top,
                         leading: safeInsets.leading,
@@ -3503,7 +3476,7 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 )
                 .edgeSwipeBack {
-                    bridge.closePty()
+                    // The sheet cancels only its own PTY owner/ticket on disappearance.
                     store.showTerminalModal = false
                 }
                 .transition(.move(edge: .trailing))
@@ -3562,17 +3535,31 @@ struct IOSRemoteWorkspaceShell: View {
                 .zIndex(98)
             }
         }
-        .alert("需要远程协助验证码", isPresented: $bridge.authChallengeRequired) {
-            TextField("输入被控电脑 6 位验证码", text: $assistCodeDraft)
-                .keyboardType(.asciiCapable)
+        .alert("需要远程协助验证码", isPresented: assistPromptBinding, presenting: presentedAssistChallenge) { receipt in
+            TextField("输入被控电脑 6 位验证码", text: Binding(
+                get: { presentedAssistChallenge == receipt ? assistCodeDraft : "" },
+                set: { if presentedAssistChallenge == receipt { assistCodeDraft = $0 } }
+            ))
+            .keyboardType(.asciiCapable)
             Button("连接验证") {
-                bridge.submitAssistCode(assistCodeDraft)
+                submitPresentedAssistCode(receipt)
             }
             Button("退出远控", role: .cancel) {
+                // A stale alert must not exit another target or a newer challenge.
+                guard presentedAssistChallenge == receipt, bridge.assistChallengeReceipt == receipt else {
+                    representCurrentAssistPrompt()
+                    return
+                }
+                assistCodeDraft = ""
                 performExit()
             }
-        } message: {
-            Text(bridge.authRejectedMessage ?? "被控电脑已开启协助验证码保护，请输入验证码完成加密鉴权。")
+        } message: { receipt in
+            Text(bridge.assistChallengeReceipt == receipt
+                 ? (bridge.authRejectedMessage ?? "被控电脑已开启协助验证码保护，请输入验证码完成加密鉴权。")
+                 : "协助验证已变化，请重新输入。")
+        }
+        .onChange(of: bridge.assistChallengeReceipt) { receipt in
+            captureAssistPrompt(receipt)
         }
         // Strictly NEVER attach `.edgeSwipeBack` onto IOSRemoteWorkspaceShell (it hijacks the entire
         // 24pt leading edge of the remote canvas!). Defer iOS system edge gestures & dim Home Indicator.
@@ -3654,14 +3641,10 @@ struct IOSRemoteWorkspaceShell: View {
             .onChange(of: bridge.isConnected) { connected in
                 handleBridgeConnectedChange(connected)
             }
-            .onChange(of: bridge.statusText) { status in
-                handleBridgeStatusTextChange(status)
-            }
             .onChange(of: firstFrameStallReason) { reason in
                 if reason != nil && store.backgroundSuspendState == .autoResuming {
                     resumeWatchdogTask?.cancel()
                     resumeWatchdogTask = nil
-                    autoResumeSawConnecting = false
                     store.backgroundSuspendState = .active
                 }
             }
@@ -3688,9 +3671,13 @@ struct IOSRemoteWorkspaceShell: View {
                     resumeWatchdogTask?.cancel()
                     resumeWatchdogTask = nil
                     store.backgroundSuspendState = .active
-                } else if !needed && bridge.isConnected {
+                } else if !needed && bridge.isConnected && bridge.assistChallengeReceipt == nil {
                     syncHostSettingsIfConnected()
                 }
+            }
+            .onReceive(bridge.telemetryStore.$hostResolutionReceipt) { _ in
+                // @Published emits before storage is assigned; read the complete snapshot next turn.
+                Task { @MainActor in store.reconcileSuperResConfirmation(bridge: bridge) }
             }
             .onReceive(bridge.telemetryStore.$telemetry) { _ in
                 if !hudTelemetryReady && bridge.lastTelemetryAt != .distantPast {
@@ -3715,9 +3702,6 @@ struct IOSRemoteWorkspaceShell: View {
                     store.showFloatingHandwriting = false
                     store.hostUpdatePromptInfo = nil
                     interruptRemoteInput()
-                } else {
-                    hostUpdateVerifyTask?.cancel()
-                    hostUpdateVerifyTask = nil
                 }
             }
             .onChange(of: targetId) { _ in
@@ -3726,6 +3710,13 @@ struct IOSRemoteWorkspaceShell: View {
             }
             .onChange(of: bridge.hasFirstVideoFrame) { ready in
                 handleFirstVideoFrameChange(ready)
+                store.reconcileSuperResConfirmation(bridge: bridge)
+            }
+            .onChange(of: bridge.displays) { _ in
+                store.reconcileSuperResConfirmation(bridge: bridge)
+            }
+            .onChange(of: bridge.activeDisplayIndex) { _ in
+                store.reconcileSuperResConfirmation(bridge: bridge)
             }
             .onChange(of: store.bgAutoPipEnabled) { enabled in
                 if bridge.hasFirstVideoFrame {
@@ -3753,7 +3744,7 @@ struct IOSRemoteWorkspaceShell: View {
             .task(id: "\(targetId)|\(bridge.isConnected ? 1 : 0)|\(bridge.hasFirstVideoFrame ? 1 : 0)") {
                 await runProactiveHostUpdateCheck()
             }
-            .task(id: store.hostUpdateAwaitingReconnect) {
+            .task(id: "\(targetId)|\(store.hostUpdateAwaitingReconnect)") {
                 await runHostUpdateReconnectLoop()
             }
             .onChange(of: zoomScale) { z in
@@ -3916,7 +3907,61 @@ struct IOSRemoteWorkspaceShell: View {
             .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
     }
 
+    private var assistPromptBinding: Binding<Bool> {
+        let receipt = presentedAssistChallenge
+        return Binding(
+            get: {
+                guard let receipt else { return false }
+                return bridge.authChallengeRequired && !store.isExiting && bridge.assistChallengeReceipt == receipt
+            },
+            set: { shown in
+                // SwiftUI may dismiss an old alert after a newer challenge arrived.
+                if !shown, let receipt, bridge.assistChallengeReceipt == receipt {
+                    bridge.authChallengeRequired = false
+                }
+            }
+        )
+    }
+
+    private func captureAssistPrompt(_ receipt: AssistChallengeReceipt?) {
+        guard presentedAssistChallenge != receipt else { return }
+        let replacing = presentedAssistChallenge != nil && receipt != nil
+        presentedAssistChallenge = receipt
+        assistCodeDraft = ""
+        if replacing && bridge.authChallengeRequired {
+            representCurrentAssistPrompt()
+        }
+    }
+
+    private func representCurrentAssistPrompt() {
+        guard let current = bridge.assistChallengeReceipt, !store.isExiting else { return }
+        // Keep the bridge's presentation Bool authoritative but reopen only the exact current receipt.
+        bridge.authChallengeRequired = false
+        DispatchQueue.main.async {
+            guard !store.isExiting, bridge.assistChallengeReceipt == current else { return }
+            if presentedAssistChallenge != current {
+                presentedAssistChallenge = current
+                assistCodeDraft = ""
+            }
+            bridge.authChallengeRequired = true
+        }
+    }
+
+    private func submitPresentedAssistCode(_ receipt: AssistChallengeReceipt) {
+        guard presentedAssistChallenge == receipt, bridge.assistChallengeReceipt == receipt else {
+            representCurrentAssistPrompt()
+            return
+        }
+        let submitted = bridge.submitAssistCode(assistCodeDraft, challenge: receipt)
+        assistCodeDraft = ""
+        if !submitted {
+            store.showTransientToast("验证码未发送，请重试")
+            representCurrentAssistPrompt()
+        }
+    }
+
     private func handleShellAppear() {
+        captureAssistPrompt(bridge.assistChallengeReceipt)
         // Never carry stale `micActive = true` across remote sessions!
         store.micActive = false
         bridge.setMicCaptureEnabled(false)
@@ -3991,9 +4036,6 @@ struct IOSRemoteWorkspaceShell: View {
 
     private func handleBridgeConnectedChange(_ connected: Bool) {
         if connected {
-            if store.backgroundSuspendState == .autoResuming {
-                autoResumeSawConnecting = true
-            }
             syncHostSettingsIfConnected()
             if !store.isAssistSession {
                 RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
@@ -4012,8 +4054,6 @@ struct IOSRemoteWorkspaceShell: View {
             faceIdUnlockWatchdogTask = nil
             store.faceIdUnlockPhase = .hidden
             store.faceIdUnlockErrorHint = nil
-            hostUpdateVerifyTask?.cancel()
-            hostUpdateVerifyTask = nil
             store.hostUpdatePromptInfo = nil
             store.micActive = false
             bridge.setMicCaptureEnabled(false)
@@ -4026,31 +4066,6 @@ struct IOSRemoteWorkspaceShell: View {
                 store.hostUpdateStageIndex = 4
                 store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
             }
-            if store.backgroundSuspendState == .autoResuming && autoResumeSawConnecting {
-                resumeWatchdogTask?.cancel()
-                resumeWatchdogTask = nil
-                autoResumeSawConnecting = false
-                store.backgroundSuspendState = .active
-            }
-        }
-    }
-
-    private func handleBridgeStatusTextChange(_ status: String) {
-        guard store.backgroundSuspendState == .autoResuming else { return }
-        if bridge.isConnected
-            || status.contains("连接信令")
-            || status.contains("初始化")
-            || status.contains("优化")
-            || status.contains("加密")
-            || status.contains("同步") {
-            autoResumeSawConnecting = true
-        } else if autoResumeSawConnecting
-                    && !bridge.isConnected
-                    && (status.contains("断开") || status.contains("失败") || status.contains("超时") || status.contains("不在线")) {
-            resumeWatchdogTask?.cancel()
-            resumeWatchdogTask = nil
-            autoResumeSawConnecting = false
-            store.backgroundSuspendState = .active
         }
     }
 
@@ -4178,22 +4193,32 @@ struct IOSRemoteWorkspaceShell: View {
     @MainActor
     private func runHostUpdateReconnectLoop() async {
         guard store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
-        let startedAt = Date()
+        let deadline = ProcessInfo.processInfo.systemUptime + 120
         while !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { break }
-            let elapsedSec: TimeInterval = Date().timeIntervalSince(startedAt)
-            if elapsedSec > 120.0 {
+            guard !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
+
+            if bridge.isConnected {
+                triggerPostReconnectHostUpdateVerificationIfReady()
+            }
+            guard store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
+
+            if ProcessInfo.processInfo.systemUptime >= deadline {
                 store.hostUpdateFailed = true
                 store.hostUpdateAwaitingReconnect = false
-                store.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
-                break
+                store.hostUpdateStatusText = bridge.isConnected
+                    ? "尚未核验更新完成，请检查被控端版本"
+                    : "等待被控端重启超时，请检查被控电脑状态"
+                return
             }
             if !bridge.isConnected {
                 store.hostUpdateSawDisconnect = true
                 store.hostUpdateStageIndex = 4
                 store.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
-                onToggleRelayReconnect(store.forceRelayBoost)
+                // The transport owns its retry budget and backoff; don't reset a live attempt.
+                if !bridge.connectionAttemptActive {
+                    onToggleRelayReconnect(store.forceRelayBoost)
+                }
             }
         }
     }
@@ -4303,9 +4328,10 @@ struct IOSRemoteWorkspaceShell: View {
             return
         }
         firstFrameStallReason = nil
-        var waitStartedAt = CFAbsoluteTimeGetCurrent()
+        var waitStartedAt = ProcessInfo.processInfo.systemUptime
         var codecFallbackSent = false
         var stallHandled = false
+        var hadTerminalCaptureBlock = false
         while !Task.isCancelled && bridge.isConnected && !bridge.hasFirstVideoFrame {
             if bridge.authChallengeRequired
                 || isCaptureBlockedByWinlogonService
@@ -4313,12 +4339,28 @@ struct IOSRemoteWorkspaceShell: View {
                 || store.backgroundSuspendState == .zeroPowerSuspended
                 || scenePhase != .active
             {
-                waitStartedAt = CFAbsoluteTimeGetCurrent()
+                waitStartedAt = ProcessInfo.processInfo.systemUptime
                 codecFallbackSent = false
                 stallHandled = false
+                hadTerminalCaptureBlock = false
                 firstFrameStallReason = nil
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 continue
+            }
+            let captureBlock = bridge.captureBlockedReason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if captureBlock.hasPrefix("capture_start_failed:") {
+                // An explicit terminal source failure cannot be fixed by a codec downgrade or relay retry.
+                hadTerminalCaptureBlock = true
+                waitStartedAt = ProcessInfo.processInfo.systemUptime
+                codecFallbackSent = false
+                stallHandled = false
+                firstFrameStallReason = Self.localizedFirstFrameBlockedReason(captureBlock)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                continue
+            }
+            if hadTerminalCaptureBlock {
+                hadTerminalCaptureBlock = false
+                firstFrameStallReason = nil
             }
             if stallHandled {
                 if let mapped = Self.localizedFirstFrameBlockedReason(bridge.captureBlockedReason),
@@ -4329,7 +4371,7 @@ struct IOSRemoteWorkspaceShell: View {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 continue
             }
-            let elapsed = CFAbsoluteTimeGetCurrent() - waitStartedAt
+            let elapsed = ProcessInfo.processInfo.systemUptime - waitStartedAt
             if elapsed >= 3.0 && !codecFallbackSent {
                 codecFallbackSent = true
                 bridge.requestCodecFallback(fromCodec: 2, toCodec: 1, reason: "first_frame_timeout")
@@ -4521,6 +4563,7 @@ struct IOSRemoteWorkspaceShell: View {
                 )
                 .onAppear { stageSize = geo.size }
                 .onChange(of: geo.size) { newSize in
+                    edgePanDriver.stop(reset: false)
                     stageSize = newSize
                     if store.showKeyboard || !keyboardScreenFrame.isNull {
                         updateKeyboardViewportPan()
@@ -4587,32 +4630,10 @@ struct IOSRemoteWorkspaceShell: View {
                 // Screen Annotation Drawing Overlay mapped strictly onto the active video rect (Watch-Only & Controller modes)
                 if store.annotateMode && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
                     Canvas { ctx, size in
-                        let bw = max(1, size.width)
-                        let bh = max(1, size.height)
-                        let aspect = max(0.3, min(4.0, effectiveAspect))
-                        let vidW = (bw / bh > aspect) ? bh * aspect : bw
-                        let vidH = (bw / bh > aspect) ? bh : bw / aspect
-                        let vx0 = (bw - vidW) * 0.5
-                        let vy0 = (bh - vidH) * 0.5
-                        let clipLeft = min(bw, max(0, vx0))
-                        let clipRight = min(bw, max(clipLeft, vx0 + vidW))
-                        let clipTop = min(bh, max(0, vy0 + keyboardPanY))
-                        let clipBottom = min(bh, max(clipTop, vy0 + keyboardPanY + vidH))
-                        let clipRect = CGRect(
-                            x: clipLeft,
-                            y: clipTop,
-                            width: max(0, clipRight - clipLeft),
-                            height: max(0, clipBottom - clipTop)
-                        )
-                        ctx.clip(to: Path(clipRect))
-                        let z = max(1.0, zoomScale)
+                        let viewport = IOSRemoteViewportGeometry(size: size, aspect: effectiveAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
+                        ctx.clip(to: Path(viewport.visibleClip))
                         func normToScreen(_ norm: CGPoint) -> CGPoint {
-                            let baseX = vx0 + norm.x * vidW
-                            let baseY = vy0 + norm.y * vidH
-                            return CGPoint(
-                                x: (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x,
-                                y: (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y + keyboardPanY
-                            )
+                            viewport.screenPoint(norm)
                         }
                         let strokeColor = Color(red: 1.0, green: 0.23, blue: 0.36)
                         func drawNorm(_ pts: [CGPoint]) {
@@ -4631,19 +4652,12 @@ struct IOSRemoteWorkspaceShell: View {
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
-                                let bw = max(1, geo.size.width)
-                                let bh = max(1, geo.size.height)
-                                let z = max(1.0, zoomScale)
-                                let unzoomedX = (value.location.x - bw * 0.5 - panOffset.x) / z + bw * 0.5
-                                let unzoomedY = (value.location.y - bh * 0.5 - (panOffset.y + keyboardPanY)) / z + bh * 0.5
-                                let aspect = max(0.3, min(4.0, effectiveAspect))
-                                let vidW = (bw / bh > aspect) ? bh * aspect : bw
-                                let vidH = (bw / bh > aspect) ? bh : bw / aspect
-                                let vx0 = (bw - vidW) * 0.5
-                                let vy0 = (bh - vidH) * 0.5
-                                let nx = min(1, max(0, (unzoomedX - vx0) / max(1, vidW)))
-                                let ny = min(1, max(0, (unzoomedY - vy0) / max(1, vidH)))
-                                let pt = CGPoint(x: nx, y: ny)
+                                let viewport = IOSRemoteViewportGeometry(size: geo.size, aspect: effectiveAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
+                                // Touches that start in black bars do not become remote annotations.
+                                guard viewport.containsVisible(value.startLocation) else { return }
+                                let pt = viewport.normalizedPoint(value.location)
+                                let nx = pt.x
+                                let ny = pt.y
                                 if currentAnnStroke.isEmpty {
                                     annStrokeSeq &+= 1
                                     annSentCount = 0
@@ -4752,7 +4766,8 @@ struct IOSRemoteWorkspaceShell: View {
                         .opacity(store.isExiting ? 0 : 1)
                         .transition(.opacity)
                 } else if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
-                    let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
+                    let isDisconnectedOrFailed = !bridge.isConnected && !bridge.connectionAttemptActive
+                        && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
                     let isFirstFrameStalled = bridge.isConnected && !bridge.hasFirstVideoFrame && !bridge.authChallengeRequired && firstFrameStallReason != nil
                     let stageText: String = bridge.authChallengeRequired
                         ? "等待输入协助验证码"
@@ -4795,6 +4810,12 @@ struct IOSRemoteWorkspaceShell: View {
         if trimmed == "winlogon_requires_service" {
             return "被控电脑正处于 Windows 锁屏界面，请先安装并启动系统服务或手动解锁电脑后重试"
         }
+        if trimmed.hasPrefix("capture_start_failed:capture_open:") {
+            return "被控端画面采集无法启动"
+        }
+        if trimmed.hasPrefix("capture_start_failed:encoder_open:") {
+            return "被控端视频编码器无法启动"
+        }
         if trimmed.hasPrefix("first_frame_timeout:no_encoder:") {
             return "被控端视频编码器不可用，请检查显卡驱动或重启被控端后重试"
         }
@@ -4808,106 +4829,52 @@ struct IOSRemoteWorkspaceShell: View {
         return "被控端桌面画面准备异常，请重试"
     }
 
+    private func validHostVersion(_ raw: String) -> String? {
+        let version = AppUpdater.normalizedVersion(raw)
+        let core = version.split(whereSeparator: { $0 == "-" || $0 == "+" }).first ?? ""
+        let components = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count >= 2, components.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return nil }
+        return version
+    }
+
     private func triggerPostReconnectHostUpdateVerificationIfReady() {
         guard bridge.isConnected,
               store.hostUpdateActive,
               store.hostUpdateAwaitingReconnect,
-              store.hostUpdateSawDisconnect,
-              hostUpdateVerifyTask == nil else {
-            return
-        }
-        guard bridge.hasFirstVideoFrame
-            || isCaptureBlockedByWinlogonService
-            || !bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !bridge.lastUpdateResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
+              store.hostUpdateSawDisconnect else { return }
 
         store.hostUpdateProgress = 0.99
-        store.hostUpdateStatusText = "已恢复连接，正在核验被控端版本..."
+        store.hostUpdateStatusText = "正在核验被控端版本..."
 
-        hostUpdateVerifyTask = Task { @MainActor in
-            if store.hostUpdateExpectedVersion == nil {
-                if let cached = await AppUpdater.cachedLatestWindowsHostUpdate() {
-                    store.hostUpdateExpectedVersion = cached.version
-                }
-            }
-
-            // Wait briefly (up to 2.5s) for post-reconnect HostStatus (`hostAppVersion` / `lastUpdateResult`) to arrive.
-            for _ in 0..<10 {
-                guard !Task.isCancelled,
-                      store.hostUpdateActive,
-                      store.hostUpdateAwaitingReconnect,
-                      bridge.isConnected else {
-                    hostUpdateVerifyTask = nil
-                    return
-                }
-                let actualVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-                let expectedVer = store.hostUpdateExpectedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let rawResult = bridge.lastUpdateResult
-                let isFreshResult = !rawResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && rawResult != store.hostUpdatePreviousResult
-                let freshFailure = isFreshResult ? RemoteSessionStore.parseHostUpdateFailureReason(rawResult) : nil
-
-                if freshFailure != nil {
-                    break
-                }
-                if !expectedVer.isEmpty,
-                   !actualVer.isEmpty,
-                   AppUpdater.compareVersions(actualVer, expectedVer) != .orderedAscending {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-
-            guard !Task.isCancelled,
-                  store.hostUpdateActive,
-                  store.hostUpdateAwaitingReconnect,
-                  bridge.isConnected else {
-                hostUpdateVerifyTask = nil
-                return
-            }
-
-            let actualVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expectedVer = store.hostUpdateExpectedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let prevVer = store.hostUpdatePreviousVersion
-            let rawResult = bridge.lastUpdateResult
-            let resultChanged = rawResult != store.hostUpdatePreviousResult
-            let failureReason = (resultChanged || actualVer == prevVer)
-                ? RemoteSessionStore.parseHostUpdateFailureReason(rawResult)
-                : nil
-
-            let verifiedSuccess: Bool
-            if failureReason != nil {
-                verifiedSuccess = false
-            } else if !expectedVer.isEmpty {
-                verifiedSuccess = !actualVer.isEmpty
-                    && AppUpdater.compareVersions(actualVer, expectedVer) != .orderedAscending
-            } else {
-                verifiedSuccess = !actualVer.isEmpty
-                    && (prevVer.isEmpty || AppUpdater.compareVersions(actualVer, prevVer) == .orderedDescending)
-            }
-
-            hostUpdateVerifyTask = nil
-            store.dismissRemoteHostUpdate()
-
-            if verifiedSuccess {
-                store.triggerHapticSuccess()
-                store.showTransientToast("被控端已成功更新至 v\(AppUpdater.normalizedVersion(actualVer))", duration: 3.5)
-            } else {
-                let failMsg: String
-                if let reason = failureReason {
-                    failMsg = "被控端更新未完成：\(reason)"
-                } else if !actualVer.isEmpty && !expectedVer.isEmpty {
-                    failMsg = "被控端更新未完成：当前仍为 v\(AppUpdater.normalizedVersion(actualVer))（目标 v\(AppUpdater.normalizedVersion(expectedVer))）"
-                } else if !expectedVer.isEmpty {
-                    failMsg = "被控端更新未完成：重连后版本未升级至 v\(AppUpdater.normalizedVersion(expectedVer))，请在电脑端检查"
-                } else {
-                    failMsg = "被控端更新未完成：重连后未检测到版本升级，请在电脑端手动更新"
-                }
-                store.showTransientToast(failMsg, duration: 5.5)
-            }
+        // Only current host_status can repopulate these fields after the bridge's connection reset.
+        let rawResult = bridge.lastUpdateResult
+        if !rawResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           rawResult != store.hostUpdatePreviousResult,
+           let reason = RemoteSessionStore.parseHostUpdateFailureReason(rawResult) {
+            store.hostUpdateFailed = true
+            store.hostUpdateAwaitingReconnect = false
+            store.hostUpdateStatusText = "被控端更新未完成：\(reason)"
+            return
         }
+        // A transport handshake, first submitted video frame, or missing version alone cannot prove this update.
+        let terminalCaptureFailure = bridge.captureBlockedReason.hasPrefix("capture_start_failed:")
+        guard bridge.hasFirstVideoFrame || isCaptureBlockedByWinlogonService || terminalCaptureFailure,
+              let actual = validHostVersion(bridge.hostAppVersion) else { return }
+        // An explicitly failed capture can coexist with a verified new host version. Reporting
+        // the version does not mark the picture recovered; dismissing this overlay reveals its actual error.
+
+        let expected = store.hostUpdateExpectedVersion.flatMap(validHostVersion)
+        let previous = validHostVersion(store.hostUpdatePreviousVersion)
+        let reachedExpected = expected.map { AppUpdater.compareVersions(actual, $0) != .orderedAscending } ?? false
+        let advancedFromPrevious = previous.map { AppUpdater.compareVersions(actual, $0) == .orderedDescending } ?? false
+        // When an explicit target exists, it must be reached; if absent, only an actual version increase is proof.
+        guard (expected != nil ? reachedExpected : advancedFromPrevious) else { return }
+
+        store.dismissRemoteHostUpdate()
+        store.triggerHapticSuccess()
+        store.showTransientToast(advancedFromPrevious
+            ? "被控端已成功更新至 v\(actual)"
+            : "被控端已达到目标版本 v\(actual)", duration: 3.5)
     }
 
     @ViewBuilder
@@ -4915,7 +4882,7 @@ struct IOSRemoteWorkspaceShell: View {
         let targetVerLabel = AppUpdater.normalizedVersion(info.version)
         let rawHostVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentVersionLabel = rawHostVer.isEmpty
-            ? "v2.3.0 或更早"
+            ? "未知"
             : "v\(AppUpdater.normalizedVersion(rawHostVer))"
         let bullets = Array(info.notes.prefix(3))
 
@@ -5478,7 +5445,7 @@ struct IOSRemoteWorkspaceShell: View {
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(.white)
 
-                Text("后台保活宽限期已到期，已释放「\(targetName)」占用并停止所有后台耗电。点击下方即可秒速恢复连接。")
+                Text("后台宽限期已结束。「\(targetName)」可重新连接。")
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.76))
                     .multilineTextAlignment(.center)
