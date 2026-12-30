@@ -298,7 +298,7 @@ jobs:
 
   apple-ios-compile-test:
     if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -318,6 +318,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          printf 'Runner architecture: %s (uname: %s)\n' "$RUNNER_ARCH" "$HOST_ARCH" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$RUNNER_ARCH" = X64
+          test "$HOST_ARCH" = x86_64
           XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
           if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
           export DEVELOPER_DIR="$XCODE/Contents/Developer"
@@ -345,8 +349,13 @@ jobs:
           xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libqlink_mobile_ffi.a -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
           cd mobile/ios
           xcodegen generate
-          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -derivedDataPath build-verify CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
-          PLIST="build-verify/Build/Products/Release-iphoneos/Qlink.app/Info.plist"
+          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          APP="build-verify/Build/Products/Release-iphoneos/Qlink.app"
+          lipo -verify_arch arm64 "$APP/Qlink"
+          IOS_ARCHS="$(lipo -archs "$APP/Qlink")"
+          test "$IOS_ARCHS" = arm64
+          printf 'iPhone/iPad device binary: %s (cross-compiled; not run on a device)\n' "$IOS_ARCHS" | tee -a "$GITHUB_STEP_SUMMARY"
+          PLIST="$APP/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$PLIST" | grep -E '^iphoneos26'
           /usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "$PLIST"
           # Do not sign, create a Payload archive/IPA, install or distribute.
@@ -357,7 +366,7 @@ jobs:
     # an explicitly cancelled workflow or a non-verification ref still stops it.
     needs: apple-ios-compile-test
     if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -377,6 +386,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          printf 'Runner architecture: %s (uname: %s)\n' "$RUNNER_ARCH" "$HOST_ARCH" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$RUNNER_ARCH" = X64
+          test "$HOST_ARCH" = x86_64
           XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
           if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
           export DEVELOPER_DIR="$XCODE/Contents/Developer"
@@ -403,8 +416,11 @@ jobs:
           xcodebuild -create-xcframework -library "$RUNNER_TEMP/qlink-universal/libqlink_mobile_ffi.a" -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
           cd mobile/ios
           xcodegen generate
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
-          lipo -verify_arch arm64 x86_64 build-verify/Build/Products/Debug/Qlink.app/Contents/MacOS/Qlink
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
+          MAC_BIN="build-verify/Build/Products/Debug/Qlink.app/Contents/MacOS/Qlink"
+          lipo -verify_arch arm64 x86_64 "$MAC_BIN"
+          MAC_ARCHS="$(lipo -archs "$MAC_BIN")"
+          printf 'macOS universal binary: %s; XCTest execution: native x86_64 (not Apple Silicon)\n' "$MAC_ARCHS" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run isolated deterministic macOS feature tests
         shell: bash
         working-directory: mobile/ios
@@ -420,7 +436,7 @@ jobs:
           test -z "$(defaults read io.qlink.macos qlink.mac.token)"
           test "$(defaults read io.qlink.macos qlink.mac.autoUpdate)" = '0'
           result="$RUNNER_TEMP/qlink-mac-verify-tests.xcresult"
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testDisplaySelectionHelperNonContiguousIdsAndFullResolutionModes \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \
