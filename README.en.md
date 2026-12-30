@@ -131,7 +131,7 @@ graph LR
 
     V_WIN & V_MAC & V_MOB --> P2P
     P2P --> DAT & STR
-    P2P -. Signaling / 3.2s Hot Fallback .-> SIG
+    P2P -.->|"Signaling / 3.2s Hot Fallback"| SIG
     DAT & STR --> CAP
 ```
 

@@ -131,7 +131,7 @@ graph LR
 
     V_WIN & V_MAC & V_MOB --> P2P
     P2P --> DAT & STR
-    P2P -. 信令 / 3.2s 热切兜底 .-> SIG
+    P2P -.->|"信令 / 3.2s 热切兜底"| SIG
     DAT & STR --> CAP
 ```
 
