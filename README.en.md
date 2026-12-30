@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-banner-light.svg" />
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-banner-dark.svg" />
-  <img src="./docs/assets/hero-banner-dark.svg" alt="Qlink — Ultra-Low-Latency Cross-Platform Remote Desktop" width="100%" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-banner-light.png" />
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-banner-dark.png" />
+  <img src="./docs/assets/hero-banner-dark.png" alt="Qlink — Ultra-Low-Latency Cross-Platform Remote Desktop" width="100%" />
 </picture>
 
 <br />
