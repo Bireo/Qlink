@@ -1,6 +1,8 @@
 mod win_sys;
 
-use qlink_sfx_common::{extract_tar_gz_section, read_footer_and_meta, write_uninstaller_from_setup};
+use qlink_sfx_common::{
+    extract_tar_gz_section, read_footer_and_meta, sha256_file_hex, write_uninstaller_from_setup,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -34,12 +36,14 @@ struct ParsedArgs {
     keep_data: bool,
     legacy_silent: bool,
     handed_off_from_app: bool,
+    headless_update: bool,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
 }
 
-fn parse_cli_args() -> ParsedArgs {
-    let raw: Vec<String> = env::args().skip(1).collect();
+fn parse_cli_args_from(raw: &[String], default_payload_exe: PathBuf) -> ParsedArgs {
     let mut mode = SetupMode::Install;
-    let mut payload_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("Qlink-setup.exe"));
+    let mut payload_exe = default_payload_exe;
     let mut cleanup_marker = None;
     let mut install_dir = None;
     let mut wait_pid = None;
@@ -54,6 +58,9 @@ fn parse_cli_args() -> ParsedArgs {
     let mut keep_data = true;
     let mut legacy_silent = false;
     let mut handed_off_from_app = false;
+    let mut headless_update = false;
+    let mut expected_version = None;
+    let mut expected_sha256 = None;
 
     let mut i = 0;
     while i < raw.len() {
@@ -62,6 +69,11 @@ fn parse_cli_args() -> ParsedArgs {
             "/S" | "/s" | "--silent" => {
                 mode = SetupMode::Update;
                 legacy_silent = true;
+                relaunch = true;
+            }
+            "--headless-update" => {
+                mode = SetupMode::Update;
+                headless_update = true;
                 relaunch = true;
             }
             "--update" => {
@@ -81,6 +93,24 @@ fn parse_cli_args() -> ParsedArgs {
             }
             "--relaunch" => {
                 relaunch = true;
+            }
+            "--expected-version" => {
+                i += 1;
+                if let Some(v) = raw.get(i) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        expected_version = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "--sha256" => {
+                i += 1;
+                if let Some(v) = raw.get(i) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        expected_sha256 = Some(trimmed.to_ascii_lowercase());
+                    }
+                }
             }
             "--payload-exe" => {
                 i += 1;
@@ -173,6 +203,272 @@ fn parse_cli_args() -> ParsedArgs {
         keep_data,
         legacy_silent,
         handed_off_from_app,
+        headless_update,
+        expected_version,
+        expected_sha256,
+    }
+}
+
+fn parse_cli_args() -> ParsedArgs {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    let default_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("Qlink-setup.exe"));
+    parse_cli_args_from(&raw, default_exe)
+}
+
+fn is_cross_device_move_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
+    }
+    #[cfg(not(windows))]
+    {
+        err.raw_os_error() == Some(18) // EXDEV
+    }
+}
+
+fn move_path_with_copy_fallback(src: &Path, dst: &Path) -> Result<(), String> {
+    let rename_err = match fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !is_cross_device_move_error(&rename_err) {
+        return Err(format!(
+            "重命名 {} -> {} 失败: {rename_err}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    if src.is_dir() {
+        copy_dir_recursive(src, dst)?;
+        if let Err(e) = fs::remove_dir_all(src) {
+            let _ = fs::remove_dir_all(dst);
+            return Err(format!("跨卷移动后移除源目录 {} 失败: {e}", src.display()));
+        }
+        if src.exists() {
+            let _ = fs::remove_dir_all(dst);
+            return Err(format!("跨卷移动后源目录仍存在: {}", src.display()));
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        }
+        fs::copy(src, dst).map_err(|e| format!("复制 {} 失败: {e}", dst.display()))?;
+        if let Err(e) = fs::remove_file(src) {
+            let _ = fs::remove_file(dst);
+            return Err(format!("跨卷移动后移除源文件 {} 失败: {e}", src.display()));
+        }
+        if src.exists() {
+            let _ = fs::remove_file(dst);
+            return Err(format!("跨卷移动后源文件仍存在: {}", src.display()));
+        }
+        Ok(())
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录 {} 失败: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("枚举目录项失败: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("复制文件 {} 失败: {e}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically swaps staged update entries into `target_dir` using `.update-bak`, rolling back every
+/// swapped entry automatically if any file fails to move (e.g., sharing violation or ACL error).
+fn swap_staged_update(target_dir: &Path, staging_dir: &Path) -> Result<(), String> {
+    let bak_dir = target_dir.join(".update-bak");
+    let _ = fs::remove_dir_all(&bak_dir);
+    fs::create_dir_all(&bak_dir).map_err(|e| format!("创建回滚备份目录失败: {e}"))?;
+
+    let mut staged_names = Vec::new();
+    for entry in fs::read_dir(staging_dir).map_err(|e| format!("读取暂存目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取暂存项失败: {e}"))?;
+        staged_names.push(entry.file_name());
+    }
+    if staged_names.is_empty() {
+        let _ = fs::remove_dir_all(&bak_dir);
+        return Err("更新暂存目录为空，已中止替换".into());
+    }
+
+    let mut swapped: Vec<(std::ffi::OsString, bool)> = Vec::new();
+    let mut swap_err: Option<String> = None;
+
+    for name in staged_names {
+        let staged_item = staging_dir.join(&name);
+        let dst_item = target_dir.join(&name);
+        let bak_item = bak_dir.join(&name);
+        let had_prev = dst_item.exists();
+
+        // Same-volume backup MUST be an atomic rename; never fall back to copy + best-effort
+        // delete, which would half-delete locked directories and corrupt the installation.
+        if had_prev {
+            if let Err(e) = fs::rename(&dst_item, &bak_item) {
+                swap_err = Some(format!("备份旧文件 {:?} 失败: {e}", name));
+                break;
+            }
+            if dst_item.exists() {
+                swap_err = Some(format!("备份旧文件 {:?} 后原路径仍存在", name));
+                break;
+            }
+        }
+        if let Err(e) = move_path_with_copy_fallback(&staged_item, &dst_item) {
+            if dst_item.is_dir() {
+                let _ = fs::remove_dir_all(&dst_item);
+            } else if dst_item.exists() {
+                let _ = fs::remove_file(&dst_item);
+            }
+            if had_prev && bak_item.exists() {
+                let _ = fs::rename(&bak_item, &dst_item);
+            }
+            swap_err = Some(format!("写入新文件 {:?} 失败: {e}", name));
+            break;
+        }
+        swapped.push((name, had_prev));
+    }
+
+    if let Some(err) = swap_err {
+        for (name, had_prev) in swapped.into_iter().rev() {
+            let dst_item = target_dir.join(&name);
+            let bak_item = bak_dir.join(&name);
+            if dst_item.is_dir() {
+                let _ = fs::remove_dir_all(&dst_item);
+            } else if dst_item.exists() {
+                let _ = fs::remove_file(&dst_item);
+            }
+            if had_prev && bak_item.exists() {
+                let _ = fs::rename(&bak_item, &dst_item);
+            }
+        }
+        let _ = fs::remove_dir_all(&bak_dir);
+        return Err(err);
+    }
+
+    let _ = fs::remove_dir_all(&bak_dir);
+    Ok(())
+}
+
+/// 100% pure-Rust headless transactional self-updater (ZERO WebView2, Session 0 `LOCAL SYSTEM` safe).
+/// Stages & verifies payload BEFORE stopping Qlink, swaps atomically with `.update-bak` rollback,
+/// records `last-update-result.json`, starts `QlinkHostService`, and relaunches `Qlink.exe` in Session 1+.
+fn run_headless_update(args: &ParsedArgs) -> i32 {
+    let target_dir = args
+        .install_dir
+        .clone()
+        .or_else(|| win_sys::detect_existing_install().map(|e| e.install_dir))
+        .unwrap_or_else(win_sys::default_install_dir);
+
+    let fallback_ver = args
+        .expected_version
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
+    let outcome: Result<String, String> = (|| {
+        if let Some(ref want_sha) = args.expected_sha256 {
+            if want_sha.len() == 64 {
+                let actual_sha = sha256_file_hex(&args.payload_exe)?;
+                if !actual_sha.eq_ignore_ascii_case(want_sha) {
+                    return Err(format!(
+                        "安装包 SHA-256 校验失败 (expected {want_sha}, actual {actual_sha})"
+                    ));
+                }
+            }
+        }
+        let (footer, meta) = read_footer_and_meta(&args.payload_exe)?;
+        if footer.app_len == 0 {
+            return Err("安装包未包含应用数据段".into());
+        }
+        let version = if !meta.version.trim().is_empty() {
+            meta.version.clone()
+        } else {
+            fallback_ver.clone()
+        };
+
+        // Step 1: Stage & verify payload BEFORE stopping any running Qlink service/process!
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("无法创建安装目录 {}: {e}", target_dir.display()))?;
+        let staging_dir = target_dir.join(".staging-update");
+        let _ = fs::remove_dir_all(&staging_dir);
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("创建更新暂存目录失败: {e}"))?;
+
+        let extract_res = extract_tar_gz_section(
+            &args.payload_exe,
+            footer.app_offset,
+            footer.app_len,
+            if meta.app_sha256.len() == 64 {
+                Some(meta.app_sha256.as_str())
+            } else {
+                None
+            },
+            &staging_dir,
+            meta.app_uncompressed_bytes,
+            |_, _, _| {},
+        );
+        if let Err(e) = extract_res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!("校验或解压更新包失败: {e}"));
+        }
+
+        // Step 2 & 3: Gracefully close user-session Qlink.exe (cleans tray icon) & stop QlinkHostService.
+        if let Some(pid) = args.wait_pid {
+            win_sys::wait_for_pid_exit(pid, 6000);
+        }
+        win_sys::stop_qlink_processes();
+        std::thread::sleep(std::time::Duration::from_millis(240));
+        win_sys::repair_install_dir_acls(&target_dir);
+
+        // Step 4: Atomic transactional swap with automatic rollback on failure.
+        if let Err(swap_err) = swap_staged_update(&target_dir, &staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            // Rollback succeeded -> bring old service back online so the machine stays reachable!
+            let _ = win_sys::install_host_service(&target_dir);
+            return Err(swap_err);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+
+        // Step 5: Refresh uninstaller, registry metadata, ACLs, and start SYSTEM QlinkHostService.
+        let main_exe = target_dir.join("Qlink.exe");
+        let uninstaller_exe = target_dir.join("uninstall.exe");
+        let _ = write_uninstaller_from_setup(&args.payload_exe, &uninstaller_exe);
+        win_sys::repair_install_dir_acls(&target_dir);
+        let all_users = win_sys::is_process_elevated() && win_sys::is_system_program_dir(&target_dir);
+        let est_kb = ((meta.app_uncompressed_bytes / 1024).max(2048)) as u32;
+        win_sys::write_uninstall_registry(
+            all_users,
+            &target_dir,
+            &version,
+            est_kb,
+            &main_exe,
+            &uninstaller_exe,
+        );
+        let _ = win_sys::install_host_service(&target_dir);
+        win_sys::refresh_shell_icons();
+
+        // Step 6: Relaunch Qlink.exe minimized in the active interactive user session (never as SYSTEM).
+        if args.relaunch && main_exe.exists() {
+            let _ = win_sys::launch_installed_qlink(&main_exe, true);
+        }
+        Ok(version)
+    })();
+
+    match outcome {
+        Ok(ver) => {
+            win_sys::write_last_update_result(true, &ver, "ok");
+            0
+        }
+        Err(err) => {
+            eprintln!("[qlink-setup] headless update failed: {err}");
+            win_sys::write_last_update_result(false, &fallback_ver, &err);
+            1
+        }
     }
 }
 
@@ -570,7 +866,7 @@ fn start_install(
                         true,
                     );
                     std::thread::sleep(std::time::Duration::from_millis(650));
-                    let _ = win_sys::launch_installed_qlink(&main_exe);
+                    let _ = win_sys::launch_installed_qlink(&main_exe, false);
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     app_handle.exit(0);
                 } else {
@@ -759,7 +1055,7 @@ fn launch_qlink_and_exit(app: AppHandle, state: State<'_, SetupState>) -> Result
                 .map(|d| d.join("Qlink.exe"))
         })
         .unwrap_or_else(|| win_sys::default_install_dir().join("Qlink.exe"));
-    win_sys::launch_installed_qlink(&exe)?;
+    win_sys::launch_installed_qlink(&exe, false)?;
     app.exit(0);
     Ok(())
 }
@@ -783,6 +1079,12 @@ fn close_setup(app: AppHandle, state: State<'_, SetupState>) {
 
 pub fn run() {
     let args = parse_cli_args();
+    // C2: Intercept `--headless-update` BEFORE initializing Tauri/WebView2 so Session 0
+    // (`LOCAL SYSTEM`) unattended updates run 100% pure Rust with zero WebView2/UAC failures.
+    if args.headless_update {
+        let exit_code = run_headless_update(&args);
+        std::process::exit(exit_code);
+    }
     let meta = read_footer_and_meta(&args.payload_exe).ok().map(|(_, m)| m);
     let version = meta
         .as_ref()
@@ -873,4 +1175,127 @@ pub fn run() {
         .expect("error while building Qlink Setup UI");
 
     app.run(|_, _| {});
+}
+
+#[cfg(test)]
+mod headless_update_tests {
+    use super::*;
+
+    #[test]
+    fn parses_headless_update_cli_flags() {
+        let argv: Vec<String> = vec![
+            "--headless-update",
+            "--relaunch",
+            "--install-dir",
+            r"C:\Program Files\Qlink",
+            "--expected-version",
+            "2.3.2",
+            "--sha256",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_cli_args_from(&argv, PathBuf::from("setup.exe"));
+        assert!(parsed.headless_update);
+        assert_eq!(parsed.mode, SetupMode::Update);
+        assert!(parsed.relaunch);
+        assert_eq!(
+            parsed.install_dir.as_deref(),
+            Some(Path::new(r"C:\Program Files\Qlink"))
+        );
+        assert_eq!(parsed.expected_version.as_deref(), Some("2.3.2"));
+        assert_eq!(
+            parsed.expected_sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn swap_staged_update_replaces_files_and_cleans_backup() {
+        let base = env::temp_dir().join(format!("qlink-swap-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("install");
+        let staging = target.join(".staging-update");
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::create_dir_all(staging.join("bin")).unwrap();
+
+        fs::write(target.join("Qlink.exe"), b"old-exe").unwrap();
+        fs::write(target.join("bin").join("qlink-host-win.exe"), b"old-host").unwrap();
+        fs::write(staging.join("Qlink.exe"), b"new-exe").unwrap();
+        fs::write(staging.join("bin").join("qlink-host-win.exe"), b"new-host").unwrap();
+
+        swap_staged_update(&target, &staging).expect("swap must succeed");
+        assert_eq!(fs::read(target.join("Qlink.exe")).unwrap(), b"new-exe");
+        assert_eq!(
+            fs::read(target.join("bin").join("qlink-host-win.exe")).unwrap(),
+            b"new-host"
+        );
+        assert!(!target.join(".update-bak").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn swap_staged_update_rejects_empty_staging_without_touching_existing_install() {
+        let base = env::temp_dir().join(format!("qlink-swap-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("install");
+        let staging = target.join(".staging-update");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(target.join("Qlink.exe"), b"existing-good").unwrap();
+
+        assert!(swap_staged_update(&target, &staging).is_err());
+        assert_eq!(fs::read(target.join("Qlink.exe")).unwrap(), b"existing-good");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swap_staged_update_aborts_and_rolls_back_when_target_dir_has_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = env::temp_dir().join(format!("qlink-swap-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("install");
+        let staging = target.join(".staging-update");
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::create_dir_all(staging.join("bin")).unwrap();
+
+        fs::write(target.join("aaa-first.txt"), b"old-first").unwrap();
+        fs::write(target.join("bin").join("helper.dll"), b"old-dll").unwrap();
+        fs::write(target.join("bin").join("qlink-host-win.exe"), b"old-host").unwrap();
+        fs::write(target.join("zzz-last.exe"), b"old-last").unwrap();
+
+        fs::write(staging.join("aaa-first.txt"), b"new-first").unwrap();
+        fs::write(staging.join("bin").join("helper.dll"), b"new-dll").unwrap();
+        fs::write(staging.join("bin").join("qlink-host-win.exe"), b"new-host").unwrap();
+        fs::write(staging.join("zzz-last.exe"), b"new-last").unwrap();
+
+        // Hold an exclusive handle inside `target\bin` so renaming `bin -> .update-bak\bin` fails.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(target.join("bin").join("qlink-host-win.exe"))
+            .expect("open lock handle");
+
+        let err = swap_staged_update(&target, &staging)
+            .expect_err("swap MUST abort when a target file is locked");
+        assert!(err.contains("备份旧文件"), "unexpected error: {err}");
+        drop(lock_handle);
+
+        // Every single file (previously swapped AND locked directory siblings) must remain intact!
+        assert_eq!(fs::read(target.join("aaa-first.txt")).unwrap(), b"old-first");
+        assert_eq!(
+            fs::read(target.join("bin").join("helper.dll")).unwrap(),
+            b"old-dll"
+        );
+        assert_eq!(
+            fs::read(target.join("bin").join("qlink-host-win.exe")).unwrap(),
+            b"old-host"
+        );
+        assert_eq!(fs::read(target.join("zzz-last.exe")).unwrap(), b"old-last");
+        assert!(!target.join(".update-bak").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

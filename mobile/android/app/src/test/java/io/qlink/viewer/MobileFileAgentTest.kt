@@ -64,4 +64,27 @@ class MobileFileAgentTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun httpFileBodyRelayIsDisabledInFavorOfPureP2PQuic() {
+        val candidates = listOf(
+            File("src/main/java/io/qlink/viewer/MobileFileAgent.kt"),
+            File("app/src/main/java/io/qlink/viewer/MobileFileAgent.kt"),
+            File("mobile/android/app/src/main/java/io/qlink/viewer/MobileFileAgent.kt"),
+        )
+        val src = candidates.firstOrNull { it.exists() } ?: candidates.first()
+        assertTrue(
+            "MobileFileAgent.kt not found (cwd=${File("").absolutePath})",
+            src.exists(),
+        )
+        val content = src.readText()
+        assertTrue(
+            "MobileFileAgent must never call Aliyun /api/mobile-files/transfer HTTP relay",
+            !content.contains("/api/mobile-files/transfer"),
+        )
+        assertTrue(
+            "MobileFileAgent must enable pure P2P QUIC file host",
+            content.contains("enableFileHost"),
+        )
+    }
 }

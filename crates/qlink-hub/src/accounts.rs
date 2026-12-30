@@ -309,8 +309,18 @@ pub struct BoundDevice {
     pub last_seen_ms: u64,
 }
 
+fn parse_env_bool(key: &str, default: bool) -> bool {
+    std::env::var(key)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(default)
+}
+
 fn default_allow_pure_relay() -> bool {
-    true
+    false
+}
+
+fn default_allow_cf_relay() -> bool {
+    parse_env_bool("QLINK_ALLOW_CF_RELAY", false)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -321,6 +331,8 @@ struct PersistedState {
     devices: HashMap<String, BoundDevice>,
     #[serde(default = "default_allow_pure_relay")]
     allow_pure_relay: bool,
+    #[serde(default = "default_allow_cf_relay")]
+    allow_cf_relay: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -351,6 +363,8 @@ pub struct AccountStore {
     async_mode: bool,
     /// M-04: Lock-free cache read on UDP/WS relay hot paths (zero RwLock contention).
     allow_pure_relay_cached: AtomicBool,
+    /// Independent Cloudflare Workers edge relay switch (lock-free hot-path cache).
+    allow_cf_relay_cached: AtomicBool,
     /// M-03: Serializes disk serialization + atomic_write so concurrent mutations never race on `.tmp`.
     flush_lock: Arc<Mutex<()>>,
     flush_dirty: Arc<AtomicBool>,
@@ -448,6 +462,7 @@ impl AccountStore {
         }
 
         let initial_relay = state.allow_pure_relay;
+        let initial_cf_relay = state.allow_cf_relay;
         let state_arc = Arc::new(RwLock::new(state));
         let flush_lock = Arc::new(Mutex::new(()));
         let flush_dirty = Arc::new(AtomicBool::new(false));
@@ -507,6 +522,7 @@ impl AccountStore {
             assets: RwLock::new(assets_map),
             async_mode,
             allow_pure_relay_cached: AtomicBool::new(initial_relay),
+            allow_cf_relay_cached: AtomicBool::new(initial_cf_relay),
             flush_lock,
             flush_dirty,
             flush_stop,
@@ -521,14 +537,15 @@ impl AccountStore {
     fn fresh_state() -> PersistedState {
         let mut secret = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
-        let allow_pure_relay = std::env::var("QLINK_ALLOW_PURE_RELAY")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-            .unwrap_or(true);
+        let allow_pure_relay =
+            parse_env_bool("QLINK_ALLOW_PURE_RELAY", default_allow_pure_relay());
+        let allow_cf_relay = default_allow_cf_relay();
         PersistedState {
             server_secret_hex: hex::encode(secret),
             accounts: HashMap::new(),
             devices: HashMap::new(),
             allow_pure_relay,
+            allow_cf_relay,
         }
     }
 
@@ -537,13 +554,42 @@ impl AccountStore {
     }
 
     pub fn set_allow_pure_relay(&self, allow: bool) -> Result<bool> {
-        {
+        let (pure, _) = self.set_relay_policy(Some(allow), None)?;
+        Ok(pure)
+    }
+
+    pub fn allow_cf_relay(&self) -> bool {
+        self.allow_cf_relay_cached.load(Ordering::Relaxed)
+    }
+
+    pub fn set_allow_cf_relay(&self, allow: bool) -> Result<bool> {
+        let (_, cf) = self.set_relay_policy(None, Some(allow))?;
+        Ok(cf)
+    }
+
+    pub fn set_relay_policy(
+        &self,
+        allow_pure_relay: Option<bool>,
+        allow_cf_relay: Option<bool>,
+    ) -> Result<(bool, bool)> {
+        let (pure, cf) = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            guard.allow_pure_relay = allow;
+            if let Some(v) = allow_pure_relay {
+                guard.allow_pure_relay = v;
+            }
+            if let Some(v) = allow_cf_relay {
+                guard.allow_cf_relay = v;
+            }
+            (guard.allow_pure_relay, guard.allow_cf_relay)
+        };
+        if let Some(v) = allow_pure_relay {
+            self.allow_pure_relay_cached.store(v, Ordering::Release);
         }
-        self.allow_pure_relay_cached.store(allow, Ordering::Release);
+        if let Some(v) = allow_cf_relay {
+            self.allow_cf_relay_cached.store(v, Ordering::Release);
+        }
         self.flush_if_needed()?;
-        Ok(allow)
+        Ok((pure, cf))
     }
 
     fn flush_if_needed(&self) -> Result<()> {
@@ -2271,11 +2317,13 @@ mod tests {
             now_ms()
         ));
         let disk_store = AccountStore::open(Some(policy_path.clone())).unwrap();
-        assert!(disk_store.allow_pure_relay());
-        assert!(!disk_store.set_allow_pure_relay(false).unwrap());
+        assert!(!disk_store.allow_pure_relay());
+        assert!(!disk_store.allow_cf_relay());
+        assert!(disk_store.set_allow_pure_relay(true).unwrap());
         let reopened = AccountStore::open(Some(policy_path.clone())).unwrap();
-        assert!(!reopened.allow_pure_relay());
-        assert!(reopened.set_allow_pure_relay(true).unwrap());
+        assert!(reopened.allow_pure_relay());
+        assert!(!reopened.allow_cf_relay());
+        assert!(!reopened.set_allow_pure_relay(false).unwrap());
         let _ = std::fs::remove_file(&policy_path);
     }
 
@@ -2376,5 +2424,47 @@ mod tests {
         assert!(reloaded.login("concurrent0@qlink.io", "StrongPass123!").is_err());
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn default_relay_policy_and_independent_dual_switches() {
+        assert!(!default_allow_pure_relay());
+
+        let policy_path = std::env::temp_dir().join(format!(
+            "qlink-dual-relay-policy-test-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = AccountStore::open(Some(policy_path.clone())).unwrap();
+        assert!(!store.allow_pure_relay());
+        assert!(!store.allow_cf_relay());
+
+        // Toggle CF relay on without affecting pure relay.
+        assert_eq!(store.set_relay_policy(None, Some(true)).unwrap(), (false, true));
+        assert!(!store.allow_pure_relay());
+        assert!(store.allow_cf_relay());
+
+        // Toggle pure relay on without affecting CF relay.
+        assert_eq!(store.set_relay_policy(Some(true), None).unwrap(), (true, true));
+        assert!(store.allow_pure_relay());
+        assert!(store.allow_cf_relay());
+
+        // Toggle pure relay off via dedicated setter; CF relay remains on.
+        assert!(!store.set_allow_pure_relay(false).unwrap());
+        assert!(!store.allow_pure_relay());
+        assert!(store.allow_cf_relay());
+
+        // Verify persistence across reopen.
+        let reopened = AccountStore::open(Some(policy_path.clone())).unwrap();
+        assert!(!reopened.allow_pure_relay());
+        assert!(reopened.allow_cf_relay());
+
+        // Toggle CF relay off via dedicated setter.
+        assert!(!reopened.set_allow_cf_relay(false).unwrap());
+        let reopened2 = AccountStore::open(Some(policy_path.clone())).unwrap();
+        assert!(!reopened2.allow_pure_relay());
+        assert!(!reopened2.allow_cf_relay());
+
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

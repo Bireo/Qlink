@@ -67,6 +67,7 @@ import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
@@ -113,6 +114,8 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import io.qlink.viewer.AndroidPermissionController
+import io.qlink.viewer.CODEC_H264
+import io.qlink.viewer.CODEC_HEVC
 import io.qlink.viewer.H264SurfaceDecoder
 import io.qlink.viewer.PermissionState
 import io.qlink.viewer.QlinkIconClose
@@ -152,11 +155,15 @@ fun RemoteWorkspaceShell(
     statusText: String,
     controller: RemoteSessionController,
     permissionController: AndroidPermissionController? = null,
+    isDormantSuspended: Boolean = false,
+    isAutoResuming: Boolean = false,
+    onResumeFromDormant: () -> Unit = {},
     onSurfaceReady: (H264SurfaceDecoder) -> Unit,
     onSurfaceDestroyed: (H264SurfaceDecoder?) -> Unit,
     onFirstFrameReady: (H264SurfaceDecoder) -> Unit = {},
     onToggleAudioOutput: (enabled: Boolean) -> Unit,
     onToggleRelayReconnect: (forceRelay: Boolean) -> Unit,
+    onForceRelayReconnect: () -> Unit = { onToggleRelayReconnect(true) },
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -214,9 +221,6 @@ fun RemoteWorkspaceShell(
     var landscapeRailWidthPx by remember { mutableIntStateOf(0) }
     val shellScope = rememberCoroutineScope()
     var resumeWatchdogJob by remember { mutableStateOf<Job?>(null) }
-    var bgTimeoutJob by remember { mutableStateOf<Job?>(null) }
-    val bgEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
-    var bgEnteredMonoMs by remember { mutableLongStateOf(0L) }
     val micPermissionGranted = permController.snapshot.isMicrophoneGranted
     var showMicPermissionSettingsDialog by remember { mutableStateOf(false) }
     var notifPromptedThisSession by remember { mutableStateOf(false) }
@@ -607,6 +611,7 @@ fun RemoteWorkspaceShell(
     // Remote Host Update: auto-reconnect loop while Host installs update and restarts
     val latestIsConnected by rememberUpdatedState(isConnected)
     val latestOnReconnect by rememberUpdatedState(onToggleRelayReconnect)
+    val latestOnForceRelayReconnect by rememberUpdatedState(onForceRelayReconnect)
     LaunchedEffect(controller.hostUpdateActive, controller.hostUpdateAwaitingReconnect) {
         if (!controller.hostUpdateActive || !controller.hostUpdateAwaitingReconnect) return@LaunchedEffect
         val startedMs = android.os.SystemClock.elapsedRealtime()
@@ -661,6 +666,14 @@ fun RemoteWorkspaceShell(
 
     // Track whether we already prompted system unlock for the current Windows lock-screen episode
     var unlockPromptedThisLockCycle by remember { mutableStateOf(false) }
+    // Foreground activity resumed state for pausing first-frame watchdog while backgrounded (Stage 1)
+    var isActivityResumed by remember(activity) {
+        mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    // First-frame 3s/6s self-healing watchdog state (auto-fallback flag persists across its own reconnect)
+    var firstFrameAutoFallbackTried by remember(targetId) { mutableStateOf(false) }
+    var firstFrameAutoFallbackUsedRelay by remember(targetId) { mutableStateOf(false) }
+    var firstFrameStallReason by remember(targetId) { mutableStateOf<String?>(null) }
 
     // Push initial quality/security policies once connected (never blindly type password on connect!)
     LaunchedEffect(isConnected) {
@@ -671,8 +684,9 @@ fun RemoteWorkspaceShell(
             if (controller.lockOnDisconnect) controller.applyLockOnDisconnect(true)
         } else {
             controller.showKeyboard = false
-            controller.hostSessionLocked = false
+            controller.resetHostSessionMetadata()
             unlockPromptedThisLockCycle = false
+            firstFrameStallReason = null
         }
     }
 
@@ -711,15 +725,95 @@ fun RemoteWorkspaceShell(
         }
     }
 
-    // Active first-frame IDR watchdog (paused while waiting for assist-code prompt)
-    LaunchedEffect(isConnected, hasFirstVideoFrame, controller.authChallengeRequired) {
-        if (!isConnected || hasFirstVideoFrame) return@LaunchedEffect
-        delay(350)
-        while (isConnected && !hasFirstVideoFrame) {
-            if (!controller.authChallengeRequired) {
-                controller.nativeClient.requestIdr()
+    // Active first-frame self-healing watchdog (paused while waiting for assist-code / dormant / host update):
+    // 0-3.0s: periodic IDR requests
+    // >=3.0s: request H.264 codec fallback once + IDR
+    // >=6.0s: silent one-shot relay reconnect if zero rx on direct path & policy allows; else show stall reason + retry
+    LaunchedEffect(
+        isConnected,
+        hasFirstVideoFrame,
+        controller.authChallengeRequired,
+        isDormantSuspended,
+        controller.hostUpdateActive,
+    ) {
+        if (isDormantSuspended) {
+            firstFrameAutoFallbackTried = false
+            firstFrameAutoFallbackUsedRelay = false
+            firstFrameStallReason = null
+        }
+        if (!isConnected || hasFirstVideoFrame || controller.authChallengeRequired || isDormantSuspended || controller.hostUpdateActive) {
+            return@LaunchedEffect
+        }
+        var startedAtMs = android.os.SystemClock.elapsedRealtime()
+        var codecFallbackSent = false
+        var stallHandled = false
+        delay(350L)
+        while (
+            isConnected &&
+            !hasFirstVideoFrame &&
+            !controller.authChallengeRequired &&
+            !isDormantSuspended &&
+            !controller.hostUpdateActive
+        ) {
+            // Pause & reset watchdog while backgrounded (non-PiP) so Stage 1 setVideoPaused(true)
+            // never triggers 3s H.264 downgrade or 6s relay reconnect.
+            if (!isActivityResumed && !controller.isPipMode) {
+                startedAtMs = android.os.SystemClock.elapsedRealtime()
+                codecFallbackSent = false
+                stallHandled = false
+                delay(400L)
+                continue
             }
-            delay(650)
+            val blocked = controller.captureBlockedReason.trim()
+            val localizedBlocked = localizeCaptureBlockedReason(blocked)
+            if (localizedBlocked != null) {
+                if (firstFrameStallReason != localizedBlocked) {
+                    firstFrameStallReason = localizedBlocked
+                }
+                startedAtMs = android.os.SystemClock.elapsedRealtime()
+                codecFallbackSent = false
+                stallHandled = false
+                controller.nativeClient.requestIdr()
+                delay(650L)
+                continue
+            } else if (!stallHandled && firstFrameStallReason != null) {
+                firstFrameStallReason = null
+            }
+            val elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAtMs
+            if (!codecFallbackSent && elapsedMs >= 3_000L) {
+                codecFallbackSent = true
+                controller.nativeClient.requestCodecFallback(CODEC_HEVC, CODEC_H264, "first_frame_timeout")
+            }
+            controller.nativeClient.requestIdr()
+            if (elapsedMs >= 6_000L) {
+                if (!stallHandled) {
+                    stallHandled = true
+                    val isOnRelayPath = controller.telemetry.isRelayOnly
+                    // Pure video arrival check so audio packets never mask a video MTU blackhole
+                    val noVideoRx = controller.lastVideoFrameAtMs == 0L
+                    when (
+                        val decision = resolveFirstFrameStallDecision(
+                            autoFallbackAlreadyTried = firstFrameAutoFallbackTried,
+                            isOnRelayPath = isOnRelayPath,
+                            noVideoRx = noVideoRx,
+                            allowRelay = controller.allowPureRelay || controller.allowCfRelay,
+                            captureBlockedReason = blocked,
+                        )
+                    ) {
+                        FirstFrameStallDecision.SilentRelayFallback -> {
+                            firstFrameAutoFallbackTried = true
+                            firstFrameAutoFallbackUsedRelay = true
+                            firstFrameStallReason = null
+                            latestOnForceRelayReconnect()
+                            return@LaunchedEffect
+                        }
+                        is FirstFrameStallDecision.ShowStallReason -> {
+                            firstFrameStallReason = decision.reason
+                        }
+                    }
+                }
+            }
+            delay(650L)
         }
     }
 
@@ -779,122 +873,116 @@ fun RemoteWorkspaceShell(
 
     // Perceptible gentle double-pulse haptic once when connection succeeds & first desktop frame displays
     LaunchedEffect(hasFirstVideoFrame) {
-        if (hasFirstVideoFrame && !connectHapticPlayed) {
-            connectHapticPlayed = true
-            RemoteHaptics.connectSuccess(context, controller.keyClickHaptic)
+        if (hasFirstVideoFrame) {
+            firstFrameAutoFallbackTried = false
+            firstFrameAutoFallbackUsedRelay = false
+            firstFrameStallReason = null
+            if (!connectHapticPlayed) {
+                connectHapticPlayed = true
+                RemoteHaptics.connectSuccess(context, controller.keyClickHaptic)
+            }
         }
     }
 
-    // Native Android Background Lifecycle Guard (35s grace window, zero false-kill):
-    // - Only triggers on true ON_STOP (NEVER on ON_PAUSE dialogs/IME/notification-shade/split-screen).
-    // - Exempts PiP, configuration changes (rotation/foldable), active file-transfer modal, and external picker leases.
-    // - Uses monotonic elapsedRealtime + atomic bgEpoch to prevent stale timer races & Doze ghost freezes.
+    // Three-Stage Balanced Mobile Lifecycle Guard:
+    // - Stage 1 (ON_STOP): immediately pause video (0 bandwidth/GPU), notify QlinkKeepAliveService
+    //   to start user-configured grace countdown (default 3m) with smart deferral for PiP & active file transfers.
+    // - Stage 2 (grace expired): QlinkKeepAliveService stops foreground & emits GRACE_EXPIRED_SUSPEND,
+    //   MainActivity gracefully disconnects Host and preserves SessionSnapshot (never kicks back to home!).
+    // - Stage 3 (ON_RESUME): within grace -> 0ms unpause + IDR; after dormant -> in-place auto-resume.
     val curConnected by rememberUpdatedState(isConnected)
-    val curInPip by rememberUpdatedState(controller.isPipMode)
     val curTargetName by rememberUpdatedState(targetName)
+    val curDormantSuspended by rememberUpdatedState(isDormantSuspended)
+    val curAutoResuming by rememberUpdatedState(isAutoResuming)
+    val curResumeFromDormant by rememberUpdatedState(onResumeFromDormant)
     val curReconnect by rememberUpdatedState(onToggleRelayReconnect)
-    val curExit by rememberUpdatedState(onExit)
-    val bgAutoDisconnectMs = 35_000L
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
+                    isActivityResumed = false
                     middleButtonHeld = false
                     controller.releaseAllRemoteInput()
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    isActivityResumed = false
                     middleButtonHeld = false
                     controller.releaseAllRemoteInput()
                     val inAndroidPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode
-                    val exempt = curInPip ||
-                        inAndroidPip ||
-                        activity.isChangingConfigurations ||
+                    val mainPip = (activity as? io.qlink.viewer.MainActivity)?.isInPipModeState == true
+                    val inPip = inAndroidPip || mainPip
+                    val exempt = activity.isChangingConfigurations ||
                         controller.isExiting ||
-                        controller.showFileTransferModal ||
                         android.os.SystemClock.elapsedRealtime() < controller.suppressBackgroundDisconnectUntilMs
-                    if (!exempt && curConnected) {
+                    if (!exempt && curConnected && !curDormantSuspended) {
                         wasBackgrounded = true
                         resumeWatchdogJob?.cancel()
-                        bgTimeoutJob?.cancel()
-                        val token = bgEpoch.incrementAndGet()
-                        bgEnteredMonoMs = android.os.SystemClock.elapsedRealtime()
-                        bgTimeoutJob = shellScope.launch {
-                            delay(bgAutoDisconnectMs)
-                            // Re-verify all anti-false-kill guards right before disconnecting
-                            val stillExempt = curInPip ||
-                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) ||
-                                activity.isChangingConfigurations ||
-                                controller.isExiting ||
-                                controller.showFileTransferModal ||
-                                android.os.SystemClock.elapsedRealtime() < controller.suppressBackgroundDisconnectUntilMs
-                            if (token == bgEpoch.get() && wasBackgrounded && curConnected && !stillExempt) {
-                                wasBackgrounded = false
-                                bgEnteredMonoMs = 0L
-                                controller.micActive = false
-                                controller.releaseAllRemoteInput()
-                                controller.inlineToast = "后台超时，已断开"
-                                curExit()
-                            }
+                        if (!inPip) {
+                            controller.nativeClient.setVideoPaused(true)
                         }
+                        QlinkKeepAliveService.setPipActive(context, inPip)
+                        QlinkKeepAliveService.enterBackgroundGrace(
+                            context = context,
+                            graceSec = QlinkKeepAliveService.readBgGraceSec(context),
+                        )
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    isActivityResumed = true
                     // Refresh live permission state (including mic/notifications) when returning from system Settings.
                     permController.refresh(activity)
-                    // Immediately invalidate any pending background disconnect timer first!
-                    bgEpoch.incrementAndGet()
-                    bgTimeoutJob?.cancel()
-                    bgTimeoutJob = null
-                    // Re-sync KeepAlive FGS on foreground return in case the session connected during the 35s background grace window.
-                    val timedOutInBg = wasBackgrounded && !curInPip && bgEnteredMonoMs > 0L &&
-                        (android.os.SystemClock.elapsedRealtime() - bgEnteredMonoMs) >= bgAutoDisconnectMs
-                    if (curConnected && !timedOutInBg) {
-                        val activeMic = controller.micActive && !controller.viewOnly && permController.snapshot.isMicrophoneGranted
-                        QlinkKeepAliveService.syncSessionState(
-                            context = context,
-                            sessionActive = true,
-                            micActive = activeMic,
-                            targetName = curTargetName,
-                        )
-                    }
-                    // Sync external clipboard copied while app was backgrounded (short delay for Android 10+ window focus)
-                    if (curConnected && controller.clipboardSyncEnabled && !controller.viewOnly) {
-                        shellScope.launch {
-                            delay(180L)
-                            if (curConnected && controller.clipboardSyncEnabled && !controller.viewOnly) {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val txt = cm?.readClipboardText(context).orEmpty()
-                                if (txt.isNotEmpty() && !exceedsClipboardUtf8Cap(txt) && txt != controller.lastSyncedClipboard) {
-                                    controller.lastSyncedClipboard = txt
-                                    controller.nativeClient.sendClipboard(txt)
+                    QlinkKeepAliveService.returnToForeground(context)
+                    val mainAct = activity as? io.qlink.viewer.MainActivity
+                    val pausedByPipDismiss = mainAct?.remoteBackgroundPausedByPipDismiss == true
+                    mainAct?.remoteBackgroundPausedByPipDismiss = false
+                    if (curDormantSuspended) {
+                        wasBackgrounded = false
+                        resumeWatchdogJob?.cancel()
+                        curResumeFromDormant()
+                    } else {
+                        // Re-sync KeepAlive FGS on foreground return.
+                        if (curConnected) {
+                            val activeMic = controller.micActive && !controller.viewOnly && permController.snapshot.isMicrophoneGranted
+                            QlinkKeepAliveService.syncSessionState(
+                                context = context,
+                                sessionActive = true,
+                                micActive = activeMic,
+                                targetName = curTargetName,
+                            )
+                        }
+                        // Sync external clipboard copied while app was backgrounded (short delay for Android 10+ window focus)
+                        if (curConnected && controller.clipboardSyncEnabled && !controller.viewOnly) {
+                            shellScope.launch {
+                                delay(180L)
+                                if (curConnected && controller.clipboardSyncEnabled && !controller.viewOnly) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val txt = cm?.readClipboardText(context).orEmpty()
+                                    if (txt.isNotEmpty() && !exceedsClipboardUtf8Cap(txt) && txt != controller.lastSyncedClipboard) {
+                                        controller.lastSyncedClipboard = txt
+                                        controller.nativeClient.sendClipboard(txt)
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (wasBackgrounded && !curInPip) {
-                        val elapsedBgMs = if (bgEnteredMonoMs > 0L) {
-                            android.os.SystemClock.elapsedRealtime() - bgEnteredMonoMs
-                        } else {
-                            0L
-                        }
-                        wasBackgrounded = false
-                        bgEnteredMonoMs = 0L
-                        if (curConnected && elapsedBgMs >= bgAutoDisconnectMs) {
-                            // System Doze suspended the coroutine beyond 35s: cleanly disconnect to avoid ghost freeze!
-                            controller.micActive = false
-                            controller.releaseAllRemoteInput()
-                            controller.inlineToast = "后台超时，已断开"
-                            curExit()
-                        } else if (!curConnected) {
-                            curReconnect(controller.forceRelayBoost)
-                        } else {
-                            val beforeTs = controller.lastVideoFrameAtMs
-                            controller.nativeClient.requestIdr()
-                            resumeWatchdogJob?.cancel()
-                            resumeWatchdogJob = shellScope.launch {
-                                delay(1500L)
-                                if (!curConnected || controller.lastVideoFrameAtMs <= beforeTs) {
+                        val inPipNow = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode) ||
+                            (mainAct?.isInPipModeState == true)
+                        if ((wasBackgrounded || pausedByPipDismiss) && !inPipNow) {
+                            wasBackgrounded = false
+                            if (!curConnected) {
+                                if (!curAutoResuming) {
                                     curReconnect(controller.forceRelayBoost)
+                                }
+                            } else {
+                                // Stage 3A: returned within grace period -> sample beforeTs first, then 0ms unpause + single IDR + watchdog
+                                val beforeTs = controller.lastVideoFrameAtMs
+                                controller.nativeClient.setVideoPaused(false)
+                                controller.nativeClient.requestIdr()
+                                resumeWatchdogJob?.cancel()
+                                resumeWatchdogJob = shellScope.launch {
+                                    delay(3500L)
+                                    if (!curDormantSuspended && (!curConnected || controller.lastVideoFrameAtMs <= beforeTs)) {
+                                        curReconnect(controller.forceRelayBoost)
+                                    }
                                 }
                             }
                         }
@@ -905,8 +993,6 @@ fun RemoteWorkspaceShell(
         }
         activity.lifecycle.addObserver(observer)
         onDispose {
-            bgEpoch.incrementAndGet()
-            bgTimeoutJob?.cancel()
             resumeWatchdogJob?.cancel()
             activity.lifecycle.removeObserver(observer)
         }
@@ -916,7 +1002,20 @@ fun RemoteWorkspaceShell(
     val mainActivityPip = (activity as? io.qlink.viewer.MainActivity)?.isInPipModeState ?: false
     val isInAndroidPip = mainActivityPip || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity.isInPictureInPictureMode)
     LaunchedEffect(isInAndroidPip) {
+        val prevPip = controller.isPipMode
         controller.isPipMode = isInAndroidPip
+        QlinkKeepAliveService.setPipActive(context, isInAndroidPip)
+        // If PiP ended while app is still in background (e.g., user dismissed PiP window),
+        // immediately pause video and start grace countdown!
+        val isForeground = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (prevPip && !isInAndroidPip && !isForeground && curConnected && !curDormantSuspended && !controller.isExiting) {
+            wasBackgrounded = true
+            controller.nativeClient.setVideoPaused(true)
+            QlinkKeepAliveService.enterBackgroundGrace(
+                context = context,
+                graceSec = QlinkKeepAliveService.readBgGraceSec(context),
+            )
+        }
     }
 
     fun triggerPip() {
@@ -1092,9 +1191,14 @@ fun RemoteWorkspaceShell(
         ) {
             RemoteVideoTouchStage(
                 controller = controller,
+                targetName = targetName,
                 isConnected = isConnected,
                 hasFirstVideoFrame = hasFirstVideoFrame,
                 statusText = statusText,
+                firstFrameStallReason = firstFrameStallReason,
+                isDormantSuspended = isDormantSuspended,
+                isAutoResuming = isAutoResuming,
+                onResumeFromDormant = onResumeFromDormant,
                 videoAspect = effectiveAspect,
                 zoomScale = zoomScale,
                 panOffset = panOffset,
@@ -1133,7 +1237,17 @@ fun RemoteWorkspaceShell(
                     bumpUiActivity()
                 },
                 onInteraction = ::bumpUiActivity,
-                onReconnect = { onToggleRelayReconnect(controller.forceRelayBoost) },
+                onReconnect = {
+                    firstFrameStallReason = null
+                    if (firstFrameAutoFallbackTried &&
+                        (firstFrameAutoFallbackUsedRelay || controller.telemetry.isRelayOnly) &&
+                        (controller.allowPureRelay || controller.allowCfRelay)
+                    ) {
+                        latestOnForceRelayReconnect()
+                    } else {
+                        onToggleRelayReconnect(controller.forceRelayBoost)
+                    }
+                },
                 onExit = {
                     controller.releaseAllRemoteInput()
                     onExit()
@@ -2071,9 +2185,14 @@ private fun triggerClickVibration(context: Context, enabled: Boolean) {
 @Composable
 private fun RemoteVideoTouchStage(
     controller: RemoteSessionController,
+    targetName: String,
     isConnected: Boolean,
     hasFirstVideoFrame: Boolean,
     statusText: String,
+    firstFrameStallReason: String? = null,
+    isDormantSuspended: Boolean = false,
+    isAutoResuming: Boolean = false,
+    onResumeFromDormant: () -> Unit = {},
     videoAspect: Float,
     zoomScale: Float,
     panOffset: Offset,
@@ -4352,21 +4471,173 @@ private fun RemoteVideoTouchStage(
                     onExit()
                 },
             )
+        } else if (!controller.isExiting && isDormantSuspended) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xB8090B10)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xD9161820),
+                    border = BorderStroke(0.8.dp, Color(0x2EFFFFFF)),
+                    shadowElevation = 14.dp,
+                    modifier = Modifier
+                        .padding(horizontal = 28.dp)
+                        .widthIn(max = 320.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "已进入省电休眠",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "后台保活已自动释放，零耗电等待中，随时可恢复连接「$targetName」",
+                            color = Color(0xB8FFFFFF),
+                            fontSize = 12.5.sp,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 18.sp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                onClick = onExit,
+                                shape = CircleShape,
+                                color = Color(0x1FFFFFFF),
+                                border = BorderStroke(0.6.dp, Color(0x28FFFFFF)),
+                            ) {
+                                Text(
+                                    text = "退出远控",
+                                    color = Color(0xCCFFFFFF),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                )
+                            }
+                            Surface(
+                                onClick = onResumeFromDormant,
+                                shape = CircleShape,
+                                color = RemoteColors.PrimaryBlue,
+                            ) {
+                                Text(
+                                    text = "恢复连接",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!controller.isExiting && isAutoResuming && firstFrameStallReason == null && (!isConnected || !hasFirstVideoFrame)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x66090B10)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xD9161820),
+                    border = BorderStroke(0.8.dp, Color(0x33FFFFFF)),
+                    shadowElevation = 12.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "正在恢复连接...",
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
         } else if (!controller.isExiting && (!isConnected || !hasFirstVideoFrame)) {
-            val isDisconnectedOrFailed = !isConnected && (statusText.contains("断开") || statusText.contains("失败") || statusText.contains("超时") || statusText.contains("不在线"))
+            val stallReason = firstFrameStallReason?.takeIf {
+                isConnected && !hasFirstVideoFrame && !controller.authChallengeRequired
+            }
+            val isDisconnectedOrFailed = !isConnected && (
+                statusText.contains("断开") ||
+                statusText.contains("失败") ||
+                statusText.contains("超时") ||
+                statusText.contains("不在线") ||
+                statusText.contains("控制中")
+            )
             BlackConnectingOverlay(
                 statusText = when {
                     controller.authChallengeRequired -> "等待输入协助验证码"
+                    stallReason != null -> stallReason
                     isConnected -> "同步桌面画面..."
                     else -> statusText.ifBlank { "连接信令服务..." }
                 },
-                showReconnect = isDisconnectedOrFailed,
+                showReconnect = isDisconnectedOrFailed || stallReason != null,
                 awaitingSurfaceFrame = isConnected && !controller.authChallengeRequired,
                 onReconnect = onReconnect,
                 onExit = onExit,
             )
         }
     }
+}
+
+internal fun localizeCaptureBlockedReason(raw: String): String? {
+    val blocked = raw.trim()
+    if (blocked.isEmpty()) return null
+    return when {
+        blocked == "winlogon_requires_service" ->
+            "被控电脑处于锁屏界面，需启动系统服务或解锁后重试"
+        blocked.startsWith("first_frame_timeout:no_encoder:") ->
+            "被控端视频编码器不可用，请检查显卡驱动或重启被控端后重试"
+        blocked.startsWith("first_frame_timeout:") ->
+            "被控端桌面画面采集超时，请检查显示器状态后重试"
+        blocked.contains(':') && blocked.all { it.code < 128 } ->
+            "被控端桌面画面准备异常，请重试"
+        else -> blocked
+    }
+}
+
+internal sealed class FirstFrameStallDecision {
+    data object SilentRelayFallback : FirstFrameStallDecision()
+    data class ShowStallReason(val reason: String) : FirstFrameStallDecision()
+}
+
+internal fun resolveFirstFrameStallDecision(
+    autoFallbackAlreadyTried: Boolean,
+    isOnRelayPath: Boolean,
+    noVideoRx: Boolean,
+    allowRelay: Boolean,
+    captureBlockedReason: String,
+): FirstFrameStallDecision {
+    val localizedBlocked = localizeCaptureBlockedReason(captureBlockedReason)
+    if (!autoFallbackAlreadyTried && !isOnRelayPath && noVideoRx && localizedBlocked == null && allowRelay) {
+        return FirstFrameStallDecision.SilentRelayFallback
+    }
+    val reason = when {
+        localizedBlocked != null -> localizedBlocked
+        noVideoRx -> "未收到远程画面数据，请检查网络后重试"
+        else -> "被控端桌面画面准备超时，请重试"
+    }
+    return FirstFrameStallDecision.ShowStallReason(reason)
 }
 
 private fun activityRunMain(ctx: Context, block: () -> Unit) {

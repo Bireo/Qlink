@@ -283,9 +283,204 @@ fn enable_dpi_and_timer_precision() {
 fn enable_dpi_and_timer_precision() {}
 
 fn default_identity_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let machine = service_win::canonical_machine_identity_path();
+        if service_win::is_running_as_system() || machine.is_file() {
+            return machine;
+        }
+    }
     directories::ProjectDirs::from("io", "qlink", "Qlink")
         .map(|d| d.config_dir().join("host-identity.json"))
         .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
+}
+
+static CAPTURE_BLOCKED_REASON: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
+
+fn set_capture_blocked_reason(reason: &str) {
+    let slot = CAPTURE_BLOCKED_REASON.get_or_init(|| std::sync::Mutex::new(String::new()));
+    if let Ok(mut g) = slot.lock() {
+        if g.as_str() != reason {
+            *g = reason.to_string();
+        }
+    }
+}
+
+fn current_capture_blocked_reason() -> String {
+    CAPTURE_BLOCKED_REASON
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Returns true when a Win32 desktop/capture error indicates `ERROR_ACCESS_DENIED (5)` on Winlogon.
+#[cfg(any(windows, test))]
+fn is_winlogon_access_denied(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("0x80070005")
+        || lower.contains("os error 5")
+        || lower.contains("access is denied")
+        || lower.contains("error_access_denied")
+        || lower.contains("拒绝访问")
+}
+
+/// Exponential backoff duration (`1s -> 2s -> 5s`) for all-path black-frame recovery watchdog.
+/// Removes the legacy `recoveries < 3` hard cap so prolonged desktop/DWM stalls always recover.
+fn black_frame_backoff_duration(recovery_attempt: u32) -> Duration {
+    match recovery_attempt {
+        0 | 1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        _ => Duration::from_secs(5),
+    }
+}
+
+const FIRST_FRAME_SELF_HEAL_TIMEOUT: Duration = Duration::from_millis(2500);
+const FIRST_FRAME_DIAG_BLOCKED_TIMEOUT: Duration = Duration::from_millis(3000);
+const FIRST_FRAME_TIMEOUT_REASON_PREFIX: &str = "first_frame_timeout:";
+
+fn clear_first_frame_timeout_reason_in(slot: &mut String) -> bool {
+    if slot.starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX) {
+        slot.clear();
+        true
+    } else {
+        false
+    }
+}
+
+fn clear_first_frame_timeout_blocked_reason() {
+    let slot = CAPTURE_BLOCKED_REASON.get_or_init(|| std::sync::Mutex::new(String::new()));
+    if let Ok(mut g) = slot.lock() {
+        clear_first_frame_timeout_reason_in(&mut g);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstFrameWatchdogAction {
+    None,
+    ClearBlockedReason,
+    TriggerPhysicalGdiSwFallback,
+    ReportDiagnosticBlocked,
+}
+
+#[derive(Debug, Default)]
+struct FirstFrameWatchdog {
+    first_valid_frame_emitted: bool,
+    no_frame_since: Option<Instant>,
+    zero_frame_fallback_attempted: bool,
+    sw_fallback_active: bool,
+    zero_frame_fallback_at: Option<Instant>,
+    diagnostic_reported: bool,
+}
+
+impl FirstFrameWatchdog {
+    fn reset(&mut self) {
+        self.first_valid_frame_emitted = false;
+        self.no_frame_since = None;
+        self.zero_frame_fallback_attempted = false;
+        self.sw_fallback_active = false;
+        self.zero_frame_fallback_at = None;
+        self.diagnostic_reported = false;
+    }
+
+    fn reset_for_display_switch(&mut self) {
+        self.reset();
+    }
+
+    fn clear_sw_fallback(&mut self) {
+        self.sw_fallback_active = false;
+    }
+
+    fn on_valid_frame_emitted(&mut self) -> FirstFrameWatchdogAction {
+        let should_clear = !self.first_valid_frame_emitted
+            || self.diagnostic_reported
+            || self.no_frame_since.is_some();
+        self.first_valid_frame_emitted = true;
+        self.no_frame_since = None;
+        self.diagnostic_reported = false;
+        if should_clear {
+            FirstFrameWatchdogAction::ClearBlockedReason
+        } else {
+            FirstFrameWatchdogAction::None
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        has_subscribers: bool,
+        lock_or_desktop_blocked: bool,
+    ) -> FirstFrameWatchdogAction {
+        if !has_subscribers {
+            self.reset();
+            return FirstFrameWatchdogAction::None;
+        }
+        if self.first_valid_frame_emitted {
+            return FirstFrameWatchdogAction::None;
+        }
+        if lock_or_desktop_blocked {
+            // Pause zero-frame self-heal while Winlogon/desktop-permission block is active so we
+            // never mis-trigger fallback or overwrite `winlogon_requires_service`.
+            self.no_frame_since = None;
+            return FirstFrameWatchdogAction::None;
+        }
+        let since = *self.no_frame_since.get_or_insert(now);
+        if !self.zero_frame_fallback_attempted {
+            if now.saturating_duration_since(since) >= FIRST_FRAME_SELF_HEAL_TIMEOUT {
+                self.zero_frame_fallback_attempted = true;
+                self.sw_fallback_active = true;
+                self.zero_frame_fallback_at = Some(now);
+                return FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback;
+            }
+            return FirstFrameWatchdogAction::None;
+        }
+        if !self.diagnostic_reported {
+            if let Some(fallback_at) = self.zero_frame_fallback_at {
+                if now.saturating_duration_since(fallback_at) >= FIRST_FRAME_DIAG_BLOCKED_TIMEOUT {
+                    self.diagnostic_reported = true;
+                    return FirstFrameWatchdogAction::ReportDiagnosticBlocked;
+                }
+            }
+        }
+        FirstFrameWatchdogAction::None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn format_first_frame_blocked_reason(
+    active_disp: u32,
+    capture_mode: &str,
+    encoder_name: &str,
+    has_active_encoder: bool,
+) -> String {
+    if !has_active_encoder {
+        format!(
+            "{FIRST_FRAME_TIMEOUT_REASON_PREFIX}no_encoder:display={active_disp}:capture={capture_mode}"
+        )
+    } else {
+        format!(
+            "{FIRST_FRAME_TIMEOUT_REASON_PREFIX}zero_frames_after_gdi_sw_fallback:display={active_disp}:capture={capture_mode}:encoder={encoder_name}"
+        )
+    }
+}
+
+/// Populates C2 HostStatus metadata fields (tags 32–36) consistently on every status broadcast.
+fn populate_host_status_metadata(hs: &mut qlink_proto::control::HostStatus) {
+    hs.host_app_version = remote_update::current_app_version().to_string();
+    hs.host_os_platform = "windows".to_string();
+    hs.host_running_as_system = {
+        #[cfg(windows)]
+        {
+            service_win::is_running_as_system()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    hs.last_update_result = remote_update::read_last_update_result();
+    hs.capture_blocked_reason = current_capture_blocked_reason();
 }
 
 fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -809,11 +1004,16 @@ impl InputWorkerHandle {
         std::thread::spawn(move || {
             #[cfg(windows)]
             qlink_win_codec::timer::boost_media_thread_priority();
-            // IMPORTANT: Do NOT blindly call `InputDesktop::new()` at thread startup!
-            // A fresh Windows thread already inherits the full-access interactive desktop handle;
-            // only bind/refresh `InputDesktop` lazily if `SendInput` actually fails (e.g. UAC / lock screen).
+            // IMPORTANT: Never create any HWND or GUI hook before `SetThreadDesktop` (avoids
+            // `ERROR_BUSY (170)`). Bind `InputDesktop` immediately when starting on a locked
+            // Winlogon desktop as `LOCAL SYSTEM`, or lazily on first `SendInput` failure.
             #[cfg(windows)]
-            let mut input_desktop: Option<desktop::InputDesktop> = None;
+            let mut input_desktop: Option<desktop::InputDesktop> =
+                if system_ops::is_workstation_locked() && service_win::is_running_as_system() {
+                    desktop::InputDesktop::new().ok()
+                } else {
+                    None
+                };
             let mut injector = input::WinInputInjector::default();
             let mut last_mouse_seq: Option<u32> = None;
             let mut last_desktop_refresh = Instant::now() - Duration::from_secs(5);
@@ -3474,7 +3674,7 @@ async fn serve_peer(
                     .to_string();
                 (st_now.width, st_now.height, clean_enc)
             };
-            qlink_proto::control::HostStatus {
+            let mut hs = qlink_proto::control::HostStatus {
                 auth_accepted: true,
                 auth_message: "ok".into(),
                 privacy_screen_active: privacy.is_active(),
@@ -3500,26 +3700,28 @@ async fn serve_peer(
                 supports_hw_cursor_passthrough: true,
                 supports_fast_input_v2: true,
                 hw_cursor_omitted_active: ctrl.hw_cursor_omitted_active.load(Ordering::Acquire),
-            assigned_role: role_snap.role,
-            active_controller_id: role_snap.controller_device_id,
-            viewer_count: role_snap.viewer_count,
-            privacy_wallpaper: privacy.wallpaper_id(),
-            capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
-                protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
-                supports_final_frame_ack: false,
-                bulk: Some(local_policy.host_bulk_caps),
-                requested_preset: local_policy.local_preset as i32,
-                granted_caps_mask: session_perms.caps(),
-                grant_epoch: session_perms.epoch(),
-                hw_low_latency_decode: false,
-            }),
-            vdd_status: vdd_snap.status.as_str().into(),
-            vdd_backend: vdd_snap.backend.as_str().into(),
-            vdd_solo_active: vdd_snap.solo_mode_active,
-            session_locked: system_ops::is_workstation_locked(),
-            supports_relay_rollback: true,
-            ..Default::default()
-        }
+                assigned_role: role_snap.role,
+                active_controller_id: role_snap.controller_device_id,
+                viewer_count: role_snap.viewer_count,
+                privacy_wallpaper: privacy.wallpaper_id(),
+                capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+                    protocol_ver: qlink_proto::capability::UNIFIED_CAP_PROTOCOL_VER,
+                    supports_final_frame_ack: false,
+                    bulk: Some(local_policy.host_bulk_caps),
+                    requested_preset: local_policy.local_preset as i32,
+                    granted_caps_mask: session_perms.caps(),
+                    grant_epoch: session_perms.epoch(),
+                    hw_low_latency_decode: false,
+                }),
+                vdd_status: vdd_snap.status.as_str().into(),
+                vdd_backend: vdd_snap.backend.as_str().into(),
+                vdd_solo_active: vdd_snap.solo_mode_active,
+                session_locked: system_ops::is_workstation_locked(),
+                supports_relay_rollback: true,
+                ..Default::default()
+            };
+            populate_host_status_metadata(&mut hs);
+            hs
     };
 
     // Push initial HostStatus & authoritative RoleUpdate immediately on connect
@@ -3556,10 +3758,11 @@ async fn serve_peer(
             tools_only
         ),
     );
-    let mut last_session_locked = {
+    let (mut last_session_locked, mut last_capture_blocked_reason) = {
         let st_now = stream_state_rx.borrow().clone();
         let initial_hs = build_host_status(&st_now, &producer_ctrl);
         let locked_now = initial_hs.session_locked;
+        let blocked_now = initial_hs.capture_blocked_reason.clone();
         let _ = peer
             .send_control(qlink_proto::control::ControlMessage {
                 seq: ctrl_seq,
@@ -3576,7 +3779,7 @@ async fn serve_peer(
             })
             .await;
         ctrl_seq = ctrl_seq.wrapping_add(1);
-        locked_now
+        (locked_now, blocked_now)
     };
 
     let mut lock_poll_interval = tokio::time::interval(Duration::from_secs(1));
@@ -3943,6 +4146,11 @@ async fn serve_peer(
                 Some(custom_msg) = host_status_msg_rx.recv() => {
                     let st_now = stream_state_rx.borrow().clone();
                     let mut hs = build_host_status(&st_now, &producer_ctrl);
+                    if custom_msg == "unlock_ok" {
+                        hs.session_locked = false;
+                        reload_capture_flag.store(true, Ordering::Release);
+                        force_idr_flag.store(true, Ordering::Release);
+                    }
                     hs.auth_message = custom_msg;
                     let _ = peer
                         .send_control(qlink_proto::control::ControlMessage {
@@ -4015,8 +4223,12 @@ async fn serve_peer(
                         );
                     }
                     let now_locked = system_ops::is_workstation_locked();
+                    let cur_blocked = current_capture_blocked_reason();
                     if now_locked != last_session_locked {
                         last_session_locked = now_locked;
+                        if !now_locked {
+                            set_capture_blocked_reason("");
+                        }
                         tracing::info!(
                             session_locked = now_locked,
                             "Host workstation lock-screen state transitioned; reloading capture desktop"
@@ -4026,17 +4238,41 @@ async fn serve_peer(
                         reload_capture_flag.store(true, Ordering::Release);
                         force_idr_flag.store(true, Ordering::Release);
                         if !now_locked {
-                            // Unlock transition (Winlogon -> Default): schedule a 280ms follow-up
-                            // reload once DWM finishes tearing down the Winlogon desktop so WGC
-                            // NEVER latches onto a zombie all-black #000000 surface!
+                            // Unlock transition (Winlogon -> Default): two-stage verification at
+                            // 300ms + 900ms so any zombie black-screen surface after DWM desktop
+                            // teardown is caught and rebuilt immediately!
                             let rc_flag = reload_capture_flag.clone();
                             let idr_flag = force_idr_flag.clone();
+                            let idr_bytes_ref = producer_ctrl.last_idr_bytes.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(280)).await;
+                                tokio::time::sleep(Duration::from_millis(300)).await;
                                 rc_flag.store(true, Ordering::Release);
                                 idr_flag.store(true, Ordering::Release);
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                let idr_sz = idr_bytes_ref.load(Ordering::Acquire);
+                                if idr_sz == 0 || idr_sz <= 4_096 {
+                                    tracing::warn!(
+                                        idr_bytes = idr_sz,
+                                        "Post-unlock 900ms stage-2 check detected tiny/missing IDR; forcing second capture reload"
+                                    );
+                                    rc_flag.store(true, Ordering::Release);
+                                    idr_flag.store(true, Ordering::Release);
+                                }
                             });
                         }
+                        let st_now = stream_state_rx.borrow().clone();
+                        let hs = build_host_status(&st_now, &producer_ctrl);
+                        last_capture_blocked_reason = hs.capture_blocked_reason.clone();
+                        let _ = peer
+                            .send_control(qlink_proto::control::ControlMessage {
+                                seq: ctrl_seq,
+                                ts_ms: 0,
+                                payload: Some(ControlPayload::HostStatus(hs)),
+                            })
+                            .await;
+                        ctrl_seq = ctrl_seq.wrapping_add(1);
+                    } else if cur_blocked != last_capture_blocked_reason {
+                        last_capture_blocked_reason = cur_blocked;
                         let st_now = stream_state_rx.borrow().clone();
                         let _ = peer
                             .send_control(qlink_proto::control::ControlMessage {
@@ -4956,16 +5192,21 @@ async fn serve_peer(
                                 }
                             }
                             HostActionKind::UnlockSession => {
-                                let mut pwd = cmd.arg;
+                                struct ZeroizeOnDrop(String);
+                                impl Drop for ZeroizeOnDrop {
+                                    fn drop(&mut self) {
+                                        system_ops::zeroize_string(&mut self.0);
+                                    }
+                                }
+                                let pwd = ZeroizeOnDrop(cmd.arg);
                                 if !session_perms.check_cap(
                                     qlink_proto::capability::CAP_CONTROL,
                                     None,
                                     "unlock_session_input_denied",
                                 ) {
-                                    system_ops::zeroize_string(&mut pwd);
                                     continue;
                                 }
-                                if pwd.is_empty() {
+                                if pwd.0.is_empty() {
                                     tracing::warn!("Ignored UnlockSession with empty credential");
                                     continue;
                                 }
@@ -4982,7 +5223,7 @@ async fn serve_peer(
                                         &peer.session_id,
                                         "{}",
                                     );
-                                    system_ops::zeroize_string(&mut pwd);
+                                    let _ = host_status_msg_tx.send("unlock_ok".to_string());
                                     continue;
                                 }
                                 if unlock_in_progress
@@ -4990,7 +5231,6 @@ async fn serve_peer(
                                     .is_err()
                                 {
                                     tracing::info!("Skipped overlapping UnlockSession while another unlock is in progress");
-                                    system_ops::zeroize_string(&mut pwd);
                                     continue;
                                 }
                                 let flag = unlock_in_progress.clone();
@@ -5000,13 +5240,16 @@ async fn serve_peer(
                                 if let Err(e) = std::thread::Builder::new()
                                     .name("qlink-unlock-winlogon".into())
                                     .spawn(move || {
-                                        let res = system_ops::unlock_workstation_session(pwd);
+                                        let mut pwd = pwd;
+                                        let raw_pwd = std::mem::take(&mut pwd.0);
+                                        let res = system_ops::unlock_workstation_session(raw_pwd);
                                         flag.store(false, Ordering::Release);
                                         if let Err(err) = res {
                                             tracing::warn!(error = %err, "UnlockSession failed");
                                             let _ = unlock_status_tx.send(format!("unlock_failed:{err}"));
                                         } else {
                                             tracing::info!("UnlockSession verified workstation unlocked");
+                                            let _ = unlock_status_tx.send("unlock_ok".to_string());
                                         }
                                     })
                                 {
@@ -7350,6 +7593,166 @@ fn spawn_nvenc_bitstream_reaper(
         })?)
 }
 
+/// C4-1: Computes resolution-adaptive `(enter_bytes, exit_bytes)` thresholds for WGC byte-fallback
+/// static-desktop detection, scaling proportionally to `pixels / (1920 * 1080)` (clamped `0.5x..=4.0x`)
+/// with a `2.5x` Schmitt Trigger hysteresis band (`exit = enter * 5 / 2`) so high-res virtual displays
+/// (`2556x1179`, `1440P`, `4K` where static WGC deltas are 4–12 KB) never oscillate 36–91 fps.
+fn adaptive_static_delta_thresholds(enc_w: u32, enc_h: u32) -> (usize, usize) {
+    const BASE_1080P_PIXELS: f64 = (1920 * 1080) as f64;
+    const BASE_ENTER_1080P_BYTES: f64 = 8_000.0;
+    let pixels = (u64::from(enc_w.max(1)) * u64::from(enc_h.max(1))) as f64;
+    let scale = (pixels / BASE_1080P_PIXELS).clamp(0.5, 4.0);
+    let enter = (BASE_ENTER_1080P_BYTES * scale).round() as usize;
+    let exit = (enter * 5) / 2;
+    (enter, exit)
+}
+
+/// C4-1: Unified static-desktop gate supporting both:
+/// 1. GPU 64x36 block-diff gating (1 clean post-motion settle frame, then immediate NVENC skip at
+///    1–2 Hz keepalive; 0ms instant wakeup on `dirty_blocks >= 1` or any control/cursor event).
+/// 2. Resolution-adaptive Schmitt Trigger hysteresis byte-fallback (when GPU diff is unavailable).
+#[derive(Debug, Default)]
+struct StaticDesktopGate {
+    low_delta_since: Option<Instant>,
+    in_static: bool,
+    consecutive_zero_dirty: u32,
+}
+
+impl StaticDesktopGate {
+    fn reset(&mut self) {
+        self.low_delta_since = None;
+        self.in_static = false;
+        self.consecutive_zero_dirty = 0;
+    }
+
+    /// Evaluates GPU 64x36 dirty-block count. Returns `true` when consecutive zero-dirty frames
+    /// confirm the desktop is truly static and NVENC encoding can be skipped until keepalive.
+    fn evaluate_gpu_diff(&mut self, dirty_blocks: u32, force_active: bool) -> bool {
+        if force_active || dirty_blocks > 0 {
+            self.reset();
+            return false;
+        }
+        self.consecutive_zero_dirty = self.consecutive_zero_dirty.saturating_add(1);
+        if self.consecutive_zero_dirty >= 2 {
+            self.in_static = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates GPU 64x36 dirty-block count alongside whether the sample came from exact
+    /// synchronous readback (`was_static == true`) vs. 1-frame-lagged async ping-pong readback
+    /// (`was_static == false`).
+    ///
+    /// Returns `(is_static, should_skip)` where `should_skip` is ONLY true when `was_static` was
+    /// already `true` (so the current frame itself was synchronously confirmed to have 0 dirty
+    /// blocks) and `!keepalive_due`. This guarantees the transition frame is never dropped due to
+    /// 1-frame async ping-pong lag.
+    fn evaluate_gpu_diff_and_skip(
+        &mut self,
+        was_static: bool,
+        dirty_blocks: u32,
+        force_active: bool,
+        keepalive_due: bool,
+    ) -> (bool, bool) {
+        let is_static = self.evaluate_gpu_diff(dirty_blocks, force_active);
+        let should_skip = was_static && is_static && !keepalive_due;
+        (is_static, should_skip)
+    }
+
+    /// Fallback byte-based Schmitt Trigger hysteresis when GPU 64x36 diff is unavailable.
+    /// Enters static after `delta_bytes <= enter_th` sustained for `>= 600ms` (with valid IDR),
+    /// and remains static until `delta_bytes > exit_th` (`2.5 * enter_th`) or `force_active`.
+    fn evaluate_bytes_hysteresis(
+        &mut self,
+        now: Instant,
+        enc_w: u32,
+        enc_h: u32,
+        idr_bytes: usize,
+        delta_bytes: usize,
+        force_active: bool,
+    ) -> bool {
+        if force_active || idr_bytes < 4_000 {
+            self.reset();
+            return false;
+        }
+        let (enter_th, exit_th) = adaptive_static_delta_thresholds(enc_w, enc_h);
+        if self.in_static {
+            if delta_bytes > exit_th {
+                self.reset();
+                false
+            } else {
+                true
+            }
+        } else if delta_bytes > 0 && delta_bytes <= enter_th {
+            let since = *self.low_delta_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= Duration::from_millis(600) {
+                self.in_static = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            if delta_bytes > enter_th {
+                self.low_delta_since = None;
+            }
+            false
+        }
+    }
+}
+
+/// C4-2: Single-Source-of-Truth frame cursor ownership decision.
+/// Invariant: `cursor_omitted == (capturer_omits_cursor && !bake_cursor)` holds unconditionally,
+/// so `FLAG_CURSOR_OMITTED` NEVER lies about whether the encoded video frame contains a cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameCursorOwnership {
+    /// Whether Host should composite the cursor bitmap into the video frame before encoding.
+    bake_cursor: bool,
+    /// Whether the encoded video frame is guaranteed to contain NO cursor pixels
+    /// (maps 1:1 to `FLAG_CURSOR_OMITTED` and `HostStatus.hw_cursor_omitted_active`).
+    cursor_omitted: bool,
+}
+
+fn resolve_frame_cursor_ownership(
+    draw_cursor: bool,
+    hw_wanted: bool,
+    capturer_omits_cursor: bool,
+    hw_eligible: bool,
+) -> FrameCursorOwnership {
+    if !capturer_omits_cursor {
+        // Capture backend (e.g. legacy Win10 WGC where SetIsCursorCaptureEnabled(false) failed)
+        // already baked the OS cursor into the desktop texture. Never double-bake and NEVER lie
+        // by setting FLAG_CURSOR_OMITTED.
+        return FrameCursorOwnership {
+            bake_cursor: false,
+            cursor_omitted: false,
+        };
+    }
+    if !draw_cursor {
+        // Client explicitly hid the Host cursor (e.g. mobile virtual cursor / touch mode):
+        // NEVER let oversize (>64x64) high-DPI cursors force-bake into the video frame!
+        return FrameCursorOwnership {
+            bake_cursor: false,
+            cursor_omitted: true,
+        };
+    }
+    if hw_wanted && hw_eligible {
+        // R7 HW cursor passthrough active: omit from video, viewer draws HW sprite.
+        FrameCursorOwnership {
+            bake_cursor: false,
+            cursor_omitted: true,
+        }
+    } else {
+        // Viewer explicitly wants Host native cursor (`draw_cursor == true`) and HW sprite
+        // passthrough is unavailable or cursor exceeds 64x64: bake into video and clear flag.
+        FrameCursorOwnership {
+            bake_cursor: true,
+            cursor_omitted: false,
+        }
+    }
+}
+
 /// Phase 3A.3 (R12) + Phase 3B (R13/R14): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
 /// Keeps Capture thread D3D11 immediate context lock `< 0.3ms` while overlapping GPU color
 /// conversion (`VideoProcessorBlt`, BT.709 Studio) and isolated Native NVENC ULL (or MF HEVC/AV1/H.264).
@@ -7361,6 +7764,8 @@ struct VramEncodeWorker {
     stop_local: Arc<AtomicBool>,
     needs_rebuild: Arc<AtomicBool>,
     vram_fatal: Arc<AtomicBool>,
+    gpu_dirty_blocks: Arc<AtomicU32>,
+    gpu_static_active: Arc<AtomicBool>,
     pending_resize: Arc<std::sync::Mutex<Option<(u32, u32, u32, u32)>>>,
     can_hot_resize: bool,
     active_codec: qlink_win_codec::codec::VideoCodecKind,
@@ -7390,6 +7795,7 @@ impl VramEncodeWorker {
         prefer_hw: bool,
         allow_sw_fallback: bool,
         is_lan: bool,
+        is_metered: bool,
         capture_reg: Arc<capture_registry::CaptureRegistry>,
         disp_key: u32,
         tier: capture_registry::RenditionTier,
@@ -7558,6 +7964,8 @@ impl VramEncodeWorker {
         let stop_local = Arc::new(AtomicBool::new(false));
         let needs_rebuild = Arc::new(AtomicBool::new(false));
         let vram_fatal = Arc::new(AtomicBool::new(false));
+        let gpu_dirty_blocks = Arc::new(AtomicU32::new(u32::MAX));
+        let gpu_static_active = Arc::new(AtomicBool::new(false));
         let pending_resize: Arc<std::sync::Mutex<Option<(u32, u32, u32, u32)>>> =
             Arc::new(std::sync::Mutex::new(None));
         let can_hot_resize = instant_bitrate_reconfig && !chroma_444_active;
@@ -7615,6 +8023,8 @@ impl VramEncodeWorker {
         let stop_local_for_enc = stop_local.clone();
         let needs_rebuild_for_enc = needs_rebuild.clone();
         let vram_fatal_for_enc = vram_fatal.clone();
+        let gpu_dirty_blocks_for_enc = gpu_dirty_blocks.clone();
+        let gpu_static_active_for_enc = gpu_static_active.clone();
         let pending_resize_for_enc = pending_resize.clone();
         let slot_pool_for_enc = slot_pool.clone();
 
@@ -7640,6 +8050,16 @@ impl VramEncodeWorker {
                 let mut measured_rc_fps: u32 = init_fps_eff;
                 let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
                 let mut async_tag_seq: u64 = 0;
+                let mut gpu_static_gate = StaticDesktopGate::default();
+                let mut has_encoded_any_frame = false;
+                let mut last_encoded_at = Instant::now() - Duration::from_secs(2);
+                let mut last_encoded_cursor_sig: Option<(i32, i32, u32, u32, usize)> = None;
+                let mut last_encoded_extra_flags: u8 = 0;
+                let gpu_keepalive_iv = if !is_lan || is_metered {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(500)
+                };
 
                 while !stop_global.load(Ordering::Relaxed)
                     && !stop_local_for_enc.load(Ordering::Relaxed)
@@ -7723,6 +8143,10 @@ impl VramEncodeWorker {
                         match (new_gpu_res, reconf_res) {
                             (Ok(new_gpu), Some((enc_name_raw, enc_hw, codec_lbl))) => {
                                 encode_gpu = new_gpu;
+                                gpu_static_gate.reset();
+                                has_encoded_any_frame = false;
+                                gpu_dirty_blocks_for_enc.store(u32::MAX, Ordering::Release);
+                                gpu_static_active_for_enc.store(false, Ordering::Release);
                                 cur_enc_w = new_w;
                                 cur_enc_h = new_h;
                                 cur_enc_fps = new_fps;
@@ -7974,6 +8398,99 @@ impl VramEncodeWorker {
                         extra_flags |= qlink_proto::media::FLAG_INTRA_REFRESH;
                     }
                     let encode_started = Instant::now();
+                    let cur_cursor_sig: Option<(i32, i32, u32, u32, usize)> =
+                        if slot.meta.cursor_baked_needed {
+                            slot.meta
+                                .cursor_patch
+                                .as_ref()
+                                .map(|(x, y, w, h, buf)| (*x, *y, *w, *h, Arc::as_ptr(buf) as *const u8 as usize))
+                        } else {
+                            None
+                        };
+                    let force_encode = !has_encoded_any_frame
+                        || do_idr
+                        || ltr_invalidated_ok
+                        || cur_cursor_sig != last_encoded_cursor_sig
+                        || extra_flags != last_encoded_extra_flags;
+                    // Leave 25ms jitter margin so Capture `last_emit` keepalives are never dropped
+                    // by encode-side `last_encoded_at` slightly lagging capture timestamp.
+                    let gpu_keepalive_due = last_encoded_at.elapsed()
+                        >= gpu_keepalive_iv.saturating_sub(Duration::from_millis(25));
+
+                    #[allow(clippy::too_many_arguments)]
+                    let teardown_cross_bridge = |reason: &str,
+                                                 err: &anyhow::Error,
+                                                 cross_bridge: &mut Option<qlink_win_codec::gpu_convert::CrossAdapterBridge>,
+                                                 gpu_static_gate: &mut StaticDesktopGate,
+                                                 has_encoded_any_frame: &mut bool,
+                                                 encode_gpu: &mut qlink_win_codec::gpu_convert::GpuConverter|
+                     -> bool {
+                        tracing::warn!(error = %err, "{reason}");
+                        *cross_bridge = None;
+                        gpu_static_gate.reset();
+                        *has_encoded_any_frame = false;
+                        encode_gpu.reset_frame_diff_history();
+                        gpu_dirty_blocks_for_enc.store(u32::MAX, Ordering::Relaxed);
+                        gpu_static_active_for_enc.store(false, Ordering::Relaxed);
+                        match qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
+                            src_w,
+                            src_h,
+                            cur_enc_w,
+                            cur_enc_h,
+                            Some(ring_for_enc.device()),
+                            color_mode,
+                        ) {
+                            Ok(igpu_conv) => {
+                                *encode_gpu = igpu_conv;
+                                true
+                            }
+                            Err(conv_err) => {
+                                tracing::error!(
+                                    error = %conv_err,
+                                    "Failed to recreate iGPU GpuConverter after cross-adapter teardown; aborting VRAM worker to prevent cross-device texture mismatch"
+                                );
+                                vram_fatal_for_enc.store(true, Ordering::Release);
+                                false
+                            }
+                        }
+                    };
+
+                    // C4-1: Same-GPU 64x36 VRAM block-diff static gate (runs BEFORE NVENC slot
+                    // reservation / VideoProcessorBlt / NVENC encode). Uses non-blocking ping-pong
+                    // in active motion (!was_static) and exact sync readback in static mode (0ms wakeup).
+                    if cross_bridge.is_none() {
+                        if let Some((f, v)) = slot.fence_sync() {
+                            encode_gpu.wait_gpu_fence(f, v);
+                        }
+                        let was_static = gpu_static_gate.in_static;
+                        match encode_gpu.detect_frame_diff_64x36(
+                            slot.texture(),
+                            qlink_win_codec::gpu_convert::DEFAULT_FRAME_DIFF_DEADBAND,
+                            !was_static,
+                        ) {
+                            Ok(dirty_opt) => {
+                                let dirty_blocks = dirty_opt.unwrap_or(1);
+                                gpu_dirty_blocks_for_enc.store(dirty_blocks, Ordering::Release);
+                                let (is_static, should_skip) = gpu_static_gate
+                                    .evaluate_gpu_diff_and_skip(
+                                        was_static,
+                                        dirty_blocks,
+                                        force_encode,
+                                        gpu_keepalive_due,
+                                    );
+                                gpu_static_active_for_enc
+                                    .store(was_static && is_static, Ordering::Release);
+                                if should_skip {
+                                    drop(slot);
+                                    continue;
+                                }
+                            }
+                            Err(_) => {
+                                gpu_dirty_blocks_for_enc.store(u32::MAX, Ordering::Release);
+                                gpu_static_active_for_enc.store(false, Ordering::Release);
+                            }
+                        }
+                    }
 
                     // Node B2：4:4:4 / 跨卡 dgpu_bgra 路径或非异步路径始终先排空并走帧级同步编码（Interface A）。
                     if use_async && !enc_is_444 && (cross_bridge.is_some() || enc_is_zero_copy) {
@@ -8002,31 +8519,63 @@ impl VramEncodeWorker {
                             None
                         };
 
+                        let mut cross_static_skipped = false;
+                        let mut cross_teardown_fatal = false;
                         let nv12_res = if let Some(ref bridge) = cross_bridge {
                             let r = bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
-                                encode_gpu.render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                                let was_static = gpu_static_gate.in_static;
+                                match encode_gpu.detect_frame_diff_64x36(
+                                    dgpu_bgra,
+                                    qlink_win_codec::gpu_convert::DEFAULT_FRAME_DIFF_DEADBAND,
+                                    !was_static,
+                                ) {
+                                    Ok(dirty_opt) => {
+                                        let dirty_blocks = dirty_opt.unwrap_or(1);
+                                        gpu_dirty_blocks_for_enc
+                                            .store(dirty_blocks, Ordering::Release);
+                                        let (is_static, should_skip) = gpu_static_gate
+                                            .evaluate_gpu_diff_and_skip(
+                                                was_static,
+                                                dirty_blocks,
+                                                force_encode,
+                                                gpu_keepalive_due,
+                                            );
+                                        gpu_static_active_for_enc
+                                            .store(was_static && is_static, Ordering::Release);
+                                        if should_skip {
+                                            cross_static_skipped = true;
+                                            return Ok(None);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        gpu_dirty_blocks_for_enc
+                                            .store(u32::MAX, Ordering::Release);
+                                        gpu_static_active_for_enc
+                                            .store(false, Ordering::Release);
+                                    }
+                                }
+                                encode_gpu
+                                    .render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                                    .map(Some)
                             });
                             drop(slot);
                             if let Err(ref e) = r {
-                                tracing::warn!(
-                                    error = %e,
-                                    "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback"
-                                );
-                                cross_bridge = None;
-                                if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-                                    src_w,
-                                    src_h,
-                                    cur_enc_w,
-                                    cur_enc_h,
-                                    Some(ring_for_enc.device()),
-                                    color_mode,
+                                if !teardown_cross_bridge(
+                                    "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback",
+                                    e,
+                                    &mut cross_bridge,
+                                    &mut gpu_static_gate,
+                                    &mut has_encoded_any_frame,
+                                    &mut encode_gpu,
                                 ) {
-                                    encode_gpu = igpu_conv;
+                                    cross_teardown_fatal = true;
                                 }
                             }
                             r
                         } else {
-                            let r = encode_gpu.render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt);
+                            let r = encode_gpu
+                                .render_bgra_texture_to_nv12_surface(slot.texture(), cursor_opt)
+                                .map(Some);
                             drop(slot);
                             if let Err(ref e) = r {
                                 tracing::warn!(error = %e, "GPU VideoProcessor render failed in async encode thread");
@@ -8035,8 +8584,17 @@ impl VramEncodeWorker {
                             r
                         };
 
+                        if cross_teardown_fatal {
+                            drop(permit);
+                            break;
+                        }
+                        if cross_static_skipped {
+                            drop(permit);
+                            continue;
+                        }
+
                         match nv12_res {
-                            Ok(nv12_tex) => {
+                            Ok(Some(nv12_tex)) => {
                                 async_tag_seq = async_tag_seq.wrapping_add(1);
                                 let submit_res = {
                                     let Ok(mut enc) = encoder_shared.lock() else {
@@ -8056,6 +8614,10 @@ impl VramEncodeWorker {
                                         reaped,
                                         ..
                                     }) => {
+                                        has_encoded_any_frame = true;
+                                        last_encoded_at = Instant::now();
+                                        last_encoded_cursor_sig = cur_cursor_sig;
+                                        last_encoded_extra_flags = extra_flags;
                                         if let Some((_, r_pkts)) = reaped {
                                             post_ctx.handle_packets(
                                                 r_pkts,
@@ -8089,6 +8651,12 @@ impl VramEncodeWorker {
                                     }
                                     Ok(qlink_win_codec::codec::AsyncSubmitOutcome::Immediate(packets)) => {
                                         drop(permit);
+                                        if !packets.is_empty() {
+                                            has_encoded_any_frame = true;
+                                            last_encoded_at = Instant::now();
+                                            last_encoded_cursor_sig = cur_cursor_sig;
+                                            last_encoded_extra_flags = extra_flags;
+                                        }
                                         post_ctx.handle_packets(
                                             packets,
                                             encode_started,
@@ -8105,26 +8673,28 @@ impl VramEncodeWorker {
                                     }
                                     Err(e) => {
                                         drop(permit);
-                                        if cross_bridge.is_some() {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "Cross-adapter dGPU zero-copy async encode failed; switching to non-blocking pipelined readback"
-                                            );
-                                            cross_bridge = None;
-                                            if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-                                                src_w,
-                                                src_h,
-                                                cur_enc_w,
-                                                cur_enc_h,
-                                                Some(ring_for_enc.device()),
-                                                color_mode,
-                                            ) {
-                                                encode_gpu = igpu_conv;
-                                            }
+                                        let mut teardown_fatal = false;
+                                        if cross_bridge.is_some()
+                                            && !teardown_cross_bridge(
+                                                "Cross-adapter dGPU zero-copy async encode failed; switching to non-blocking pipelined readback",
+                                                &e,
+                                                &mut cross_bridge,
+                                                &mut gpu_static_gate,
+                                                &mut has_encoded_any_frame,
+                                                &mut encode_gpu,
+                                            )
+                                        {
+                                            teardown_fatal = true;
                                         }
                                         post_ctx.handle_error(&enc_label_err, &e);
+                                        if teardown_fatal {
+                                            break;
+                                        }
                                     }
                                 }
+                            }
+                            Ok(None) => {
+                                drop(permit);
                             }
                             Err(e) => {
                                 drop(permit);
@@ -8145,9 +8715,42 @@ impl VramEncodeWorker {
                         slot.wait_on_context(bridge.src_context());
                     }
 
+                    let mut sync_cross_static_skipped = false;
+                    let mut sync_cross_teardown_fatal = false;
                     let encode_res = if enc_is_444 {
                         let res = if let Some(ref bridge) = cross_bridge {
                             bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
+                                let was_static = gpu_static_gate.in_static;
+                                match encode_gpu.detect_frame_diff_64x36(
+                                    dgpu_bgra,
+                                    qlink_win_codec::gpu_convert::DEFAULT_FRAME_DIFF_DEADBAND,
+                                    !was_static,
+                                ) {
+                                    Ok(dirty_opt) => {
+                                        let dirty_blocks = dirty_opt.unwrap_or(1);
+                                        gpu_dirty_blocks_for_enc
+                                            .store(dirty_blocks, Ordering::Release);
+                                        let (is_static, should_skip) = gpu_static_gate
+                                            .evaluate_gpu_diff_and_skip(
+                                                was_static,
+                                                dirty_blocks,
+                                                force_encode,
+                                                gpu_keepalive_due,
+                                            );
+                                        gpu_static_active_for_enc
+                                            .store(was_static && is_static, Ordering::Release);
+                                        if should_skip {
+                                            sync_cross_static_skipped = true;
+                                            return Ok(Vec::new());
+                                        }
+                                    }
+                                    Err(_) => {
+                                        gpu_dirty_blocks_for_enc
+                                            .store(u32::MAX, Ordering::Release);
+                                        gpu_static_active_for_enc
+                                            .store(false, Ordering::Release);
+                                    }
+                                }
                                 let mut enc = encoder_shared
                                     .lock()
                                     .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))?;
@@ -8184,11 +8787,45 @@ impl VramEncodeWorker {
                         };
                         if let Some(ref bridge) = cross_bridge {
                             let xfer_res = bridge.with_transferred_bgra(slot.texture(), |dgpu_bgra| {
-                                encode_gpu.render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                                let was_static = gpu_static_gate.in_static;
+                                match encode_gpu.detect_frame_diff_64x36(
+                                    dgpu_bgra,
+                                    qlink_win_codec::gpu_convert::DEFAULT_FRAME_DIFF_DEADBAND,
+                                    !was_static,
+                                ) {
+                                    Ok(dirty_opt) => {
+                                        let dirty_blocks = dirty_opt.unwrap_or(1);
+                                        gpu_dirty_blocks_for_enc
+                                            .store(dirty_blocks, Ordering::Release);
+                                        let (is_static, should_skip) = gpu_static_gate
+                                            .evaluate_gpu_diff_and_skip(
+                                                was_static,
+                                                dirty_blocks,
+                                                force_encode,
+                                                gpu_keepalive_due,
+                                            );
+                                        gpu_static_active_for_enc
+                                            .store(was_static && is_static, Ordering::Release);
+                                        if should_skip {
+                                            sync_cross_static_skipped = true;
+                                            return Ok(None);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        gpu_dirty_blocks_for_enc
+                                            .store(u32::MAX, Ordering::Release);
+                                        gpu_static_active_for_enc
+                                            .store(false, Ordering::Release);
+                                    }
+                                }
+                                encode_gpu
+                                    .render_bgra_texture_to_nv12_surface(dgpu_bgra, cursor_opt)
+                                    .map(Some)
                             });
                             drop(slot);
                             match xfer_res {
-                                Ok(dgpu_nv12) => {
+                                Ok(None) => Ok(Vec::new()),
+                                Ok(Some(dgpu_nv12)) => {
                                     let enc_res = encoder_shared
                                         .lock()
                                         .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))
@@ -8201,39 +8838,29 @@ impl VramEncodeWorker {
                                             enc.encode_d3d11_texture(&dgpu_nv12, do_idr)
                                         });
                                     if let Err(ref e) = enc_res {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "Cross-adapter dGPU zero-copy encode failed; switching to non-blocking pipelined readback"
-                                        );
-                                        cross_bridge = None;
-                                        if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-                                            src_w,
-                                            src_h,
-                                            cur_enc_w,
-                                            cur_enc_h,
-                                            Some(ring_for_enc.device()),
-                                            color_mode,
+                                        if !teardown_cross_bridge(
+                                            "Cross-adapter dGPU zero-copy encode failed; switching to non-blocking pipelined readback",
+                                            e,
+                                            &mut cross_bridge,
+                                            &mut gpu_static_gate,
+                                            &mut has_encoded_any_frame,
+                                            &mut encode_gpu,
                                         ) {
-                                            encode_gpu = igpu_conv;
+                                            sync_cross_teardown_fatal = true;
                                         }
                                     }
                                     enc_res
                                 }
                                 Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback"
-                                    );
-                                    cross_bridge = None;
-                                    if let Ok(igpu_conv) = qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
-                                        src_w,
-                                        src_h,
-                                        cur_enc_w,
-                                        cur_enc_h,
-                                        Some(ring_for_enc.device()),
-                                        color_mode,
+                                    if !teardown_cross_bridge(
+                                        "Cross-adapter DXGI shared transfer failed; switching to non-blocking pipelined readback",
+                                        &e,
+                                        &mut cross_bridge,
+                                        &mut gpu_static_gate,
+                                        &mut has_encoded_any_frame,
+                                        &mut encode_gpu,
                                     ) {
-                                        encode_gpu = igpu_conv;
+                                        sync_cross_teardown_fatal = true;
                                     }
                                     Err(e)
                                 }
@@ -8304,8 +8931,21 @@ impl VramEncodeWorker {
                         }
                     };
 
+                    if sync_cross_teardown_fatal {
+                        break;
+                    }
+                    if sync_cross_static_skipped {
+                        continue;
+                    }
+
                     match encode_res {
                         Ok(packets) => {
+                            if !packets.is_empty() {
+                                has_encoded_any_frame = true;
+                                last_encoded_at = Instant::now();
+                                last_encoded_cursor_sig = cur_cursor_sig;
+                                last_encoded_extra_flags = extra_flags;
+                            }
                             post_ctx.handle_packets(
                                 packets,
                                 encode_started,
@@ -8343,6 +8983,8 @@ impl VramEncodeWorker {
             stop_local,
             needs_rebuild,
             vram_fatal,
+            gpu_dirty_blocks,
+            gpu_static_active,
             pending_resize,
             can_hot_resize,
             active_codec,
@@ -8737,6 +9379,7 @@ fn run_win_capture_encode_loop(
     impl Drop for ProducerExitGuard {
         fn drop(&mut self) {
             self.ctrl.stop.store(true, Ordering::Release);
+            clear_first_frame_timeout_blocked_reason();
             if self.tier == capture_registry::RenditionTier::High {
                 self.reg.clear_shared_ring(self.disp_key);
             }
@@ -8844,11 +9487,32 @@ fn run_win_capture_encode_loop(
     let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
 
-    // Declared before capture resources so their handles are dropped before desktop restoration.
-    let mut input_desktop = desktop::InputDesktop::new().map_err(|e| {
-        tracing::warn!(error = %e, "Input desktop binding unavailable; keeping current desktop");
-        e
-    }).ok();
+    // Declared before capture resources (and before any HWND/GUI hook) so SetThreadDesktop never
+    // fails with ERROR_BUSY (170) and handles drop before desktop restoration.
+    let mut input_desktop = match desktop::InputDesktop::new() {
+        Ok(binding) => {
+            if !system_ops::is_workstation_locked() {
+                set_capture_blocked_reason("");
+            }
+            Some(binding)
+        }
+        Err(e) => {
+            let err_s = e.to_string();
+            if system_ops::is_workstation_locked()
+                && !service_win::is_running_as_system()
+                && is_winlogon_access_denied(&err_s)
+            {
+                tracing::warn!(
+                    error = %err_s,
+                    "Winlogon OpenInputDesktop denied without LOCAL SYSTEM service; flagging winlogon_requires_service"
+                );
+                set_capture_blocked_reason("winlogon_requires_service");
+            } else {
+                tracing::warn!(error = %err_s, "Input desktop binding unavailable; keeping current desktop");
+            }
+            None
+        }
+    };
     let mut active_disp = target_display.load(Ordering::Relaxed);
     let mut capturer = match capture::WinCapturer::open(active_disp) {
         Ok(c) if !c.is_gdi() => c,
@@ -8965,6 +9629,7 @@ fn run_win_capture_encode_loop(
             cfg.prefer_hw,
             true,
             route_is_lan,
+            route_is_metered,
             capture_reg.clone(),
             disp_key,
             tier,
@@ -9085,6 +9750,7 @@ fn run_win_capture_encode_loop(
     let mut last_frame: Option<capture::CapturedFrame> = None;
     let mut cursor_overlay = cursor::FrameCursorOverlay::default();
     let mut prev_draw_cursor = show_native_cursor.load(Ordering::Relaxed);
+    let mut prev_cursor_omitted = false;
     let mut last_emit = Instant::now() - Duration::from_secs(2);
     let mut last_damage_at = Instant::now();
     let mut last_dxgi_retry = Instant::now();
@@ -9103,10 +9769,11 @@ fn run_win_capture_encode_loop(
     let mut last_gdi_res_check = Instant::now();
     let mut last_topo_check = Instant::now();
     let mut wgc_zero_frame_retries: u32 = 0;
-    let mut wgc_black_idr_since: Option<Instant> = None;
-    let mut wgc_black_recoveries: u32 = 0;
+    let mut black_idr_since: Option<Instant> = None;
+    let mut black_recoveries: u32 = 0;
     let mut force_dxgi_reload = false;
-    let mut wgc_low_delta_since: Option<Instant> = None;
+    let mut wgc_static_gate = StaticDesktopGate::default();
+    let mut last_republish_at = Instant::now() - Duration::from_secs(2);
 
     let rebuild_pipeline = |cap: &capture::WinCapturer,
                             sw: u32,
@@ -9118,6 +9785,7 @@ fn run_win_capture_encode_loop(
                             want_codec: VideoCodecKind,
                             v2_color: bool,
                             peer_444: bool,
+                            prefer_hw: bool,
                             allow_sw_fallback: bool,
                             vram_disabled: bool,
                             vram_worker: &mut Option<VramEncodeWorker>,
@@ -9143,9 +9811,10 @@ fn run_win_capture_encode_loop(
                     want_codec,
                     v2_color,
                     peer_444,
-                    cfg.prefer_hw,
+                    prefer_hw,
                     allow_sw_fallback,
                     route_is_lan,
+                    route_is_metered,
                     capture_reg.clone(),
                     disp_key,
                     tier,
@@ -9196,16 +9865,19 @@ fn run_win_capture_encode_loop(
             )
             .ok();
         }
-        let dev = cap
-            .d3d11_device()
-            .or_else(|| fallback_gpu.as_ref().map(|g| g.device()));
+        let dev = if vram_disabled {
+            None
+        } else {
+            cap.d3d11_device()
+                .or_else(|| fallback_gpu.as_ref().map(|g| g.device()))
+        };
         match open_negotiated_video_encoder(
             want_codec,
             ew,
             eh,
             fps,
             br,
-            cfg.prefer_hw,
+            prefer_hw,
             dev,
             allow_sw_fallback,
             false,
@@ -9227,10 +9899,18 @@ fn run_win_capture_encode_loop(
     let mut empty_since: Option<Instant> = None;
     let mut manual_low_br_since: Option<Instant> = None;
     let mut manual_tier_fallback_active = false;
+    let mut first_frame_wd = FirstFrameWatchdog::default();
+    let mut baseline_frame_seq = frame_seq.load(Ordering::Acquire);
     while !stop.load(Ordering::Relaxed) {
-        if capture_reg.has_subscribers(disp_key, tier) {
+        let has_direct_subscribers = capture_reg.has_subscribers(disp_key, tier);
+        if has_direct_subscribers {
             empty_since = None;
         } else {
+            first_frame_wd.reset();
+            hdr_vram_disabled = false;
+            dxgi_retry_interval = Duration::from_secs(3);
+            clear_first_frame_timeout_blocked_reason();
+            baseline_frame_seq = frame_seq.load(Ordering::Acquire);
             let started = *empty_since.get_or_insert_with(Instant::now);
             if started.elapsed() >= Duration::from_millis(200)
                 && capture_reg.release_producer_if_empty(disp_key, tier, &ctrl)
@@ -9246,7 +9926,177 @@ fn run_win_capture_encode_loop(
                 continue;
             }
         }
+
+        if has_direct_subscribers {
+            let cur_frame_seq = frame_seq.load(Ordering::Acquire);
+            if cur_frame_seq != baseline_frame_seq {
+                baseline_frame_seq = cur_frame_seq;
+                if first_frame_wd.on_valid_frame_emitted()
+                    == FirstFrameWatchdogAction::ClearBlockedReason
+                    && (!system_ops::is_workstation_locked()
+                        || current_capture_blocked_reason()
+                            .starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX))
+                {
+                    set_capture_blocked_reason("");
+                }
+            }
+            let lock_or_desktop_blocked =
+                (system_ops::is_workstation_locked() && !service_win::is_running_as_system())
+                    || current_capture_blocked_reason() == "winlogon_requires_service";
+            match first_frame_wd.poll(Instant::now(), true, lock_or_desktop_blocked) {
+                FirstFrameWatchdogAction::None | FirstFrameWatchdogAction::ClearBlockedReason => {}
+                FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback => {
+                    let phys_disp = capture::WinCapturer::primary_physical_display_index();
+                    tracing::warn!(
+                        prev_display = active_disp,
+                        physical_primary = phys_disp,
+                        prev_capture = capturer.mode_label(),
+                        "No valid encoded frame emitted for 2.5s; self-healing to physical primary + GDI + SW encoder"
+                    );
+                    if let Some(binding) = input_desktop.as_mut() {
+                        let _ = binding.refresh();
+                    } else {
+                        input_desktop = desktop::InputDesktop::new().ok();
+                    }
+                    reload_capture.store(false, Ordering::Release);
+                    let gdi_res = capture::GdiCapturer::open_display(phys_disp)
+                        .map(capture::WinCapturer::Gdi)
+                        .or_else(|_| capture::WinCapturer::open(phys_disp));
+                    if let Ok(new_cap) = gdi_res {
+                        active_disp = phys_disp;
+                        target_display.store(phys_disp, Ordering::Relaxed);
+                        capturer = new_cap;
+                        capturer_opened_at = Instant::now();
+                        capturer_delivered_real_frame = false;
+                        wgc_zero_frame_retries = 0;
+                        black_idr_since = None;
+                        wgc_static_gate.reset();
+                        last_idr_bytes.store(0, Ordering::Release);
+                        headroom_fps_cap.store(0, Ordering::Release);
+                        user_fps_epoch.fetch_add(1, Ordering::Release);
+                        update_capture_label(&capturer);
+                        cur_rect = capturer.rect();
+                        if let Ok(mut g) = active_monitor_rect.lock() {
+                            *g = cur_rect;
+                        }
+                        cur_gdi_name = resolve_capture_gdi_device_name(active_disp, cur_rect);
+                        last_frame = None;
+                    }
+                    failed_reconfig = None;
+                    need_bitrate_reconfig = false;
+                    hdr_vram_disabled = true;
+                    consecutive_empty_zero_copy = 0;
+                    last_dxgi_retry = Instant::now();
+                    dxgi_retry_interval = Duration::from_secs(30);
+
+                    let br_now = target_bitrate.load(Ordering::Relaxed);
+                    let weak_limit = ctrl.current_weak_limit();
+                    let raw_target_fps = weak_limit.fps(target_fps.load(Ordering::Relaxed));
+                    let fallback_fps = effective_fps_cap(
+                        raw_target_fps,
+                        peer_max_fps.load(Ordering::Acquire),
+                        thermal_fps_cap.load(Ordering::Acquire),
+                    );
+                    let pmw = peer_max_w.load(Ordering::Acquire);
+                    let pmh = peer_max_h.load(Ordering::Acquire);
+                    let (eff_pmw, eff_pmh) = effective_peer_bounds_for_stream(
+                        pmw,
+                        pmh,
+                        br_now,
+                        cur_rect.2,
+                        cur_rect.3,
+                        peer_is_mobile.load(Ordering::Acquire),
+                    );
+                    let (eff_mw, eff_mh) = qlink_media::operating_point::effective_max_dimensions(
+                        cur_rect.2,
+                        cur_rect.3,
+                        max_encode_w.load(Ordering::Acquire),
+                        max_encode_h.load(Ordering::Acquire),
+                        eff_pmw,
+                        eff_pmh,
+                    );
+                    let (fb_ew, fb_eh) = compute_scaled_dimensions(
+                        cur_rect.2,
+                        cur_rect.3,
+                        eff_mw,
+                        eff_mh,
+                        user_scale_pct.load(Ordering::Acquire),
+                    );
+                    if rebuild_pipeline(
+                        &capturer,
+                        cur_rect.2,
+                        cur_rect.3,
+                        fb_ew,
+                        fb_eh,
+                        fallback_fps,
+                        br_now,
+                        VideoCodecKind::H264,
+                        active_v2_color,
+                        false,
+                        false,
+                        true,
+                        true,
+                        &mut vram_worker,
+                        &mut fallback_gpu,
+                        &mut fallback_encoder,
+                        &mut fallback_applied_fps,
+                    ) {
+                        enc_w = fb_ew;
+                        enc_h = fb_eh;
+                        enc_fps = fallback_fps;
+                        active_codec = VideoCodecKind::H264;
+                        active_hevc_444 = false;
+                        last_bitrate = br_now;
+                        consecutive_encode_errors = 0;
+                    }
+                    force_idr.store(true, Ordering::Release);
+                }
+                FirstFrameWatchdogAction::ReportDiagnosticBlocked => {
+                    let enc_name = vram_worker
+                        .as_ref()
+                        .map(|w| w.encoder_name.as_str())
+                        .or_else(|| fallback_encoder.as_ref().map(|e| e.name()))
+                        .unwrap_or("none");
+                    let has_enc = vram_worker.is_some() || fallback_encoder.is_some();
+                    let reason = format_first_frame_blocked_reason(
+                        active_disp,
+                        capturer.mode_label(),
+                        enc_name,
+                        has_enc,
+                    );
+                    tracing::error!(
+                        display = active_disp,
+                        capture = capturer.mode_label(),
+                        encoder = enc_name,
+                        reason = %reason,
+                        "Still 0 valid encoded frames 3.0s after physical-primary GDI+SW self-heal; reporting HostStatus.capture_blocked_reason"
+                    );
+                    set_capture_blocked_reason(&reason);
+                }
+            }
+        }
+
         let want_disp = target_display.load(Ordering::Relaxed);
+        let display_switched = want_disp != active_disp;
+        let explicit_reload = reload_capture.swap(false, Ordering::AcqRel);
+        if display_switched {
+            // Re-arm watchdog and release any prior SW/GDI lock when switching displays so
+            // switching onto a broken virtual display auto-recovers back to physical primary
+            // instead of stalling forever, while healthy displays immediately get HW/zero-copy.
+            first_frame_wd.reset_for_display_switch();
+            clear_first_frame_timeout_blocked_reason();
+            baseline_frame_seq = frame_seq.load(Ordering::Acquire);
+            hdr_vram_disabled = false;
+            dxgi_retry_interval = Duration::from_secs(3);
+        } else if explicit_reload {
+            first_frame_wd.clear_sw_fallback();
+            hdr_vram_disabled = false;
+            dxgi_retry_interval = Duration::from_secs(3);
+        }
+
+        let sw_fallback_active = first_frame_wd.sw_fallback_active;
+        let prefer_hw_now = cfg.prefer_hw && !sw_fallback_active;
+        let vram_disabled_now = hdr_vram_disabled || sw_fallback_active;
         let weak_limit = ctrl.current_weak_limit();
         let raw_target_fps = weak_limit.fps(target_fps.load(Ordering::Relaxed));
         let unlimited_fps_mode = raw_target_fps >= qlink_proto::quality::UNLIMITED_FPS;
@@ -9255,10 +10105,18 @@ fn run_win_capture_encode_loop(
             peer_max_fps.load(Ordering::Acquire),
             thermal_fps_cap.load(Ordering::Acquire),
         );
-        let want_codec = VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
-            .unwrap_or(VideoCodecKind::H264);
+        let want_codec = if sw_fallback_active {
+            active_codec
+        } else {
+            VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
+                .unwrap_or(VideoCodecKind::H264)
+        };
         let want_v2_color = peer_protocol_v2.load(Ordering::Acquire);
-        let want_444 = peer_hevc_444_decode.load(Ordering::Acquire);
+        let want_444 = if sw_fallback_active {
+            false
+        } else {
+            peer_hevc_444_decode.load(Ordering::Acquire)
+        };
         let mut capturer_replaced = false;
 
         if let Some(ref w) = vram_worker {
@@ -9283,8 +10141,17 @@ fn run_win_capture_encode_loop(
             );
             waiter.sleep_for(Duration::from_millis(120));
             failed_reconfig = None;
-            hdr_vram_disabled = false;
-            if let Ok(fresh_cap) = capture::WinCapturer::open(want_disp) {
+            if !sw_fallback_active {
+                hdr_vram_disabled = false;
+            }
+            let reopen_res = if sw_fallback_active {
+                capture::GdiCapturer::open_display(want_disp)
+                    .map(capture::WinCapturer::Gdi)
+                    .or_else(|_| capture::WinCapturer::open(want_disp))
+            } else {
+                capture::WinCapturer::open(want_disp)
+            };
+            if let Ok(fresh_cap) = reopen_res {
                 active_disp = want_disp;
                 capturer = fresh_cap;
                 capturer_opened_at = Instant::now();
@@ -9333,8 +10200,9 @@ fn run_win_capture_encode_loop(
                 want_codec,
                 want_v2_color,
                 false,
+                prefer_hw_now,
                 true,
-                false,
+                vram_disabled_now,
                 &mut vram_worker,
                 &mut fallback_gpu,
                 &mut fallback_encoder,
@@ -9350,20 +10218,38 @@ fn run_win_capture_encode_loop(
                 consecutive_encode_errors = 0;
                 force_idr.store(true, Ordering::Release);
             } else {
+                if explicit_reload {
+                    reload_capture.store(true, Ordering::Release);
+                }
                 waiter.sleep_for(Duration::from_millis(200));
                 continue;
             }
         }
 
-        let explicit_reload = reload_capture.swap(false, Ordering::AcqRel);
         if want_disp != active_disp || explicit_reload {
             dxgi_retry_interval = Duration::from_secs(3);
             // Refresh desktop binding first so lock-screen transitions (`WinSta0\Winlogon`)
             // rebind cleanly before opening DXGI/WGC/GDI!
-            if let Some(binding) = input_desktop.as_mut() {
-                let _ = binding.refresh();
+            let desk_res = if let Some(binding) = input_desktop.as_mut() {
+                binding.refresh()
             } else {
-                input_desktop = desktop::InputDesktop::new().ok();
+                match desktop::InputDesktop::new() {
+                    Ok(b) => {
+                        input_desktop = Some(b);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(ref e) = desk_res {
+                if system_ops::is_workstation_locked()
+                    && !service_win::is_running_as_system()
+                    && is_winlogon_access_denied(&e.to_string())
+                {
+                    set_capture_blocked_reason("winlogon_requires_service");
+                }
+            } else if !system_ops::is_workstation_locked() && !first_frame_wd.diagnostic_reported {
+                set_capture_blocked_reason("");
             }
             // Always reopen capturer on explicit display/VDD/resolution reload so switching between
             // a 2560x1440 physical DXGI monitor and a 2560x1440 Solo Virtual Display (WGC) NEVER
@@ -9389,7 +10275,10 @@ fn run_win_capture_encode_loop(
                 waiter.sleep_for(Duration::from_millis(80));
                 continue;
             }
-        } else if capturer.is_gdi() && last_dxgi_retry.elapsed() >= dxgi_retry_interval {
+        } else if capturer.is_gdi()
+            && !sw_fallback_active
+            && last_dxgi_retry.elapsed() >= dxgi_retry_interval
+        {
             last_dxgi_retry = Instant::now();
             if let Some(binding) = input_desktop.as_mut() {
                 let _ = binding.refresh();
@@ -9454,8 +10343,8 @@ fn run_win_capture_encode_loop(
             capturer_opened_at = Instant::now();
             capturer_delivered_real_frame = false;
             wgc_zero_frame_retries = 0;
-            wgc_black_idr_since = None;
-            wgc_low_delta_since = None;
+            black_idr_since = None;
+            wgc_static_gate.reset();
             last_idr_bytes.store(0, Ordering::Release);
             headroom_fps_cap.store(0, Ordering::Release);
             user_fps_epoch.fetch_add(1, Ordering::Release);
@@ -9512,8 +10401,9 @@ fn run_win_capture_encode_loop(
                 want_codec,
                 want_v2_color,
                 want_444,
+                prefer_hw_now,
                 true,
-                hdr_vram_disabled,
+                vram_disabled_now,
                 &mut vram_worker,
                 &mut fallback_gpu,
                 &mut fallback_encoder,
@@ -9529,6 +10419,11 @@ fn run_win_capture_encode_loop(
                 consecutive_encode_errors = 0;
             }
             force_idr.store(true, Ordering::Release);
+            if display_switched {
+                // Re-sync baseline after old pipeline teardown so trailing frames from the
+                // previous display cannot disarm the fresh watchdog for the newly selected display.
+                baseline_frame_seq = frame_seq.load(Ordering::Acquire);
+            }
         }
 
         // Smooth encoder-only resize, FPS resync, codec switch, color-space/4:4:4 switch, or bitrate-rebuild
@@ -9739,7 +10634,7 @@ fn run_win_capture_encode_loop(
                     "M2 NVENC hot resolution reconfigure queued (<2ms, zero pipeline teardown, single IDR)"
                 );
             } else {
-            let keep_hw_only = cfg.prefer_hw
+            let keep_hw_only = prefer_hw_now
                 && vram_worker
                     .as_ref()
                     .map(|w| w.active_is_hw)
@@ -9757,8 +10652,9 @@ fn run_win_capture_encode_loop(
                 want_codec,
                 want_v2_color,
                 want_444,
+                prefer_hw_now,
                 !keep_hw_only,
-                hdr_vram_disabled,
+                vram_disabled_now,
                 &mut vram_worker,
                 &mut fallback_gpu,
                 &mut fallback_encoder,
@@ -9800,8 +10696,9 @@ fn run_win_capture_encode_loop(
                     want_codec,
                     want_v2_color,
                     false,
+                    prefer_hw_now,
                     true,
-                    hdr_vram_disabled,
+                    vram_disabled_now,
                     &mut vram_worker,
                     &mut fallback_gpu,
                     &mut fallback_encoder,
@@ -9917,19 +10814,25 @@ fn run_win_capture_encode_loop(
         if let Some(shape) = cursor_overlay.take_shape_update() {
             let _ = cursor_tx.send(shape);
         }
-        let cursor_vis_toggled = draw_cursor != prev_draw_cursor;
-        prev_draw_cursor = draw_cursor;
-        // R7 Hardware Cursor Passthrough: active whenever Viewer supports HW cursor passthrough,
-        // capturer omits the cursor from the captured desktop frame (DXGI or WGC with
-        // SetIsCursorCaptureEnabled(false)), and current cursor is <=64x64 eligible.
-        // If current cursor exceeds 64x64 (ineligible for HW sprite), temporarily bake into VRAM
-        // so neither end drops the pointer.
+        // C4-2: Frame-level Single-Source-of-Truth cursor ownership contract:
+        // - If client explicitly hid Host cursor (`!draw_cursor`, e.g. mobile virtual cursor),
+        //   NEVER allow oversize (>64x64) fallback to force-bake the OS cursor into video!
+        // - `FLAG_CURSOR_OMITTED` is 100% synchronized with `(capturer_omits_cursor && !bake_cursor)`:
+        //   if the capture backend forces cursor baking (legacy WGC), NEVER lie by setting the flag!
         let hw_eligible = cursor_overlay.cursor_eligible_for_hw_passthrough();
-        let hw_cursor_omit = hw_wanted && capturer.supports_cursor_omission() && hw_eligible;
-        hw_cursor_omitted_active.store(hw_cursor_omit, Ordering::Release);
-        let oversize_fallback_bake = hw_wanted && !hw_eligible;
-        let bake_cursor = (draw_cursor || oversize_fallback_bake) && !hw_cursor_omit;
-        let extra_flags = if hw_cursor_omit {
+        let cursor_ownership = resolve_frame_cursor_ownership(
+            draw_cursor,
+            hw_wanted,
+            capturer.supports_cursor_omission(),
+            hw_eligible,
+        );
+        let cursor_vis_toggled = draw_cursor != prev_draw_cursor
+            || cursor_ownership.cursor_omitted != prev_cursor_omitted;
+        prev_draw_cursor = draw_cursor;
+        prev_cursor_omitted = cursor_ownership.cursor_omitted;
+        hw_cursor_omitted_active.store(cursor_ownership.cursor_omitted, Ordering::Release);
+        let bake_cursor = cursor_ownership.bake_cursor;
+        let extra_flags = if cursor_ownership.cursor_omitted {
             qlink_proto::media::FLAG_CURSOR_OMITTED
         } else {
             0
@@ -9986,87 +10889,108 @@ fn run_win_capture_encode_loop(
                     let cur_delta_bytes = delta_frame_bytes.load(Ordering::Acquire);
                     let cur_idr_bytes = last_idr_bytes.load(Ordering::Acquire);
 
-                    // WGC All-Black Zombie Surface Watchdog (fixes 34s pitch-black screen after Winlogon unlock):
-                    // A real 900P/1440P desktop IDR compresses to >=15KB, whereas a zombie all-black #000000
-                    // WGC surface compresses its IDR to <=3.5KB. If this persists >=1.2s outside lock screen,
-                    // immediately refresh InputDesktop and reopen/fallback the capturer!
-                    if matches!(capturer, capture::WinCapturer::Wgc(_))
-                        && !system_ops::is_workstation_locked()
+                    // All-Path Black-Frame Watchdog (WGC + DXGI):
+                    // A real desktop IDR compresses to >=15KB, whereas a zombie all-black #000000
+                    // surface compresses its IDR to <=4KB. Uses exponential backoff (1s -> 2s -> 5s)
+                    // with NO `recoveries < 3` hard cap so prolonged Winlogon/DWM stalls always heal.
+                    let locked_now = system_ops::is_workstation_locked();
+                    if (!locked_now || service_win::is_running_as_system())
                         && capturer_opened_at.elapsed() >= Duration::from_millis(900)
                         && cur_idr_bytes > 0
-                        && cur_idr_bytes <= 3_500
-                        && cur_delta_bytes <= 450
+                        && cur_idr_bytes <= 4_096
+                        && cur_delta_bytes <= 512
                     {
-                        let since = *wgc_black_idr_since.get_or_insert(now);
-                        if since.elapsed() >= Duration::from_millis(1200) && wgc_black_recoveries < 3 {
-                            wgc_black_recoveries = wgc_black_recoveries.saturating_add(1);
-                            wgc_black_idr_since = None;
+                        let since = *black_idr_since.get_or_insert(now);
+                        let backoff = black_frame_backoff_duration(black_recoveries);
+                        if since.elapsed() >= backoff {
+                            black_recoveries = black_recoveries.saturating_add(1);
+                            black_idr_since = None;
                             tracing::warn!(
+                                capture = capturer.mode_label(),
                                 idr_bytes = cur_idr_bytes,
                                 delta_bytes = cur_delta_bytes,
-                                recovery_attempt = wgc_black_recoveries,
-                                "WGC emitted sustained all-black zombie IDR (<=3.5KB); refreshing desktop and reopening capture"
+                                recovery_attempt = black_recoveries,
+                                backoff_ms = backoff.as_millis() as u64,
+                                "All-path black-frame watchdog detected tiny IDR (<=4KB); refreshing InputDesktop & rebuilding capturer+encoder"
                             );
                             if let Some(binding) = input_desktop.as_mut() {
                                 let _ = binding.refresh();
                             } else {
                                 input_desktop = desktop::InputDesktop::new().ok();
                             }
-                            if wgc_black_recoveries >= 2 {
+                            if matches!(capturer, capture::WinCapturer::Wgc(_)) && black_recoveries >= 2 {
                                 force_dxgi_reload = true;
                             }
                             reload_capture.store(true, Ordering::Release);
                             force_idr.store(true, Ordering::Release);
                             continue;
                         }
+                    } else if locked_now
+                        && !service_win::is_running_as_system()
+                        && cur_idr_bytes > 0
+                        && cur_idr_bytes <= 4_096
+                    {
+                        set_capture_blocked_reason("winlogon_requires_service");
                     } else {
-                        wgc_black_idr_since = None;
+                        black_idr_since = None;
                         if cur_idr_bytes > 8_000 {
-                            wgc_black_recoveries = 0;
+                            black_recoveries = 0;
+                            set_capture_blocked_reason("");
                         }
                     }
 
-                    // WGC Static-Desktop Throttle for third-party virtual displays (e.g. GameViewer / Parsec VDD)
-                    // that do not expose Qlink IOCTL 0x805 dirty rects: when encoded deltas stay tiny (<=2.8KB)
-                    // for >=600ms with a valid desktop IDR, mark as static so 5G static keepalive drops from
-                    // 11.2 Mbps @ 90fps down to <=250 Kbps @ 10-15fps!
-                    if matches!(capturer, capture::WinCapturer::Wgc(_)) && vdd_dirty.is_none() {
-                        if !was_first_frame
-                            && cur_idr_bytes >= 4_000
-                            && cur_delta_bytes > 0
-                            && cur_delta_bytes <= 2_800
-                            && !(cursor_changed && bake_cursor)
-                        {
-                            let since = *wgc_low_delta_since.get_or_insert(now);
-                            if since.elapsed() >= Duration::from_millis(600) {
-                                vdd_static_or_pointer_only = true;
-                                damage_ratio = 0.0;
-                            }
-                        } else if cur_delta_bytes > 4_000 {
-                            wgc_low_delta_since = None;
-                        }
-                    } else {
-                        wgc_low_delta_since = None;
-                    }
-
-                    let keepalive_due = last_emit.elapsed() >= keepalive_iv;
                     let has_pending_ltr = pending_ltr_invalidate
                         .lock()
                         .is_ok_and(|q| !q.is_empty());
+                    let force_active_now = was_first_frame
+                        || (cursor_changed && bake_cursor)
+                        || cursor_vis_toggled
+                        || want_idr
+                        || has_pending_ltr;
+
+                    // C4-1: Static-Desktop Gate combining GPU 64x36 VRAM block-diff (primary,
+                    // 0 full-frame readback, skips NVENC directly in VramEncodeWorker to 1-2 Hz)
+                    // with resolution-adaptive Schmitt Trigger byte-hysteresis fallback (replaces
+                    // the broken fixed 2.8KB threshold that failed on 2556x1179 / 1440P VDDs).
+                    let gpu_dirty_now = worker.gpu_dirty_blocks.load(Ordering::Acquire);
+                    let gpu_diff_active = gpu_dirty_now != u32::MAX;
+                    let mut byte_fallback_static = false;
+                    if gpu_diff_active {
+                        wgc_static_gate.reset();
+                        if !force_active_now
+                            && worker.gpu_static_active.load(Ordering::Acquire)
+                            && gpu_dirty_now == 0
+                        {
+                            vdd_static_or_pointer_only = true;
+                            damage_ratio = 0.0;
+                        }
+                    } else if matches!(capturer, capture::WinCapturer::Wgc(_)) && vdd_dirty.is_none()
+                    {
+                        if wgc_static_gate.evaluate_bytes_hysteresis(
+                            now,
+                            enc_w,
+                            enc_h,
+                            cur_idr_bytes,
+                            cur_delta_bytes,
+                            force_active_now,
+                        ) {
+                            vdd_static_or_pointer_only = true;
+                            damage_ratio = 0.0;
+                            byte_fallback_static = true;
+                        }
+                    } else {
+                        wgc_static_gate.reset();
+                    }
+
+                    let keepalive_due = last_emit.elapsed() >= keepalive_iv;
                     if was_first_frame || !vdd_static_or_pointer_only {
                         last_damage_at = now;
                     }
-                    // On third-party WGC static frames, pace emissions to `keepalive_iv` (10-15fps)
-                    // while waking instantaneously on any real pixel change (>2.4KB) or IDR/cursor bake.
-                    let pace_interval = if vdd_static_or_pointer_only
-                        && matches!(capturer, capture::WinCapturer::Wgc(_))
-                        && vdd_dirty.is_none()
-                        && !was_first_frame
-                        && !(cursor_changed && bake_cursor)
-                        && !cursor_vis_toggled
-                        && !want_idr
-                        && !has_pending_ltr
-                    {
+                    // When GPU 64x36 diff is active, keep capture polling at `frame_interval`
+                    // (0ms wakeup latency on next VSync!) because `VramEncodeWorker` already skips
+                    // identical frames at zero NVENC cost. Only pace the capture loop when falling
+                    // back to byte-only hysteresis.
+                    let pace_interval = if byte_fallback_static && !force_active_now {
                         keepalive_iv
                     } else {
                         frame_interval
@@ -10105,12 +11029,10 @@ fn run_win_capture_encode_loop(
                     let has_pending_ltr = pending_ltr_invalidate
                         .lock()
                         .is_ok_and(|q| !q.is_empty());
-                    if (cursor_changed && bake_cursor)
-                        || cursor_vis_toggled
-                        || want_idr
-                        || has_pending_ltr
-                        || keepalive_due
-                    {
+                    let cursor_republish = (cursor_changed && bake_cursor) || cursor_vis_toggled;
+                    let control_republish = (want_idr || has_pending_ltr)
+                        && last_republish_at.elapsed() >= Duration::from_millis(120);
+                    if cursor_republish || control_republish || keepalive_due {
                         let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                             capture_started,
                             cap_delta_10us,
@@ -10123,19 +11045,25 @@ fn run_win_capture_encode_loop(
                         };
                         if worker.ring.republish_last(reemit_meta) {
                             let now = Instant::now();
+                            let republish_pace = if cursor_republish {
+                                frame_interval
+                            } else {
+                                keepalive_iv
+                            };
                             observe_capture_content_probe(
                                 &mut content_probe,
                                 normalize_content,
                                 0.0,
                                 1_200,
                                 (enc_w, enc_h),
-                                frame_interval,
+                                republish_pace,
                                 active_codec,
                                 now,
                             );
-                            rate_limiter.record_emitted_with_interval(now, frame_interval);
-                            cadence.started(capture_started, frame_interval);
+                            rate_limiter.record_emitted_with_interval(now, republish_pace);
+                            cadence.started(capture_started, republish_pace);
                             last_emit = now;
+                            last_republish_at = now;
                         }
                     }
                     continue;
@@ -10266,8 +11194,9 @@ fn run_win_capture_encode_loop(
                                 want_codec,
                                 want_v2_color,
                                 want_444,
+                                prefer_hw_now,
                                 true,
-                                hdr_vram_disabled,
+                                vram_disabled_now,
                                 &mut vram_worker,
                                 &mut fallback_gpu,
                                 &mut fallback_encoder,
@@ -10312,16 +11241,24 @@ fn run_win_capture_encode_loop(
                             }
                         }
                     } else {
-                        let keepalive_due = last_emit.elapsed() >= keepalive_iv;
+                        // Honest static FPS telemetry: when the capturer has NOT yet produced any
+                        // real frame (e.g. stalled on lock screen or post-modeset), NEVER republish
+                        // stale frozen frames at 90fps — cap to honest <=2fps keepalive!
+                        let stale_frozen_cap = keepalive_iv.max(Duration::from_millis(500));
+                        let keepalive_due = if capturer_delivered_real_frame {
+                            last_emit.elapsed() >= keepalive_iv
+                        } else {
+                            last_emit.elapsed() >= stale_frozen_cap
+                        };
                         let has_pending_ltr = pending_ltr_invalidate
                             .lock()
                             .is_ok_and(|q| !q.is_empty());
-                        if (cursor_changed && bake_cursor)
-                            || cursor_vis_toggled
-                            || want_idr
-                            || has_pending_ltr
-                            || keepalive_due
-                        {
+                        let cursor_republish = capturer_delivered_real_frame
+                            && ((cursor_changed && bake_cursor) || cursor_vis_toggled);
+                        let control_republish = capturer_delivered_real_frame
+                            && (want_idr || has_pending_ltr)
+                            && last_republish_at.elapsed() >= Duration::from_millis(120);
+                        if cursor_republish || control_republish || keepalive_due {
                             let reemit_meta = qlink_win_codec::vram_ring::CapturedSlotMeta {
                                 capture_started,
                                 cap_delta_10us,
@@ -10334,19 +11271,27 @@ fn run_win_capture_encode_loop(
                             };
                             if worker.ring.republish_last(reemit_meta) {
                                 let now = Instant::now();
+                                let republish_pace = if cursor_republish {
+                                    frame_interval
+                                } else if capturer_delivered_real_frame {
+                                    keepalive_iv
+                                } else {
+                                    stale_frozen_cap
+                                };
                                 observe_capture_content_probe(
                                     &mut content_probe,
                                     normalize_content,
                                     0.0,
                                     1_200,
                                     (enc_w, enc_h),
-                                    frame_interval,
+                                    republish_pace,
                                     active_codec,
                                     now,
                                 );
-                                rate_limiter.record_emitted_with_interval(now, frame_interval);
-                                cadence.started(capture_started, frame_interval);
+                                rate_limiter.record_emitted_with_interval(now, republish_pace);
+                                cadence.started(capture_started, republish_pace);
                                 last_emit = now;
+                                last_republish_at = now;
                             }
                         }
                     }
@@ -10433,8 +11378,9 @@ fn run_win_capture_encode_loop(
                             want_codec,
                             want_v2_color,
                             want_444,
+                            prefer_hw_now,
                             true,
-                            hdr_vram_disabled,
+                            vram_disabled_now,
                             &mut vram_worker,
                             &mut fallback_gpu,
                             &mut fallback_encoder,
@@ -10457,25 +11403,107 @@ fn run_win_capture_encode_loop(
         }
 
         // =========================================================================
-        // FALLBACK PATH: GDI (UAC / RDP / headless) or single-thread fallback
+        // FALLBACK PATH: GDI (UAC / RDP / Winlogon / headless) or single-thread fallback
         // =========================================================================
         let mut used_vram_path = false;
+        let mut gdi_frame_all_black = false;
+        let mut drop_fallback_gpu = false;
         let captured = match (&mut capturer, fallback_gpu.as_ref()) {
             (capture::WinCapturer::Gdi(gdi), Some(gpu)) => {
-                let gdi_stride = (gdi.width as usize) * 4;
+                let gdi_w = gdi.width;
+                let gdi_h = gdi.height;
+                let gdi_stride = (gdi_w as usize) * 4;
                 // Skip encoding identical static GDI frames (cuts Winlogon static lock-screen
                 // runaway from 15.6 Mbps @ 60fps down to <0.15 Mbps keepalive!)
                 match gdi.capture_slice_if_changed() {
                     Ok(Some(slice)) => {
-                        used_vram_path = true;
-                        gpu.upload_desktop_bgra(slice, gdi_stride).is_ok()
+                        gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(slice);
+                        if gpu.upload_desktop_bgra(slice, gdi_stride).is_ok() {
+                            used_vram_path = true;
+                            true
+                        } else {
+                            // CRITICAL C1.2 FIX: Under Winlogon, GPU upload can fail while GDI
+                            // BitBlt succeeded! Never drop the frame with `continue` — immediately
+                            // drop `fallback_gpu` and hand the captured BGRA frame to CPU encode!
+                            tracing::warn!(
+                                "GDI fallback_gpu upload failed (Winlogon/D3D11 lost); switching immediately to CPU BGRA->NV12 encode"
+                            );
+                            drop_fallback_gpu = true;
+                            last_frame = Some(capture::CapturedFrame {
+                                width: gdi_w,
+                                height: gdi_h,
+                                stride: gdi_stride,
+                                bgra: slice.to_vec(),
+                            });
+                            used_vram_path = false;
+                            true
+                        }
                     }
                     Ok(None) => {
-                        used_vram_path = true;
-                        false
+                        if gpu.has_desktop_frame() {
+                            used_vram_path = true;
+                            false
+                        } else {
+                            // Previous upload never populated GPU surface: reset hash and capture
+                            // directly into CPU `last_frame` so lock screen NEVER hangs 0 frames!
+                            gdi.reset_frame_hash();
+                            if let Ok(f) = gdi.capture() {
+                                gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
+                                last_frame = Some(f);
+                                drop_fallback_gpu = true;
+                                used_vram_path = false;
+                                true
+                            } else {
+                                false
+                            }
+                        }
                     }
                     Err(_) => {
                         if let Ok(f) = gdi.capture() {
+                            gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
+                            last_frame = Some(f);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+            (capture::WinCapturer::Gdi(gdi), None) => {
+                let gdi_w = gdi.width;
+                let gdi_h = gdi.height;
+                let gdi_stride = (gdi_w as usize) * 4;
+                // Static-frame dedup for GDI + CPU/SW fallback (e.g. Winlogon or post-watchdog
+                // fallback): avoid burning full-FPS CPU SW encode when screen pixels are unchanged.
+                match gdi.capture_slice_if_changed() {
+                    Ok(Some(slice)) => {
+                        gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(slice);
+                        last_frame = Some(capture::CapturedFrame {
+                            width: gdi_w,
+                            height: gdi_h,
+                            stride: gdi_stride,
+                            bgra: slice.to_vec(),
+                        });
+                        true
+                    }
+                    Ok(None) => {
+                        if last_frame.is_some() {
+                            false
+                        } else {
+                            gdi.reset_frame_hash();
+                            if let Ok(f) = gdi.capture() {
+                                gdi_frame_all_black =
+                                    capture::GdiCapturer::is_bgra_all_black(&f.bgra);
+                                last_frame = Some(f);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(f) = gdi.capture() {
+                            gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                             last_frame = Some(f);
                             true
                         } else {
@@ -10486,6 +11514,7 @@ fn run_win_capture_encode_loop(
             }
             _ => match capturer.acquire_next(wait_ms) {
                 Ok(Some(f)) => {
+                    gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                     last_frame = Some(f);
                     true
                 }
@@ -10493,6 +11522,8 @@ fn run_win_capture_encode_loop(
                     if last_frame.is_none() {
                         if let Ok(mut gdi) = capture::GdiCapturer::open_display(active_disp) {
                             if let Ok(seed) = gdi.capture() {
+                                gdi_frame_all_black =
+                                    capture::GdiCapturer::is_bgra_all_black(&seed.bgra);
                                 last_frame = Some(seed);
                                 true
                             } else {
@@ -10561,8 +11592,9 @@ fn run_win_capture_encode_loop(
                             want_codec,
                             want_v2_color,
                             want_444,
+                            prefer_hw_now,
                             true,
-                            hdr_vram_disabled,
+                            vram_disabled_now,
                             &mut vram_worker,
                             &mut fallback_gpu,
                             &mut fallback_encoder,
@@ -10584,6 +11616,54 @@ fn run_win_capture_encode_loop(
             },
         };
 
+        if drop_fallback_gpu {
+            fallback_gpu = None;
+            if let Some(ref mut enc) = fallback_encoder {
+                enc.disable_zero_copy();
+            }
+        }
+
+        // All-path black-frame & Winlogon access-denied watchdog for GDI / fallback capture:
+        // When `black_idr_since` is already armed, consecutive identical black frames return
+        // `Ok(None)` (`captured == false`) from hash-dedup; still evaluate the backoff timer
+        // unconditionally so recovery fires on time without waiting for `keepalive_iv`.
+        let locked_now = system_ops::is_workstation_locked();
+        if captured && !gdi_frame_all_black {
+            black_idr_since = None;
+            black_recoveries = 0;
+            if !first_frame_wd.diagnostic_reported {
+                set_capture_blocked_reason("");
+            }
+        } else if (captured && gdi_frame_all_black) || black_idr_since.is_some() {
+            if locked_now && !service_win::is_running_as_system() {
+                set_capture_blocked_reason("winlogon_requires_service");
+                black_idr_since = None;
+            } else {
+                let now = Instant::now();
+                let since = *black_idr_since.get_or_insert(now);
+                let backoff = black_frame_backoff_duration(black_recoveries);
+                if since.elapsed() >= backoff {
+                    black_recoveries = black_recoveries.saturating_add(1);
+                    black_idr_since = None;
+                    tracing::warn!(
+                        capture = capturer.mode_label(),
+                        locked = locked_now,
+                        recovery_attempt = black_recoveries,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "GDI/fallback black-frame watchdog sampled all-zero pixels; refreshing InputDesktop & rebuilding capturer"
+                    );
+                    if let Some(binding) = input_desktop.as_mut() {
+                        let _ = binding.refresh();
+                    } else {
+                        input_desktop = desktop::InputDesktop::new().ok();
+                    }
+                    reload_capture.store(true, Ordering::Release);
+                    force_idr.store(true, Ordering::Release);
+                    continue;
+                }
+            }
+        }
+
         let capture_done = Instant::now();
         let cap_delta_10us = qlink_proto::media::us_to_10us(
             capture_done.saturating_duration_since(capture_started).as_micros() as u64,
@@ -10603,7 +11683,20 @@ fn run_win_capture_encode_loop(
         }
         if used_vram_path {
             if fallback_gpu.as_ref().is_none_or(|g| !g.has_desktop_frame()) {
-                continue;
+                // Never stall forever with 0 frames when GPU surface is missing: grab CPU frame
+                // immediately if GDI is active so lock screen renders in <500ms.
+                if let capture::WinCapturer::Gdi(ref mut gdi) = capturer {
+                    gdi.reset_frame_hash();
+                    if let Ok(f) = gdi.capture() {
+                        last_frame = Some(f);
+                        used_vram_path = false;
+                        fallback_gpu = None;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
             }
         } else if last_frame.is_none() {
             continue;
@@ -10674,10 +11767,20 @@ fn run_win_capture_encode_loop(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "GPU VideoProcessor render failed; disabling fallback GPU converter");
+                    tracing::warn!(error = %e, "GPU VideoProcessor render failed; disabling fallback GPU converter and retrying CPU encode");
                     fallback_gpu = None;
                     encoder.disable_zero_copy();
-                    Err(e)
+                    if let capture::WinCapturer::Gdi(ref mut gdi) = capturer {
+                        gdi.reset_frame_hash();
+                        if let Ok(f) = gdi.capture() {
+                            last_frame = Some(f);
+                        }
+                    }
+                    if let Some(ref frame) = last_frame {
+                        encoder.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, do_idr)
+                    } else {
+                        Err(e)
+                    }
                 }
             }
         } else {
@@ -10713,6 +11816,12 @@ fn run_win_capture_encode_loop(
                 let wire_codec = encoder.codec().to_wire_u8();
                 for pkt in packets {
                     let keyframe = pkt.keyframe;
+                    let pkt_len = pkt.data.len();
+                    if keyframe {
+                        last_idr_bytes.store(pkt_len, Ordering::Release);
+                    } else {
+                        delta_frame_bytes.store(pkt_len, Ordering::Release);
+                    }
                     if wait_idr_after_drop {
                         if !keyframe {
                             force_idr.store(true, Ordering::Release);
@@ -10736,9 +11845,41 @@ fn run_win_capture_encode_loop(
                     let _ = capture_reg.fanout_frame(disp_key, tier, shared);
                 }
                 if produced {
+                    capturer_delivered_real_frame = true;
                     last_emit = completed_at;
                     consecutive_encode_errors = 0;
                     consecutive_empty_zero_copy = 0;
+                    // Also check encoded IDR size for GDI all-path black-frame watchdog:
+                    let cur_idr_sz = last_idr_bytes.load(Ordering::Acquire);
+                    if (!locked_now || service_win::is_running_as_system())
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(900)
+                        && cur_idr_sz > 0
+                        && cur_idr_sz <= 4_096
+                        && delta_frame_bytes.load(Ordering::Acquire) <= 512
+                    {
+                        let since = *black_idr_since.get_or_insert(completed_at);
+                        let backoff = black_frame_backoff_duration(black_recoveries);
+                        if since.elapsed() >= backoff {
+                            black_recoveries = black_recoveries.saturating_add(1);
+                            black_idr_since = None;
+                            tracing::warn!(
+                                idr_bytes = cur_idr_sz,
+                                recovery_attempt = black_recoveries,
+                                "GDI/fallback encoded tiny IDR (<=4KB); refreshing InputDesktop & rebuilding capturer+encoder"
+                            );
+                            if let Some(binding) = input_desktop.as_mut() {
+                                let _ = binding.refresh();
+                            } else {
+                                input_desktop = desktop::InputDesktop::new().ok();
+                            }
+                            reload_capture.store(true, Ordering::Release);
+                            force_idr.store(true, Ordering::Release);
+                        }
+                    } else if cur_idr_sz > 8_000 {
+                        black_idr_since = None;
+                        black_recoveries = 0;
+                        set_capture_blocked_reason("");
+                    }
                 } else if used_vram_path && encoder.is_zero_copy() {
                     consecutive_empty_zero_copy = consecutive_empty_zero_copy.saturating_add(1);
                     if consecutive_empty_zero_copy >= 5 {
@@ -10760,10 +11901,17 @@ fn run_win_capture_encode_loop(
                     consecutive = consecutive_encode_errors,
                     "Fallback encode frame error"
                 );
-                if consecutive_encode_errors >= 3 {
+                // On lock screen or CPU-only fallback (`fallback_gpu.is_none()`), immediately swap
+                // to software H.264 MFT on the 1st error so the initial lock-screen frame arrives <500ms!
+                let sw_threshold = if locked_now || fallback_gpu.is_none() { 1 } else { 3 };
+                if consecutive_encode_errors >= sw_threshold {
                     let br_now = target_bitrate.load(Ordering::Relaxed);
-                    tracing::warn!("Fallback encoder stalled/failed 3x consecutively; falling back to software H.264 MFT");
-                    if let Ok(fb_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
+                    tracing::warn!(
+                        threshold = sw_threshold,
+                        "Fallback encoder failed; switching to CPU BGRA->NV12 software H.264 encoder"
+                    );
+                    fallback_gpu = None;
+                    if let Ok(mut fb_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
                         enc_w,
                         enc_h,
                         cur_fps,
@@ -10772,6 +11920,34 @@ fn run_win_capture_encode_loop(
                     ) {
                         fallback_applied_fps = fb_enc.fps;
                         publish_fallback_state(&fb_enc, fb_enc.fps.min(cur_fps), br_now, enc_w, enc_h);
+                        // Encode the waiting `last_frame` right away so lock screen never waits another tick!
+                        if let Some(ref frame) = last_frame {
+                            if let Ok(pkts) = fb_enc.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, true) {
+                                let now = Instant::now();
+                                let wc = fb_enc.codec.to_wire_u8();
+                                for pkt in pkts {
+                                    if pkt.keyframe {
+                                        last_idr_bytes.store(pkt.data.len(), Ordering::Release);
+                                    }
+                                    let fid = frame_seq.fetch_add(1, Ordering::Relaxed);
+                                    let shared = Arc::new(capture_registry::SharedEncodedFrame {
+                                        frame_id: fid,
+                                        codec: wc,
+                                        keyframe: pkt.keyframe,
+                                        data: Arc::from(pkt.data),
+                                        encoded_at: now,
+                                        capture_started,
+                                        cap_delta_10us,
+                                        enc_delta_10us: 0,
+                                        extra_flags,
+                                        encode_timestamp: pkt.encode_timestamp,
+                                    });
+                                    let _ = capture_reg.fanout_frame(disp_key, tier, shared);
+                                }
+                                capturer_delivered_real_frame = true;
+                                last_emit = now;
+                            }
+                        }
                         *encoder = Box::new(fb_enc);
                         enc_fps = cur_fps;
                         last_bitrate = br_now;
@@ -12748,5 +13924,486 @@ mod tests {
         assert!(h_em <= 480 && h_em < h_red, "Emergency must scale down <=480p, got {w_em}x{h_em}");
         assert_eq!(w_em % 2, 0);
         assert_eq!(h_em % 2, 0);
+    }
+
+    #[test]
+    fn c1_c2_host_status_metadata_and_black_frame_backoff() {
+        // Exponential backoff progression (1s -> 2s -> 5s, no hard cap at 3)
+        assert_eq!(black_frame_backoff_duration(0), Duration::from_secs(1));
+        assert_eq!(black_frame_backoff_duration(1), Duration::from_secs(1));
+        assert_eq!(black_frame_backoff_duration(2), Duration::from_secs(2));
+        assert_eq!(black_frame_backoff_duration(3), Duration::from_secs(5));
+        assert_eq!(black_frame_backoff_duration(10), Duration::from_secs(5));
+
+        // Access-denied detection for Winlogon
+        assert!(is_winlogon_access_denied("OpenInputDesktop failed: Access is denied. (0x80070005)"));
+        assert!(is_winlogon_access_denied("os error 5"));
+        assert!(!is_winlogon_access_denied("DXGI_ERROR_WAIT_TIMEOUT"));
+
+        // HostStatus tags 32–36 population
+        set_capture_blocked_reason("winlogon_requires_service");
+        // Clearing first-frame timeout MUST NOT wipe lock-screen/service-permission reasons.
+        clear_first_frame_timeout_blocked_reason();
+        let mut hs = qlink_proto::control::HostStatus::default();
+        populate_host_status_metadata(&mut hs);
+        assert_eq!(hs.host_app_version, remote_update::current_app_version());
+        assert_eq!(hs.host_os_platform, "windows");
+        assert_eq!(hs.capture_blocked_reason, "winlogon_requires_service");
+        set_capture_blocked_reason("first_frame_timeout:zero_frames_after_gdi_sw_fallback:display=0");
+        clear_first_frame_timeout_blocked_reason();
+        populate_host_status_metadata(&mut hs);
+        assert_eq!(hs.capture_blocked_reason, "");
+
+        // GDI all-black pixel sampling helper
+        #[cfg(windows)]
+        {
+            let black = vec![0u8; 64 * 64 * 4];
+            assert!(capture::GdiCapturer::is_bgra_all_black(&black));
+            let mut non_black = black.clone();
+            non_black[384] = 0x20;
+            assert!(!capture::GdiCapturer::is_bgra_all_black(&non_black));
+        }
+    }
+
+    #[test]
+    fn c4_adaptive_schmitt_trigger_and_gpu_static_gate() {
+        // 1. Resolution-adaptive thresholds scale cleanly with pixels/(1920*1080) and keep 2.5x hysteresis
+        let (enter_720, exit_720) = adaptive_static_delta_thresholds(1280, 720);
+        let (enter_1080, exit_1080) = adaptive_static_delta_thresholds(1920, 1080);
+        let (enter_vdd, exit_vdd) = adaptive_static_delta_thresholds(2556, 1179);
+        let (enter_1440, exit_1440) = adaptive_static_delta_thresholds(2560, 1440);
+        let (enter_4k, exit_4k) = adaptive_static_delta_thresholds(3840, 2160);
+
+        assert_eq!((enter_720, exit_720), (4_000, 10_000));
+        assert_eq!((enter_1080, exit_1080), (8_000, 20_000));
+        assert!(
+            enter_vdd >= 11_000 && enter_vdd <= 12_500,
+            "2556x1179 VDD enter threshold must accommodate 4-12KB static deltas, got {enter_vdd}"
+        );
+        assert_eq!(exit_vdd, (enter_vdd * 5) / 2);
+        assert!(enter_1440 > enter_vdd && enter_4k > enter_1440);
+        assert_eq!(exit_1440, (enter_1440 * 5) / 2);
+        assert_eq!(exit_4k, (enter_4k * 5) / 2);
+
+        // 2. Schmitt Trigger byte-hysteresis eliminates 36-91fps sawtooth around threshold
+        let mut gate = StaticDesktopGate::default();
+        let t0 = Instant::now();
+        // 9.5KB static WGC delta on 2556x1179 (previously broke 2.8KB hard cap!)
+        assert!(!gate.evaluate_bytes_hysteresis(t0, 2556, 1179, 45_000, 9_500, false));
+        assert!(!gate.evaluate_bytes_hysteresis(
+            t0 + Duration::from_millis(500),
+            2556,
+            1179,
+            45_000,
+            10_500,
+            false
+        ));
+        // Sustained >=600ms <= enter_vdd -> enters static
+        assert!(gate.evaluate_bytes_hysteresis(
+            t0 + Duration::from_millis(650),
+            2556,
+            1179,
+            45_000,
+            10_800,
+            false
+        ));
+        // Fluctuations between enter_vdd (~11.6KB) and exit_vdd (~29KB) STAY static (no sawtooth!)
+        assert!(gate.evaluate_bytes_hysteresis(
+            t0 + Duration::from_millis(700),
+            2556,
+            1179,
+            45_000,
+            18_000,
+            false
+        ));
+        assert!(gate.evaluate_bytes_hysteresis(
+            t0 + Duration::from_millis(750),
+            2556,
+            1179,
+            45_000,
+            exit_vdd,
+            false
+        ));
+        // Real motion exceeding exit_vdd (>29KB) -> exits static immediately
+        assert!(!gate.evaluate_bytes_hysteresis(
+            t0 + Duration::from_millis(800),
+            2556,
+            1179,
+            45_000,
+            exit_vdd + 1,
+            false
+        ));
+
+        // 3. GPU 64x36 diff gate: 1 crisp settle frame, then skip; 0ms wakeup on >=1 dirty block
+        let mut gpu_gate = StaticDesktopGate::default();
+        assert!(!gpu_gate.evaluate_gpu_diff(12, false)); // active motion
+        assert!(!gpu_gate.evaluate_gpu_diff(0, false));  // 1st zero-dirty -> crisp settle frame
+        assert!(gpu_gate.evaluate_gpu_diff(0, false));   // 2nd zero-dirty -> skip NVENC!
+        assert!(gpu_gate.evaluate_gpu_diff(0, false));   // stays static
+        assert!(!gpu_gate.evaluate_gpu_diff(1, false));  // >=1 dirty block -> 0ms instant wakeup!
+        assert!(!gpu_gate.evaluate_gpu_diff(0, false));  // needs 2 consecutive zeros again
+        assert!(gpu_gate.evaluate_gpu_diff(0, false));
+        assert!(!gpu_gate.evaluate_gpu_diff(0, true));   // force_active (IDR/cursor) -> instant wakeup!
+    }
+
+    #[test]
+    fn c4_single_source_cursor_ownership_high_dpi_and_omission_truth() {
+        // Exhaustively verify Single-Source-of-Truth invariant across all 16 combinations:
+        // `cursor_omitted` MUST equal `(capturer_omits_cursor && !bake_cursor)`.
+        for draw_cursor in [false, true] {
+            for hw_wanted in [false, true] {
+                for capturer_omits_cursor in [false, true] {
+                    for hw_eligible in [false, true] {
+                        let own = resolve_frame_cursor_ownership(
+                            draw_cursor,
+                            hw_wanted,
+                            capturer_omits_cursor,
+                            hw_eligible,
+                        );
+                        assert_eq!(
+                            own.cursor_omitted,
+                            capturer_omits_cursor && !own.bake_cursor,
+                            "Single-Source-of-Truth violated for draw={draw_cursor} hw={hw_wanted} cap_omit={capturer_omits_cursor} eligible={hw_eligible}: {own:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Critical C4-2 regression: mobile/virtual-cursor viewer hides Host cursor (`draw_cursor = false`),
+        // high-DPI Windows cursor exceeds 64x64 (`hw_eligible = false`), capturer omits cursor (`true`):
+        // MUST NOT force-bake oversize cursor AND MUST set FLAG_CURSOR_OMITTED!
+        let mobile_hidpi = resolve_frame_cursor_ownership(false, true, true, false);
+        assert_eq!(
+            mobile_hidpi,
+            FrameCursorOwnership {
+                bake_cursor: false,
+                cursor_omitted: true,
+            }
+        );
+
+        // Legacy Win10 WGC where `SetIsCursorCaptureEnabled(false)` failed (`capturer_omits_cursor = false`):
+        // driver already baked cursor -> MUST NOT double-bake AND MUST clear FLAG_CURSOR_OMITTED (never lie!).
+        let legacy_wgc_hidden = resolve_frame_cursor_ownership(false, true, false, true);
+        assert_eq!(
+            legacy_wgc_hidden,
+            FrameCursorOwnership {
+                bake_cursor: false,
+                cursor_omitted: false,
+            }
+        );
+
+        // Desktop viewer explicitly requesting native cursor (`draw_cursor = true`) with >64x64 custom cursor:
+        // bakes into VRAM and honestly clears FLAG_CURSOR_OMITTED so viewer never double-draws.
+        let desktop_oversize = resolve_frame_cursor_ownership(true, true, true, false);
+        assert_eq!(
+            desktop_oversize,
+            FrameCursorOwnership {
+                bake_cursor: true,
+                cursor_omitted: false,
+            }
+        );
+
+        // Standard R7 HW cursor passthrough (`draw_cursor = true, hw_wanted = true, cap_omit = true, eligible = true`):
+        let desktop_hw = resolve_frame_cursor_ownership(true, true, true, true);
+        assert_eq!(
+            desktop_hw,
+            FrameCursorOwnership {
+                bake_cursor: false,
+                cursor_omitted: true,
+            }
+        );
+    }
+
+    #[test]
+    fn first_frame_watchdog_normal_emit_resets_and_prevents_fallback() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+
+        assert_eq!(wd.poll(t0, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.no_frame_since, Some(t0));
+        assert!(!wd.first_valid_frame_emitted);
+
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(1200), true, false),
+            FirstFrameWatchdogAction::None
+        );
+
+        // Valid encoded frame arrives before 2.5s -> marks emitted & requests clearing blocked reason.
+        assert_eq!(
+            wd.on_valid_frame_emitted(),
+            FirstFrameWatchdogAction::ClearBlockedReason
+        );
+        assert!(wd.first_valid_frame_emitted);
+        assert_eq!(wd.no_frame_since, None);
+        assert!(!wd.zero_frame_fallback_attempted);
+
+        // Subsequent polls well past 2.5s / 5.5s must remain silent.
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(10), true, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert!(!wd.zero_frame_fallback_attempted);
+    }
+
+    #[test]
+    fn first_frame_watchdog_does_not_misfire_when_lock_or_desktop_blocked() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+
+        // Blocked by lock screen / Winlogon permission from t=0 to t=6s -> must never trigger fallback.
+        assert_eq!(wd.poll(t0, true, true), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.no_frame_since, None);
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(6), true, true),
+            FirstFrameWatchdogAction::None
+        );
+        assert!(!wd.zero_frame_fallback_attempted);
+        assert!(!wd.diagnostic_reported);
+
+        // Once unlocked at t=6s, watchdog starts a fresh 2.5s window rather than firing immediately.
+        let unlock_at = t0 + Duration::from_secs(6);
+        assert_eq!(wd.poll(unlock_at, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(wd.no_frame_since, Some(unlock_at));
+        assert_eq!(
+            wd.poll(unlock_at + Duration::from_millis(2499), true, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert_eq!(
+            wd.poll(unlock_at + Duration::from_millis(2500), true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+    }
+
+    #[test]
+    fn first_frame_watchdog_triggers_fallback_once_at_2_5s_and_reports_diag_after_3_0s() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+
+        assert_eq!(wd.poll(t0, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(2499), true, false),
+            FirstFrameWatchdogAction::None
+        );
+
+        // At 2.5s: trigger physical primary + GDI + SW fallback exactly once.
+        let t_fallback = t0 + Duration::from_millis(2500);
+        assert_eq!(
+            wd.poll(t_fallback, true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+        assert!(wd.zero_frame_fallback_attempted);
+        assert_eq!(wd.zero_frame_fallback_at, Some(t_fallback));
+
+        // Polling between 2.5s and 5.499s must NOT re-trigger fallback or report diagnostic early.
+        assert_eq!(
+            wd.poll(t_fallback + Duration::from_millis(500), true, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert_eq!(
+            wd.poll(t_fallback + Duration::from_millis(2999), true, false),
+            FirstFrameWatchdogAction::None
+        );
+
+        // At fallback + 3.0s: report diagnostic blocked reason once.
+        let t_diag = t_fallback + Duration::from_millis(3000);
+        assert_eq!(
+            wd.poll(t_diag, true, false),
+            FirstFrameWatchdogAction::ReportDiagnosticBlocked
+        );
+        assert!(wd.diagnostic_reported);
+        assert_eq!(
+            wd.poll(t_diag + Duration::from_secs(5), true, false),
+            FirstFrameWatchdogAction::None
+        );
+
+        // Verify diagnostic reason formatting cleanly (without mutating the global
+        // CAPTURE_BLOCKED_REASON static tested concurrently by c1_c2_host_status_metadata).
+        let reason = format_first_frame_blocked_reason(0, "gdi", "mf_h264_sw", true);
+        assert!(reason.starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX));
+        assert!(reason.contains("display=0"));
+        assert!(reason.contains("capture=gdi"));
+        assert!(reason.contains("encoder=mf_h264_sw"));
+        let no_enc_reason = format_first_frame_blocked_reason(1, "gdi", "none", false);
+        assert!(no_enc_reason.starts_with(FIRST_FRAME_TIMEOUT_REASON_PREFIX));
+        assert!(no_enc_reason.contains("no_encoder"));
+
+        // Late frame recovery clears diagnostic state.
+        assert_eq!(
+            wd.on_valid_frame_emitted(),
+            FirstFrameWatchdogAction::ClearBlockedReason
+        );
+        assert!(wd.first_valid_frame_emitted);
+        assert!(!wd.diagnostic_reported);
+    }
+
+    #[test]
+    fn first_frame_watchdog_resets_completely_when_no_subscribers() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+
+        assert_eq!(wd.poll(t0, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(2500), true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(5500), true, false),
+            FirstFrameWatchdogAction::ReportDiagnosticBlocked
+        );
+        assert!(wd.zero_frame_fallback_attempted);
+        assert!(wd.diagnostic_reported);
+
+        // All subscribers leave -> every watchdog field resets to zero/default.
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(5600), false, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert!(!wd.first_valid_frame_emitted);
+        assert_eq!(wd.no_frame_since, None);
+        assert!(!wd.zero_frame_fallback_attempted);
+        assert_eq!(wd.zero_frame_fallback_at, None);
+        assert!(!wd.diagnostic_reported);
+
+        // Next subscriber gets a clean 2.5s budget.
+        let t_next = t0 + Duration::from_secs(10);
+        assert_eq!(wd.poll(t_next, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(
+            wd.poll(t_next + Duration::from_millis(2500), true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+    }
+
+    #[test]
+    fn first_frame_timeout_clear_only_clears_timeout_prefix_and_preserves_other_reasons() {
+        let mut timeout_reason =
+            format_first_frame_blocked_reason(0, "gdi", "mf_h264_sw", true);
+        assert!(clear_first_frame_timeout_reason_in(&mut timeout_reason));
+        assert!(timeout_reason.is_empty());
+
+        let mut winlogon_reason = "winlogon_requires_service".to_string();
+        assert!(!clear_first_frame_timeout_reason_in(&mut winlogon_reason));
+        assert_eq!(winlogon_reason, "winlogon_requires_service");
+
+        let mut empty_reason = String::new();
+        assert!(!clear_first_frame_timeout_reason_in(&mut empty_reason));
+        assert!(empty_reason.is_empty());
+    }
+
+    #[test]
+    fn p0_1_async_gpu_diff_never_drops_transition_frame_after_single_zero_dirty() {
+        let mut gate = StaticDesktopGate::default();
+
+        // Active motion: async non-blocking mode (`was_static == false`)
+        let was_static = gate.in_static;
+        assert!(!was_static);
+        assert_eq!(
+            gate.evaluate_gpu_diff_and_skip(was_static, 10, false, false),
+            (false, false)
+        );
+
+        // Frame N-1: 1st zero-dirty sample from async readback -> still active, encoded
+        let was_static = gate.in_static;
+        assert!(!was_static);
+        assert_eq!(
+            gate.evaluate_gpu_diff_and_skip(was_static, 0, false, false),
+            (false, false)
+        );
+        assert!(!gate.in_static);
+
+        // Frame N: REAL CHANGE right after 1 zero-dirty sample!
+        // Because `was_static == false`, `detect_frame_diff_64x36(..., !was_static)` used async
+        // ping-pong readback which still reflects Frame N-1 (0 dirty). Gate flips `in_static = true`
+        // so Frame N+1 switches to sync readback, MUST NOT drop Frame N (`should_skip == false`)!
+        let was_static = gate.in_static;
+        assert!(!was_static);
+        let (is_static, should_skip) =
+            gate.evaluate_gpu_diff_and_skip(was_static, 0, false, false);
+        assert!(is_static);
+        assert!(
+            !should_skip,
+            "transition frame with lagged async diff must never be skipped"
+        );
+        assert!(gate.in_static);
+
+        // Frame N+1 (desktop truly stayed static): `was_static == true` -> sync readback confirms
+        // 0 dirty on current frame -> NOW safe to skip!
+        let was_static = gate.in_static;
+        assert!(was_static);
+        assert_eq!(
+            gate.evaluate_gpu_diff_and_skip(was_static, 0, false, false),
+            (true, true)
+        );
+        // Keepalive due overrides skip even in confirmed static state
+        assert_eq!(
+            gate.evaluate_gpu_diff_and_skip(gate.in_static, 0, false, true),
+            (true, false)
+        );
+
+        // Frame N+2 (change detected via sync readback): exits static immediately and encodes
+        assert_eq!(
+            gate.evaluate_gpu_diff_and_skip(gate.in_static, 1, false, false),
+            (false, false)
+        );
+        assert!(!gate.in_static);
+    }
+
+    #[test]
+    fn first_frame_watchdog_decouples_sw_fallback_and_rearms_on_display_switch() {
+        let t0 = Instant::now();
+        let mut wd = FirstFrameWatchdog::default();
+
+        // Trigger GDI+SW fallback after 2.5s of 0 frames
+        assert_eq!(wd.poll(t0, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(2500), true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+        assert!(wd.zero_frame_fallback_attempted);
+        assert!(wd.sw_fallback_active);
+
+        // Explicit reload unlocks SW fallback without re-triggering fallback loop on same output
+        wd.clear_sw_fallback();
+        assert!(!wd.sw_fallback_active);
+        assert!(wd.zero_frame_fallback_attempted);
+        assert_eq!(
+            wd.poll(t0 + Duration::from_millis(3000), true, false),
+            FirstFrameWatchdogAction::None
+        );
+
+        // Normal frames arrive on healthy display -> watchdog disarmed
+        assert_eq!(
+            wd.on_valid_frame_emitted(),
+            FirstFrameWatchdogAction::ClearBlockedReason
+        );
+        assert!(wd.first_valid_frame_emitted);
+
+        // Mid-session switch onto a broken virtual display: `reset_for_display_switch()` must
+        // clear SW lock and re-arm the 2.5s watchdog so it auto-recovers back to physical primary.
+        wd.reset_for_display_switch();
+        assert!(!wd.first_valid_frame_emitted);
+        assert!(!wd.zero_frame_fallback_attempted);
+        assert!(!wd.sw_fallback_active);
+        assert!(!wd.diagnostic_reported);
+
+        let t_sw = t0 + Duration::from_secs(20);
+        assert_eq!(wd.poll(t_sw, true, false), FirstFrameWatchdogAction::None);
+        assert_eq!(
+            wd.poll(t_sw + Duration::from_millis(2499), true, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert_eq!(
+            wd.poll(t_sw + Duration::from_millis(2500), true, false),
+            FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback
+        );
+        assert!(wd.sw_fallback_active);
+
+        // Subscribers disconnect -> clears both fallback lock and attempted flag
+        assert_eq!(
+            wd.poll(t_sw + Duration::from_secs(3), false, false),
+            FirstFrameWatchdogAction::None
+        );
+        assert!(!wd.sw_fallback_active);
+        assert!(!wd.zero_frame_fallback_attempted);
     }
 }

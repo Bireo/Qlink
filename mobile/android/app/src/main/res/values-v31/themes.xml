@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Qlink.Splash" parent="Theme.Qlink.App">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowSplashScreenBackground">#FFFFFF</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/qlink_splash_icon_a12</item>
+        <item name="android:windowSplashScreenAnimationDuration">120</item>
+    </style>
+</resources>

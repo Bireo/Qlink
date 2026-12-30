@@ -209,6 +209,21 @@ fn schedule_uninstall_self_cleanup(self_exe: &Path, install_dir: &Path) {
     let _ = cmd.spawn();
 }
 
+fn should_self_elevate(raw_args: &[String], elevated: bool) -> bool {
+    if elevated {
+        return false;
+    }
+    let already_relaunched = raw_args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(ELEVATED_RELAUNCH_FLAG));
+    // Never pop a UAC prompt or silently exit 0 during unattended `--headless-update`;
+    // let `qlink-setup-ui.exe` check permissions, write `last-update-result.json`, and return a real exit code.
+    let is_headless_update = raw_args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--headless-update"));
+    !already_relaunched && !is_headless_update
+}
+
 fn run() -> Result<(), String> {
     let self_exe = env::current_exe().map_err(|e| format!("无法获取安装程序路径: {e}"))?;
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -217,10 +232,7 @@ fn run() -> Result<(), String> {
     // without hitting ERROR_ELEVATION_REQUIRED (os error 740), then cleanly self-elevate via ShellExecuteW("runas").
     #[cfg(windows)]
     {
-        let already_relaunched = raw_args
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(ELEVATED_RELAUNCH_FLAG));
-        if !already_relaunched && !is_process_elevated() {
+        if should_self_elevate(&raw_args, is_process_elevated()) {
             match relaunch_elevated_via_shell_execute(&self_exe, &raw_args) {
                 Ok(()) => return Ok(()),
                 // SE_ERR_ACCESSDENIED (5) is returned when the user clicks "No" / Cancel on the UAC prompt.
@@ -299,20 +311,31 @@ fn run() -> Result<(), String> {
         schedule_uninstall_self_cleanup(&self_exe, &dir);
     }
 
-    let _ = status?;
+    let status = status?;
+    if !status.success() {
+        return Err(format!(
+            "安装程序退出异常 (code={})",
+            status.code().unwrap_or(-1)
+        ));
+    }
     Ok(())
 }
 
 fn main() {
+    let is_headless = env::args().skip(1).any(|a| a.eq_ignore_ascii_case("--headless-update"));
     if let Err(e) = run() {
-        show_error_box("Qlink 安装程序", &e);
+        if is_headless {
+            eprintln!("Qlink headless update error: {e}");
+        } else {
+            show_error_box("Qlink 安装程序", &e);
+        }
         std::process::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::quote_win_arg;
+    use super::{quote_win_arg, should_self_elevate, ELEVATED_RELAUNCH_FLAG};
 
     #[test]
     fn quotes_windows_shell_execute_args_safely() {
@@ -327,5 +350,22 @@ mod tests {
         );
         assert_eq!(quote_win_arg(r#"a"b"#), r#""a\"b""#);
         assert_eq!(quote_win_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn headless_update_never_self_elevates() {
+        let headless = vec!["--headless-update".to_string(), "--relaunch".to_string()];
+        assert!(!should_self_elevate(&headless, false));
+        assert!(!should_self_elevate(&headless, true));
+
+        let headless_upper = vec!["--HEADLESS-UPDATE".to_string()];
+        assert!(!should_self_elevate(&headless_upper, false));
+
+        let interactive = vec!["--update".to_string()];
+        assert!(should_self_elevate(&interactive, false));
+        assert!(!should_self_elevate(&interactive, true));
+
+        let relaunched = vec![ELEVATED_RELAUNCH_FLAG.to_string()];
+        assert!(!should_self_elevate(&relaunched, false));
     }
 }

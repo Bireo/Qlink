@@ -598,6 +598,45 @@ struct IOSTriModalKeyboardPanel: View {
         commitPastedText(item.text)
     }
 
+    @ViewBuilder
+    private func lockPinKeysRow(keyHeight: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            ForEach(0..<10, id: \.self) { digit in
+                let d = (digit + 1) % 10
+                Button {
+                    tapKey(UInt32(0x30 + d))
+                } label: {
+                    Text("\(d)")
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: keyHeight)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            Button { tapKey(0x08) } label: {
+                Image(systemName: "delete.left")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: keyHeight)
+                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            Button { tapKey(0x0D) } label: {
+                Image(systemName: "return")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: keyHeight)
+                    .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     var body: some View {
         Group {
             if activeTab == 0 {
@@ -605,49 +644,9 @@ struct IOSTriModalKeyboardPanel: View {
                 // Keep the Sentinel UITextView in a valid non-zero frame (44x32) with allowsHitTesting(false)
                 // so iPadOS UIKit never rejects first-responder focus while leaving the viewport unobstructed.
                 let pillH: CGFloat = 28
+                let lockCompactMode = bridge.hostSessionLocked && !dockCollapsed
                 VStack(alignment: .trailing, spacing: 6) {
-                    // Direct hardware VK_0..VK_9 PIN strip on Windows Lock Screen (bypasses third-party IME markedText issues)
-                    if bridge.hostSessionLocked && !dockCollapsed {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 3) {
-                                ForEach(0..<10, id: \.self) { digit in
-                                    let d = (digit + 1) % 10
-                                    Button {
-                                        tapKey(UInt32(0x30 + d))
-                                    } label: {
-                                        Text("\(d)")
-                                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(.white)
-                                            .frame(width: 24, height: 28)
-                                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                Button { tapKey(0x08) } label: {
-                                    Image(systemName: "delete.left")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 26, height: 28)
-                                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                Button { tapKey(0x0D) } label: {
-                                    Image(systemName: "return")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 26, height: 28)
-                                        .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
-                    }
-
-                    if showClipboardHistory {
+                    if showClipboardHistory && !lockCompactMode {
                         IOSClipboardHistoryPanelView(
                             isLandscape: isLandscape,
                             onSelectItem: { item in pasteHistoryItem(item) },
@@ -694,128 +693,257 @@ struct IOSTriModalKeyboardPanel: View {
                         .opacity(0.01)
                         .allowsHitTesting(false)
 
-                        HStack(spacing: 4) {
-                            if dockCollapsed {
-                                Button {
-                                    imeShouldFocus = true
-                                    imeFocusTrigger &+= 1
-                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                        dockCollapsed = false
-                                    }
-                                } label: {
-                                    Image(systemName: "chevron.left")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.9))
-                                        .frame(width: pillH, height: pillH)
-                                }
-                                .buttonStyle(.plain)
-                            } else {
-                                if QlinkOrientationManager.isPad {
+                        if lockCompactMode {
+                            // Unified Lock-Screen PIN + Compact IME Bar:
+                            // - 12 equal-width PIN keys (`1..9, 0, ⌫, ↵`) span 100% symmetrically (zero right dead-space).
+                            // - Merges essential IME controls into a single compact surface instead of double-layer capsules.
+                            if isLandscape {
+                                HStack(spacing: 5) {
+                                    lockPinKeysRow(keyHeight: 26)
+                                    Rectangle()
+                                        .fill(Color.white.opacity(0.16))
+                                        .frame(width: 1, height: 16)
                                     Button {
-                                        guard ensureControllable(), bridge.isConnected else { return }
+                                        imeShouldFocus = false
+                                        showClipboardHistory = false
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            activeTab = 2
+                                        }
+                                    } label: {
+                                        Image(systemName: "keyboard")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 26, height: 26)
+                                            .background(Color.white.opacity(0.10), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button {
                                         imeShouldFocus = false
                                         showClipboardHistory = false
                                         releaseSticky()
-                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                            store.showFloatingHandwriting.toggle()
+                                        onClose()
+                                    } label: {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 26, height: 26)
+                                            .background(Color.white.opacity(0.10), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button {
+                                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                            dockCollapsed = true
                                         }
                                     } label: {
-                                        Image(systemName: "pencil.tip")
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(store.showFloatingHandwriting ? RemotePalette.primaryBlue : .white)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.7))
+                                            .frame(width: 18, height: 26)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity)
+                                .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
+                                .contentShape(Capsule())
+                                .onTapGesture {
+                                    guard !store.showFloatingHandwriting else { return }
+                                    imeShouldFocus = true
+                                    imeFocusTrigger &+= 1
+                                }
+                            } else {
+                                VStack(spacing: 3) {
+                                    HStack(spacing: 5) {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "lock.fill")
+                                                .font(.system(size: 9, weight: .semibold))
+                                            Text("锁屏 PIN 直输")
+                                                .font(.system(size: 10, weight: .medium))
+                                        }
+                                        .foregroundStyle(Color.white.opacity(0.68))
+                                        Spacer(minLength: 4)
+                                        Button {
+                                            imeShouldFocus = false
+                                            showClipboardHistory = false
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                                activeTab = 2
+                                            }
+                                        } label: {
+                                            Image(systemName: "keyboard")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.9))
+                                                .frame(width: 24, height: 18)
+                                                .background(Color.white.opacity(0.10), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button {
+                                            imeShouldFocus = false
+                                            showClipboardHistory = false
+                                            releaseSticky()
+                                            onClose()
+                                        } label: {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white.opacity(0.9))
+                                                .frame(width: 24, height: 18)
+                                                .background(Color.white.opacity(0.10), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        Button {
+                                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                                dockCollapsed = true
+                                            }
+                                        } label: {
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(.white.opacity(0.65))
+                                                .frame(width: 18, height: 18)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .frame(height: 18)
+
+                                    lockPinKeysRow(keyHeight: 26)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .frame(maxWidth: .infinity)
+                                .remoteFlatSurface(
+                                    in: RoundedRectangle(cornerRadius: 13, style: .continuous),
+                                    fill: RemotePalette.drawerBg.opacity(0.92)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .onTapGesture {
+                                    guard !store.showFloatingHandwriting else { return }
+                                    imeShouldFocus = true
+                                    imeFocusTrigger &+= 1
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 4) {
+                                if dockCollapsed {
+                                    Button {
+                                        imeShouldFocus = true
+                                        imeFocusTrigger &+= 1
+                                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                            dockCollapsed = false
+                                        }
+                                    } label: {
+                                        Image(systemName: "chevron.left")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .frame(width: pillH, height: pillH)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    if QlinkOrientationManager.isPad {
+                                        Button {
+                                            guard ensureControllable(), bridge.isConnected else { return }
+                                            imeShouldFocus = false
+                                            showClipboardHistory = false
+                                            releaseSticky()
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                                store.showFloatingHandwriting.toggle()
+                                            }
+                                        } label: {
+                                            Image(systemName: "pencil.tip")
+                                                .font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(store.showFloatingHandwriting ? RemotePalette.primaryBlue : .white)
+                                                .frame(width: pillH, height: pillH)
+                                                .background(
+                                                    store.showFloatingHandwriting ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
+                                                    in: Circle()
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("手写输入")
+                                    }
+                                    pasteButton(iconOnly: true, height: pillH)
+
+                                    Button {
+                                        store.triggerHapticClick()
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            showClipboardHistory.toggle()
+                                        }
+                                    } label: {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(showClipboardHistory ? RemotePalette.primaryBlue : .white.opacity(0.88))
                                             .frame(width: pillH, height: pillH)
                                             .background(
-                                                store.showFloatingHandwriting ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
+                                                showClipboardHistory ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
                                                 in: Circle()
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("手写输入")
-                                }
-                                pasteButton(iconOnly: true, height: pillH)
 
-                                Button {
-                                    store.triggerHapticClick()
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                        showClipboardHistory.toggle()
+                                    Button {
+                                        tapKey(0x1B)
+                                    } label: {
+                                        Text("Esc")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .frame(height: pillH)
+                                            .background(Color.white.opacity(0.10), in: Capsule())
                                     }
-                                } label: {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(showClipboardHistory ? RemotePalette.primaryBlue : .white.opacity(0.88))
-                                        .frame(width: pillH, height: pillH)
-                                        .background(
-                                            showClipboardHistory ? Color.white.opacity(0.22) : Color.white.opacity(0.10),
-                                            in: Circle()
-                                        )
-                                }
-                                .buttonStyle(.plain)
+                                    .buttonStyle(.plain)
 
-                                Button {
-                                    tapKey(0x1B)
-                                } label: {
-                                    Text("Esc")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 7)
-                                        .frame(height: pillH)
-                                        .background(Color.white.opacity(0.10), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    imeShouldFocus = false
-                                    showClipboardHistory = false
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                        activeTab = 2
+                                    Button {
+                                        imeShouldFocus = false
+                                        showClipboardHistory = false
+                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                            activeTab = 2
+                                        }
+                                    } label: {
+                                        Image(systemName: "keyboard")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.white)
+                                            .frame(width: pillH, height: pillH)
+                                            .background(Color.white.opacity(0.10), in: Circle())
                                     }
-                                } label: {
-                                    Image(systemName: "keyboard")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.white)
-                                        .frame(width: pillH, height: pillH)
-                                        .background(Color.white.opacity(0.10), in: Circle())
-                                }
-                                .buttonStyle(.plain)
+                                    .buttonStyle(.plain)
 
-                                Button {
-                                    imeShouldFocus = false
-                                    showClipboardHistory = false
-                                    releaseSticky()
-                                    onClose()
-                                } label: {
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: pillH, height: pillH)
-                                        .background(Color.white.opacity(0.10), in: Circle())
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
-                                        dockCollapsed = true
+                                    Button {
+                                        imeShouldFocus = false
+                                        showClipboardHistory = false
+                                        releaseSticky()
+                                        onClose()
+                                    } label: {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: pillH, height: pillH)
+                                            .background(Color.white.opacity(0.10), in: Circle())
                                     }
-                                } label: {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.7))
-                                        .frame(width: 20, height: pillH)
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                                            dockCollapsed = true
+                                        }
+                                    } label: {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.7))
+                                            .frame(width: 20, height: pillH)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
-                        }
-                        .padding(.horizontal, dockCollapsed ? 2 : 5)
-                        .padding(.vertical, 3)
-                        .remoteFlatSurface(
-                            in: Capsule(),
-                            fill: RemotePalette.drawerBg.opacity(dockCollapsed ? 0.65 : 0.82)
-                        )
-                        .contentShape(Capsule())
-                        .onTapGesture {
-                            guard !store.showFloatingHandwriting else { return }
-                            imeShouldFocus = true
-                            imeFocusTrigger &+= 1
+                            .padding(.horizontal, dockCollapsed ? 2 : 5)
+                            .padding(.vertical, 3)
+                            .remoteFlatSurface(
+                                in: Capsule(),
+                                fill: RemotePalette.drawerBg.opacity(dockCollapsed ? 0.65 : 0.82)
+                            )
+                            .contentShape(Capsule())
+                            .onTapGesture {
+                                guard !store.showFloatingHandwriting else { return }
+                                imeShouldFocus = true
+                                imeFocusTrigger &+= 1
+                            }
                         }
                     }
                 }

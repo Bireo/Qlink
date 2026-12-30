@@ -69,6 +69,7 @@ async fn e2e_phase3_quic_multistream_efficiency_suite() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )

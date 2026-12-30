@@ -22,6 +22,32 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 const NV12_RING_SLOTS: usize = 4;
 
+/// RAII critical-section guard over `ID3D11Multithread` for multi-call 3D pipeline blocks
+/// (IA/VS/PS/RS/OM/Draw/unbind) on a shared `ID3D11DeviceContext`. Never hold across `Map(READ)`.
+struct MultithreadLockGuard(Option<ID3D11Multithread>);
+
+impl MultithreadLockGuard {
+    unsafe fn enter(device: &ID3D11Device) -> Self {
+        match device.cast::<ID3D11Multithread>() {
+            Ok(mt) => {
+                mt.Enter();
+                Self(Some(mt))
+            }
+            Err(_) => Self(None),
+        }
+    }
+}
+
+impl Drop for MultithreadLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref mt) = self.0 {
+            unsafe {
+                mt.Leave();
+            }
+        }
+    }
+}
+
 /// Phase 3A (R11): Output YCbCr color matrix & range configured on `ID3D11VideoProcessor`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorSpaceMode {
@@ -463,6 +489,7 @@ impl SuperResPass {
 
     unsafe fn run(
         &self,
+        device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         use_input_with_cursor: bool,
         sw: u32,
@@ -470,6 +497,7 @@ impl SuperResPass {
         dw: u32,
         dh: u32,
     ) -> Result<()> {
+        let _mt_guard = MultithreadLockGuard::enter(device);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
         let cb = SuperResCBuffer {
@@ -796,7 +824,9 @@ impl HdrToneMapPass {
                     ));
                 }
                 let (_, _, _, copy_tex, copy_srv) = self.hdr_copy.as_ref().unwrap();
+                let _mt_copy = MultithreadLockGuard::enter(device);
                 context.CopyResource(copy_tex, src_tex);
+                drop(_mt_copy);
                 copy_srv.clone()
             };
 
@@ -807,6 +837,7 @@ impl HdrToneMapPass {
             _pad0: 0.0,
             _pad1: 0.0,
         };
+        let _mt_guard = MultithreadLockGuard::enter(device);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context.Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
         *(mapped.pData as *mut ToneMapCBuffer) = cb_val;
@@ -847,6 +878,408 @@ impl HdrToneMapPass {
     }
 }
 
+/// Width (columns) of the lightweight GPU 64x36 static-frame diff grid.
+pub const FRAME_DIFF_GRID_W: usize = 64;
+/// Height (rows) of the lightweight GPU 64x36 static-frame diff grid.
+pub const FRAME_DIFF_GRID_H: usize = 36;
+/// Total block count (`64 * 36 = 2,304` bytes per luma thumbnail readback).
+pub const FRAME_DIFF_BLOCKS: usize = FRAME_DIFF_GRID_W * FRAME_DIFF_GRID_H;
+/// Default per-block luma deadband (`±2` out of 255) to filter 1-LSB temporal/dither noise
+/// while still waking immediately on any real text, cursor, UI, or video change.
+pub const DEFAULT_FRAME_DIFF_DEADBAND: u8 = 2;
+
+/// Pure 64x36 luma-grid block diff counter.
+///
+/// Counts how many of the 2,304 blocks differ by strictly more than `deadband` (`abs_diff > deadband`).
+/// Returns `FRAME_DIFF_BLOCKS as u32` if either slice does not match `FRAME_DIFF_BLOCKS`.
+pub fn count_dirty_blocks_64x36(prev: &[u8], curr: &[u8], deadband: u8) -> u32 {
+    if prev.len() != FRAME_DIFF_BLOCKS || curr.len() != FRAME_DIFF_BLOCKS {
+        return FRAME_DIFF_BLOCKS as u32;
+    }
+    let mut dirty = 0u32;
+    for (&p, &c) in prev.iter().zip(curr.iter()) {
+        if p.abs_diff(c) > deadband {
+            dirty += 1;
+        }
+    }
+    dirty
+}
+
+/// Pure-VRAM HLSL 64x36 luma thumbnail downsampler (16 stratified bilinear taps per cell,
+/// 2,304-byte R8_UNORM staging readback, <0.05ms GPU cost, zero full-frame CPU readback).
+const FRAME_DIFF_64X36_HLSL: &str = r#"
+Texture2D<float4> srcTex : register(t0);
+SamplerState linSamp : register(s0);
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv  = p;
+    return o;
+}
+
+float PSMain(VSOut inp) : SV_Target {
+    const float2 cell = float2(1.0 / 64.0, 1.0 / 36.0);
+    float3 acc = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int y = 0; y < 4; ++y) {
+        float oy = (((float)y + 0.5) * 0.25 - 0.5) * cell.y;
+        [unroll]
+        for (int x = 0; x < 4; ++x) {
+            float ox = (((float)x + 0.5) * 0.25 - 0.5) * cell.x;
+            acc += srcTex.Sample(linSamp, inp.uv + float2(ox, oy)).rgb;
+        }
+    }
+    float3 avg = acc * (1.0 / 16.0);
+    float luma = max(dot(avg, float3(0.2126, 0.7152, 0.0722)), 0.0);
+    // Piecewise linear-to-Reinhard curve: linear (slope 1.0) on SDR [0, 0.8] preserves subtle
+    // UI hover/caret deltas, then C1-smooth HDR compression maps (0.8, +inf) -> (0.8, 1.0).
+    if (luma <= 0.8) {
+        return luma;
+    }
+    float over = luma - 0.8;
+    return 0.8 + 0.2 * (over / (0.2 + over));
+}
+"#;
+
+const FRAME_DIFF_SRV_CACHE_CAP: usize = 4;
+
+struct CachedDiffSrv {
+    raw_ptr: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    srv: ID3D11ShaderResourceView,
+}
+
+struct FrameDiffPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    out_tex: ID3D11Texture2D,
+    out_rtv: ID3D11RenderTargetView,
+    staging_tex: [ID3D11Texture2D; 2],
+    write_slot: usize,
+    pending_slot: Option<usize>,
+    srv_cache: Vec<CachedDiffSrv>,
+    fallback_copy: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    prev_grid: Vec<u8>,
+    curr_grid: Vec<u8>,
+}
+
+impl FrameDiffPass {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self> {
+        let vs_bytes = compile_hlsl_source(
+            FRAME_DIFF_64X36_HLSL,
+            b"qlink_frame_diff_64x36.hlsl\0",
+            b"VSMain\0",
+            b"vs_5_0\0",
+        )?;
+        let ps_bytes = compile_hlsl_source(
+            FRAME_DIFF_64X36_HLSL,
+            b"qlink_frame_diff_64x36.hlsl\0",
+            b"PSMain\0",
+            b"ps_5_0\0",
+        )?;
+        let mut vs = None;
+        device.CreateVertexShader(&vs_bytes, None, Some(&mut vs))?;
+        let mut ps = None;
+        device.CreatePixelShader(&ps_bytes, None, Some(&mut ps))?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
+
+        let rs_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let mut rasterizer = None;
+        device.CreateRasterizerState(&rs_desc, Some(&mut rasterizer))?;
+
+        let out_td = D3D11_TEXTURE2D_DESC {
+            Width: FRAME_DIFF_GRID_W as u32,
+            Height: FRAME_DIFF_GRID_H as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut out_tex = None;
+        device.CreateTexture2D(&out_td, None, Some(&mut out_tex))?;
+        let out_tex = out_tex.ok_or_else(|| anyhow!("missing frame-diff 64x36 render target"))?;
+        let mut out_rtv = None;
+        device.CreateRenderTargetView(&out_tex, None, Some(&mut out_rtv))?;
+
+        let st_td = D3D11_TEXTURE2D_DESC {
+            Width: FRAME_DIFF_GRID_W as u32,
+            Height: FRAME_DIFF_GRID_H as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging_0 = None;
+        let mut staging_1 = None;
+        device.CreateTexture2D(&st_td, None, Some(&mut staging_0))?;
+        device.CreateTexture2D(&st_td, None, Some(&mut staging_1))?;
+
+        Ok(Self {
+            vs: vs.ok_or_else(|| anyhow!("missing frame-diff VS"))?,
+            ps: ps.ok_or_else(|| anyhow!("missing frame-diff PS"))?,
+            sampler: sampler.ok_or_else(|| anyhow!("missing frame-diff sampler"))?,
+            rasterizer: rasterizer.ok_or_else(|| anyhow!("missing frame-diff rasterizer"))?,
+            out_tex,
+            out_rtv: out_rtv.ok_or_else(|| anyhow!("missing frame-diff RTV"))?,
+            staging_tex: [
+                staging_0.ok_or_else(|| anyhow!("missing frame-diff staging slot 0"))?,
+                staging_1.ok_or_else(|| anyhow!("missing frame-diff staging slot 1"))?,
+            ],
+            write_slot: 0,
+            pending_slot: None,
+            srv_cache: Vec::with_capacity(FRAME_DIFF_SRV_CACHE_CAP),
+            fallback_copy: None,
+            prev_grid: Vec::with_capacity(FRAME_DIFF_BLOCKS),
+            curr_grid: vec![0u8; FRAME_DIFF_BLOCKS],
+        })
+    }
+
+    fn reset(&mut self) {
+        self.prev_grid.clear();
+        self.srv_cache.clear();
+        self.pending_slot = None;
+        self.write_slot = 0;
+    }
+
+    fn compare_curr_grid(&mut self, deadband: u8) -> u32 {
+        if self.prev_grid.len() != FRAME_DIFF_BLOCKS {
+            self.prev_grid.clear();
+            self.prev_grid.extend_from_slice(&self.curr_grid);
+            return FRAME_DIFF_BLOCKS as u32;
+        }
+        let dirty = count_dirty_blocks_64x36(&self.prev_grid, &self.curr_grid, deadband);
+        // Only advance reference grid when a dirty block is detected so slow +1/frame fades
+        // accumulate against the last encoded baseline and never slip past the deadband.
+        if dirty > 0 {
+            self.prev_grid.copy_from_slice(&self.curr_grid);
+        }
+        dirty
+    }
+
+    unsafe fn get_or_create_cached_srv(
+        &mut self,
+        device: &ID3D11Device,
+        src_tex: &ID3D11Texture2D,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<ID3D11ShaderResourceView> {
+        let raw_ptr = src_tex.as_raw() as usize;
+        if let Some(idx) = self.srv_cache.iter().position(|e| {
+            e.raw_ptr == raw_ptr
+                && e.width == src_desc.Width
+                && e.height == src_desc.Height
+                && e.format == src_desc.Format
+        }) {
+            if idx > 0 {
+                self.srv_cache[..=idx].rotate_right(1);
+            }
+            return Ok(self.srv_cache[0].srv.clone());
+        }
+        self.srv_cache.retain(|e| e.raw_ptr != raw_ptr);
+        let mut s = None;
+        device.CreateShaderResourceView(src_tex, None, Some(&mut s))?;
+        let srv = s.ok_or_else(|| anyhow!("CreateShaderResourceView on frame-diff source failed"))?;
+        if self.srv_cache.len() >= FRAME_DIFF_SRV_CACHE_CAP {
+            self.srv_cache.pop();
+        }
+        self.srv_cache.insert(
+            0,
+            CachedDiffSrv {
+                raw_ptr,
+                width: src_desc.Width,
+                height: src_desc.Height,
+                format: src_desc.Format,
+                srv: srv.clone(),
+            },
+        );
+        Ok(srv)
+    }
+
+    unsafe fn sample_and_compare(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        deadband: u8,
+        allow_async_nonblocking: bool,
+    ) -> Result<Option<u32>> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut src_desc);
+
+        let (srv, fallback_copy_tex): (ID3D11ShaderResourceView, Option<ID3D11Texture2D>) =
+            if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
+                (self.get_or_create_cached_srv(device, src_tex, &src_desc)?, None)
+            } else {
+                let need_new = self
+                    .fallback_copy
+                    .as_ref()
+                    .map(|(w, h, f, _, _)| {
+                        *w != src_desc.Width || *h != src_desc.Height || *f != src_desc.Format
+                    })
+                    .unwrap_or(true);
+                if need_new {
+                    let td = D3D11_TEXTURE2D_DESC {
+                        Width: src_desc.Width,
+                        Height: src_desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: src_desc.Format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut copy_tex = None;
+                    device.CreateTexture2D(&td, None, Some(&mut copy_tex))?;
+                    let copy_tex =
+                        copy_tex.ok_or_else(|| anyhow!("missing frame-diff fallback texture"))?;
+                    let mut copy_srv = None;
+                    device.CreateShaderResourceView(&copy_tex, None, Some(&mut copy_srv))?;
+                    let copy_srv =
+                        copy_srv.ok_or_else(|| anyhow!("missing frame-diff fallback SRV"))?;
+                    self.fallback_copy =
+                        Some((src_desc.Width, src_desc.Height, src_desc.Format, copy_tex, copy_srv));
+                }
+                let (_, _, _, ref copy_tex, ref copy_srv) = self.fallback_copy.as_ref().unwrap();
+                (copy_srv.clone(), Some(copy_tex.clone()))
+            };
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: FRAME_DIFF_GRID_W as f32,
+            Height: FRAME_DIFF_GRID_H as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtvs = [Some(self.out_rtv.clone())];
+        let srvs = [Some(srv)];
+        let samps = [Some(self.sampler.clone())];
+        let cur_write = self.write_slot;
+
+        {
+            let _mt_guard = MultithreadLockGuard::enter(device);
+            if let Some(ref copy_tex) = fallback_copy_tex {
+                context.CopyResource(copy_tex, src_tex);
+            }
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetShaderResources(0, Some(&srvs));
+            context.PSSetSamplers(0, Some(&samps));
+            context.RSSetState(&self.rasterizer);
+            context.RSSetViewports(Some(&[vp]));
+            context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            context.OMSetDepthStencilState(None, 0);
+            context.OMSetRenderTargets(Some(&rtvs), None);
+            context.Draw(3, 0);
+
+            // Unbind cleanly so downstream VideoProcessorBlt / NVENC never hit resource hazards.
+            let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            let null_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
+            context.PSSetShaderResources(0, Some(&null_srvs));
+            context.OMSetRenderTargets(Some(&null_rtvs), None);
+
+            context.CopyResource(&self.staging_tex[cur_write], &self.out_tex);
+            if allow_async_nonblocking {
+                context.Flush();
+            }
+        }
+
+        if !allow_async_nonblocking {
+            // Static mode / exact sync readback: guarantees 0ms instant wakeup on current frame.
+            self.pending_slot = None;
+            self.write_slot = 1 - cur_write;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&self.staging_tex[cur_write], 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let src_base = mapped.pData as *const u8;
+            for row in 0..FRAME_DIFF_GRID_H {
+                let dst_off = row * FRAME_DIFF_GRID_W;
+                std::ptr::copy_nonoverlapping(
+                    src_base.add(row * pitch),
+                    self.curr_grid.as_mut_ptr().add(dst_off),
+                    FRAME_DIFF_GRID_W,
+                );
+            }
+            context.Unmap(&self.staging_tex[cur_write], 0);
+            return Ok(Some(self.compare_curr_grid(deadband)));
+        }
+
+        // Active motion mode: strictly non-blocking 2-slot ping-pong readback (never stalls 144fps encode).
+        let Some(read_slot) = self.pending_slot else {
+            self.pending_slot = Some(cur_write);
+            self.write_slot = 1 - cur_write;
+            return Ok(None);
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        match context.Map(
+            &self.staging_tex[read_slot],
+            0,
+            D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+            Some(&mut mapped),
+        ) {
+            Ok(()) => {
+                let pitch = mapped.RowPitch as usize;
+                let src_base = mapped.pData as *const u8;
+                for row in 0..FRAME_DIFF_GRID_H {
+                    let dst_off = row * FRAME_DIFF_GRID_W;
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(row * pitch),
+                        self.curr_grid.as_mut_ptr().add(dst_off),
+                        FRAME_DIFF_GRID_W,
+                    );
+                }
+                context.Unmap(&self.staging_tex[read_slot], 0);
+                self.pending_slot = Some(cur_write);
+                self.write_slot = read_slot;
+                Ok(Some(self.compare_curr_grid(deadband)))
+            }
+            Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 pub struct GpuConverter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -880,6 +1313,9 @@ pub struct GpuConverter {
     hdr_tonemap: RefCell<Option<HdrToneMapPass>>,
     /// Pure-VRAM HLSL spatial Super-Resolution + RCAS sharpening pass (active when `dw > sw || dh > sh`).
     super_res: Option<SuperResPass>,
+    /// Lazily initialized 64x36 GPU luma-grid frame-diff pass (2,304-byte readback, <0.05ms).
+    frame_diff: RefCell<Option<FrameDiffPass>>,
+    frame_diff_unavailable: Cell<bool>,
     waiter: crate::timer::HiResWaiter,
     pub dimensions: (u32, u32, u32, u32),
 }
@@ -1298,9 +1734,57 @@ impl GpuConverter {
                 cursor_scratch: RefCell::new(Vec::new()),
                 hdr_tonemap: RefCell::new(None),
                 super_res,
+                frame_diff: RefCell::new(None),
+                frame_diff_unavailable: Cell::new(false),
                 waiter: crate::timer::HiResWaiter::new(),
                 dimensions: (sw, sh, dw, dh),
             })
+        }
+    }
+
+    /// Lightweight GPU 64x36 block frame-difference sampler (2,304-byte R8_UNORM staging readback,
+    /// zero full-frame CPU readback). Returns `Some(dirty_blocks)` (`0..=2304`) whose compressed
+    /// luma changed by more than `deadband` compared to the last changed baseline frame, or
+    /// `Ok(None)` in non-blocking ping-pong mode (`allow_async_nonblocking = true`) when the
+    /// previous slot is still in flight on the GPU.
+    ///
+    /// First completed sample (or first after `reset_frame_diff_history`) seeds the baseline and
+    /// returns `Some(FRAME_DIFF_BLOCKS as u32)` so the initial frame is always encoded.
+    pub fn detect_frame_diff_64x36(
+        &self,
+        src_bgra_tex: &ID3D11Texture2D,
+        deadband: u8,
+        allow_async_nonblocking: bool,
+    ) -> Result<Option<u32>> {
+        if self.frame_diff_unavailable.get() {
+            return Err(anyhow!("GPU 64x36 frame-diff pass unavailable"));
+        }
+        unsafe {
+            let mut slot = self.frame_diff.borrow_mut();
+            if slot.is_none() {
+                match FrameDiffPass::new(&self.device) {
+                    Ok(pass) => *slot = Some(pass),
+                    Err(e) => {
+                        self.frame_diff_unavailable.set(true);
+                        return Err(e);
+                    }
+                }
+            }
+            slot.as_mut().unwrap().sample_and_compare(
+                &self.device,
+                &self.context,
+                src_bgra_tex,
+                deadband,
+                allow_async_nonblocking,
+            )
+        }
+    }
+
+    /// Resets the stored 64x36 baseline grid so the next `detect_frame_diff_64x36` call treats
+    /// the incoming frame as a fresh dirty baseline.
+    pub fn reset_frame_diff_history(&self) {
+        if let Some(pass) = self.frame_diff.borrow_mut().as_mut() {
+            pass.reset();
         }
     }
 
@@ -1505,7 +1989,7 @@ impl GpuConverter {
             let out_tex = match cursor {
                 None => {
                     if let Some(ref sr) = self.super_res {
-                        sr.run(&self.context, false, sw, sh, dw, dh)?;
+                        sr.run(&self.device, &self.context, false, sw, sh, dw, dh)?;
                         self.blt_view_to_next_nv12(&sr.output_view)?
                     } else {
                         self.blt_view_to_next_nv12(&self.clean_desktop_view)?
@@ -1515,7 +1999,7 @@ impl GpuConverter {
                     self.context.CopyResource(&self.input, &self.clean_desktop);
                     self.composite_cursor_vram(draw_x, draw_y, cw, ch, cbgra);
                     if let Some(ref sr) = self.super_res {
-                        sr.run(&self.context, true, sw, sh, dw, dh)?;
+                        sr.run(&self.device, &self.context, true, sw, sh, dw, dh)?;
                         self.blt_view_to_next_nv12(&sr.output_view)?
                     } else {
                         self.blt_view_to_next_nv12(&self.input_view)?
@@ -1742,7 +2226,7 @@ impl GpuConverter {
     unsafe fn blt_input_to_next_nv12(&self) -> Result<ID3D11Texture2D> {
         if let Some(ref sr) = self.super_res {
             let (sw, sh, dw, dh) = self.dimensions;
-            sr.run(&self.context, true, sw, sh, dw, dh)?;
+            sr.run(&self.device, &self.context, true, sw, sh, dw, dh)?;
             self.blt_view_to_next_nv12(&sr.output_view)
         } else {
             self.blt_view_to_next_nv12(&self.input_view)
@@ -2902,6 +3386,236 @@ mod tests {
         assert!(
             handle_delta <= 4,
             "NT handle leak detected across CrossAdapterBridge lifecycle: before={handles_before} after={handles_after}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c4_count_dirty_blocks_64x36_deadband_and_bounds() {
+        let base = vec![128u8; FRAME_DIFF_BLOCKS];
+        // Identical grid -> 0 dirty blocks
+        assert_eq!(count_dirty_blocks_64x36(&base, &base, DEFAULT_FRAME_DIFF_DEADBAND), 0);
+
+        // Within ±2 deadband -> still 0 dirty blocks (suppresses 1-2 LSB noise)
+        let mut noisy = base.clone();
+        noisy[0] = 130;
+        noisy[100] = 126;
+        noisy[FRAME_DIFF_BLOCKS - 1] = 129;
+        assert_eq!(count_dirty_blocks_64x36(&base, &noisy, DEFAULT_FRAME_DIFF_DEADBAND), 0);
+
+        // Single block exceeding ±2 deadband -> exactly 1 dirty block
+        noisy[512] = 131;
+        assert_eq!(count_dirty_blocks_64x36(&base, &noisy, DEFAULT_FRAME_DIFF_DEADBAND), 1);
+
+        // Two more blocks changed (negative delta) -> 3 dirty blocks
+        noisy[1024] = 125;
+        noisy[2000] = 0;
+        assert_eq!(count_dirty_blocks_64x36(&base, &noisy, DEFAULT_FRAME_DIFF_DEADBAND), 3);
+
+        // Mismatched lengths -> conservative full-frame dirty
+        assert_eq!(
+            count_dirty_blocks_64x36(&base[..100], &noisy, DEFAULT_FRAME_DIFF_DEADBAND),
+            FRAME_DIFF_BLOCKS as u32
+        );
+    }
+
+    #[test]
+    fn c4_gpu_64x36_frame_diff_detects_static_and_single_block_change() -> Result<()> {
+        let (w, h) = (640u32, 360u32);
+        let conv = GpuConverter::new_bt709(w, h, w, h, None)?;
+
+        let mut frame_a = vec![0u8; (w * h * 4) as usize];
+        for px in frame_a.chunks_exact_mut(4) {
+            px[0] = 120;
+            px[1] = 120;
+            px[2] = 120;
+            px[3] = 255;
+        }
+        conv.upload_desktop_bgra(&frame_a, (w * 4) as usize)?;
+        let tex = conv.clean_desktop_texture().clone();
+
+        // First call seeds baseline -> all 2,304 blocks reported dirty
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(FRAME_DIFF_BLOCKS as u32)
+        );
+        // Identical second frame -> 0 dirty blocks
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(0)
+        );
+
+        // ±1 LSB noise across entire screen -> filtered by ±2 deadband (0 dirty blocks)
+        let mut frame_noise = frame_a.clone();
+        for px in frame_noise.chunks_exact_mut(4) {
+            px[0] = 121;
+            px[1] = 121;
+            px[2] = 121;
+        }
+        conv.upload_desktop_bgra(&frame_noise, (w * 4) as usize)?;
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(0)
+        );
+
+        // Modify a single 20x20 patch inside one grid cell -> immediately reports >= 1 dirty block
+        let mut frame_changed = frame_a.clone();
+        for y in 40..60u32 {
+            for x in 100..120u32 {
+                let off = ((y * w + x) * 4) as usize;
+                frame_changed[off] = 240;
+                frame_changed[off + 1] = 240;
+                frame_changed[off + 2] = 240;
+            }
+        }
+        conv.upload_desktop_bgra(&frame_changed, (w * 4) as usize)?;
+        let dirty = conv
+            .detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?
+            .expect("sync mode must return Some");
+        assert!(
+            (1..=16).contains(&dirty),
+            "expected localized patch to trigger 1..=16 dirty blocks, got {dirty}"
+        );
+
+        // Subsequent unchanged frame with the patch -> returns to 0 dirty blocks
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(0)
+        );
+
+        // Resetting history clears baseline & SRV cache so next call re-seeds baseline
+        conv.reset_frame_diff_history();
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(FRAME_DIFF_BLOCKS as u32)
+        );
+
+        // Async non-blocking ping-pong mode primes first slot with None without blocking
+        conv.reset_frame_diff_history();
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, true)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p1_1_hdr_fp16_frame_diff_detects_highlights_above_one() -> Result<()> {
+        let (w, h) = (128u32, 72u32);
+        let conv = GpuConverter::new_bt709(w, h, w, h, None)?;
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut hdr_tex = None;
+        unsafe { conv.device().CreateTexture2D(&td, None, Some(&mut hdr_tex))? };
+        let hdr_tex = hdr_tex.ok_or_else(|| anyhow!("missing FP16 test texture"))?;
+
+        // IEEE-754 binary16: 2.0 = 0x4000, 8.0 = 0x4800, 1.0 = 0x3C00
+        let make_fp16_frame = |val_f16: u16| -> Vec<u16> {
+            let mut buf = vec![0u16; (w * h * 4) as usize];
+            for px in buf.chunks_exact_mut(4) {
+                px[0] = val_f16;
+                px[1] = val_f16;
+                px[2] = val_f16;
+                px[3] = 0x3C00;
+            }
+            buf
+        };
+        let frame_2_0 = make_fp16_frame(0x4000);
+        let mut frame_highlight = frame_2_0.clone();
+        for y in 8..24u32 {
+            for x in 16..32u32 {
+                let off = ((y * w + x) * 4) as usize;
+                frame_highlight[off] = 0x4800;
+                frame_highlight[off + 1] = 0x4800;
+                frame_highlight[off + 2] = 0x4800;
+            }
+        }
+        let row_pitch = w * 8;
+        unsafe {
+            conv.context()
+                .UpdateSubresource(&hdr_tex, 0, None, frame_2_0.as_ptr().cast(), row_pitch, 0);
+        }
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&hdr_tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(FRAME_DIFF_BLOCKS as u32)
+        );
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&hdr_tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(0)
+        );
+        unsafe {
+            conv.context().UpdateSubresource(
+                &hdr_tex,
+                0,
+                None,
+                frame_highlight.as_ptr().cast(),
+                row_pitch,
+                0,
+            );
+        }
+        let dirty = conv
+            .detect_frame_diff_64x36(&hdr_tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?
+            .expect("sync mode must return Some");
+        assert!(
+            dirty >= 1,
+            "expected HDR FP16 highlight change (2.0 -> 8.0) to be detected, got {dirty}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p2_1_sdr_frame_diff_detects_subtle_near_white_ui_delta() -> Result<()> {
+        let (w, h) = (640u32, 360u32);
+        let conv = GpuConverter::new_bt709(w, h, w, h, None)?;
+
+        let mut frame_base = vec![0u8; (w * h * 4) as usize];
+        for px in frame_base.chunks_exact_mut(4) {
+            px[0] = 200;
+            px[1] = 200;
+            px[2] = 200;
+            px[3] = 255;
+        }
+        conv.upload_desktop_bgra(&frame_base, (w * h * 4 / h) as usize)?;
+        let tex = conv.clean_desktop_texture().clone();
+
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(FRAME_DIFF_BLOCKS as u32)
+        );
+        assert_eq!(
+            conv.detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?,
+            Some(0)
+        );
+
+        // Subtle +4/255 hover change on light SDR background (200 -> 204):
+        // Old pure Reinhard `l/(1+l)` compressed this to ~1.2/255 (< deadband 2); piecewise linear
+        // preserves full 1.0 slope up to 0.8 (204/255) so subtle UI hover/carets wake immediately.
+        let mut frame_hover = frame_base.clone();
+        for y in 40..60u32 {
+            for x in 100..120u32 {
+                let off = ((y * w + x) * 4) as usize;
+                frame_hover[off] = 204;
+                frame_hover[off + 1] = 204;
+                frame_hover[off + 2] = 204;
+            }
+        }
+        conv.upload_desktop_bgra(&frame_hover, (w * 4) as usize)?;
+        let dirty = conv
+            .detect_frame_diff_64x36(&tex, DEFAULT_FRAME_DIFF_DEADBAND, false)?
+            .expect("sync mode must return Some");
+        assert!(
+            dirty >= 1,
+            "expected subtle SDR near-white delta (200 -> 204) to wake diff gate, got {dirty}"
         );
         Ok(())
     }

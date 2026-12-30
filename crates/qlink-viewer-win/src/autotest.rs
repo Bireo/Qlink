@@ -480,6 +480,7 @@ pub async fn run_pc_autotest(ctx: PcAutoTestContext) {
             stun_addr: ctx.stun_addr,
             target_device_id: ctx.target_device_id.clone(),
             force_relay: ctx.force_relay,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(4000),
         },
         ctx.allow_pure_relay,

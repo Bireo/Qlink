@@ -95,8 +95,11 @@ int32_t qlink_client_sign_bind_pop(
 /* Pre-supplies or clears (NULL/empty) the remote assistance code for upcoming or active connections. */
 void qlink_client_set_assist_code(QlinkClient *client, const char *code_utf8);
 
-/* Configures whether pure server relay fallback and force-relay are permitted (default: true). */
+/* Configures whether pure server relay fallback and force-relay are permitted (default: false). */
 void qlink_client_set_allow_pure_relay(QlinkClient *client, bool allow);
+
+/* Controls whether Hub-signed Cloudflare Workers edge relay is allowed when direct P2P fails or force_relay is requested (default: false). */
+void qlink_client_set_allow_cf_relay(QlinkClient *client, bool allow);
 
 /* Reports whether the device is currently on a 4G/5G cellular link (for accurate Host 5G tuning). */
 void qlink_client_set_cellular_network(QlinkClient *client, bool is_cellular);
@@ -203,6 +206,9 @@ void qlink_client_send_annotation_stroke(
 );
 void qlink_client_clear_annotations(QlinkClient *client);
 
+/* Frees a heap-allocated UTF-8 C string returned by dynamic-length Qlink FFI functions. */
+void qlink_string_free(char *ptr);
+
 /* Resumable BLAKE3-verified File Transfer over dedicated QUIC Bi-Stream (0x03). Call off UI thread. */
 int32_t qlink_client_file_list(
     QlinkClient *client,
@@ -212,6 +218,17 @@ int32_t qlink_client_file_list(
     bool force_relay,
     char *out_buf,
     size_t out_cap
+);
+/* Paginated remote directory listing returning a heap-allocated JSON string (free via `qlink_string_free`). */
+char *qlink_client_list_dir_page(
+    QlinkClient *client,
+    const char *hub_ws_url,
+    const char *target_device_id,
+    const char *remote_path,
+    uint32_t cursor,
+    uint32_t limit,
+    const char *query_utf8,
+    bool force_relay
 );
 int64_t qlink_client_file_download(
     QlinkClient *client,
@@ -236,6 +253,15 @@ int64_t qlink_client_file_upload(
 
 /* Cooperatively pauses any active file download/upload while flushing partial progress to disk. */
 void qlink_client_file_pause(QlinkClient *client);
+
+/* Starts/stops a lightweight pure-file P2P QUIC host strictly sandboxed to `file_root` (0 video/audio/input, 0 Aliyun file-body relay). */
+int32_t qlink_client_enable_file_host(
+    QlinkClient *client,
+    const char *hub_url,
+    const char *file_root,
+    const char *stun_addr
+);
+void qlink_client_disable_file_host(QlinkClient *client);
 
 /* Persistent ConPTY Remote Terminal over QUIC Bi-Stream (0x02). Output arrives via event JSON callback. */
 int32_t qlink_client_pty_open(

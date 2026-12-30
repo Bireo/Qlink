@@ -302,7 +302,8 @@ final class MacAccountStore: ObservableObject {
     @Published var unreadNotices: Int = 0
     @Published var isLoadingDevices: Bool = false
     @Published var hubHealth: HubHealth? = nil
-    @Published var allowPureRelayFromHub: Bool = true
+    @Published var allowPureRelayFromHub: Bool = false
+    @Published var allowCfRelayFromHub: Bool = false
     @Published var toastMessage: String? = nil
 
     // Control Session Lease & Nudge state
@@ -537,13 +538,24 @@ final class MacAccountStore: ObservableObject {
                     forcePureRelay = false
                 }
             }
+            if let allowCf = h.allow_cf_relay {
+                allowCfRelayFromHub = allowCf
+            }
         } catch {
             hubHealth = nil
         }
     }
 
-    func updateHubRelayPolicyCache(_ allow: Bool) {
-        allowPureRelayFromHub = allow
+    func updateHubRelayPolicyCache(allowPureRelay: Bool? = nil, allowCfRelay: Bool? = nil) {
+        if let allowPureRelay {
+            allowPureRelayFromHub = allowPureRelay
+            if !allowPureRelay && forcePureRelay {
+                forcePureRelay = false
+            }
+        }
+        if let allowCfRelay {
+            allowCfRelayFromHub = allowCfRelay
+        }
         if let prev = hubHealth {
             hubHealth = HubHealth(
                 status: prev.status,
@@ -551,12 +563,10 @@ final class MacAccountStore: ObservableObject {
                 sms_otp_enabled: prev.sms_otp_enabled,
                 email_otp_enabled: prev.email_otp_enabled,
                 wechat_enabled: prev.wechat_enabled,
-                allow_pure_relay: allow,
+                allow_pure_relay: allowPureRelay ?? prev.allow_pure_relay,
+                allow_cf_relay: allowCfRelay ?? prev.allow_cf_relay,
                 latencyMs: prev.latencyMs
             )
-        }
-        if !allow && forcePureRelay {
-            forcePureRelay = false
         }
     }
 
@@ -1413,7 +1423,8 @@ final class MacAccountStore: ObservableObject {
             sms_otp_enabled: false,
             email_otp_enabled: true,
             wechat_enabled: false,
-            allow_pure_relay: true,
+            allow_pure_relay: false,
+            allow_cf_relay: false,
             latencyMs: 24
         )
     }

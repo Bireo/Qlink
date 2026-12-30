@@ -56,6 +56,7 @@ async fn e2e_phase4_auth_mic_gamepad_and_wol() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )

@@ -37,6 +37,7 @@ export interface HubHealth {
   latest_client_version?: string;
   online_hosts: number;
   allow_pure_relay?: boolean;
+  allow_cf_relay?: boolean;
   stun: string;
   wechat_enabled: boolean;
   email_otp_enabled: boolean;
@@ -609,14 +610,14 @@ export async function hubHealth(hubHttp: string): Promise<HubHealth> {
 export async function hubSetRelayPolicy(
   hubHttp: string,
   token: string,
-  allowPureRelay: boolean
-): Promise<{ ok: boolean; allow_pure_relay: boolean }> {
+  patch: { allow_pure_relay?: boolean; allow_cf_relay?: boolean }
+): Promise<{ ok: boolean; allow_pure_relay: boolean; allow_cf_relay: boolean }> {
   return apiFetch(
     hubHttp,
     "/api/admin/relay-policy",
     {
       method: "POST",
-      body: JSON.stringify({ allow_pure_relay: allowPureRelay }),
+      body: JSON.stringify(patch),
     },
     token
   );
@@ -935,7 +936,7 @@ const deviceListEtagCache = new Map<
   string,
   {
     etag: string;
-    result: { user: AccountUser; stun: string; allow_pure_relay?: boolean; devices: AccountDevice[] };
+    result: { user: AccountUser; stun: string; allow_pure_relay?: boolean; allow_cf_relay?: boolean; devices: AccountDevice[] };
   }
 >();
 const deviceAssetsMemCache = new Map<string, DeviceAssetsCacheEntry>();
@@ -995,7 +996,7 @@ async function fetchDeviceAssets(
 export async function hubListMyDevices(
   hubHttp: string,
   token: string
-): Promise<{ user: AccountUser; stun: string; allow_pure_relay?: boolean; devices: AccountDevice[] }> {
+): Promise<{ user: AccountUser; stun: string; allow_pure_relay?: boolean; allow_cf_relay?: boolean; devices: AccountDevice[] }> {
   const base = normalizeHttpBase(hubHttp);
   const path = "/api/devices/mine?lite=1";
   const cacheKey = `${base}|${token}`;
@@ -1042,6 +1043,7 @@ export async function hubListMyDevices(
     user: data.user as AccountUser,
     stun: (data.stun as string) || "",
     allow_pure_relay: typeof data.allow_pure_relay === "boolean" ? data.allow_pure_relay : undefined,
+    allow_cf_relay: typeof data.allow_cf_relay === "boolean" ? data.allow_cf_relay : undefined,
     devices: hydrated,
   };
   const nextEtag = resp.headers.get("ETag");

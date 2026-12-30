@@ -362,7 +362,7 @@ final class MacAppUpdater: ObservableObject {
     var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nilIfEmpty ?? "2.3.1"
+            .nilIfEmpty ?? "2.3.2"
     }
 
     nonisolated static func isOfficialGitHubReleaseURL(_ raw: String) -> Bool {

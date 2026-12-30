@@ -49,6 +49,7 @@ async fn run_e2e(force_relay: bool, expected_route: RouteKind) {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )
@@ -282,6 +283,7 @@ async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_
             stun_addr: Some(bound.stun_addr),
             target_device_id,
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(600),
         },
     )
@@ -535,6 +537,7 @@ async fn live_cf_hub_direct_and_ws_relay_e2e() {
             stun_addr: None,
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(2500),
         },
     )
@@ -581,6 +584,7 @@ async fn live_cf_hub_direct_and_ws_relay_e2e() {
             stun_addr: None,
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(2500),
         },
     )
@@ -660,6 +664,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         true,
@@ -836,6 +841,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )
@@ -913,6 +919,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_id.device_id.clone(),
                 force_relay: force_rel,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(800),
             },
             assist,
@@ -1006,6 +1013,7 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )
@@ -1226,6 +1234,7 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )
@@ -1555,6 +1564,7 @@ async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         false,
@@ -1579,6 +1589,7 @@ async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         false,
@@ -1761,6 +1772,7 @@ async fn e2e_assist_bootstrap_only_stays_under_40kib_promotes_via_switch_path_ac
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::ZERO,
         },
         false,
@@ -1913,6 +1925,7 @@ async fn e2e_out_of_order_switch_path_waits_and_converges_without_skip() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(400),
         },
     )

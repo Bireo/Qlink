@@ -194,7 +194,9 @@ fn handle_multiplexed_legacy_relay(
         return;
     }
     let is_reg = magic == MAGIC_RELAY && n == RELAY_HEADER_LEN;
-    if magic == MAGIC_RELAY && !is_reg && !state.accounts.allow_pure_relay() {
+    let pure_relay_allowed = state.accounts.allow_pure_relay();
+    let bootstrap_only = magic == MAGIC_RELAY && !is_reg && !pure_relay_allowed;
+    if bootstrap_only && !state.bgp_assist_enabled {
         return;
     }
     if magic == MAGIC_ASSIST && !state.bgp_assist_enabled {
@@ -213,10 +215,20 @@ fn handle_multiplexed_legacy_relay(
     if is_reg {
         sess.last_active_ms.store(now_ms, Ordering::Relaxed);
         let qad = build_relay_qad_echo(&token, from_unwrapped);
-        let dst = normalize_udp_target(local_addr, from_raw);
-        let _ = sock.try_send_to(&qad, dst);
+        if state.allow_qad_echo(&sess, now_ms, qad.len(), pure_relay_allowed) {
+            let dst = normalize_udp_target(local_addr, from_raw);
+            let _ = sock.try_send_to(&qad, dst);
+        }
     } else if magic == MAGIC_ASSIST {
-        if sess.record_and_check_assist_rate(now_ms, n, state.assist_max_bytes_per_sec) {
+        if state.allow_assist_packet(&sess, now_ms, n, pure_relay_allowed) {
+            if let Some(peer) = target {
+                state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
+                let dst = normalize_udp_target(local_addr, peer);
+                let _ = sock.try_send_to(pkt, dst);
+            }
+        }
+    } else if bootstrap_only {
+        if state.allow_bootstrap_packet(&sess, now_ms, n) {
             if let Some(peer) = target {
                 state.assist_bytes_total.fetch_add(n as u64, Ordering::Relaxed);
                 let dst = normalize_udp_target(local_addr, peer);
@@ -976,6 +988,8 @@ mod tests {
             bgp_assist_enabled: true,
             global_bucket_200ms: AtomicU64::new(0),
             global_bucket_bytes: AtomicU64::new(0),
+            qad_global_bucket_200ms: AtomicU64::new(0),
+            qad_global_bucket_bytes: AtomicU64::new(0),
             relay_bytes_total: AtomicU64::new(0),
             assist_bytes_total: AtomicU64::new(0),
         })
@@ -1066,6 +1080,7 @@ mod tests {
     #[tokio::test]
     async fn masque_server_pairs_e2ee_tunnels_and_multiplexes_0x03_0x06_same_port() {
         let state = test_hub_state(100);
+        state.accounts.set_allow_pure_relay(true).unwrap();
         let srv = start_masque_server("127.0.0.1:0".parse().unwrap(), state.clone())
             .await
             .unwrap();
@@ -1171,6 +1186,99 @@ mod tests {
         );
         assert_eq!(resolve_public_masque_addr("", Some(a4)), "");
         assert_eq!(resolve_public_masque_addr("8.156.41.13", None), "");
+    }
+
+    #[tokio::test]
+    async fn masque_multiplex_enforces_split_assist_and_qad_buckets_when_pure_relay_off() {
+        let mut state = Arc::try_unwrap(test_hub_state(100)).ok().unwrap();
+        // Configure an aggressive per-session assist rate (>1 Mbps) to verify ASSIST_DATA_GLOBAL_BPS clamps it.
+        state.assist_max_bytes_per_sec = 500_000;
+        let state = Arc::new(state);
+        state.accounts.set_allow_pure_relay(false).unwrap();
+
+        let srv = start_masque_server("127.0.0.1:0".parse().unwrap(), state.clone())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        let tok_flood = [0xA1u8; 16];
+        let tok_qad = [0xB2u8; 16];
+        let now = relay_mono_ms();
+        state.relay_sessions.insert(tok_flood, RelaySession::new(now));
+        state.relay_sessions.insert(tok_qad, RelaySession::new(now));
+
+        let flood_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let flood_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let qad_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mut reg = [0u8; RELAY_HEADER_LEN];
+        reg[0] = MAGIC_RELAY;
+        reg[1..].copy_from_slice(&tok_flood);
+        flood_a.send_to(&reg, addr).await.unwrap();
+        flood_b.send_to(&reg, addr).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tokio::time::timeout(Duration::from_secs(1), flood_a.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), flood_b.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Flood 40 * 1000B = 40,000B of 0x06 MAGIC_ASSIST within one 200ms window:
+        // must be capped at ASSIST_DATA_GLOBAL_BPS / 5 = 20,000B (<= 20 packets).
+        let mut assist = vec![0u8; 1000];
+        assist[0] = MAGIC_ASSIST;
+        assist[1..RELAY_HEADER_LEN].copy_from_slice(&tok_flood);
+        for _ in 0..40 {
+            flood_a.send_to(&assist, addr).await.unwrap();
+        }
+
+        // Immediately while assist global bucket is saturated, a fresh session's 0x05 QAD echo MUST still succeed!
+        reg[1..].copy_from_slice(&tok_qad);
+        qad_peer.send_to(&reg, addr).await.unwrap();
+        let (qn, _) = tokio::time::timeout(Duration::from_secs(1), qad_peer.recv_from(&mut buf))
+            .await
+            .expect("0x05 QAD echo must not be starved by 0x06 assist flood")
+            .unwrap();
+        assert_eq!(buf[0], MAGIC_RELAY_QAD);
+        assert_eq!(
+            parse_relay_qad_echo(&buf[..qn]),
+            Some((tok_qad, qad_peer.local_addr().unwrap()))
+        );
+
+        let mut forwarded_assist = 0usize;
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(60), flood_b.recv_from(&mut buf)).await
+        {
+            if n == 1000 && buf[0] == MAGIC_ASSIST {
+                forwarded_assist += 1;
+            }
+        }
+        assert!(
+            forwarded_assist > 0 && forwarded_assist <= 22,
+            "MASQUE 0x06 assist burst must be capped near 20,000B/200ms, got {forwarded_assist}"
+        );
+
+        // Per-session QAD cap (<= 256B / 200ms, ~10 IPv4 24B echoes) drops excessive QAD spam on a single session.
+        let mut qad_echoes = 0usize;
+        for _ in 0..25 {
+            qad_peer.send_to(&reg, addr).await.unwrap();
+        }
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(60), qad_peer.recv_from(&mut buf)).await
+        {
+            if n >= 24 && buf[0] == MAGIC_RELAY_QAD {
+                qad_echoes += 1;
+            }
+        }
+        assert!(
+            qad_echoes <= 11,
+            "per-session QAD cap must throttle burst spam (got {qad_echoes})"
+        );
+
+        srv.shutdown();
     }
 
     #[test]

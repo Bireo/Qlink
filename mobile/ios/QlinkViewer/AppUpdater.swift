@@ -3,10 +3,42 @@ import Foundation
 import UIKit
 
 struct UpdatePlatformAsset: Codable, Equatable, Sendable {
+    let version: String?
     let url: String?
     let sha256: String?
     let size: Int64?
     let altstore_source_url: String?
+
+    init(
+        version: String? = nil,
+        url: String?,
+        sha256: String?,
+        size: Int64?,
+        altstore_source_url: String?
+    ) {
+        self.version = version
+        self.url = url
+        self.sha256 = sha256
+        self.size = size
+        self.altstore_source_url = altstore_source_url
+    }
+}
+
+struct UpdateManifestPlatforms: Codable, Equatable, Sendable {
+    let windows: UpdatePlatformAsset?
+    let windowsX64: UpdatePlatformAsset?
+    let ios: UpdatePlatformAsset?
+
+    enum CodingKeys: String, CodingKey {
+        case windows
+        case windowsX64 = "windows-x86_64"
+        case ios
+    }
+}
+
+struct RemoteHostUpdateInfo: Equatable, Sendable {
+    let version: String
+    let notes: [String]
 }
 
 struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
@@ -14,12 +46,311 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
     let notes: String?
     let mandatory: Bool?
     let ios: UpdatePlatformAsset?
+    let windows: UpdatePlatformAsset?
+    let platforms: UpdateManifestPlatforms?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case notes
+        case mandatory
+        case ios
+        case windows
+        case platforms
+    }
+
+    init(
+        version: String,
+        notes: String?,
+        mandatory: Bool?,
+        ios: UpdatePlatformAsset?,
+        windows: UpdatePlatformAsset? = nil,
+        platforms: UpdateManifestPlatforms? = nil
+    ) {
+        self.version = version
+        self.notes = notes
+        self.mandatory = mandatory
+        self.ios = ios
+        self.windows = windows
+        self.platforms = platforms
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        if let singleNote = try? container.decodeIfPresent(String.self, forKey: .notes) {
+            notes = singleNote
+        } else if let noteList = try? container.decodeIfPresent([String].self, forKey: .notes) {
+            let joined = noteList
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            notes = joined.isEmpty ? nil : joined
+        } else {
+            notes = nil
+        }
+        mandatory = try container.decodeIfPresent(Bool.self, forKey: .mandatory)
+        ios = try container.decodeIfPresent(UpdatePlatformAsset.self, forKey: .ios)
+        windows = try container.decodeIfPresent(UpdatePlatformAsset.self, forKey: .windows)
+        platforms = try container.decodeIfPresent(UpdateManifestPlatforms.self, forKey: .platforms)
+    }
 
     var id: String { version }
     var isMandatory: Bool { mandatory ?? false }
     var displayNotes: String {
         let trimmed = (notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "性能优化与体验升级" : trimmed
+    }
+
+    var resolvedWindowsAsset: UpdatePlatformAsset? {
+        platforms?.windows ?? platforms?.windowsX64 ?? windows
+    }
+
+    var resolvedWindowsVersion: String {
+        let candidates = [
+            platforms?.windows?.version,
+            platforms?.windowsX64?.version,
+            windows?.version,
+            version,
+        ]
+        for raw in candidates {
+            let cleaned = AppUpdater.normalizedVersion(raw ?? "")
+            if !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        return ""
+    }
+
+    var conciseNoteBullets: [String] {
+        AppUpdater.parseConciseNotes(notes)
+    }
+}
+
+private actor RemoteHostUpdateCache {
+    static let shared = RemoteHostUpdateCache()
+    private var cachedInfo: RemoteHostUpdateInfo?
+    private var fetchedAt: Date = .distantPast
+    private let ttl: TimeInterval = 300
+
+    func getFresh() -> RemoteHostUpdateInfo? {
+        guard let cachedInfo, Date().timeIntervalSince(fetchedAt) < ttl else { return nil }
+        return cachedInfo
+    }
+
+    func getLastKnown() -> RemoteHostUpdateInfo? {
+        cachedInfo
+    }
+
+    func store(_ info: RemoteHostUpdateInfo) {
+        cachedInfo = info
+        fetchedAt = Date()
+    }
+}
+
+enum AppUpdater {
+    static func normalizedVersion(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        func splitVersion(_ raw: String) -> (core: [Int], pre: String?) {
+            var s = normalizedVersion(raw)
+            if let plus = s.firstIndex(of: "+") {
+                s = String(s[..<plus])
+            }
+            guard !s.isEmpty else { return ([0], nil) }
+            let coreStr: String
+            let preStr: String?
+            if let dash = s.firstIndex(of: "-") {
+                coreStr = String(s[..<dash])
+                let tail = String(s[s.index(after: dash)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                preStr = tail.isEmpty ? nil : tail
+            } else {
+                coreStr = s
+                preStr = nil
+            }
+            let parts = coreStr.split(separator: ".").map { seg -> Int in
+                let digits = seg.prefix { $0.isNumber }
+                return Int(digits) ?? 0
+            }
+            return (parts.isEmpty ? [0] : parts, preStr)
+        }
+
+        func tokenizePreRelease(_ raw: String) -> [String] {
+            var tokens: [String] = []
+            var current = ""
+            var currentIsDigit: Bool? = nil
+            for ch in raw.lowercased() {
+                if ch == "." || ch == "-" || ch == "_" {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                        currentIsDigit = nil
+                    }
+                    continue
+                }
+                let isDigit = ch.isNumber
+                if let prev = currentIsDigit, prev != isDigit, !current.isEmpty {
+                    tokens.append(current)
+                    current = String(ch)
+                    currentIsDigit = isDigit
+                } else {
+                    current.append(ch)
+                    currentIsDigit = isDigit
+                }
+            }
+            if !current.isEmpty {
+                tokens.append(current)
+            }
+            return tokens
+        }
+
+        let a = splitVersion(lhs)
+        let b = splitVersion(rhs)
+        let maxCore = max(a.core.count, b.core.count)
+        for i in 0..<maxCore {
+            let va = i < a.core.count ? a.core[i] : 0
+            let vb = i < b.core.count ? b.core[i] : 0
+            if va != vb {
+                return va < vb ? .orderedAscending : .orderedDescending
+            }
+        }
+
+        switch (a.pre, b.pre) {
+        case (nil, nil):
+            return .orderedSame
+        case (nil, .some):
+            return .orderedDescending
+        case (.some, nil):
+            return .orderedAscending
+        case let (.some(pa), .some(pb)):
+            let ta = tokenizePreRelease(pa)
+            let tb = tokenizePreRelease(pb)
+            let count = max(ta.count, tb.count)
+            for i in 0..<count {
+                if i >= ta.count { return .orderedAscending }
+                if i >= tb.count { return .orderedDescending }
+                let sa = ta[i]
+                let sb = tb[i]
+                if sa == sb { continue }
+                if let na = Int(sa), let nb = Int(sb) {
+                    return na < nb ? .orderedAscending : .orderedDescending
+                }
+                return sa < sb ? .orderedAscending : .orderedDescending
+            }
+            return .orderedSame
+        }
+    }
+
+    static func parseConciseNotes(_ raw: String?) -> [String] {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return ["性能优化与体验升级"]
+        }
+        var bullets: [String] = []
+        for rawLine in trimmed.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("#") || line.hasPrefix("---") || line.hasPrefix("```") {
+                continue
+            }
+            while line.hasPrefix("-") || line.hasPrefix("*") || line.hasPrefix("•") || line.hasPrefix("·") {
+                line = String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let range = line.range(of: #"^\d+[\.\)、]\s*"#, options: .regularExpression) {
+                line.removeSubrange(range)
+                line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !line.isEmpty else { continue }
+            if !bullets.contains(line) {
+                bullets.append(line)
+            }
+            if bullets.count >= 3 {
+                break
+            }
+        }
+        return bullets.isEmpty ? ["性能优化与体验升级"] : bullets
+    }
+
+    static func cachedLatestWindowsHostUpdate() async -> RemoteHostUpdateInfo? {
+        await RemoteHostUpdateCache.shared.getLastKnown()
+    }
+
+    static func fetchLatestWindowsHostUpdate(forceRefresh: Bool = false) async -> RemoteHostUpdateInfo? {
+        if !forceRefresh, let cached = await RemoteHostUpdateCache.shared.getFresh() {
+            return cached
+        }
+
+        let canonicalManifestURL = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
+        let candidateURLs = AppUpdateManager.buildCandidateURLs(forCanonicalGitHubURL: canonicalManifestURL)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 12
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+
+        let manifestWinner: RemoteHostUpdateInfo? = await withTaskGroup(of: RemoteHostUpdateInfo?.self) { group in
+            for url in candidateURLs {
+                group.addTask {
+                    var req = URLRequest(url: url, timeoutInterval: 10)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
+                    guard let (data, resp) = try? await session.data(for: req),
+                          let http = resp as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode),
+                          let decoded = try? JSONDecoder().decode(UpdateManifest.self, from: data) else {
+                        return nil
+                    }
+                    let winVer = decoded.resolvedWindowsVersion
+                    guard !winVer.isEmpty else { return nil }
+                    let winURL = (decoded.resolvedWindowsAsset?.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard winURL.isEmpty || AppUpdateManager.isCanonicalGitHubURL(winURL) else {
+                        return nil
+                    }
+                    return RemoteHostUpdateInfo(version: winVer, notes: decoded.conciseNoteBullets)
+                }
+            }
+            for await result in group {
+                if let info = result {
+                    group.cancelAll()
+                    return info
+                }
+            }
+            return nil
+        }
+
+        if let manifestWinner {
+            await RemoteHostUpdateCache.shared.store(manifestWinner)
+            return manifestWinner
+        }
+
+        if let apiURL = URL(string: "https://api.github.com/repos/Bireo/Qlink/releases/latest") {
+            var req = URLRequest(url: apiURL, timeoutInterval: 10)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("Qlink-iOS-Updater", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let rawTag = obj["tag_name"] as? String {
+                let ver = normalizedVersion(rawTag)
+                if !ver.isEmpty {
+                    let notes = parseConciseNotes(obj["body"] as? String)
+                    let info = RemoteHostUpdateInfo(version: ver, notes: notes)
+                    await RemoteHostUpdateCache.shared.store(info)
+                    return info
+                }
+            }
+        }
+        return nil
     }
 }
 

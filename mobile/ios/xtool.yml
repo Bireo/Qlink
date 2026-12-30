@@ -6,3 +6,4 @@ infoPath: xtool-Info.plist
 resources:
   - QlinkViewer/Assets.xcassets/QlinkLogo.imageset/QlinkLogo.png
   - QlinkViewer/Assets.xcassets/QlinkLogo.imageset/QlinkLogoLight.png
+  - QlinkViewer/Assets.xcassets/LaunchLockup.imageset/LaunchLockup@3x.png

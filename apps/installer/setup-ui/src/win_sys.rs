@@ -349,6 +349,89 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
+/// Checks whether the current process is running under `NT AUTHORITY\SYSTEM` (SID `S-1-5-18`).
+pub fn is_running_as_system() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER_CLASS: u32 = 1;
+        const WIN_LOCAL_SYSTEM_SID: u32 = 22;
+
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut c_void,
+            attributes: u32,
+        }
+        #[repr(C)]
+        struct TokenUser {
+            user: SidAndAttributes,
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn CreateWellKnownSid(
+                well_known_sid_type: u32,
+                domain_sid: *mut c_void,
+                sid: *mut c_void,
+                cb_sid: *mut u32,
+            ) -> i32;
+            fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        }
+
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        let min_size = std::mem::size_of::<TokenUser>();
+        if (needed as usize) < min_size || needed > 4096 {
+            let _ = CloseHandle(token);
+            return false;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut user_buf = vec![0u64; words];
+        let buf_bytes = (words * std::mem::size_of::<u64>()) as u32;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            user_buf.as_mut_ptr() as *mut c_void,
+            buf_bytes,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 || (needed as usize) < min_size {
+            return false;
+        }
+        let token_user = &*(user_buf.as_ptr() as *const TokenUser);
+        if token_user.user.sid.is_null() {
+            return false;
+        }
+        let mut sid_buf = [0u64; 9];
+        let mut sid_size = std::mem::size_of_val(&sid_buf) as u32;
+        if CreateWellKnownSid(
+            WIN_LOCAL_SYSTEM_SID,
+            std::ptr::null_mut(),
+            sid_buf.as_mut_ptr() as *mut c_void,
+            &mut sid_size,
+        ) == 0
+        {
+            return false;
+        }
+        EqualSid(token_user.user.sid, sid_buf.as_mut_ptr() as *mut c_void) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 const IS_LAB_CHANNEL: bool = cfg!(feature = "lab-channel");
 const IS_DEV_CHANNEL: bool = cfg!(feature = "dev-channel") && !IS_LAB_CHANNEL;
 const APP_FOLDER_NAME: &str = if IS_LAB_CHANNEL {
@@ -610,12 +693,101 @@ pub fn stop_host_service() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(st) = cmd.status() {
-            if st.success() {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = cmd.status();
+        // Wait up to 5.0s for SCM to reach STOPPED so binary replacement never hits sharing violations.
+        for _ in 0..25 {
+            let mut q = Command::new("sc");
+            q.args(["query", HOST_SERVICE_NAME])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            let Ok(out) = q.output() else {
+                break;
+            };
+            if !out.status.success() {
+                break;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("1  STOPPED") || text.contains(": 1 ") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+/// Canonical machine-level ProgramData directory (`%ProgramData%\Qlink`).
+pub fn program_data_qlink_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Qlink")
+}
+
+/// Canonical machine-level device identity path (`%ProgramData%\Qlink\host-identity.json`),
+/// shared by `QlinkHostService` (pre-login Session 0) and Desktop so pre-login boot always
+/// comes online with the same `device_id`.
+pub fn canonical_machine_identity_path() -> PathBuf {
+    program_data_qlink_dir().join("host-identity.json")
+}
+
+/// Path storing the compact JSON outcome of the last headless self-update.
+pub fn last_update_result_path() -> PathBuf {
+    program_data_qlink_dir().join("last-update-result.json")
+}
+
+/// Atomically writes `last-update-result.json` so `HostStatus.last_update_result` reports the
+/// real outcome to remote controllers after reconnect.
+pub fn write_last_update_result(ok: bool, version: &str, detail: &str) {
+    let path = last_update_result_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "ok": ok,
+        "version": version,
+        "detail": detail,
+        "ts": ts,
+    });
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, text.as_bytes()).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, text.as_bytes());
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
+}
+
+/// Mirrors a user-profile `host-identity.json` into `%ProgramData%\Qlink\host-identity.json`
+/// (atomic write + rename) if the machine-level file does not yet exist, preserving the device ID.
+pub fn mirror_identity_to_machine_path(user_identity: Option<&Path>) -> PathBuf {
+    let dst = canonical_machine_identity_path();
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if !dst.is_file() {
+        if let Some(src) = user_identity.filter(|p| p.is_file()) {
+            if let Ok(bytes) = fs::read(src) {
+                if !bytes.is_empty() {
+                    let tmp = dst.with_extension("json.tmp");
+                    if fs::write(&tmp, &bytes).is_ok() {
+                        if fs::rename(&tmp, &dst).is_err() {
+                            let _ = fs::write(&dst, &bytes);
+                            let _ = fs::remove_file(&tmp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dst
 }
 
 /// Ensures Windows `SoftwareSASGeneration` policy allows SYSTEM services to call `SendSAS(FALSE)`.
@@ -1028,6 +1200,180 @@ pub fn repair_install_dir_acls(install_dir: &Path) {
 /// Best-effort install & start `QlinkHostService` (`LOCAL SYSTEM`) for Winlogon lock-screen
 /// capture/input/auto-unlock, plus `SoftwareSASGeneration` policy and Windows Firewall allow rules.
 /// Skips silently when not elevated so portable/non-admin installs succeed cleanly.
+#[cfg(windows)]
+fn is_systemprofile_appdata(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains(r"\systemprofile\") || lower.ends_with(r"\systemprofile")
+}
+
+/// Scans `<users_root>\*\AppData\Roaming\qlink\Qlink\config\host-identity.json` and returns the
+/// most recently modified non-empty identity file, skipping built-in system/default profiles.
+fn find_latest_user_identity_under(users_root: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(users_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let user_dir = entry.path();
+        if !user_dir.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_lower = name.to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            name_lower.as_str(),
+            "public" | "default" | "default user" | "all users"
+        ) {
+            continue;
+        }
+        let cand = user_dir
+            .join("AppData")
+            .join("Roaming")
+            .join("qlink")
+            .join("Qlink")
+            .join("config")
+            .join("host-identity.json");
+        let Ok(meta) = fs::metadata(&cand) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(best_t, _)| mtime > *best_t) {
+            best = Some((mtime, cand));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[cfg(windows)]
+fn active_console_user_roaming_appdata() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_RoamingAppData = {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
+    const FOLDERID_ROAMING_APPDATA: Guid = Guid {
+        data1: 0x3EB6_85DB,
+        data2: 0x65F9,
+        data3: 0x4CF6,
+        data4: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D],
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
+    }
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, token: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    unsafe {
+        let active_sid = WTSGetActiveConsoleSessionId();
+        if active_sid == 0 || active_sid == 0xFFFF_FFFF {
+            return None;
+        }
+        let mut user_token: *mut c_void = std::ptr::null_mut();
+        if WTSQueryUserToken(active_sid, &mut user_token) == 0 || user_token.is_null() {
+            return None;
+        }
+        let mut raw_path: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_ROAMING_APPDATA,
+            0,
+            user_token,
+            &mut raw_path,
+        );
+        let _ = CloseHandle(user_token);
+        if hr != 0 || raw_path.is_null() {
+            if !raw_path.is_null() {
+                CoTaskMemFree(raw_path as *mut c_void);
+            }
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw_path.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw_path, len);
+        let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
+        CoTaskMemFree(raw_path as *mut c_void);
+        Some(path)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_user_identity_candidate() -> Option<PathBuf> {
+    let from_appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let in_session0 = current_process_session_id() == Some(0)
+        || from_appdata
+            .as_deref()
+            .is_some_and(is_systemprofile_appdata);
+
+    if !in_session0 {
+        if let Some(ref appdata) = from_appdata {
+            let cand = appdata
+                .join("qlink")
+                .join("Qlink")
+                .join("config")
+                .join("host-identity.json");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // Session 0 headless update (APPDATA points to systemprofile): query active console user's
+    // Roaming AppData first, then fall back to scanning `<SystemDrive>\Users\*` so legacy
+    // per-user `host-identity.json` is preserved without `device_id` drift.
+    if let Some(roaming) = active_console_user_roaming_appdata() {
+        let cand = roaming
+            .join("qlink")
+            .join("Qlink")
+            .join("config")
+            .join("host-identity.json");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let users_root = PathBuf::from(format!("{sys_drive}\\Users"));
+    if let Some(found) = find_latest_user_identity_under(&users_root) {
+        return Some(found);
+    }
+
+    from_appdata.map(|appdata| {
+        appdata
+            .join("qlink")
+            .join("Qlink")
+            .join("config")
+            .join("host-identity.json")
+    })
+}
+
 pub fn install_host_service(install_dir: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -1045,12 +1391,24 @@ pub fn install_host_service(install_dir: &Path) -> bool {
                 }
             }
             let _ = harden_service_path_dacl(&host_bin, false);
+            let machine_id_path = if canonical_machine_identity_path().is_file() {
+                canonical_machine_identity_path()
+            } else {
+                let user_id_candidate = resolve_user_identity_candidate();
+                mirror_identity_to_machine_path(user_id_candidate.as_deref())
+            };
+            let pd_dir = program_data_qlink_dir();
+            if pd_dir.is_dir() {
+                let _ = harden_service_path_dacl(&pd_dir, true);
+            }
+
             let mut cmd = Command::new(&host_bin);
             cmd.arg("--install-service");
             // On upgrades where `QlinkHostService` already has a custom `--hub-url` configured,
             // omit `--hub-url` so `service_win::preserve_upgrade_service_args` preserves the user's
-            // existing Hub/identity settings. On fresh or unconfigured installs, pass the default
-            // Hub URL so the service immediately registers as `SERVICE_AUTO_START` under SYSTEM.
+            // existing Hub settings while migrating `--identity` to `%ProgramData%\Qlink\host-identity.json`.
+            // On fresh or unconfigured installs, pass the default Hub URL + machine identity so the
+            // service immediately registers as `SERVICE_AUTO_START` under SYSTEM with boot network deps.
             let already_configured = Command::new("sc.exe")
                 .args(["qc", "QlinkHostService"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -1060,21 +1418,35 @@ pub fn install_host_service(install_dir: &Path) -> bool {
                 .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--hub-url"));
             if !already_configured {
                 cmd.arg("--hub-url").arg("wss://8.156.41.13/ws");
-                if let Some(appdata) = std::env::var_os("APPDATA") {
-                    let cfg_dir = std::path::PathBuf::from(appdata)
-                        .join("qlink")
-                        .join("Qlink")
-                        .join("config");
-                    let _ = fs::create_dir_all(&cfg_dir);
-                    let id_path = cfg_dir.join("host-identity.json");
-                    cmd.arg("--identity").arg(&id_path);
-                }
             }
+            cmd.arg("--identity").arg(&machine_id_path);
             cmd.creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                // Defense-in-depth: ensure AUTO_START, boot network dependencies, and 3-tier restart.
+                let _ = Command::new("sc.exe")
+                    .args(["config", HOST_SERVICE_NAME, "start=", "auto", "depend=", "Tcpip/Dnscache/NlaSvc"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("sc.exe")
+                    .args([
+                        "failure",
+                        HOST_SERVICE_NAME,
+                        "reset=",
+                        "3600",
+                        "actions=",
+                        "restart/3000/restart/5000/restart/10000",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
                 return true;
             }
         }
@@ -1120,25 +1492,468 @@ pub fn uninstall_host_service(install_dir: Option<&Path>) {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+const TARGET_IMAGES: &[&str] = &[
+    "Qlink.exe",
+    "qlink-desktop.exe",
+    "qlink-host-win.exe",
+    "qlink-hub.exe",
+    "qlink-viewer-win.exe",
+];
+
+fn collect_protected_pids(
+    self_pid: u32,
+    entries: &[(u32, u32, String)],
+) -> std::collections::HashSet<u32> {
+    let info_map: std::collections::HashMap<u32, (u32, &str)> = entries
+        .iter()
+        .map(|(pid, ppid, name)| (*pid, (*ppid, name.as_str())))
+        .collect();
+    let mut protected = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = self_pid;
+    for _ in 0..64 {
+        if cur == 0 || !visited.insert(cur) {
+            break;
+        }
+        let is_target_qlink = info_map.get(&cur).is_some_and(|(_, name)| {
+            TARGET_IMAGES
+                .iter()
+                .any(|img| name.eq_ignore_ascii_case(img))
+        });
+        // Always protect self and non-target ancestors (e.g. `Qlink-setup.exe`),
+        // but never protect target Qlink binaries (`qlink-host-win.exe`, `Qlink.exe`) being replaced.
+        if cur == self_pid || !is_target_qlink {
+            protected.insert(cur);
+        }
+        match info_map.get(&cur).map(|(ppid, _)| *ppid) {
+            Some(ppid) if ppid != 0 => cur = ppid,
+            _ => break,
+        }
+    }
+    protected
+}
+
+#[cfg(windows)]
+fn snapshot_process_entries() -> Vec<(u32, u32, String)> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+    }
+
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut pe: ProcessEntry32W = std::mem::zeroed();
+        pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let end = pe
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&pe.sz_exe_file[..end]);
+                out.push((pe.th32_process_id, pe.th32_parent_process_id, name));
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn is_any_image_running(images: &[&str]) -> bool {
+    let entries = snapshot_process_entries();
+    let protected = collect_protected_pids(std::process::id(), &entries);
+    entries.iter().any(|(pid, _, name)| {
+        !protected.contains(pid)
+            && images.iter().any(|img| name.eq_ignore_ascii_case(img))
+    })
+}
+
+#[cfg(windows)]
+fn signal_desktop_graceful_exit_event() {
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(desired_access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+    }
+
+    let mut names = vec![
+        r"Global\QlinkDesktopGracefulExit".to_string(),
+        r"Local\QlinkDesktopGracefulExit".to_string(),
+    ];
+    let active_sid = unsafe { WTSGetActiveConsoleSessionId() };
+    if active_sid != 0 && active_sid != 0xFFFF_FFFF {
+        names.push(format!(r"Session\{active_sid}\QlinkDesktopGracefulExit"));
+    }
+
+    for name in names {
+        let wide = to_wide(&name);
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+            if !h.is_null() {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Signals running `Qlink.exe` / `qlink-desktop.exe` instances across sessions via the named
+/// Win32 graceful-exit event (with gentle non-forced `taskkill /IM` fallback for older builds),
+/// waiting up to 2.5s so Tauri cleanly removes its system tray icon before force termination.
+#[cfg(windows)]
+fn request_graceful_desktop_close() {
+    signal_desktop_graceful_exit_event();
+    for image in ["Qlink.exe", "qlink-desktop.exe"] {
+        let _ = Command::new("taskkill")
+            .args(["/IM", image])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    // Wait up to 2.5s for graceful exit & tray icon cleanup before falling back to hard kill.
+    for _ in 0..10 {
+        if !is_any_image_running(&["Qlink.exe", "qlink-desktop.exe"]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Matches a `msedgewebview2.exe` command line belonging to Qlink Desktop (`io.qlink.desktop`,
+/// including `.dev`/`.lab` channels), case-insensitively and across `/` or `\` path separators,
+/// while strictly excluding other applications (and the installer's own `io.qlink.setup`).
+fn is_qlink_webview2_cmdline(cmdline: &str) -> bool {
+    let normalized = cmdline.replace('/', "\\").to_ascii_lowercase();
+    const NEEDLE: &str = "io.qlink.desktop";
+    let bytes = normalized.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = normalized[search_from..].find(NEEDLE) {
+        let start = search_from + rel;
+        let end = start + NEEDLE.len();
+        let valid_prefix = start == 0
+            || matches!(bytes[start - 1], b'\\' | b'"' | b'=' | b' ' | b'\t');
+        let tail = &bytes[end..];
+        let valid_suffix = tail.is_empty()
+            || matches!(tail[0], b'\\' | b'"' | b' ' | b'\t')
+            || (tail.starts_with(b".dev")
+                && (tail.len() == 4 || matches!(tail[4], b'\\' | b'"' | b' ' | b'\t')))
+            || (tail.starts_with(b".lab")
+                && (tail.len() == 4 || matches!(tail[4], b'\\' | b'"' | b' ' | b'\t')));
+        if valid_prefix && valid_suffix {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(*mut c_void);
+
+#[cfg(windows)]
+impl WinHandleGuard {
+    fn new(handle: *mut c_void) -> Option<Self> {
+        if handle.is_null() || handle as isize == -1 {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 as isize != -1 {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WinEnvBlockGuard(*mut c_void);
+
+#[cfg(windows)]
+impl WinEnvBlockGuard {
+    fn new(env_block: *mut c_void) -> Option<Self> {
+        if env_block.is_null() {
+            None
+        } else {
+            Some(Self(env_block))
+        }
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinEnvBlockGuard {
+    fn drop(&mut self) {
+        #[link(name = "userenv")]
+        extern "system" {
+            fn DestroyEnvironmentBlock(environment: *mut c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = DestroyEnvironmentBlock(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_process_command_line_from_handle(handle: *mut c_void) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const MAX_CMDLINE_BUF_BYTES: usize = 68 * 1024;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let word_size = std::mem::size_of::<usize>();
+    let mut words: Vec<usize> = vec![0; 128];
+    for _ in 0..2 {
+        let buf_bytes = words.len() * word_size;
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                words.as_mut_ptr() as *mut c_void,
+                buf_bytes as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 {
+            if buf_bytes < std::mem::size_of::<UnicodeString>() {
+                return None;
+            }
+            let us = unsafe { std::ptr::read(words.as_ptr() as *const UnicodeString) };
+            let str_len_bytes = us.length as usize;
+            if us.buffer.is_null() || str_len_bytes == 0 || str_len_bytes % 2 != 0 {
+                return None;
+            }
+            let buf_start = words.as_ptr() as usize;
+            let buf_end = buf_start + buf_bytes;
+            let str_start = us.buffer as usize;
+            if str_start % std::mem::align_of::<u16>() != 0
+                || str_start < buf_start
+                || str_start
+                    .checked_add(str_len_bytes)
+                    .map_or(true, |end| end > buf_end)
+            {
+                return None;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(us.buffer, str_len_bytes / 2) };
+            return Some(String::from_utf16_lossy(slice));
+        }
+        if matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+        ) && ret_len > 0
+        {
+            let needed = (ret_len as usize).min(MAX_CMDLINE_BUF_BYTES);
+            if needed <= buf_bytes {
+                break;
+            }
+            words.resize((needed + word_size - 1) / word_size, 0);
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_process_command_line(pid: u32) -> Option<String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let guard = unsafe { WinHandleGuard::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) }?;
+    query_process_command_line_from_handle(guard.raw())
+}
+
+#[cfg(windows)]
+fn find_qlink_webview2_pids() -> Vec<u32> {
+    let entries = snapshot_process_entries();
+    let protected = collect_protected_pids(std::process::id(), &entries);
+    let mut pids = Vec::new();
+    for (pid, _, name) in entries {
+        if protected.contains(&pid) {
+            continue;
+        }
+        if !name.eq_ignore_ascii_case("msedgewebview2.exe") {
+            continue;
+        }
+        if let Some(cmdline) = query_process_command_line(pid) {
+            if is_qlink_webview2_cmdline(&cmdline) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Polls up to 2.0s (100ms interval) for Qlink Desktop's WebView2 subprocesses to release the
+/// `io.qlink.desktop` user-data-dir lock after `Qlink.exe` exits. Only if residual Qlink WebView2
+/// processes remain after the timeout are they terminated, strictly filtered by command line.
+#[cfg(windows)]
+fn wait_and_cleanup_qlink_webview2_processes() {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const POLL_INTERVAL_MS: u64 = 100;
+    const MAX_POLL_ATTEMPTS: usize = 20;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+    }
+
+    for _ in 0..MAX_POLL_ATTEMPTS {
+        if find_qlink_webview2_pids().is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
+    }
+
+    let residual = find_qlink_webview2_pids();
+    for pid in residual {
+        unsafe {
+            let mut has_sync = true;
+            let mut guard = WinHandleGuard::new(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                0,
+                pid,
+            ));
+            if guard.is_none() {
+                has_sync = false;
+                guard = WinHandleGuard::new(OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    0,
+                    pid,
+                ));
+            }
+            let Some(guard) = guard else {
+                continue;
+            };
+            // Re-verify command line on the opened handle to eliminate any PID-reuse risk.
+            let still_qlink_wv2 = query_process_command_line_from_handle(guard.raw())
+                .map(|cmd| is_qlink_webview2_cmdline(&cmd))
+                .unwrap_or(false);
+            if !still_qlink_wv2 {
+                continue;
+            }
+            let _ = TerminateProcess(guard.raw(), 1);
+            if has_sync {
+                let _ = WaitForSingleObject(guard.raw(), 1500);
+            }
+        }
+    }
+}
+
 pub fn stop_qlink_processes() {
     #[cfg(windows)]
     {
-        stop_host_service();
-        for image in [
-            "Qlink.exe",
-            "qlink-desktop.exe",
-            "qlink-host-win.exe",
-            "qlink-hub.exe",
-            "qlink-viewer-win.exe",
-        ] {
-            let mut cmd = Command::new("taskkill");
-            cmd.args(["/F", "/T", "/IM", image])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = cmd.status();
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(desired_access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
         }
+
+        request_graceful_desktop_close();
+        stop_host_service();
+
+        // Enumerate via Toolhelp snapshot and terminate matching Qlink processes individually,
+        // NEVER using `taskkill /T`, protecting self and non-target ancestors (`Qlink-setup.exe`)
+        // while still terminating target Qlink binaries (`qlink-host-win.exe` / `Qlink.exe`)
+        // even if they spawned this detached updater.
+        let entries = snapshot_process_entries();
+        let protected = collect_protected_pids(std::process::id(), &entries);
+        for (pid, _, name) in entries {
+            if protected.contains(&pid) {
+                continue;
+            }
+            if !TARGET_IMAGES.iter().any(|img| name.eq_ignore_ascii_case(img)) {
+                continue;
+            }
+            unsafe {
+                let mut handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+                let has_sync = !handle.is_null();
+                if handle.is_null() {
+                    handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                }
+                if !handle.is_null() {
+                    let _ = TerminateProcess(handle, 1);
+                    if has_sync {
+                        let _ = WaitForSingleObject(handle, 3000);
+                    }
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+
+        wait_and_cleanup_qlink_webview2_processes();
     }
 }
 
@@ -1469,37 +2284,515 @@ pub fn refresh_shell_icons() {
     }
 }
 
-pub fn launch_installed_qlink(exe_path: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn current_process_session_id() -> Option<u32> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn ProcessIdToSessionId(pid: u32, session_id: *mut u32) -> i32;
+    }
+    let mut sid: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    if ok != 0 { Some(sid) } else { None }
+}
+
+/// Builds an explicitly quoted Windows command line for launching `exe_path` via
+/// `CreateProcessWithTokenW` / `CreateProcessAsUserW` (escaping embedded quotes and trailing
+/// backslashes per Win32 rules), optionally appending `--minimized`.
+fn build_deelevated_command_line(exe_path: &Path, minimized: bool) -> String {
+    let raw = exe_path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + if minimized { 14 } else { 2 });
+    out.push('"');
+    let mut bs = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                out.extend(std::iter::repeat('\\').take(bs * 2 + 1));
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat('\\').take(bs));
+                bs = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat('\\').take(bs * 2));
+    out.push('"');
+    if minimized {
+        out.push_str(" --minimized");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchStrategy {
+    /// Session 0 or `LOCAL SYSTEM` (even in Session 1): MUST only launch via
+    /// `WTSQueryUserToken + CreateProcessAsUserW` under the active user token, never as SYSTEM.
+    ActiveUserSessionOnly,
+    /// Interactive elevated non-SYSTEM installer: de-elevate via `explorer.exe`, with direct fallback.
+    DeelevatedOrDirect,
+    /// Interactive standard-privilege user installer: launch directly.
+    Direct,
+}
+
+fn select_qlink_launch_strategy(
+    session_id: Option<u32>,
+    running_as_system: bool,
+    elevated: bool,
+) -> LaunchStrategy {
+    if session_id == Some(0) || running_as_system {
+        LaunchStrategy::ActiveUserSessionOnly
+    } else if elevated {
+        LaunchStrategy::DeelevatedOrDirect
+    } else {
+        LaunchStrategy::Direct
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: *mut c_void,
+    h_std_output: *mut c_void,
+    h_std_error: *mut c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessInformation {
+    h_process: *mut c_void,
+    h_thread: *mut c_void,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+/// Launches `exe_path` in the active interactive user desktop session (Session 1+) when invoked
+/// from a Session 0 `LOCAL SYSTEM` headless updater. Never launches GUI into Session 0.
+#[cfg(windows)]
+fn launch_in_active_user_session(exe_path: &Path) -> Result<(), String> {
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
+    }
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, token: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn DuplicateTokenEx(
+            existing_token: *mut c_void,
+            desired_access: u32,
+            token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            new_token: *mut *mut c_void,
+        ) -> i32;
+        fn CreateProcessAsUserW(
+            token: *mut c_void,
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const c_void,
+            thread_attributes: *const c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *const StartupInfoW,
+            process_info: *mut ProcessInformation,
+        ) -> i32;
+    }
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateEnvironmentBlock(
+            environment: *mut *mut c_void,
+            token: *mut c_void,
+            inherit: i32,
+        ) -> i32;
+        fn DestroyEnvironmentBlock(environment: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let active_sid = WTSGetActiveConsoleSessionId();
+        if active_sid == 0 || active_sid == 0xFFFF_FFFF {
+            // Pre-login console (no interactive user logged in yet): QlinkHostService is already
+            // running under SYSTEM, so cleanly skip launching the user-session GUI.
+            eprintln!(
+                "[qlink-setup] no active interactive console session (sid={active_sid:#x}), skipping GUI relaunch"
+            );
+            return Ok(());
+        }
+        let mut user_token: *mut c_void = std::ptr::null_mut();
+        if WTSQueryUserToken(active_sid, &mut user_token) == 0 || user_token.is_null() {
+            // No user logged into the console yet (lock/login screen) — not an error.
+            eprintln!(
+                "[qlink-setup] WTSQueryUserToken unavailable for session {active_sid} (pre-login/lock screen), skipping GUI relaunch"
+            );
+            return Ok(());
+        }
+        let mut primary_token: *mut c_void = std::ptr::null_mut();
+        let dup_ok = DuplicateTokenEx(
+            user_token,
+            TOKEN_ALL_ACCESS,
+            std::ptr::null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut primary_token,
+        );
+        let _ = CloseHandle(user_token);
+        if dup_ok == 0 || primary_token.is_null() {
+            return Err("DuplicateTokenEx 失败，无法在用户会话重启 Qlink".into());
+        }
+
+        let mut env_block: *mut c_void = std::ptr::null_mut();
+        let env_ok = CreateEnvironmentBlock(&mut env_block, primary_token, 0);
+        let mut desktop = to_wide(r"winsta0\default");
+        let app = to_wide_path(exe_path);
+        let mut cmdline = to_wide(&build_deelevated_command_line(exe_path, true));
+        let dir = exe_path.parent().map(to_wide_path);
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: desktop.as_mut_ptr(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        let flags = if env_ok != 0 && !env_block.is_null() {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            0
+        };
+        let created = CreateProcessAsUserW(
+            primary_token,
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            flags,
+            if env_ok != 0 { env_block } else { std::ptr::null_mut() },
+            dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            &si,
+            &mut pi,
+        );
+        if env_ok != 0 && !env_block.is_null() {
+            let _ = DestroyEnvironmentBlock(env_block);
+        }
+        let _ = CloseHandle(primary_token);
+        if created != 0 {
+            if !pi.h_thread.is_null() {
+                let _ = CloseHandle(pi.h_thread);
+            }
+            if !pi.h_process.is_null() {
+                let _ = CloseHandle(pi.h_process);
+            }
+            Ok(())
+        } else {
+            Err("CreateProcessAsUserW 在交互会话拉起 Qlink 失败".into())
+        }
+    }
+}
+
+/// De-elevates from an elevated interactive installer to the standard Medium-IL user token
+/// borrowed from `explorer.exe` (`GetShellWindow`), so `Qlink.exe` and its WebView2 user-data-dir
+/// do not launch elevated (which causes WebView2 profile/GPU black-screen conflicts after update).
+#[cfg(windows)]
+fn launch_deelevated_via_explorer(exe_path: &Path, minimized: bool) -> Result<(), String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+    const SW_SHOWNORMAL: u16 = 1;
+    const SW_SHOWMINNOACTIVE: u16 = 7;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetShellWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn DuplicateTokenEx(
+            existing_token: *mut c_void,
+            desired_access: u32,
+            token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            new_token: *mut *mut c_void,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: *mut c_void,
+            logon_flags: u32,
+            application_name: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *const StartupInfoW,
+            process_info: *mut ProcessInformation,
+        ) -> i32;
+    }
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateEnvironmentBlock(
+            environment: *mut *mut c_void,
+            token: *mut c_void,
+            inherit: i32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            return Err("GetShellWindow 返回空句柄".into());
+        }
+        let mut shell_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        if shell_pid == 0 {
+            return Err("无法解析 explorer.exe PID".into());
+        }
+
+        let shell_proc = WinHandleGuard::new(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            shell_pid,
+        ))
+        .ok_or_else(|| {
+            format!(
+                "OpenProcess(explorer pid={shell_pid}) 失败: err={}",
+                GetLastError()
+            )
+        })?;
+
+        let mut raw_shell_token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(
+            shell_proc.raw(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut raw_shell_token,
+        ) == 0
+        {
+            return Err(format!(
+                "OpenProcessToken(explorer) 失败: err={}",
+                GetLastError()
+            ));
+        }
+        let shell_token = WinHandleGuard::new(raw_shell_token)
+            .ok_or_else(|| "OpenProcessToken(explorer) 返回空令牌".to_string())?;
+
+        let mut raw_primary_token: *mut c_void = std::ptr::null_mut();
+        let desired_access = TOKEN_ASSIGN_PRIMARY
+            | TOKEN_DUPLICATE
+            | TOKEN_QUERY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        if DuplicateTokenEx(
+            shell_token.raw(),
+            desired_access,
+            std::ptr::null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut raw_primary_token,
+        ) == 0
+        {
+            return Err(format!(
+                "DuplicateTokenEx(explorer) 失败: err={}",
+                GetLastError()
+            ));
+        }
+        let primary_token = WinHandleGuard::new(raw_primary_token)
+            .ok_or_else(|| "DuplicateTokenEx(explorer) 返回空令牌".to_string())?;
+
+        let mut raw_env_block: *mut c_void = std::ptr::null_mut();
+        let env_guard = if CreateEnvironmentBlock(&mut raw_env_block, primary_token.raw(), 0) != 0 {
+            WinEnvBlockGuard::new(raw_env_block)
+        } else {
+            None
+        };
+
+        let app = to_wide_path(exe_path);
+        let mut cmdline = to_wide(&build_deelevated_command_line(exe_path, minimized));
+        let dir = exe_path
+            .parent()
+            .map(to_wide_path)
+            .filter(|d| d.len() > 1);
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: std::ptr::null_mut(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: STARTF_USESHOWWINDOW,
+            w_show_window: if minimized {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_SHOWNORMAL
+            },
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+        let creation_flags = if env_guard.is_some() {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            0
+        };
+        let env_ptr = env_guard
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |g| g.raw());
+        let created = CreateProcessWithTokenW(
+            primary_token.raw(),
+            LOGON_WITH_PROFILE,
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            creation_flags,
+            env_ptr,
+            dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
+            &si,
+            &mut pi,
+        );
+        let _proc_guard = WinHandleGuard::new(pi.h_process);
+        let _thread_guard = WinHandleGuard::new(pi.h_thread);
+        if created != 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "CreateProcessWithTokenW 降权拉起 Qlink 失败: err={}",
+                GetLastError()
+            ))
+        }
+    }
+}
+
+pub fn launch_installed_qlink(exe_path: &Path, minimized: bool) -> Result<(), String> {
     if !exe_path.exists() {
         return Err(format!("找不到 Qlink 主程序: {}", exe_path.display()));
     }
     #[cfg(windows)]
     {
+        match select_qlink_launch_strategy(
+            current_process_session_id(),
+            is_running_as_system(),
+            is_process_elevated(),
+        ) {
+            LaunchStrategy::ActiveUserSessionOnly => {
+                // NEVER fall through to ShellExecuteW or Command::new as LOCAL SYSTEM.
+                return launch_in_active_user_session(exe_path);
+            }
+            LaunchStrategy::DeelevatedOrDirect => {
+                match launch_deelevated_via_explorer(exe_path, minimized) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        eprintln!(
+                            "[qlink-setup] de-elevated launch via explorer failed, falling back to ShellExecuteW: {e}"
+                        );
+                    }
+                }
+            }
+            LaunchStrategy::Direct => {}
+        }
         // Launch cleanly detached; ShellExecuteW handles bringing the newly launched app to foreground
         let open = to_wide("open");
         let file = to_wide_path(exe_path);
+        let params = if minimized {
+            Some(to_wide("--minimized"))
+        } else {
+            None
+        };
         let dir = exe_path
             .parent()
             .map(to_wide_path)
             .unwrap_or_else(|| vec![0]);
+        let show_cmd = if minimized { 7 } else { 1 };
         let res = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 open.as_ptr(),
                 file.as_ptr(),
-                std::ptr::null(),
+                params.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                 if dir.len() > 1 {
                     dir.as_ptr()
                 } else {
                     std::ptr::null()
                 },
-                1,
+                show_cmd,
             )
         };
         if res <= 32 {
             // Fallback to Command::new
-            Command::new(exe_path)
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(exe_path);
+            if minimized {
+                cmd.arg("--minimized");
+            }
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1509,8 +2802,11 @@ pub fn launch_installed_qlink(exe_path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        Command::new(exe_path)
-            .spawn()
+        let mut cmd = Command::new(exe_path);
+        if minimized {
+            cmd.arg("--minimized");
+        }
+        cmd.spawn()
             .map_err(|e| format!("启动 Qlink 失败: {e}"))?;
         Ok(())
     }
@@ -1627,5 +2923,166 @@ mod autostart_xml_tests {
             .args(["/reset", "/T", "/Q"])
             .output();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_protected_pids_protects_setup_ancestors_but_not_target_qlink_ancestors() {
+        let entries = vec![
+            (100, 4, "qlink-host-win.exe".to_string()),
+            (200, 100, "Qlink-setup.exe".to_string()),
+            (300, 200, "qlink-setup-ui.exe".to_string()),
+            (400, 1, "Qlink.exe".to_string()),
+            (500, 1, "qlink-viewer-win.exe".to_string()),
+        ];
+        let protected = collect_protected_pids(300, &entries);
+        assert!(protected.contains(&300), "self_pid must stay protected");
+        assert!(protected.contains(&200), "Qlink-setup.exe ancestor must stay protected");
+        assert!(
+            !protected.contains(&100),
+            "target qlink-host-win.exe ancestor must NOT be protected so non-service host can be replaced"
+        );
+        assert!(protected.contains(&4), "non-target grandparent must stay protected");
+        assert!(!protected.contains(&400));
+        assert!(!protected.contains(&500));
+
+        // Guard against PID reuse cycles.
+        let cyclic = vec![
+            (10, 20, "a.exe".to_string()),
+            (20, 10, "b.exe".to_string()),
+        ];
+        let cyc_prot = collect_protected_pids(10, &cyclic);
+        assert_eq!(cyc_prot.len(), 2);
+        assert!(cyc_prot.contains(&10) && cyc_prot.contains(&20));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_entry_32w_matches_win32_abi_size() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<ProcessEntry32W>(), 568);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(std::mem::size_of::<ProcessEntry32W>(), 556);
+    }
+
+    #[test]
+    fn find_latest_user_identity_under_skips_system_profiles_and_picks_newest() {
+        let base = std::env::temp_dir().join(format!(
+            "qlink-user-id-scan-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let pub_id = base.join("Public").join(r"AppData\Roaming\qlink\Qlink\config\host-identity.json");
+        let empty_id = base.join("Bob").join(r"AppData\Roaming\qlink\Qlink\config\host-identity.json");
+        let alice_id = base.join("Alice").join(r"AppData\Roaming\qlink\Qlink\config\host-identity.json");
+        fs::create_dir_all(pub_id.parent().unwrap()).unwrap();
+        fs::create_dir_all(empty_id.parent().unwrap()).unwrap();
+        fs::create_dir_all(alice_id.parent().unwrap()).unwrap();
+        fs::write(&pub_id, b"{\"device_id\":\"pub\"}").unwrap();
+        fs::write(&empty_id, b"").unwrap();
+        fs::write(&alice_id, b"{\"device_id\":\"alice\"}").unwrap();
+
+        let found = find_latest_user_identity_under(&base);
+        assert_eq!(found.as_deref(), Some(alice_id.as_path()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_qlink_webview2_cmdline_matches_only_qlink_desktop_profiles() {
+        assert!(is_qlink_webview2_cmdline(
+            r#""C:\Program Files (x86)\Microsoft\EdgeWebView\Application\131.0\msedgewebview2.exe" --user-data-dir="C:\Users\Alice\AppData\Local\io.qlink.desktop\EBWebView" --noerrdialogs"#
+        ));
+        // Case-insensitive and forward-slash path separators
+        assert!(is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir=C:/Users/Alice/AppData/Local/IO.QLINK.DESKTOP/EBWebView"#
+        ));
+        // Dev/Lab desktop channel profiles
+        assert!(is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\io.qlink.desktop.dev\EBWebView""#
+        ));
+        assert!(is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\io.qlink.desktop.lab\EBWebView""#
+        ));
+        // Must NOT match installer's own WebView2 or unrelated apps
+        assert!(!is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\io.qlink.setup\EBWebView""#
+        ));
+        assert!(!is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\Microsoft\EdgeWebView\User Data""#
+        ));
+        assert!(!is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\other.io.qlink.desktop\EBWebView""#
+        ));
+        assert!(!is_qlink_webview2_cmdline(
+            r#"msedgewebview2.exe --user-data-dir="C:\Users\Alice\AppData\Local\io.qlink.desktop.other\EBWebView""#
+        ));
+    }
+
+    #[test]
+    fn build_deelevated_command_line_always_quotes_escapes_and_handles_minimized() {
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r"C:\Qlink\Qlink.exe"), false),
+            r#""C:\Qlink\Qlink.exe""#
+        );
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r"C:\Qlink\Qlink.exe"), true),
+            r#""C:\Qlink\Qlink.exe" --minimized"#
+        );
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r"C:\Program Files\Qlink\Qlink.exe"), false),
+            r#""C:\Program Files\Qlink\Qlink.exe""#
+        );
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r"C:\Program Files\Qlink\Qlink.exe"), true),
+            r#""C:\Program Files\Qlink\Qlink.exe" --minimized"#
+        );
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r"C:\Program Files\Qlink\"), false),
+            r#""C:\Program Files\Qlink\\""#
+        );
+        assert_eq!(
+            build_deelevated_command_line(Path::new(r#"C:\Qlink "v2"\Qlink.exe"#), true),
+            r#""C:\Qlink \"v2\"\Qlink.exe" --minimized"#
+        );
+    }
+
+    #[test]
+    fn launch_strategy_never_allows_system_direct_or_explorer_fallback() {
+        // Session 0 (SYSTEM or non-SYSTEM) -> ActiveUserSessionOnly
+        assert_eq!(
+            select_qlink_launch_strategy(Some(0), true, true),
+            LaunchStrategy::ActiveUserSessionOnly
+        );
+        assert_eq!(
+            select_qlink_launch_strategy(Some(0), false, true),
+            LaunchStrategy::ActiveUserSessionOnly
+        );
+        // Session 1+ running as LOCAL SYSTEM (e.g. spawned by interactive Session 1 SYSTEM host)
+        // MUST still use ActiveUserSessionOnly and NEVER fall back to ShellExecuteW as SYSTEM.
+        assert_eq!(
+            select_qlink_launch_strategy(Some(1), true, true),
+            LaunchStrategy::ActiveUserSessionOnly
+        );
+        assert_eq!(
+            select_qlink_launch_strategy(Some(2), true, false),
+            LaunchStrategy::ActiveUserSessionOnly
+        );
+        // Non-SYSTEM elevated in Session 1 -> DeelevatedOrDirect
+        assert_eq!(
+            select_qlink_launch_strategy(Some(1), false, true),
+            LaunchStrategy::DeelevatedOrDirect
+        );
+        // Non-SYSTEM standard user in Session 1 -> Direct
+        assert_eq!(
+            select_qlink_launch_strategy(Some(1), false, false),
+            LaunchStrategy::Direct
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn query_process_command_line_reads_current_process() {
+        let cmd = query_process_command_line(std::process::id())
+            .expect("NtQueryInformationProcess(ProcessCommandLineInformation) must succeed for self");
+        assert!(!cmd.trim().is_empty());
     }
 }

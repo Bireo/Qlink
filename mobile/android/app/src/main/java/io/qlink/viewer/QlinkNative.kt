@@ -157,6 +157,10 @@ class QlinkNative(identityPath: String?) {
         if (isReady()) runCatching { nativeSetAllowPureRelay(handle, allow) }
     }
 
+    fun setAllowCfRelay(allow: Boolean) {
+        if (isReady()) runCatching { nativeSetAllowCfRelay(handle, allow) }
+    }
+
     fun setCellularNetwork(isCellular: Boolean) {
         if (isReady()) runCatching { nativeSetCellularNetwork(handle, isCellular) }
     }
@@ -181,7 +185,8 @@ class QlinkNative(identityPath: String?) {
         stunAddr: String?,
         forceRelay: Boolean,
         relayAssist: Boolean = false,
-        allowPureRelay: Boolean = true,
+        allowPureRelay: Boolean = false,
+        allowCfRelay: Boolean = false,
         listener: QlinkListener,
     ) {
         synchronized(nativeLock) {
@@ -191,6 +196,7 @@ class QlinkNative(identityPath: String?) {
                 return
             }
             setAllowPureRelay(allowPureRelay)
+            setAllowCfRelay(allowCfRelay)
             DevTelemetry.log(
                 level = "INFO",
                 domain = "ffi.session",
@@ -265,8 +271,34 @@ class QlinkNative(identityPath: String?) {
 
     fun fileList(hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean = false): String {
         if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\"}"
-        return runCatching { nativeFileList(handle, hubUrl, targetId, remotePath, forceRelay) }
-            .getOrElse { "{\"error\":\"${it.message ?: "列表读取失败"}\"}" }
+        return listDirPage(hubUrl, targetId, remotePath, 0, 2000, "", forceRelay)
+    }
+
+    fun listDirPage(
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        cursor: Int = 0,
+        limit: Int = 500,
+        query: String = "",
+        forceRelay: Boolean = false,
+    ): String {
+        if (!isReady()) return "{\"error\":\"底层通信引擎未就绪\",\"error_kind\":\"io_error\"}"
+        return runCatching {
+            nativeListDirPage(handle, hubUrl, targetId, remotePath, cursor, limit, query, forceRelay)
+        }.getOrElse {
+            "{\"error\":\"${it.message ?: "列表读取失败"}\",\"error_kind\":\"io_error\"}"
+        }
+    }
+
+    fun enableFileHost(hubUrl: String, fileRoot: String, stunAddr: String? = null): Boolean {
+        if (!isReady()) return false
+        return runCatching { nativeEnableFileHost(handle, hubUrl, fileRoot, stunAddr) == 0 }
+            .getOrDefault(false)
+    }
+
+    fun disableFileHost() {
+        if (isReady()) runCatching { nativeDisableFileHost(handle) }
     }
 
     fun fileDownload(
@@ -413,6 +445,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeDeviceId(handle: Long): String
     private external fun nativeSetAssistCode(handle: Long, code: String?)
     private external fun nativeSetAllowPureRelay(handle: Long, allow: Boolean)
+    private external fun nativeSetAllowCfRelay(handle: Long, allow: Boolean)
     private external fun nativeSetCellularNetwork(handle: Long, isCellular: Boolean)
     private external fun nativeSetForceTakeover(handle: Long, enable: Boolean)
     private external fun nativeSetSenderName(handle: Long, name: String)
@@ -440,6 +473,18 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendAnnotationStroke(handle: Long, strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray)
     private external fun nativeClearAnnotations(handle: Long)
     private external fun nativeFileList(handle: Long, hubUrl: String, targetId: String, remotePath: String, forceRelay: Boolean): String
+    private external fun nativeListDirPage(
+        handle: Long,
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        cursor: Int,
+        limit: Int,
+        query: String,
+        forceRelay: Boolean,
+    ): String
+    private external fun nativeEnableFileHost(handle: Long, hubUrl: String, fileRoot: String, stunAddr: String?): Int
+    private external fun nativeDisableFileHost(handle: Long)
     private external fun nativeFileDownload(handle: Long, hubUrl: String, targetId: String, remotePath: String, localPath: String, forceRelay: Boolean): String
     private external fun nativeFileUpload(handle: Long, hubUrl: String, targetId: String, localPath: String, remotePath: String, forceRelay: Boolean): String
     private external fun nativeFilePause(handle: Long)

@@ -39,10 +39,11 @@ struct MacSettingsView: View {
     @State private var diagRunning: Bool = false
     @State private var diagReport: NetworkDiagReport? = nil
     @State private var diagError: String? = nil
-    @State private var relayPolicyBusy: Bool = false
+    @State private var pureRelayBusy: Bool = false
+    @State private var cfRelayBusy: Bool = false
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.2"
     }
 
     var body: some View {
@@ -781,6 +782,7 @@ struct MacSettingsView: View {
 
     private var networkTab: some View {
         let effectiveAllowRelay = account.hubHealth?.allow_pure_relay ?? account.allowPureRelayFromHub
+        let effectiveAllowCfRelay = account.hubHealth?.allow_cf_relay ?? account.allowCfRelayFromHub
         return VStack(spacing: 14) {
             // Card 1: 四级免费直连与强制纯中转开关
             settingsCard {
@@ -830,40 +832,80 @@ struct MacSettingsView: View {
                         .disabled(!effectiveAllowRelay)
                     }
                 }
+            }
 
-                if account.user?.isAdminAccount == true {
-                    Divider().overlay(palette.borderHairline)
-                    settingsRow(title: "全局纯服务器中转（管理员）", subtitle: "控制全网客户端是否允许使用纯服务器中转兜底与强制中转") {
-                        Toggle("", isOn: Binding(
-                            get: { effectiveAllowRelay },
-                            set: { target in
-                                guard !relayPolicyBusy else { return }
-                                relayPolicyBusy = true
-                                Task {
-                                    do {
-                                        let next = try await HubAccountClient.setRelayPolicy(
-                                            hubHttp: account.hubHttp,
-                                            token: account.token,
-                                            allowPureRelay: target
-                                        )
-                                        await MainActor.run {
-                                            account.updateHubRelayPolicyCache(next)
-                                            relayPolicyBusy = false
-                                            account.showToast(next ? "已开启全网纯服务器中转" : "已关闭全网纯服务器中转")
-                                        }
-                                        await account.checkHubHealth()
-                                    } catch {
-                                        await MainActor.run {
-                                            relayPolicyBusy = false
-                                            account.showToast(error.localizedDescription)
+            if account.user?.isAdminAccount == true {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("管理员")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.textTertiary)
+                        .padding(.horizontal, 6)
+                    settingsCard {
+                        settingsRow(title: "阿里中转", subtitle: "关闭后仅保留打洞") {
+                            Toggle("", isOn: Binding(
+                                get: { effectiveAllowRelay },
+                                set: { target in
+                                    guard !pureRelayBusy else { return }
+                                    pureRelayBusy = true
+                                    Task {
+                                        do {
+                                            let res = try await HubAccountClient.setRelayPolicy(
+                                                hubHttp: account.hubHttp,
+                                                token: account.token,
+                                                allowPureRelay: target
+                                            )
+                                            await MainActor.run {
+                                                account.updateHubRelayPolicyCache(allowPureRelay: res.allow_pure_relay)
+                                                pureRelayBusy = false
+                                                account.showToast(res.allow_pure_relay ? "已开启阿里中转" : "已关闭阿里中转")
+                                            }
+                                        } catch {
+                                            await MainActor.run {
+                                                pureRelayBusy = false
+                                                account.showToast(error.localizedDescription)
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .disabled(relayPolicyBusy)
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .disabled(pureRelayBusy)
+                        }
+
+                        Divider().overlay(palette.borderHairline)
+
+                        settingsRow(title: "边缘中转", subtitle: "直连失败自动协助") {
+                            Toggle("", isOn: Binding(
+                                get: { effectiveAllowCfRelay },
+                                set: { target in
+                                    guard !cfRelayBusy else { return }
+                                    cfRelayBusy = true
+                                    Task {
+                                        do {
+                                            let res = try await HubAccountClient.setRelayPolicy(
+                                                hubHttp: account.hubHttp,
+                                                token: account.token,
+                                                allowCfRelay: target
+                                            )
+                                            await MainActor.run {
+                                                account.updateHubRelayPolicyCache(allowCfRelay: res.allow_cf_relay)
+                                                cfRelayBusy = false
+                                                account.showToast(res.allow_cf_relay ? "已开启边缘中转" : "已关闭边缘中转")
+                                            }
+                                        } catch {
+                                            await MainActor.run {
+                                                cfRelayBusy = false
+                                                account.showToast(error.localizedDescription)
+                                            }
+                                        }
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .disabled(cfRelayBusy)
+                        }
                     }
                 }
             }

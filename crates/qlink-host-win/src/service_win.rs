@@ -19,10 +19,29 @@ pub const SERVICE_DISPLAY_NAME: &str = "Qlink Remote Host Service";
 pub const SERVICE_DESCRIPTION: &str =
     "Enables Qlink remote desktop capture, input, and lock-screen unlock across Windows Secure Desktop (Winlogon).";
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\QlinkHostControl";
+pub const DEFAULT_HUB_WS_URL: &str = "wss://8.156.41.13/ws";
+const SERVICE_BOOT_DEPENDENCIES: &[&str] = &["Tcpip", "Dnscache", "NlaSvc"];
 
 #[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Encodes a Win32 double-null-terminated `REG_MULTI_SZ` / `lpDependencies` UTF-16 buffer.
+#[cfg(any(windows, test))]
+fn to_wide_multi_sz(items: &[&str]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for item in items {
+        if !item.is_empty() {
+            out.extend(item.encode_utf16());
+            out.push(0);
+        }
+    }
+    out.push(0);
+    if out.len() == 1 {
+        out.push(0);
+    }
+    out
 }
 
 /// Quotes a single argument according to Win32 `CommandLineToArgvW` rules (handling empty strings,
@@ -391,14 +410,145 @@ pub fn ensure_firewall_rules(host_exe: &std::path::Path) {
     ]);
 }
 
-/// Canonical protected location for `LOCAL SYSTEM` service environment overrides:
-/// `%ProgramData%\Qlink\host-service-env.json` (fallback `C:\ProgramData\Qlink\host-service-env.json`).
-pub fn protected_service_env_path() -> std::path::PathBuf {
+/// Canonical protected directory under `%ProgramData%\Qlink` (fallback `C:\ProgramData\Qlink`).
+pub fn protected_program_data_dir() -> std::path::PathBuf {
     let base = std::env::var_os("ProgramData")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
-    base.join("Qlink").join("host-service-env.json")
+    base.join("Qlink")
+}
+
+/// Canonical machine-level identity path shared by `QlinkHostService` (`LOCAL SYSTEM`) and Desktop:
+/// `%ProgramData%\Qlink\host-identity.json` (fallback `C:\ProgramData\Qlink\host-identity.json`).
+pub fn canonical_machine_identity_path() -> std::path::PathBuf {
+    protected_program_data_dir().join("host-identity.json")
+}
+
+/// Canonical protected location for `LOCAL SYSTEM` service environment overrides:
+/// `%ProgramData%\Qlink\host-service-env.json` (fallback `C:\ProgramData\Qlink\host-service-env.json`).
+pub fn protected_service_env_path() -> std::path::PathBuf {
+    protected_program_data_dir().join("host-service-env.json")
+}
+
+/// Diagnostic boot/session log for `QlinkHostService` Session 0 launcher:
+/// `%ProgramData%\Qlink\service-boot.log`.
+pub fn service_boot_log_path() -> std::path::PathBuf {
+    protected_program_data_dir().join("service-boot.log")
+}
+
+/// Rewrites service CLI args so `--identity` ALWAYS points to `machine_id_path` (never a user profile
+/// path under `C:\Users\<Name>\AppData\...`) and `--hub-url` is ALWAYS populated (falling back to
+/// `DEFAULT_HUB_WS_URL`). Returns `(rewritten_args, original_identity_source_hint)`.
+#[cfg(any(windows, test))]
+pub(crate) fn rewrite_args_for_machine_identity(
+    args: &[String],
+    machine_id_path: &std::path::Path,
+) -> (Vec<String>, Option<std::path::PathBuf>) {
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut src_hint: Option<std::path::PathBuf> = None;
+    let mut has_hub = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--identity" {
+            if let Some(val) = args.get(i + 1) {
+                let p = std::path::PathBuf::from(val);
+                if !val.trim().is_empty() && !is_path_equal(&p, machine_id_path) && src_hint.is_none() {
+                    src_hint = Some(p);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--identity=") {
+            let p = std::path::PathBuf::from(val);
+            if !val.trim().is_empty() && !is_path_equal(&p, machine_id_path) && src_hint.is_none() {
+                src_hint = Some(p);
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--hub-url" || a.starts_with("--hub-url=") {
+            has_hub = true;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    if !has_hub {
+        out.push("--hub-url".to_string());
+        out.push(DEFAULT_HUB_WS_URL.to_string());
+    }
+    out.push("--identity".to_string());
+    out.push(machine_id_path.to_string_lossy().into_owned());
+    (out, src_hint)
+}
+
+#[cfg(any(windows, test))]
+fn read_valid_identity_device_id(path: &std::path::Path) -> Option<String> {
+    if !path.is_file() || path_is_reparse_point(path) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let id = val.get("device_id")?.as_str()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Atomically mirrors a valid user-profile `host-identity.json` into the machine-level canonical path
+/// (`C:\ProgramData\Qlink\host-identity.json`). Writes a temp file inside `dst_path`'s directory and
+/// renames into place so it inherits `ProgramData\Qlink` ACLs cleanly and never leaves partial JSON.
+/// Returns `Ok(true)` if mirrored, `Ok(false)` if no copy was needed.
+#[cfg(any(windows, test))]
+pub(crate) fn mirror_identity_to_machine_path(
+    src_hint: Option<&std::path::Path>,
+    dst_path: &std::path::Path,
+    prefer_src_if_dst_exists: bool,
+) -> Result<bool> {
+    if path_is_reparse_point(dst_path) {
+        return Err(anyhow!(
+            "refusing to write machine identity through reparse point '{}'",
+            dst_path.display()
+        ));
+    }
+    let Some(src) = src_hint else {
+        return Ok(false);
+    };
+    if is_path_equal(src, dst_path) || path_is_reparse_point(src) {
+        return Ok(false);
+    }
+    let Some(src_id) = read_valid_identity_device_id(src) else {
+        return Ok(false);
+    };
+    let dst_id = read_valid_identity_device_id(dst_path);
+    if dst_id.as_deref() == Some(src_id.as_str()) {
+        return Ok(false);
+    }
+    if dst_id.is_some() && !prefer_src_if_dst_exists {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(src)
+        .map_err(|e| anyhow!("read source identity '{}': {e}", src.display()))?;
+    if let Some(parent) = dst_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow!("create machine identity dir '{}': {e}", parent.display()))?;
+    }
+    let tmp_path = dst_path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, &bytes)
+        .map_err(|e| anyhow!("write temp machine identity '{}': {e}", tmp_path.display()))?;
+    if std::fs::rename(&tmp_path, dst_path).is_err() {
+        // On Windows, `rename` fails if destination already exists; fall back to direct overwrite.
+        std::fs::write(dst_path, &bytes)
+            .map_err(|e| anyhow!("overwrite machine identity '{}': {e}", dst_path.display()))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -1565,74 +1715,132 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
         cmd_line
     };
 
-    let mut cmd_line = build_cmd_line(&filtered_args);
+    let machine_id_path = canonical_machine_identity_path();
+    let deps_w = to_wide_multi_sz(SERVICE_BOOT_DEPENDENCIES);
     let svc_name_w = to_wide_null(SERVICE_NAME);
     let disp_name_w = to_wide_null(SERVICE_DISPLAY_NAME);
-    let mut bin_path_w = to_wide_null(&cmd_line);
     let mut desc_w = to_wide_null(SERVICE_DESCRIPTION);
-    // A bare install (no `--hub-url`) must NOT auto-run with default 127.0.0.1 hub / SYSTEM identity;
-    // Desktop reconfigures it with real args, which enables auto-start + immediate launch.
-    // On upgrade of an already-configured service, existing args after `--service` are preserved below.
-    let mut configured = filtered_args
+
+    let caller_supplied_hub = filtered_args
         .iter()
         .any(|a| a == "--hub-url" || a.starts_with("--hub-url="));
-    persist_protected_service_env(
-        cli_download_dir.as_deref(),
-        cli_proxy_url.as_deref(),
-        cli_identity.as_deref(),
-        configured,
-    )?;
-    let mut start_type = if configured {
-        SERVICE_AUTO_START
-    } else {
-        SERVICE_DEMAND_START
-    };
+    // Track whether the caller explicitly supplied `--identity <user_path>` (so Desktop's canonical
+    // device_id wins during migration into `%ProgramData%\Qlink\host-identity.json`).
+    let caller_supplied_identity = cli_identity
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|p| !is_path_equal(p, &machine_id_path));
+
+    let (mut effective_args, mut identity_src_hint) =
+        rewrite_args_for_machine_identity(&filtered_args, &machine_id_path);
+    let mut prefer_src_identity = caller_supplied_identity.is_some();
 
     unsafe {
         let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
             .map_err(|e| anyhow!("OpenSCManagerW failed (run as Administrator): {e}"))?;
 
-        let svc = match OpenServiceW(scm, PCWSTR(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS) {
-            Ok(existing) => {
-                // On bare installer upgrade (`!configured`), preserve existing configured service args
-                // (updating only the executable path) so the upgraded service auto-starts cleanly.
-                if !configured {
-                    let mut needed = 0u32;
-                    let _ = QueryServiceConfigW(existing, None, 0, &mut needed);
-                    let min_size = std::mem::size_of::<QUERY_SERVICE_CONFIGW>();
-                    if (needed as usize) >= min_size && needed <= 65_536 {
-                        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
-                        let mut cfg_buf = vec![0u64; words];
-                        let buf_bytes = (words * std::mem::size_of::<u64>()) as u32;
-                        if QueryServiceConfigW(
-                            existing,
-                            Some(cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
-                            buf_bytes,
-                            &mut needed,
-                        )
-                        .is_ok()
-                            && (needed as usize) >= min_size
-                        {
-                            let cfg = &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
-                            if !cfg.lpBinaryPathName.is_null() {
-                                let mut len = 0usize;
-                                while *cfg.lpBinaryPathName.0.add(len) != 0 && len < 8192 {
-                                    len += 1;
-                                }
-                                let existing_bin = String::from_utf16_lossy(
-                                    std::slice::from_raw_parts(cfg.lpBinaryPathName.0, len),
+        let existing_svc = OpenServiceW(scm, PCWSTR(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS).ok();
+
+        // On bare installer upgrade (`!caller_supplied_hub`), preserve existing configured SCM args
+        // (hub-url, assist-code, quality flags, etc.) while still migrating `--identity` to the
+        // canonical machine-level `C:\ProgramData\Qlink\host-identity.json`.
+        if !caller_supplied_hub {
+            if let Some(existing) = existing_svc {
+                let mut needed = 0u32;
+                let _ = QueryServiceConfigW(existing, None, 0, &mut needed);
+                let min_size = std::mem::size_of::<QUERY_SERVICE_CONFIGW>();
+                if (needed as usize) >= min_size && needed <= 65_536 {
+                    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+                    let mut cfg_buf = vec![0u64; words];
+                    let buf_bytes = (words * std::mem::size_of::<u64>()) as u32;
+                    if QueryServiceConfigW(
+                        existing,
+                        Some(cfg_buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+                        buf_bytes,
+                        &mut needed,
+                    )
+                    .is_ok()
+                        && (needed as usize) >= min_size
+                    {
+                        let cfg = &*(cfg_buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+                        if !cfg.lpBinaryPathName.is_null() {
+                            let mut len = 0usize;
+                            while *cfg.lpBinaryPathName.0.add(len) != 0 && len < 8192 {
+                                len += 1;
+                            }
+                            let existing_bin = String::from_utf16_lossy(
+                                std::slice::from_raw_parts(cfg.lpBinaryPathName.0, len),
+                            );
+                            if let Some(preserved) = preserve_upgrade_service_args(&existing_bin) {
+                                let (rewritten, old_id_hint) = rewrite_args_for_machine_identity(
+                                    &preserved,
+                                    &machine_id_path,
                                 );
-                                if let Some(preserved) = preserve_upgrade_service_args(&existing_bin) {
-                                    cmd_line = build_cmd_line(&preserved);
-                                    bin_path_w = to_wide_null(&cmd_line);
-                                    configured = true;
-                                    start_type = SERVICE_AUTO_START;
+                                effective_args = rewritten;
+                                if identity_src_hint.is_none() {
+                                    identity_src_hint = old_id_hint;
+                                    prefer_src_identity = false;
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
 
+        // If no explicit identity hint was supplied and machine identity does not exist yet,
+        // probe standard user-profile `host-identity.json` so upgrades preserve existing device_id.
+        if identity_src_hint.is_none() {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                let candidate = std::path::PathBuf::from(appdata)
+                    .join("qlink")
+                    .join("Qlink")
+                    .join("config")
+                    .join("host-identity.json");
+                if candidate.is_file() {
+                    identity_src_hint = Some(candidate);
+                    prefer_src_identity = false;
+                }
+            }
+        }
+
+        // Atomically mirror canonical identity into `%ProgramData%\Qlink\host-identity.json`.
+        if let Err(e) = mirror_identity_to_machine_path(
+            identity_src_hint.as_deref(),
+            &machine_id_path,
+            prefer_src_identity,
+        ) {
+            tracing::warn!(error = %e, "Failed to mirror user identity into ProgramData; continuing with machine identity path");
+        }
+        // Always persist protected service env overrides (checking old identity dir if migrating).
+        let env_migrate_hint = cli_identity
+            .as_deref()
+            .or_else(|| identity_src_hint.as_deref().and_then(|p| p.to_str()));
+        if let Err(e) = persist_protected_service_env(
+            cli_download_dir.as_deref(),
+            cli_proxy_url.as_deref(),
+            env_migrate_hint,
+            true,
+        ) {
+            if let Some(existing) = existing_svc {
+                let _ = CloseServiceHandle(existing);
+            }
+            let _ = CloseServiceHandle(scm);
+            return Err(e);
+        }
+        // Ensure newly mirrored `host-identity.json` inherits `ProgramData\Qlink` `FRFX` ACLs.
+        let _ = harden_directory_admin_only_write_dacl(protected_dir);
+
+        let cmd_line = build_cmd_line(&effective_args);
+        let bin_path_w = to_wide_null(&cmd_line);
+        // Never degrade QlinkHostService to SERVICE_DEMAND_START: a Hub URL is always resolved
+        // (caller `--hub-url`, preserved SCM `--hub-url`, or `DEFAULT_HUB_WS_URL`), guaranteeing
+        // pre-login automatic boot startup.
+        let configured = true;
+        let start_type = SERVICE_AUTO_START;
+
+        let svc = match existing_svc {
+            Some(existing) => {
                 // Stop any currently running/starting service reliably before updating config so
                 // StartServiceW restarts the worker with the new binary/arguments cleanly.
                 let mut cur_st = SERVICE_STATUS::default();
@@ -1694,7 +1902,7 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
                     PCWSTR(bin_path_w.as_ptr()),
                     PCWSTR::null(),
                     None,
-                    PCWSTR::null(),
+                    PCWSTR(deps_w.as_ptr()),
                     PCWSTR::null(),
                     PCWSTR::null(),
                     PCWSTR(disp_name_w.as_ptr()),
@@ -1705,7 +1913,7 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
                 }
                 existing
             }
-            Err(_) => CreateServiceW(
+            None => CreateServiceW(
                 scm,
                 PCWSTR(svc_name_w.as_ptr()),
                 PCWSTR(disp_name_w.as_ptr()),
@@ -1716,7 +1924,7 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
                 PCWSTR(bin_path_w.as_ptr()),
                 PCWSTR::null(),
                 None,
-                PCWSTR::null(),
+                PCWSTR(deps_w.as_ptr()),
                 PCWSTR::null(), // LocalSystem
                 PCWSTR::null(),
             )
@@ -1734,6 +1942,47 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
             SERVICE_CONFIG_DESCRIPTION,
             Some(&mut sd as *mut _ as *const _),
         );
+
+        // Configure 3-tier infinite SCM failure auto-restart (3s -> 5s -> 10s, reset 3600s)
+        // and apply failure actions even on non-crash non-zero exits.
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 3_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 10_000,
+            },
+        ];
+        let mut failure_actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 3_600,
+            lpRebootMsg: windows::core::PWSTR::null(),
+            lpCommand: windows::core::PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        if let Err(e) = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&mut failure_actions as *mut _ as *const _),
+        ) {
+            tracing::warn!(error = %e, "Failed to configure SCM failure recovery actions");
+        }
+        let mut failure_flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: windows::Win32::Foundation::BOOL(1),
+        };
+        if let Err(e) = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some(&mut failure_flag as *mut _ as *const _),
+        ) {
+            tracing::warn!(error = %e, "Failed to set SERVICE_CONFIG_FAILURE_ACTIONS_FLAG");
+        }
 
         if let Err(e) = ensure_software_sas_policy() {
             tracing::warn!(error = %e, "Failed to set SoftwareSASGeneration policy (Ctrl+Alt+Del SAS may require manual policy)");
@@ -1773,8 +2022,8 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
         }
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
+        tracing::info!(service = SERVICE_NAME, configured, bin = %cmd_line, "Configured QlinkHostService (LOCAL SYSTEM, AUTO_START + boot deps + failure recovery)");
     }
-    tracing::info!(service = SERVICE_NAME, configured, bin = %cmd_line, "Configured QlinkHostService (LOCAL SYSTEM)");
     Ok(())
 }
 
@@ -1847,8 +2096,33 @@ mod scm_runtime {
 
     static STOP_FLAG: AtomicBool = AtomicBool::new(false);
     static SESSION_BUMP: AtomicU32 = AtomicU32::new(0);
+    static POWER_WAKE_BUMP: AtomicU32 = AtomicU32::new(0);
     static STATUS_HANDLE: Mutex<isize> = Mutex::new(0);
     static FORWARD_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn append_service_boot_log(msg: &str) {
+        use std::io::Write;
+        let path = service_boot_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 256 * 1024 {
+                let _ = std::fs::write(&path, b"");
+            }
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "[{ts}] {msg}");
+        }
+    }
 
     fn set_service_state(state: SERVICE_STATUS_CURRENT_STATE, wait_hint_ms: u32) {
         let raw = *STATUS_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1857,7 +2131,10 @@ mod scm_runtime {
         }
         let handle = SERVICE_STATUS_HANDLE(raw as *mut _);
         let controls = if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+            SERVICE_ACCEPT_STOP
+                | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_SESSIONCHANGE
+                | SERVICE_ACCEPT_POWEREVENT
         } else {
             0
         };
@@ -1877,17 +2154,38 @@ mod scm_runtime {
 
     unsafe extern "system" fn service_ctrl_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut std::ffi::c_void,
         _context: *mut std::ffi::c_void,
     ) -> u32 {
+        const WTS_CONSOLE_CONNECT: u32 = 0x1;
+        const WTS_SESSION_LOGON: u32 = 0x5;
+        const WTS_SESSION_LOCK: u32 = 0x7;
+        const WTS_SESSION_UNLOCK: u32 = 0x8;
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 STOP_FLAG.store(true, Ordering::Release);
+                append_service_boot_log(&format!("ctrl stop/shutdown ({control})"));
                 set_service_state(SERVICE_STOP_PENDING, 3000);
                 0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
+                let label = match event_type {
+                    WTS_CONSOLE_CONNECT => "WTS_CONSOLE_CONNECT",
+                    WTS_SESSION_LOGON => "WTS_SESSION_LOGON",
+                    WTS_SESSION_LOCK => "WTS_SESSION_LOCK",
+                    WTS_SESSION_UNLOCK => "WTS_SESSION_UNLOCK",
+                    _ => "WTS_OTHER",
+                };
+                append_service_boot_log(&format!(
+                    "session_change event={label}({event_type})"
+                ));
+                SESSION_BUMP.fetch_add(1, Ordering::AcqRel);
+                0
+            }
+            SERVICE_CONTROL_POWEREVENT => {
+                append_service_boot_log(&format!("power_event type={event_type}"));
+                POWER_WAKE_BUMP.fetch_add(1, Ordering::AcqRel);
                 SESSION_BUMP.fetch_add(1, Ordering::AcqRel);
                 0
             }
@@ -1919,8 +2217,6 @@ mod scm_runtime {
             cmd.push(' ');
             cmd.push_str(&quote_win32_arg(&a));
         }
-        let mut cmd_w = to_wide_null(&cmd);
-        let mut desktop_w = to_wide_null("winsta0\\default");
 
         unsafe {
             let mut my_token = HANDLE::default();
@@ -1949,29 +2245,64 @@ mod scm_runtime {
                 return Err(anyhow!("SetTokenInformation(TokenSessionId={sid}): {e}"));
             }
 
-            let mut si = STARTUPINFOW {
-                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
-                ..Default::default()
-            };
-            let mut pi = PROCESS_INFORMATION::default();
-            let created = CreateProcessAsUserW(
-                dup_token,
-                PCWSTR::null(),
-                PWSTR(cmd_w.as_mut_ptr()),
-                None,
-                None,
-                false,
-                CREATE_NO_WINDOW,
-                None,
-                PCWSTR::null(),
-                &mut si,
-                &mut pi,
-            );
+            // Pre-login Winlogon robustness: at boot before any user logs on, `winsta0\default`
+            // may not yet be accessible; fall back cleanly to `winsta0\winlogon` and then `""`
+            // (null lpDesktop so worker threads attach dynamically via `OpenInputDesktop`).
+            let desktops = ["winsta0\\default", "winsta0\\winlogon", ""];
+            let mut last_err = anyhow!("no desktop candidates attempted");
+            for desktop in desktops {
+                let mut cmd_w = to_wide_null(&cmd);
+                let mut desktop_w = if desktop.is_empty() {
+                    Vec::new()
+                } else {
+                    to_wide_null(desktop)
+                };
+                let mut si = STARTUPINFOW {
+                    cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                    lpDesktop: if desktop_w.is_empty() {
+                        PWSTR::null()
+                    } else {
+                        PWSTR(desktop_w.as_mut_ptr())
+                    },
+                    ..Default::default()
+                };
+                let mut pi = PROCESS_INFORMATION::default();
+                match CreateProcessAsUserW(
+                    dup_token,
+                    PCWSTR::null(),
+                    PWSTR(cmd_w.as_mut_ptr()),
+                    None,
+                    None,
+                    false,
+                    CREATE_NO_WINDOW,
+                    None,
+                    PCWSTR::null(),
+                    &mut si,
+                    &mut pi,
+                ) {
+                    Ok(()) => {
+                        let _ = CloseHandle(dup_token);
+                        let _ = CloseHandle(pi.hThread);
+                        let desk_label = if desktop.is_empty() { "<dynamic>" } else { desktop };
+                        append_service_boot_log(&format!(
+                            "spawned worker pid={} session={sid} desktop={desk_label}",
+                            pi.dwProcessId
+                        ));
+                        return Ok(pi.hProcess);
+                    }
+                    Err(e) => {
+                        let desk_label = if desktop.is_empty() { "<dynamic>" } else { desktop };
+                        append_service_boot_log(&format!(
+                            "spawn failed session={sid} desktop={desk_label}: {e}"
+                        ));
+                        last_err = anyhow!(
+                            "CreateProcessAsUserW(session={sid}, desktop={desk_label}): {e}"
+                        );
+                    }
+                }
+            }
             let _ = CloseHandle(dup_token);
-            created.map_err(|e| anyhow!("CreateProcessAsUserW(session={sid}): {e}"))?;
-            let _ = CloseHandle(pi.hThread);
-            Ok(pi.hProcess)
+            Err(last_err)
         }
     }
 
@@ -1988,8 +2319,11 @@ mod scm_runtime {
             *g = handle.0 as isize;
         }
         set_service_state(SERVICE_RUNNING, 0);
+        append_service_boot_log("service_main entered SERVICE_RUNNING");
 
         let mut active_child: Option<(u32, HANDLE)> = None;
+        let mut last_session_bump = SESSION_BUMP.load(Ordering::Acquire);
+        let mut last_power_bump = POWER_WAKE_BUMP.load(Ordering::Acquire);
         while !STOP_FLAG.load(Ordering::Acquire) {
             let sid = WTSGetActiveConsoleSessionId();
             let valid_sid = sid != 0xFFFF_FFFF;
@@ -1998,6 +2332,9 @@ mod scm_runtime {
             if let Some((child_sid, hproc)) = active_child {
                 let exited = WaitForSingleObject(hproc, 0) == WAIT_OBJECT_0;
                 if exited || (valid_sid && child_sid != sid) {
+                    append_service_boot_log(&format!(
+                        "reaping worker child_sid={child_sid} active_sid={sid} exited={exited}"
+                    ));
                     if !exited {
                         let _ = TerminateProcess(hproc, 0);
                         let _ = WaitForSingleObject(hproc, 2000);
@@ -2012,12 +2349,40 @@ mod scm_runtime {
                     Ok(hproc) => {
                         active_child = Some((sid, hproc));
                     }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_secs(2));
+                    Err(e) => {
+                        append_service_boot_log(&format!(
+                            "worker spawn retry in 2s (session={sid}): {e}"
+                        ));
+                        for _ in 0..20 {
+                            if STOP_FLAG.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let cur_sb = SESSION_BUMP.load(Ordering::Acquire);
+                            if cur_sb != last_session_bump {
+                                last_session_bump = cur_sb;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        continue;
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(500));
+
+            // Sleep up to 500ms, waking immediately on session change or power resume event.
+            for _ in 0..5 {
+                if STOP_FLAG.load(Ordering::Acquire) {
+                    break;
+                }
+                let cur_sb = SESSION_BUMP.load(Ordering::Acquire);
+                let cur_pb = POWER_WAKE_BUMP.load(Ordering::Acquire);
+                if cur_sb != last_session_bump || cur_pb != last_power_bump {
+                    last_session_bump = cur_sb;
+                    last_power_bump = cur_pb;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
 
         if let Some((_, hproc)) = active_child.take() {
@@ -2025,6 +2390,7 @@ mod scm_runtime {
             let _ = WaitForSingleObject(hproc, 2000);
             let _ = CloseHandle(hproc);
         }
+        append_service_boot_log("service_main exiting SERVICE_STOPPED");
         set_service_state(SERVICE_STOPPED, 0);
     }
 
@@ -2057,8 +2423,11 @@ pub fn run_service_dispatcher(forward_args: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
 
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn system_check_and_service_env_overrides_work() {
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Under normal developer test runner this returns false without crashing or returning 1309 errors.
         let _ = is_running_as_system();
         let nonce = std::time::SystemTime::now()
@@ -2127,6 +2496,7 @@ mod tests {
 
     #[test]
     fn c2_service_env_validation_rejects_traversal_system_dirs_bad_proxy_and_non_dev_log_dir() {
+        let _env_lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Direct validator checks
         assert!(validate_service_dir_path(r"C:\QlinkDownloads").is_ok());
         assert!(validate_service_dir_path(r"C:\Users\Alice\Downloads\..\Windows").is_err());
@@ -2277,5 +2647,93 @@ mod tests {
             .args(["/reset", "/T", "/Q"])
             .output();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c1_machine_identity_rewrite_and_default_hub_injection() {
+        let machine = std::path::PathBuf::from(r"C:\ProgramData\Qlink\host-identity.json");
+        let args = vec![
+            "--identity".to_string(),
+            r"C:\Users\中文用户\AppData\Roaming\qlink\Qlink\config\host-identity.json".to_string(),
+            "--fps".to_string(),
+            "60".to_string(),
+        ];
+        let (rewritten, src_hint) = rewrite_args_for_machine_identity(&args, &machine);
+        assert_eq!(
+            src_hint,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\中文用户\AppData\Roaming\qlink\Qlink\config\host-identity.json"
+            ))
+        );
+        assert!(rewritten.windows(2).any(|w| w == ["--hub-url", DEFAULT_HUB_WS_URL]));
+        assert!(rewritten
+            .windows(2)
+            .any(|w| w == ["--identity", r"C:\ProgramData\Qlink\host-identity.json"]));
+        assert!(!rewritten.iter().any(|a| a.contains("中文用户")));
+
+        // Custom hub URL is preserved without adding duplicate `--hub-url`.
+        let custom = vec![
+            "--hub-url".to_string(),
+            "wss://custom.example.com/ws".to_string(),
+            "--identity=C:\\ProgramData\\Qlink\\host-identity.json".to_string(),
+        ];
+        let (rewritten2, src_hint2) = rewrite_args_for_machine_identity(&custom, &machine);
+        assert!(src_hint2.is_none());
+        assert_eq!(
+            rewritten2.iter().filter(|a| a.as_str() == "--hub-url").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn c1_mirror_identity_to_machine_path_atomic_and_respects_existing() {
+        let base = std::env::temp_dir().join(format!("qlink-id-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let user_id = base.join("user-host-identity.json");
+        let machine_id = base.join("programdata").join("host-identity.json");
+        std::fs::write(&user_id, r#"{"device_id":"QLINK-USER-1234","secret":"abc"}"#).unwrap();
+
+        // First mirror populates missing machine identity.
+        assert!(mirror_identity_to_machine_path(Some(&user_id), &machine_id, false).unwrap());
+        assert_eq!(
+            read_valid_identity_device_id(&machine_id).as_deref(),
+            Some("QLINK-USER-1234")
+        );
+
+        // Second call with same ID is a no-op.
+        assert!(!mirror_identity_to_machine_path(Some(&user_id), &machine_id, true).unwrap());
+
+        // Different fallback source does NOT overwrite existing valid machine identity when prefer_src=false.
+        let other_id = base.join("other-host-identity.json");
+        std::fs::write(&other_id, r#"{"device_id":"QLINK-OTHER-9999"}"#).unwrap();
+        assert!(!mirror_identity_to_machine_path(Some(&other_id), &machine_id, false).unwrap());
+        assert_eq!(
+            read_valid_identity_device_id(&machine_id).as_deref(),
+            Some("QLINK-USER-1234")
+        );
+
+        // Explicit Desktop canonical identity DOES update machine identity when prefer_src=true.
+        assert!(mirror_identity_to_machine_path(Some(&other_id), &machine_id, true).unwrap());
+        assert_eq!(
+            read_valid_identity_device_id(&machine_id).as_deref(),
+            Some("QLINK-OTHER-9999")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c1_to_wide_multi_sz_double_null_terminates_boot_deps() {
+        let wide = to_wide_multi_sz(SERVICE_BOOT_DEPENDENCIES);
+        assert!(wide.len() >= 2);
+        assert_eq!(&wide[wide.len() - 2..], &[0, 0]);
+        let parts: Vec<String> = wide[..wide.len() - 1]
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(parts, vec!["Tcpip", "Dnscache", "NlaSvc"]);
     }
 }

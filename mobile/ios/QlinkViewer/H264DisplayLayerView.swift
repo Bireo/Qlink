@@ -45,6 +45,7 @@ final class H264DisplayLayerController {
     private var hevcLayerFailCount: Int = 0
     private var hevcLayerFailWindowStart = Date.distantPast
     private var notReadyBackpressureStreak: Int = 0
+    private var _viewportGestureActive: Bool = false
     private var lastIdrRecovery = Date.distantPast
     private var lastRtpTs90k: UInt32?
     private var monotonicPts90k: Int64 = 0
@@ -146,6 +147,14 @@ final class H264DisplayLayerController {
         attachedHostView = view
     }
     #endif
+
+    /// Marks an active pinch/pan viewport transform so decode backpressure immediately
+    /// triggers `flush() + IDR` without letting broken P-frame references smear macroblocks.
+    func setViewportGestureActive(_ active: Bool) {
+        stateLock.lock()
+        _viewportGestureActive = active
+        stateLock.unlock()
+    }
 
     /// Tears down a poisoned/background-invalidated `AVSampleBufferDisplayLayer` and installs a
     /// brand-new healthy layer on the host view so iOS foreground resume NEVER stays black!
@@ -386,6 +395,7 @@ final class H264DisplayLayerController {
         _lastSubmittedFrameAt = nil
         _submittedFrameCount = 0
         _submittedFps = 0
+        _viewportGestureActive = false
         lastEnqueueWallTime = 0
         let schedule = !pumpScheduled
         pumpScheduled = true
@@ -482,6 +492,7 @@ final class H264DisplayLayerController {
             let recover = recoveryRequested
             recoveryRequested = false
             let bgBlocked = isBackgrounded && !_allowBackgroundDecode
+            let viewportGestureActive = _viewportGestureActive
             if bgBlocked {
                 pendingUnits.removeAll(keepingCapacity: true)
             }
@@ -524,16 +535,25 @@ final class H264DisplayLayerController {
                 monotonicPts90k = 0
             } else if interrupted {
                 waitingForKeyframe = true
+                notReadyBackpressureStreak = 0
                 layer.flush()
             }
             if bgBlocked {
                 return
             }
             if recover || interrupted {
+                if !reset && !recreated && !interrupted {
+                    layer.flush()
+                }
                 waitingForKeyframe = true
+                notReadyBackpressureStreak = 0
                 requestIdrThrottled(force: false)
             }
             guard let (data, keyframe, timestamp, gen, codec) = unit else { return }
+            if !waitingForKeyframe && !keyframe && !layer.isReadyForMoreMediaData && (viewportGestureActive || remaining >= 2) {
+                handleDecodeBackpressure(layer: layer, isHevc: codec == 2, immediate: true)
+                continue
+            }
             processAnnexB(data, keyframeHint: keyframe, rtpTs90k: timestamp, expectedGen: gen, codec: codec)
             // Smooth 5G microburst pacing ONLY when 3+ P-frames clump into the exact same burst
             // (`remaining >= 2`); never inject 5.5-7.5ms artificial latency on normal 1-2 frame LAN/5G cadence!
@@ -557,6 +577,26 @@ final class H264DisplayLayerController {
             lastIdrRecovery = now
             onNeedIdr?()
         }
+    }
+
+    private func handleDecodeBackpressure(layer: AVSampleBufferDisplayLayer, isHevc: Bool, immediate: Bool) {
+        notReadyBackpressureStreak += 1
+        guard immediate || notReadyBackpressureStreak >= 2 else { return }
+        notReadyBackpressureStreak = 0
+        stateLock.lock()
+        generation &+= 1
+        pendingUnits.removeAll(keepingCapacity: true)
+        admissionNeedsKeyframe = true
+        stateLock.unlock()
+        // Smooth flush preserves the last clean frame on screen (no black flash) while clearing VT backlog.
+        layer.flush()
+        waitingForKeyframe = true
+        if isHevc && hevcStallSince == nil {
+            hevcStallSince = Date()
+            armHevcWatchdogIfNeeded()
+        }
+        onLocalFrameDropped?(1)
+        requestIdrThrottled(force: false)
     }
 
     private func cancelHevcWatchdogLocked() {
@@ -643,6 +683,7 @@ final class H264DisplayLayerController {
         stateLock.lock()
         let curGen = generation
         let bgBlocked = isBackgrounded && !_allowBackgroundDecode
+        let viewportGestureActive = _viewportGestureActive
         let layer = displayLayer
         stateLock.unlock()
         // Never feed VideoToolbox while backgrounded or when a newer keyframe/reset has superseded this unit!
@@ -824,7 +865,11 @@ final class H264DisplayLayerController {
                     }
                     if aspectChanged {
                         DispatchQueue.main.async { [weak self] in
-                            self?.onVideoAspectChanged?(aspect)
+                            guard let self else { return }
+                            #if os(iOS)
+                            self.attachedHostView?.syncVideoClipBoundsIfNeeded()
+                            #endif
+                            self.onVideoAspectChanged?(aspect)
                         }
                     }
                 }
@@ -878,21 +923,31 @@ final class H264DisplayLayerController {
                 layer.flush()
                 notReadyBackpressureStreak = 0
                 needDecoderReset = true
+                if !layer.isReadyForMoreMediaData {
+                    usleep(1000)
+                    if !layer.isReadyForMoreMediaData {
+                        handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
+                        return
+                    }
+                }
             } else {
+                // During active pinch/pan GPU transforms, never stall on usleep or risk DPB corruption:
+                // immediately flush + gate on a clean IDR.
+                if viewportGestureActive {
+                    handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
+                    return
+                }
                 // Brief 1.5ms yield for VSync handoff, then NEVER force-enqueue a P-frame into
                 // a non-ready AVSampleBufferDisplayLayer (which causes silent HW slice/frame skips
                 // and persistent HEVC DPB macroblock corruption!). Flush cleanly and request IDR.
                 usleep(1500)
                 if !layer.isReadyForMoreMediaData {
-                    notReadyBackpressureStreak = 0
-                    layer.flush()
-                    waitingForKeyframe = true
-                    if isHevc && hevcStallSince == nil {
-                        hevcStallSince = Date()
-                        armHevcWatchdogIfNeeded()
-                    }
-                    onLocalFrameDropped?(1)
-                    requestIdrThrottled(force: false)
+                    handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
+                    return
+                }
+                notReadyBackpressureStreak += 1
+                if notReadyBackpressureStreak >= 3 {
+                    handleDecodeBackpressure(layer: layer, isHevc: isHevc, immediate: true)
                     return
                 }
             }
@@ -1209,6 +1264,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
             uiView.lastResetTick = resetZoomTick
             uiView.resetZoom(animated: true)
         } else {
+            uiView.applyExternalScaleIfNeeded(zoomScale)
             uiView.applyExternalPanIfNeeded(panOffset)
             uiView.reclampPanIfNeeded()
         }
@@ -1321,6 +1377,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
         private var trackedTouchStarts: [ObjectIdentifier: CGPoint] = [:]
         private var lastReportedCanvasTouchActive = false
         private var twoFingerMode: TwoFingerMode = .undecided
+        /// Strictly bounds-clips the scaled/panned AVSampleBufferDisplayLayer to the fitted video rect
+        /// so high-zoom (e.g. 2.2x) macroblocks NEVER spill into letterbox bars below the taskbar.
+        private let videoClipLayer: CALayer = {
+            let clip = CALayer()
+            clip.masksToBounds = true
+            clip.backgroundColor = UIColor.black.cgColor
+            return clip
+        }()
 
         init(controller: H264DisplayLayerController) {
             self.controller = controller
@@ -1328,8 +1392,10 @@ struct H264DisplayLayerView: UIViewRepresentable {
             isMultipleTouchEnabled = true
             clipsToBounds = true
             backgroundColor = .black
+            videoClipLayer.contentsScale = UIScreen.main.scale
             controller.attachHostView(self)
-            layer.addSublayer(controller.displayLayer)
+            layer.addSublayer(videoClipLayer)
+            videoClipLayer.addSublayer(controller.displayLayer)
 
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             pinch.delegate = self
@@ -1519,12 +1585,14 @@ struct H264DisplayLayerView: UIViewRepresentable {
             tabletViewportOwned = false
             twoFingerChordValid = false
             twoFingerMode = .undecided
+            controller.setViewportGestureActive(false)
             reportCanvasTouchActive(false)
         }
 
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
             if newWindow == nil {
+                controller.setViewportGestureActive(false)
                 stopScrollInertia()
                 cancelPencil()
                 cancelActiveSingleTouch()
@@ -1559,23 +1627,30 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         func ensureDisplayLayerAttached() {
             let activeLayer = controller.displayLayer
-            if let subs = layer.sublayers {
-                for sub in subs where sub is AVSampleBufferDisplayLayer && sub !== activeLayer {
+            if videoClipLayer.superlayer !== layer {
+                videoClipLayer.removeFromSuperlayer()
+                layer.insertSublayer(videoClipLayer, at: 0)
+            }
+            if let rootSubs = layer.sublayers {
+                for sub in rootSubs where sub is AVSampleBufferDisplayLayer {
                     sub.removeFromSuperlayer()
                 }
             }
-            if activeLayer.superlayer !== layer {
+            if let clipSubs = videoClipLayer.sublayers {
+                for sub in clipSubs where sub is AVSampleBufferDisplayLayer && sub !== activeLayer {
+                    sub.removeFromSuperlayer()
+                }
+            }
+            if activeLayer.superlayer !== videoClipLayer {
                 activeLayer.removeFromSuperlayer()
-                layer.insertSublayer(activeLayer, at: 0)
+                videoClipLayer.insertSublayer(activeLayer, at: 0)
             }
-            if bounds.width > 0 && bounds.height > 0 {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                activeLayer.bounds = bounds
-                activeLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-                applyTransform(animated: false)
-                CATransaction.commit()
-            }
+            syncVideoClipGeometry(animated: false)
+        }
+
+        func syncVideoClipBoundsIfNeeded() {
+            guard bounds.width > 0 && bounds.height > 0 else { return }
+            reclampPanIfNeeded()
         }
 
         override func layoutSubviews() {
@@ -1605,10 +1680,12 @@ struct H264DisplayLayerView: UIViewRepresentable {
             if scale > 1.01 {
                 let prev = panOffset
                 clampPan()
-                applyTransform(animated: false)
+                syncVideoClipGeometry(animated: false)
                 if hypot(prev.x - panOffset.x, prev.y - panOffset.y) > 0.25 {
                     publishViewport()
                 }
+            } else {
+                syncVideoClipGeometry(animated: false)
             }
         }
 
@@ -1617,6 +1694,19 @@ struct H264DisplayLayerView: UIViewRepresentable {
             panOffset = .zero
             applyTransform(animated: animated)
             publishViewport()
+        }
+
+        func applyExternalScaleIfNeeded(_ targetScale: CGFloat) {
+            guard !publicationPending, !isMultiTouchGestureActive, targetScale.isFinite else { return }
+            let clamped = min(5.0, max(1.0, targetScale))
+            guard abs(scale - clamped) > 0.005 else { return }
+            scale = clamped
+            if scale <= 1.01 {
+                panOffset = .zero
+            } else {
+                clampPan()
+            }
+            applyTransform(animated: false)
         }
 
         func applyExternalPanIfNeeded(_ targetPan: CGPoint) {
@@ -1728,6 +1818,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func finishMultiTouchSafely(remainingTouches: Int = 0) {
+            controller.setViewportGestureActive(false)
             // A simultaneous recognizer may still own the pinch. Keep ownership
             // until the next fresh touch so the remaining finger cannot start a scroll.
             if remainingTouches == 0 && trackedTouchStarts.isEmpty {
@@ -1802,6 +1893,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                     }
                     twoFingerMode = .pinch
                     twoFingerChordValid = false
+                    controller.setViewportGestureActive(true)
                 }
                 twoFingerMoved = true
                 twoFingerChordValid = false
@@ -1852,6 +1944,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
                 }
                 guard twoFingerMode == .scrollOrPan else { return }
                 if scale > 1.01 {
+                    controller.setViewportGestureActive(true)
                     takeTabletViewport()
                     let stepX = tr.x - lastTwoFingerPt.x
                     let stepY = tr.y - lastTwoFingerPt.y
@@ -1911,25 +2004,57 @@ struct H264DisplayLayerView: UIViewRepresentable {
 
         private func clampPan() {
             let (_, _, vidW, vidH) = fittedVideoSize()
-            let maxX = max(0, (vidW * scale - bounds.width) * 0.5)
-            let maxY = max(0, (vidH * scale - bounds.height) * 0.5)
+            let maxX = max(0, vidW * (scale - 1.0) * 0.5)
+            let maxY = max(0, vidH * (scale - 1.0) * 0.5)
             panOffset.x = min(max(-maxX, panOffset.x), maxX)
             panOffset.y = min(max(-maxY, panOffset.y), maxY)
         }
 
-        private func applyTransform(animated: Bool) {
+        private func fittedClipRect() -> CGRect {
+            let (vx0, vy0, vidW, vidH) = fittedVideoSize()
+            return CGRect(x: vx0, y: vy0 + keyboardPanY, width: vidW, height: vidH)
+        }
+
+        private func syncVideoClipGeometry(animated: Bool) {
+            guard bounds.width > 0 && bounds.height > 0 else { return }
+            let activeLayer = controller.displayLayer
+            let clipRect = fittedClipRect()
             CATransaction.begin()
-            if !animated && controller.displayLayer.animation(forKey: "transform") != nil {
-                controller.displayLayer.removeAnimation(forKey: "transform")
-            }
             CATransaction.setDisableActions(!animated)
-            CATransaction.setAnimationDuration(0.24)
+            if animated {
+                CATransaction.setAnimationDuration(0.24)
+            } else {
+                if videoClipLayer.animation(forKey: "position") != nil {
+                    videoClipLayer.removeAnimation(forKey: "position")
+                }
+                if videoClipLayer.animation(forKey: "bounds") != nil {
+                    videoClipLayer.removeAnimation(forKey: "bounds")
+                }
+                if activeLayer.animation(forKey: "transform") != nil {
+                    activeLayer.removeAnimation(forKey: "transform")
+                }
+                if activeLayer.animation(forKey: "bounds") != nil {
+                    activeLayer.removeAnimation(forKey: "bounds")
+                }
+                if activeLayer.animation(forKey: "position") != nil {
+                    activeLayer.removeAnimation(forKey: "position")
+                }
+            }
+            videoClipLayer.masksToBounds = true
+            videoClipLayer.bounds = CGRect(origin: .zero, size: clipRect.size)
+            videoClipLayer.position = CGPoint(x: clipRect.midX, y: clipRect.midY)
+            activeLayer.bounds = CGRect(origin: .zero, size: clipRect.size)
+            activeLayer.position = CGPoint(x: clipRect.width * 0.5, y: clipRect.height * 0.5)
             var t = CATransform3DIdentity
-            t = CATransform3DTranslate(t, panOffset.x, panOffset.y + keyboardPanY, 0)
+            t = CATransform3DTranslate(t, panOffset.x, panOffset.y, 0)
             t = CATransform3DScale(t, scale, scale, 1)
-            controller.displayLayer.transform = t
+            activeLayer.transform = t
             CATransaction.commit()
             pointerInteraction?.invalidate()
+        }
+
+        private func applyTransform(animated: Bool) {
+            syncVideoClipGeometry(animated: animated)
         }
 
         private func fittedVideoSize() -> (vx0: CGFloat, vy0: CGFloat, vidW: CGFloat, vidH: CGFloat) {
@@ -2006,13 +2131,7 @@ struct H264DisplayLayerView: UIViewRepresentable {
         }
 
         private func videoContentRect() -> CGRect {
-            let bw = max(1, bounds.width)
-            let bh = max(1, bounds.height)
-            let (vx0, vy0, vidW, vidH) = fittedVideoSize()
-            let z = max(1.0, scale)
-            let left = (vx0 - bw * 0.5) * z + bw * 0.5 + panOffset.x
-            let top = (vy0 - bh * 0.5) * z + bh * 0.5 + panOffset.y + keyboardPanY
-            return CGRect(x: left, y: top, width: vidW * z, height: vidH * z)
+            fittedClipRect()
         }
 
         private func takeTabletViewport() {

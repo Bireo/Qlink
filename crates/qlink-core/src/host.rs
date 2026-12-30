@@ -19,11 +19,12 @@ use qlink_net::birthday::{
     run_bg_birthday_hard_opener, run_bg_birthday_host_sprayer, BgBirthdayConfig, BgBirthdayPermit,
     BirthdayRole, BG_BIRTHDAY_EASY_SPRAY_ROUND1, BG_BIRTHDAY_EASY_SPRAY_ROUND2,
 };
-use qlink_net::cf_relay::CfRelayHandle;
+use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
-    spawn_trickle_gatherer_with_extras, CfWsBackgroundDial, RouteKind, TrickleUpdate, WonPath,
+    should_escalate_to_cf_edge_relay, spawn_trickle_gatherer_with_extras, CfWsBackgroundDial,
+    RouteKind, TrickleUpdate, WonPath, TWO_ROUND_DEFAULT_BUDGET,
 };
 use qlink_net::identity::{
     infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
@@ -70,6 +71,167 @@ impl Drop for SessionRouteGuard {
             map.remove(&self.session_id);
         }
     }
+}
+
+fn canonical_viewer_id(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ViewerSessionKey {
+    viewer_device_id: String,
+    tools_only: bool,
+}
+
+struct ActiveViewerSessionEntry {
+    session_id: String,
+    handshake_abort: Option<tokio::task::AbortHandle>,
+    close_handle: Option<HostPeerCloseHandle>,
+}
+
+/// Tracks active and in-flight Host sessions per `(viewer_device_id, tools_only)` so a Viewer
+/// reconnecting after sleep/background immediately evicts any stale/zombie prior session instead
+/// of deadlocking 18s waiting for the old QUIC connection's idle timeout.
+#[derive(Clone, Default)]
+struct ActiveViewerSessionRegistry {
+    inner: Arc<Mutex<HashMap<ViewerSessionKey, ActiveViewerSessionEntry>>>,
+}
+
+impl ActiveViewerSessionRegistry {
+    /// Synchronously evicts any prior in-flight or established session for the same
+    /// `(viewer_device_id, tools_only)` and reserves the slot for `new_session_id`.
+    /// Returns the evicted prior `session_id`, if any.
+    fn evict_and_reserve(
+        &self,
+        viewer_device_id: &str,
+        tools_only: bool,
+        new_session_id: String,
+    ) -> Option<String> {
+        let key = ViewerSessionKey {
+            viewer_device_id: canonical_viewer_id(viewer_device_id),
+            tools_only,
+        };
+        let evicted = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.insert(
+                key,
+                ActiveViewerSessionEntry {
+                    session_id: new_session_id.clone(),
+                    handshake_abort: None,
+                    close_handle: None,
+                },
+            );
+            prev.filter(|e| e.session_id != new_session_id)
+        };
+        if let Some(prev) = evicted {
+            if let Some(h) = prev.handshake_abort {
+                h.abort();
+            }
+            if let Some(close) = prev.close_handle {
+                close.close(b"superseded_by_reconnect");
+            }
+            tracing::info!(
+                viewer = %viewer_device_id,
+                tools_only,
+                evicted_session_id = %prev.session_id,
+                new_session_id = %new_session_id,
+                "Proactively evicted stale prior session on Viewer reconnect (zero 18s idle deadlock)"
+            );
+            return Some(prev.session_id);
+        }
+        None
+    }
+
+    fn attach_handshake_abort(
+        &self,
+        viewer_device_id: &str,
+        tools_only: bool,
+        session_id: &str,
+        abort_handle: tokio::task::AbortHandle,
+    ) {
+        let key = ViewerSessionKey {
+            viewer_device_id: canonical_viewer_id(viewer_device_id),
+            tools_only,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&key) {
+            if entry.session_id == session_id {
+                entry.handshake_abort = Some(abort_handle);
+                return;
+            }
+        }
+        // Already superseded before attach_handshake_abort ran: abort immediately.
+        abort_handle.abort();
+    }
+
+    /// Promotes a reserved handshake slot into an established `HostPeerCloseHandle`.
+    /// Returns `false` (and closes `close_handle`) if a newer reconnect already superseded us.
+    fn promote_established(
+        &self,
+        viewer_device_id: &str,
+        tools_only: bool,
+        session_id: &str,
+        close_handle: HostPeerCloseHandle,
+    ) -> bool {
+        let key = ViewerSessionKey {
+            viewer_device_id: canonical_viewer_id(viewer_device_id),
+            tools_only,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&key) {
+            if entry.session_id == session_id {
+                entry.handshake_abort = None;
+                entry.close_handle = Some(close_handle);
+                return true;
+            }
+        }
+        drop(guard);
+        close_handle.close(b"superseded_by_reconnect");
+        false
+    }
+
+    fn unregister_if_matching(&self, viewer_device_id: &str, tools_only: bool, session_id: &str) {
+        let key = ViewerSessionKey {
+            viewer_device_id: canonical_viewer_id(viewer_device_id),
+            tools_only,
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&key)
+            .is_some_and(|entry| entry.session_id == session_id)
+        {
+            guard.remove(&key);
+        }
+    }
+}
+
+struct ActiveSessionCleanup {
+    registry: ActiveViewerSessionRegistry,
+    viewer_device_id: String,
+    tools_only: bool,
+    session_id: String,
+}
+
+impl Drop for ActiveSessionCleanup {
+    fn drop(&mut self) {
+        self.registry
+            .unregister_if_matching(&self.viewer_device_id, self.tools_only, &self.session_id);
+    }
+}
+
+/// Shared per-host `ActiveViewerSessionRegistry` keyed by Host Ed25519 public key so Hub-signaled
+/// sessions (`run_host_agent`) and zero-Hub direct LAN sessions (`HostDirectLanListener`) enforce
+/// unified preemption for the same viewer without colliding across distinct Host identities.
+fn session_registry_for_host(host_pubkey: [u8; 32]) -> ActiveViewerSessionRegistry {
+    static REGISTRIES: std::sync::OnceLock<
+        Mutex<HashMap<[u8; 32], ActiveViewerSessionRegistry>>,
+    > = std::sync::OnceLock::new();
+    let map = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(host_pubkey).or_default().clone()
 }
 
 /// Lightweight cloneable handle to forcefully close a `HostPeer`'s QUIC connection
@@ -170,6 +332,8 @@ pub struct HostPeer {
     /// temporarily borrowing Hub 3479 strictly for QUIC control-plane PunchSync/SwitchPath until
     /// P2P promotes (0 video/audio bytes allowed over relay while armed).
     assist_bootstrap_only: Arc<AtomicBool>,
+    /// RAII registry guard so `HostPeer::drop` cleans up the viewer session slot only if still current.
+    _active_session_guard: Option<ActiveSessionCleanup>,
 }
 
 impl Drop for HostPeer {
@@ -1447,13 +1611,22 @@ pub async fn run_host_agent_with_power(
     peer_tx: mpsc::Sender<HostPeer>,
     on_remote_power: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<()> {
+    let session_registry = session_registry_for_host(identity.public_key_bytes());
     let mut attempt: u32 = 0;
     loop {
         if peer_tx.is_closed() {
             return Ok(());
         }
         let started = Instant::now();
-        match run_host_once(&identity, &cfg, &peer_tx, on_remote_power.as_ref()).await {
+        match run_host_once(
+            &identity,
+            &cfg,
+            &peer_tx,
+            on_remote_power.as_ref(),
+            &session_registry,
+        )
+        .await
+        {
             Ok(()) if peer_tx.is_closed() => return Ok(()),
             Ok(()) => {
                 // Unexpected clean EOF of signaling channel while Host is still alive -> reconnect!
@@ -1485,6 +1658,7 @@ async fn run_host_once(
     cfg: &HostAgentConfig,
     peer_tx: &mpsc::Sender<HostPeer>,
     on_remote_power: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+    session_registry: &ActiveViewerSessionRegistry,
 ) -> Result<()> {
     let (sig_tx, mut sig_rx) = connect_signaling(&cfg.hub_ws_url).await?;
 
@@ -1510,7 +1684,8 @@ async fn run_host_once(
 
     let mut stun_addr: Option<SocketAddr> = None;
     let mut extra_stun_addrs: Vec<SocketAddr> = Vec::new();
-    let mut pending_grants: HashMap<String, oneshot::Sender<Option<RelayGrant>>> = HashMap::new();
+    let pending_grants: Arc<Mutex<HashMap<String, oneshot::Sender<Option<RelayGrant>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>> =
@@ -1620,7 +1795,11 @@ async fn run_host_once(
                     );
                 }
                 Some(SignalBody::ConnectResponse(resp)) => {
-                    if let Some(tx) = pending_grants.remove(&resp.session_id) {
+                    if let Some(tx) = pending_grants
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&resp.session_id)
+                    {
                         let _ = tx.send(resp.relay_grant);
                     }
                 }
@@ -1646,13 +1825,19 @@ async fn run_host_once(
                     }
                 }
                 Some(SignalBody::ConnectRequest(req)) => {
+                    // Do NOT evict prior active sessions here before `accept_peer_session` completes
+                    // viewer_pubkey / self-control / probe_key validation and accepts the request!
                     let (grant_tx, grant_rx) = oneshot::channel();
-                    pending_grants.insert(req.session_id.clone(), grant_tx);
+                    pending_grants
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(req.session_id.clone(), grant_tx);
                     let (trickle_tx, trickle_rx) = mpsc::channel::<TrickleUpdate>(64);
                     trickle_routes
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(req.session_id.clone(), trickle_tx);
+                    let (abort_tx, abort_rx) = oneshot::channel::<tokio::task::AbortHandle>();
                     let id = identity.clone();
                     let sig = sig_tx.clone();
                     let out = peer_tx.clone();
@@ -1661,7 +1846,9 @@ async fn run_host_once(
                     let stun_extras = extra_stun_addrs.clone();
                     let relays_map = ws_relays.clone();
                     let trickle_map = trickle_routes.clone();
-                    tokio::spawn(async move {
+                    let grants_map = pending_grants.clone();
+                    let reg_clone = session_registry.clone();
+                    let accept_handle = tokio::spawn(async move {
                         if let Err(e) = accept_peer_session(
                             id,
                             req,
@@ -1672,6 +1859,9 @@ async fn run_host_once(
                             trickle_rx,
                             relays_map,
                             trickle_map,
+                            grants_map,
+                            reg_clone,
+                            abort_rx,
                             grace,
                             out,
                         )
@@ -1679,7 +1869,9 @@ async fn run_host_once(
                         {
                             tracing::warn!(error = %e, "Failed to establish incoming peer session");
                         }
-                    });
+                    })
+                    .abort_handle();
+                    let _ = abort_tx.send(accept_handle);
                 }
                 _ => {}
             },
@@ -1724,6 +1916,7 @@ async fn resolve_stun_addrs(spec: &str) -> (Option<SocketAddr>, Vec<SocketAddr>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_peer_session(
     identity: DeviceIdentity,
     req: ConnectRequest,
@@ -1734,9 +1927,34 @@ async fn accept_peer_session(
     remote_trickle_rx: mpsc::Receiver<TrickleUpdate>,
     ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>>,
     trickle_routes: Arc<Mutex<HashMap<String, mpsc::Sender<TrickleUpdate>>>>,
+    pending_grants: Arc<Mutex<HashMap<String, oneshot::Sender<Option<RelayGrant>>>>>,
+    session_registry: ActiveViewerSessionRegistry,
+    self_abort_rx: oneshot::Receiver<tokio::task::AbortHandle>,
     p2p_grace: Duration,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
+    // Ensure pending_grants & trickle_routes are always cleaned up even if validation rejects early.
+    struct PendingGrantGuard {
+        pending_grants: Arc<Mutex<HashMap<String, oneshot::Sender<Option<RelayGrant>>>>>,
+        session_id: String,
+    }
+    impl Drop for PendingGrantGuard {
+        fn drop(&mut self) {
+            self.pending_grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.session_id);
+        }
+    }
+    let _pending_grant_guard = PendingGrantGuard {
+        pending_grants: pending_grants.clone(),
+        session_id: req.session_id.clone(),
+    };
+    let mut ws_relay_guard: Option<SessionRouteGuard> = Some(SessionRouteGuard {
+        ws_relays: ws_relays.clone(),
+        trickle_routes: trickle_routes.clone(),
+        session_id: req.session_id.clone(),
+    });
     let viewer_pubkey: [u8; 32] = req
         .viewer_public_key
         .clone()
@@ -1776,12 +1994,6 @@ async fn accept_peer_session(
         mux_handle.enable_tun_bypass();
     }
 
-    // Register WebSocket Relay Tunnel fallback & Trickle cleanup guard (RAII prevents map leaks on ANY exit)
-    let mut ws_relay_guard: Option<SessionRouteGuard> = Some(SessionRouteGuard {
-        ws_relays: ws_relays.clone(),
-        trickle_routes: trickle_routes.clone(),
-        session_id: req.session_id.clone(),
-    });
     if req.session_id.len() == 16 {
         let mut sid16 = [0u8; 16];
         sid16.copy_from_slice(req.session_id.as_bytes());
@@ -1892,6 +2104,35 @@ async fn accept_peer_session(
             },
         )))
         .await?;
+
+    // Only evict any prior active session AFTER validation succeeded and `accepted = true`!
+    // Key by cryptographic `derive_device_id(&viewer_pubkey)` so signaling & direct LAN sessions
+    // for the same viewer share the exact same slot and malformed requests never kill live peers.
+    let reg_viewer_id = qlink_net::identity::derive_device_id(&viewer_pubkey);
+    if let Some(evicted_sid) = session_registry.evict_and_reserve(
+        &reg_viewer_id,
+        req.tools_only,
+        req.session_id.clone(),
+    ) {
+        pending_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&evicted_sid);
+    }
+    if let Ok(my_abort) = self_abort_rx.await {
+        session_registry.attach_handshake_abort(
+            &reg_viewer_id,
+            req.tools_only,
+            &req.session_id,
+            my_abort,
+        );
+    }
+    let active_session_guard = ActiveSessionCleanup {
+        registry: session_registry.clone(),
+        viewer_device_id: reg_viewer_id.clone(),
+        tools_only: req.tools_only,
+        session_id: req.session_id.clone(),
+    };
 
     let local_nat_hint = Arc::new(AtomicU32::new(0));
     let host_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> = Arc::new(Mutex::new(None));
@@ -2036,19 +2277,35 @@ async fn accept_peer_session(
     let host_has_edge_free_relay = relay_grant
         .as_ref()
         .is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
-    let host_allow_edge_race = host_allow_pure_relay || host_has_edge_free_relay;
+    let host_signal_ws_backup = if host_allow_pure_relay {
+        sid16.map(|s16| qlink_net::mux::WsRelayRoute {
+            sig_tx: sig_tx.clone(),
+            session_id_16: s16,
+            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+        })
+    } else {
+        None
+    };
+    // Clear Aliyun signaling WS whenever pure relay is disallowed OR CF edge relay is granted
+    // so `mux_handle.has_ws_relay()` never masks an undialed CF Workers WS during Two-Round P2P!
+    if !host_allow_pure_relay || host_has_edge_free_relay {
+        mux_handle.set_ws_relay(None);
+    }
     let masque_relay_slot: Arc<Mutex<Option<MasqueRelayHandle>>> = Arc::new(Mutex::new(None));
     let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
     let cf_ws_bg_slot: Arc<Mutex<Option<CfWsBackgroundDial>>> = Arc::new(Mutex::new(None));
     let relay_race_disarmed = Arc::new(AtomicBool::new(false));
     let relay_mode_now;
-    let bg_relay_abort = if req.force_relay || !has_lan_candidates {
+    // CF Edge Relay Escalation Gate: NEVER prematurely dial CF Workers WS before the Two-Round
+    // × 5-Attempt (10 total) hole-punch state machine completes! Only pre-dial upfront when
+    // `force_relay` is requested (or for non-CF paid MASQUE).
+    let bg_relay_abort = if req.force_relay {
         let prepared_relay = prepare_relay_race(
             &mux_handle,
             relay_grant.as_ref(),
             sid16,
             'h',
-            host_allow_edge_race,
+            host_allow_pure_relay,
         )
         .await;
         relay_mode_now = prepared_relay.mode;
@@ -2056,51 +2313,70 @@ async fn accept_peer_session(
         *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws;
         *cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws_bg;
         None
+    } else if host_allow_pure_relay && !host_has_edge_free_relay {
+        if !has_lan_candidates {
+            let prepared_relay = prepare_relay_race(
+                &mux_handle,
+                relay_grant.as_ref(),
+                sid16,
+                'h',
+                host_allow_pure_relay,
+            )
+            .await;
+            relay_mode_now = prepared_relay.mode;
+            *masque_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.masque;
+            *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws;
+            *cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared_relay.cf_ws_bg;
+            None
+        } else {
+            relay_mode_now = relay_mode_from_env();
+            let bg_mux = mux_handle.clone();
+            let bg_grant = relay_grant.clone();
+            let bg_disarmed = relay_race_disarmed.clone();
+            let bg_masque_slot = masque_relay_slot.clone();
+            let bg_cf_slot = cf_relay_slot.clone();
+            let bg_cf_ws_bg_slot = cf_ws_bg_slot.clone();
+            Some(
+                tokio::spawn(async move {
+                    let prepared = prepare_relay_race(
+                        &bg_mux,
+                        bg_grant.as_ref(),
+                        sid16,
+                        'h',
+                        host_allow_pure_relay,
+                    )
+                    .await;
+                    if bg_disarmed.load(AtomicOrdering::Acquire) {
+                        if let Some(bg) = prepared.cf_ws_bg {
+                            bg.disarm(Some(&bg_mux));
+                        }
+                        bg_mux.set_masque_relay(None);
+                        bg_mux.set_ws_relay(None);
+                        return;
+                    }
+                    *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.masque;
+                    *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws;
+                    *bg_cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws_bg;
+                    if bg_disarmed.load(AtomicOrdering::Acquire) {
+                        if let Some(bg) = bg_cf_ws_bg_slot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            bg.disarm(Some(&bg_mux));
+                        }
+                        bg_mux.set_masque_relay(None);
+                        bg_mux.set_ws_relay(None);
+                        *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                })
+                .abort_handle(),
+            )
+        }
     } else {
         relay_mode_now = relay_mode_from_env();
-        let bg_mux = mux_handle.clone();
-        let bg_grant = relay_grant.clone();
-        let bg_disarmed = relay_race_disarmed.clone();
-        let bg_masque_slot = masque_relay_slot.clone();
-        let bg_cf_slot = cf_relay_slot.clone();
-        let bg_cf_ws_bg_slot = cf_ws_bg_slot.clone();
-        Some(
-            tokio::spawn(async move {
-                let prepared = prepare_relay_race(
-                    &bg_mux,
-                    bg_grant.as_ref(),
-                    sid16,
-                    'h',
-                    host_allow_edge_race,
-                )
-                .await;
-                if bg_disarmed.load(AtomicOrdering::Acquire) {
-                    if let Some(bg) = prepared.cf_ws_bg {
-                        bg.disarm(Some(&bg_mux));
-                    }
-                    bg_mux.set_masque_relay(None);
-                    bg_mux.set_ws_relay(None);
-                    return;
-                }
-                *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.masque;
-                *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws;
-                *bg_cf_ws_bg_slot.lock().unwrap_or_else(|e| e.into_inner()) = prepared.cf_ws_bg;
-                if bg_disarmed.load(AtomicOrdering::Acquire) {
-                    if let Some(bg) = bg_cf_ws_bg_slot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
-                        bg.disarm(Some(&bg_mux));
-                    }
-                    bg_mux.set_masque_relay(None);
-                    bg_mux.set_ws_relay(None);
-                    *bg_cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    *bg_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                }
-            })
-            .abort_handle(),
-        )
+        None
     };
     let mut bg_relay_guard = BgRelayCleanupGuard {
         disarmed: relay_race_disarmed,
@@ -2112,11 +2388,12 @@ async fn accept_peer_session(
         active: true,
     };
 
-    // Pre-register UDP Relay immediately in background (zero blocking!) when a valid non-Fake-IP
-    // UDP Relay exists (skipped under QLINK_RELAY_MODE=ws_only when pure relay is allowed),
-    // so if Viewer wins a stale PONG and hot-falls back to UDP Relay at 3.2s while Host is still
-    // inside its 4.5s race, Host is ALREADY registered and accepts in 1 RTT!
-    let pre_reg_handle = if !req.force_relay && !(host_allow_pure_relay && relay_mode_now.is_ws_only())
+    // Pre-register UDP Relay immediately in background ONLY when pure relay is allowed
+    // (`host_allow_pure_relay && !req.force_relay && !relay_mode_now.is_ws_only()`).
+    // Under `assist_only` (`!host_allow_pure_relay`), skip completely so we never arm
+    // `set_relay_route(Some(...))` or duplicate the single rhythmic t=0 QAD ping sent by
+    // `race_free_first_with_trickle`.
+    let pre_reg_handle = if host_allow_pure_relay && !req.force_relay && !relay_mode_now.is_ws_only()
     {
         relay_grant.as_ref().map(|grant| {
             let reg_mux = mux_handle.clone();
@@ -2163,12 +2440,18 @@ async fn accept_peer_session(
             let host_allow_pure_relay = !relay_grant.as_ref().is_some_and(|g| g.assist_only);
             let host_punch_assist = !req.force_relay;
             let has_assist_udp_bootstrap = !host_allow_pure_relay
+                && !host_has_edge_free_relay
                 && !req.force_relay
                 && relay_mode_from_env().allows_udp_legacy()
                 && relay_grant
                     .as_ref()
                     .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16);
-            let effective_grace = if has_assist_udp_bootstrap {
+            let effective_grace = if p2p_grace.is_zero() {
+                Duration::ZERO
+            } else if !req.force_relay && host_has_edge_free_relay {
+                // Full Two-Round × 5-Attempt (1.2s Round 1 + 1.8s Round 2 = 3.0s) before CF escalation.
+                p2p_grace.min(TWO_ROUND_DEFAULT_BUDGET)
+            } else if has_assist_udp_bootstrap {
                 // 0-1.1s pure 0-byte direct race first so LAN/IPv6/Cone P2P converge with 0 bytes
                 // on Hub, then escalate swiftly to <40 KiB control-only Punch-Assist Bootstrap!
                 p2p_grace.min(Duration::from_millis(1100))
@@ -2248,6 +2531,120 @@ async fn accept_peer_session(
                     race_res = &mut race_fut => {
                         match race_res {
                             Ok(won_path) => break RaceOrAccept::RaceDone(won_path),
+                            Err(e)
+                                if should_escalate_to_cf_edge_relay(
+                                    true,
+                                    host_has_edge_free_relay,
+                                    req.force_relay,
+                                ) =>
+                            {
+                                tracing::info!(
+                                    session_id = %req.session_id,
+                                    error = %e,
+                                    "Host: all 10 direct/assist hole-punch attempts failed; escalating to CF Workers E2EE WS edge relay"
+                                );
+                                if let (Some(grant), Some(s16)) = (relay_grant.as_ref(), sid16) {
+                                    match connect_cf_ws_relay(
+                                        &grant.relay_tls_addr,
+                                        'h',
+                                        Duration::from_millis(2500),
+                                        mux_handle.ws_inbound_sender(),
+                                        Some(mux_handle.clone()),
+                                    )
+                                    .await
+                                    {
+                                        Ok(cf_handle) => {
+                                            mux_handle.set_relay_route(None);
+                                            mux_handle.set_ws_relay(Some(
+                                                qlink_net::mux::WsRelayRoute {
+                                                    sig_tx: cf_handle.sender.clone(),
+                                                    session_id_16: s16,
+                                                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                                },
+                                            ));
+                                            *cf_relay_slot
+                                                .lock()
+                                                .unwrap_or_else(|err| err.into_inner()) =
+                                                Some(cf_handle);
+                                            break RaceOrAccept::RaceDone(WonPath {
+                                                route: RouteKind::RelayBackup,
+                                                peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                                rtt_ms: 0.0,
+                                                hotspot_link: local_hotspot,
+                                            });
+                                        }
+                                        Err(cf_err) => {
+                                            tracing::warn!(
+                                                error = %cf_err,
+                                                allow_pure_relay = host_allow_pure_relay,
+                                                "Host CF Workers edge WS relay escalation dial failed"
+                                            );
+                                            if host_allow_pure_relay && !grant.assist_only {
+                                                let mut armed_udp = false;
+                                                if relay_mode_now.allows_udp_legacy() {
+                                                    if let (Some(server_addr), Ok(token)) = (
+                                                        qlink_net::connector::resolve_relay_addr(
+                                                            &grant.relay_udp_addr,
+                                                        )
+                                                        .await,
+                                                        <[u8; 16]>::try_from(
+                                                            grant.session_token.as_slice(),
+                                                        ),
+                                                    ) {
+                                                        mux_handle.set_ws_relay(
+                                                            host_signal_ws_backup.clone(),
+                                                        );
+                                                        mux_handle.set_relay_route(Some(
+                                                            qlink_net::mux::RelayRoute {
+                                                                server_addr,
+                                                                session_token: token,
+                                                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                                            },
+                                                        ));
+                                                        for _ in 0..3 {
+                                                            let _ = mux_handle
+                                                                .register_with_relay(
+                                                                    server_addr,
+                                                                    token,
+                                                                )
+                                                                .await;
+                                                            tokio::time::sleep(
+                                                                Duration::from_millis(20),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        armed_udp = true;
+                                                        tracing::warn!(
+                                                            relay = %server_addr,
+                                                            "Host CF edge WS dial failed with allow_pure_relay=true; downgrading to Aliyun UDP relay"
+                                                        );
+                                                    }
+                                                }
+                                                if armed_udp {
+                                                    break RaceOrAccept::RaceDone(WonPath {
+                                                        route: RouteKind::RelayBackup,
+                                                        peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                                        rtt_ms: 0.0,
+                                                        hotspot_link: local_hotspot,
+                                                    });
+                                                }
+                                                if let Some(ws_bk) = host_signal_ws_backup.clone() {
+                                                    mux_handle.set_relay_route(None);
+                                                    mux_handle.set_ws_relay(Some(ws_bk));
+                                                    break RaceOrAccept::RaceDone(WonPath {
+                                                        route: RouteKind::RelayBackup,
+                                                        peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                                        rtt_ms: 0.0,
+                                                        hotspot_link: local_hotspot,
+                                                    });
+                                                }
+                                            }
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+                                return Err(e);
+                            }
                             Err(e) => {
                                 return Err(e);
                             }
@@ -2375,7 +2772,13 @@ async fn accept_peer_session(
                 // Pre-arm UDP Relay registration (when a UDP RelayGrant exists) even if P2P won,
                 // so if Viewer's direct QUIC stalls and hot-falls back to UDP Relay at 3.2s, Host
                 // is already registered and accepts the fallback handshake in 1 RTT!
-                if !(host_allow_pure_relay && relay_mode_now.is_ws_only()) {
+                // Never re-arm Aliyun UDP when pure relay is disallowed and CF edge relay is active.
+                if !(host_allow_pure_relay && relay_mode_now.is_ws_only())
+                    && !(!host_allow_pure_relay && host_has_edge_free_relay)
+                    && !(won_path.route == RouteKind::RelayBackup
+                        && mux_handle.has_ws_relay()
+                        && !host_allow_pure_relay)
+                {
                     if let Some(ref grant) = relay_grant {
                         if !grant.assist_only || req.relay_assist || !req.force_relay {
                             if let (Some(server_addr), Ok(token)) = (
@@ -2397,11 +2800,55 @@ async fn accept_peer_session(
                         }
                     }
                 }
-                // Wait for Viewer QUIC handshake while keeping masque_relay / ws_relay / relay_route armed so asymmetric fallback converges!
-                let incoming = tokio::time::timeout(Duration::from_secs(10), endpoint.accept())
-                    .await
-                    .map_err(|_| anyhow!("timed out waiting for Viewer QUIC handshake"))?
-                    .ok_or_else(|| anyhow!("QUIC endpoint closed"))?;
+                // Wait for Viewer QUIC handshake while keeping armed relays ready; if direct won
+                // the probe race (so CF edge WS wasn't dialed yet) and no direct QUIC arrives
+                // within 2.2s, lazily escalate Host to CF edge WS so asymmetric QUIC fallback converges!
+                let incoming = if won_path.route != RouteKind::RelayBackup
+                    && host_has_edge_free_relay
+                    && !req.force_relay
+                    && !mux_handle.has_ws_relay()
+                {
+                    match tokio::time::timeout(Duration::from_millis(2200), endpoint.accept()).await
+                    {
+                        Ok(inc) => inc.ok_or_else(|| anyhow!("QUIC endpoint closed"))?,
+                        Err(_) => {
+                            if let (Some(grant), Some(s16)) = (relay_grant.as_ref(), sid16) {
+                                if let Ok(cf_handle) = connect_cf_ws_relay(
+                                    &grant.relay_tls_addr,
+                                    'h',
+                                    Duration::from_millis(2500),
+                                    mux_handle.ws_inbound_sender(),
+                                    Some(mux_handle.clone()),
+                                )
+                                .await
+                                {
+                                    mux_handle.set_relay_route(None);
+                                    mux_handle.set_ws_relay(Some(qlink_net::mux::WsRelayRoute {
+                                        sig_tx: cf_handle.sender.clone(),
+                                        session_id_16: s16,
+                                        virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                    }));
+                                    *cf_relay_slot
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(cf_handle);
+                                    tracing::info!(
+                                        session_id = %req.session_id,
+                                        "Host: no direct QUIC arrived within 2.2s; armed CF edge WS fallback"
+                                    );
+                                }
+                            }
+                            tokio::time::timeout(Duration::from_millis(7800), endpoint.accept())
+                                .await
+                                .map_err(|_| anyhow!("timed out waiting for Viewer QUIC handshake"))?
+                                .ok_or_else(|| anyhow!("QUIC endpoint closed"))?
+                        }
+                    }
+                } else {
+                    tokio::time::timeout(Duration::from_secs(10), endpoint.accept())
+                        .await
+                        .map_err(|_| anyhow!("timed out waiting for Viewer QUIC handshake"))?
+                        .ok_or_else(|| anyhow!("QUIC endpoint closed"))?
+                };
                 let c = incoming.await.map_err(|e| anyhow!(e))?;
                 let actual_remote = unwrap_v4_mapped(c.remote_address());
                 let effective_ack_profile = if actual_remote == RELAY_VIRTUAL_PEER_V4 {
@@ -2445,6 +2892,18 @@ async fn accept_peer_session(
             }
         }
     };
+
+    // Promote this established QUIC connection into the active viewer registry so any future
+    // reconnect from the same viewer immediately evicts us (and if a newer reconnect
+    // already superseded us during handshake, abort cleanly now!).
+    if !session_registry.promote_established(
+        &reg_viewer_id,
+        req.tools_only,
+        &req.session_id,
+        HostPeerCloseHandle(conn.clone()),
+    ) {
+        return Err(anyhow!("session superseded by newer reconnect during handshake"));
+    }
 
     // Accept Control Stream 0 opened by Viewer.
     let (mut ctrl_send, mut ctrl_recv) =
@@ -3792,6 +4251,7 @@ async fn accept_peer_session(
         supports_sliding_rlnc,
         rlnc_encoder,
         assist_bootstrap_only,
+        _active_session_guard: Some(active_session_guard),
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -3853,12 +4313,14 @@ impl HostDirectLanListener {
 
         let task_mux = mux_handle.clone();
         let host_pubkey = identity.public_key_bytes();
+        let session_registry = session_registry_for_host(host_pubkey);
         let task = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let peer_tx = peer_tx.clone();
                 let assist = assist_code.clone();
                 let ep_clone = endpoint.clone();
                 let mux_clone = task_mux.clone();
+                let reg_clone = session_registry.clone();
                 tokio::spawn(async move {
                     if let Err(e) = accept_direct_lan_connection(
                         incoming,
@@ -3867,6 +4329,7 @@ impl HostDirectLanListener {
                         assist,
                         host_pubkey,
                         lan_ack_profile,
+                        reg_clone,
                         peer_tx,
                     )
                     .await
@@ -3900,6 +4363,7 @@ impl Drop for HostDirectLanListener {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_direct_lan_connection(
     incoming: quinn::Incoming,
     endpoint: quinn::Endpoint,
@@ -3907,17 +4371,23 @@ async fn accept_direct_lan_connection(
     assist_code: String,
     host_pubkey: [u8; 32],
     lan_ack_profile: AckPathProfile,
+    session_registry: ActiveViewerSessionRegistry,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
+    static LAN_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
         .map_err(|_| anyhow!("direct LAN QUIC handshake timed out"))??;
-    if qlink_net::identity::extract_peer_ed25519_pubkey(&conn) == Some(host_pubkey) {
+    let viewer_pubkey = qlink_net::identity::extract_peer_ed25519_pubkey(&conn);
+    if viewer_pubkey == Some(host_pubkey) {
         conn.close(1u32.into(), b"self-control rejected");
         return Err(anyhow!("direct LAN self-control connection rejected"));
     }
-    let session_id = format!("lan-direct-{}", now_ms());
-    let qlog_handle = spawn_qlog_sampler(&conn, "host-lan", &session_id, lan_ack_profile);
+    let session_id = format!(
+        "lan-direct-{}-{}",
+        now_ms(),
+        LAN_SESSION_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+    );
     let peer_addr = unwrap_v4_mapped(conn.remote_address());
 
     let (mut ctrl_send, mut ctrl_recv) =
@@ -3975,6 +4445,30 @@ async fn accept_direct_lan_connection(
         conn.close(1u32.into(), b"invalid assist code");
         return Err(anyhow!("direct LAN assist code authentication failed"));
     }
+
+    // Direct LAN sessions join the same host `ActiveViewerSessionRegistry` ONLY AFTER assist-code
+    // authentication succeeds, so invalid auth never kills a live session while valid non-`tools_only`
+    // reconnects preempt stale signaling or LAN sessions without disturbing `tools_only` peers.
+    let tools_only = qlink_net::identity::is_file_tools_connection(&conn);
+    let lan_reg_viewer_id = viewer_pubkey
+        .map(|pk| qlink_net::identity::derive_device_id(&pk))
+        .unwrap_or_else(|| format!("LAN-{peer_addr}"));
+    let _ = session_registry.evict_and_reserve(&lan_reg_viewer_id, tools_only, session_id.clone());
+    let active_session_guard = ActiveSessionCleanup {
+        registry: session_registry.clone(),
+        viewer_device_id: lan_reg_viewer_id.clone(),
+        tools_only,
+        session_id: session_id.clone(),
+    };
+    if !session_registry.promote_established(
+        &lan_reg_viewer_id,
+        tools_only,
+        &session_id,
+        HostPeerCloseHandle(conn.clone()),
+    ) {
+        return Err(anyhow!("direct LAN session superseded by newer reconnect"));
+    }
+    let qlog_handle = spawn_qlog_sampler(&conn, "host-lan", &session_id, lan_ack_profile);
 
     let (out_tx, mut out_rx) = mpsc::channel::<ControlMessage>(128);
     let (in_tx, in_rx) = mpsc::channel::<ControlMessage>(256);
@@ -4246,6 +4740,7 @@ async fn accept_direct_lan_connection(
         supports_sliding_rlnc,
         rlnc_encoder,
         assist_bootstrap_only: Arc::new(AtomicBool::new(false)),
+        _active_session_guard: Some(active_session_guard),
     };
     let _ = peer_tx.send(peer).await;
     Ok(())
@@ -4426,6 +4921,7 @@ mod relay_negotiation_tests {
             }
         }
 
+        let _env_lock = DIRECT_LAN_QLOG_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("qlink_core_qlog_lan_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4676,5 +5172,141 @@ mod relay_negotiation_tests {
             112 * 1024,
         );
         assert!(r_pframe <= 0.50 + 1e-6);
+    }
+
+    #[tokio::test]
+    async fn active_viewer_session_registry_evicts_stale_same_viewer_without_touching_bulk_or_other_viewers() {
+        let reg = ActiveViewerSessionRegistry::default();
+
+        // Reserve primary session s1 for viewer A (with hyphen/case formatting variation).
+        assert_eq!(reg.evict_and_reserve("abc-123", false, "s1".into()), None);
+        let s1_aborted = Arc::new(AtomicBool::new(false));
+        let s1_flag = s1_aborted.clone();
+        let s1_task = tokio::spawn(async move {
+            struct MarkOnDrop(Arc<AtomicBool>);
+            impl Drop for MarkOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+            let _mark = MarkOnDrop(s1_flag);
+            std::future::pending::<()>().await;
+        });
+        reg.attach_handshake_abort("ABC123", false, "s1", s1_task.abort_handle());
+
+        // Companion bulk session (`tools_only = true`) for viewer A MUST NOT evict primary s1.
+        assert_eq!(reg.evict_and_reserve("ABC123", true, "bulk1".into()), None);
+        tokio::task::yield_now().await;
+        assert!(!s1_aborted.load(AtomicOrdering::SeqCst));
+
+        // Different viewer B MUST NOT evict viewer A.
+        assert_eq!(reg.evict_and_reserve("DEF456", false, "s_other".into()), None);
+        tokio::task::yield_now().await;
+        assert!(!s1_aborted.load(AtomicOrdering::SeqCst));
+
+        // Viewer A reconnects primary session (s2): MUST immediately evict s1!
+        assert_eq!(
+            reg.evict_and_reserve("abc 123", false, "s2".into()),
+            Some("s1".into())
+        );
+        let _ = s1_task.await;
+        assert!(
+            s1_aborted.load(AtomicOrdering::SeqCst),
+            "stale prior handshake must be aborted immediately on reconnect"
+        );
+
+        // Old s1 unregistering late MUST NOT erase the newer s2 entry!
+        reg.unregister_if_matching("ABC123", false, "s1");
+        assert_eq!(
+            reg.evict_and_reserve("ABC123", false, "s3".into()),
+            Some("s2".into()),
+            "late drop of s1 must never remove newer session s2 from registry"
+        );
+    }
+
+    static DIRECT_LAN_QLOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn direct_lan_shares_session_registry_and_failed_auth_never_evicts_live_session() {
+        let _env_lock = DIRECT_LAN_QLOG_LOCK.lock().await;
+        let host_id = DeviceIdentity::generate();
+        let viewer_id = DeviceIdentity::generate();
+        let shared_reg = session_registry_for_host(host_id.public_key_bytes());
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let assist_code = "TEST-REG-99".to_string();
+        let listener = HostDirectLanListener::bind(
+            host_id.clone(),
+            0,
+            None,
+            None,
+            Ipv4Addr::LOCALHOST,
+            assist_code.clone(),
+            peer_tx,
+        )
+        .await
+        .expect("HostDirectLanListener::bind");
+        let port = listener.local_quic_addr().port();
+
+        // Reserve a companion `tools_only = true` session for the same viewer; normal sessions
+        // must NEVER evict it.
+        assert_eq!(
+            shared_reg.evict_and_reserve(&viewer_id.device_id, true, "bulk-companion".into()),
+            None
+        );
+
+        // 1. Valid direct LAN session 1 establishes and registers in the shared host registry.
+        let good_target = qlink_net::lan_discovery::parse_direct_lan_target(
+            &format!("127.0.0.1:{port}"),
+            &assist_code,
+        )
+        .unwrap();
+        let _viewer1 = crate::viewer::ViewerSession::connect_direct_lan(&viewer_id, good_target.clone())
+            .await
+            .expect("first direct LAN session must succeed");
+        let host_peer1 = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .unwrap()
+            .expect("host_peer1 accepted");
+        assert!(host_peer1.conn.close_reason().is_none());
+
+        // 2. Rejected direct LAN auth (wrong assist code) MUST NOT emit a HostPeer OR evict host_peer1!
+        let bad_target = qlink_net::lan_discovery::parse_direct_lan_target(
+            &format!("127.0.0.1:{port}"),
+            "WRONG-CODE-00",
+        )
+        .unwrap();
+        let _bad_viewer = crate::viewer::ViewerSession::connect_direct_lan(&viewer_id, bad_target).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), peer_rx.recv())
+                .await
+                .is_err(),
+            "wrong assist code must be rejected by host and never yield a HostPeer"
+        );
+        assert!(
+            host_peer1.conn.close_reason().is_none(),
+            "failed direct LAN auth must NEVER evict live session"
+        );
+
+        // 3. Valid direct LAN reconnect from the same viewer MUST immediately evict host_peer1!
+        let _viewer2 = crate::viewer::ViewerSession::connect_direct_lan(&viewer_id, good_target)
+            .await
+            .expect("second direct LAN session must succeed");
+        let host_peer2 = tokio::time::timeout(Duration::from_secs(3), peer_rx.recv())
+            .await
+            .unwrap()
+            .expect("host_peer2 accepted");
+        assert!(
+            host_peer1.conn.close_reason().is_some(),
+            "valid direct LAN reconnect must preempt prior session in shared registry"
+        );
+        assert!(host_peer2.conn.close_reason().is_none());
+
+        // 4. Companion `tools_only = true` session must still be intact in the shared registry.
+        assert_eq!(
+            shared_reg.evict_and_reserve(&viewer_id.device_id, true, "bulk-check".into()),
+            Some("bulk-companion".into()),
+            "non-tools_only LAN sessions must never disturb tools_only companion sessions"
+        );
+        shared_reg.unregister_if_matching(&viewer_id.device_id, true, "bulk-check");
     }
 }

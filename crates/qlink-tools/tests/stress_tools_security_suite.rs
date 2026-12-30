@@ -186,6 +186,7 @@ async fn stress_tools_viewer_protocol_isolation_file_20x_conpty_and_port_forward
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )
@@ -203,6 +204,7 @@ async fn stress_tools_viewer_protocol_isolation_file_20x_conpty_and_port_forward
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )

@@ -86,7 +86,9 @@ interface SettingsViewProps {
   token: string;
   localInfo: LocalDeviceInfo | null;
   allowPureRelay?: boolean;
+  allowCfRelay?: boolean;
   onAllowPureRelayChanged?: (allow: boolean) => void;
+  onAllowCfRelayChanged?: (allow: boolean) => void;
   initialTab?: SettingsTab;
   onUpdatePrefs: (patch: Partial<Prefs>, applyHost?: boolean) => Promise<void> | void;
   onResetDefaults: () => void;
@@ -106,8 +108,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   token,
   localInfo,
-  allowPureRelay = true,
+  allowPureRelay = false,
+  allowCfRelay = false,
   onAllowPureRelayChanged,
+  onAllowCfRelayChanged,
   initialTab = "general",
   onUpdatePrefs,
   onResetDefaults,
@@ -155,7 +159,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [netDiag, setNetDiag] = useState<NetworkDiagReport | null>(null);
   const [diagRunning, setDiagRunning] = useState(false);
   const [diagExporting, setDiagExporting] = useState(false);
-  const [relayPolicyBusy, setRelayPolicyBusy] = useState(false);
+  const [pureRelayBusy, setPureRelayBusy] = useState(false);
+  const [cfRelayBusy, setCfRelayBusy] = useState(false);
 
   const refreshVddStatus = async () => {
     setVddBusy(true);
@@ -257,6 +262,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setHealth(h);
       if (typeof h.allow_pure_relay === "boolean") {
         onAllowPureRelayChanged?.(h.allow_pure_relay);
+      }
+      if (typeof h.allow_cf_relay === "boolean") {
+        onAllowCfRelayChanged?.(h.allow_cf_relay);
       }
     } catch {
       setHealth(null);
@@ -1753,22 +1761,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              {isAdminUser(user) ? (
-                <>
+              {!isAdminUser(user) && (
+                <div className="set-item">
+                  <div className="set-item-left">
+                    <span className="set-icon">
+                      <Server size={17} />
+                    </span>
+                    <div className="set-meta">
+                      <div className="set-title">节点配置</div>
+                      <div className="set-sub">官方加密加速节点</div>
+                    </div>
+                  </div>
+                  <span className="pill-status ok">官方节点</span>
+                </div>
+              )}
+            </div>
+
+            {isAdminUser(user) && (
+              <>
+                <div
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "var(--text-3)",
+                    padding: "4px 6px 0",
+                    letterSpacing: "0.02em",
+                  }}
+                >
+                  管理员
+                </div>
+                <div className="set-card">
                   <div className="set-item">
                     <div className="set-item-left">
                       <span className="set-icon">
                         <Shield size={17} />
                       </span>
                       <div className="set-meta">
-                        <div className="set-title">全局纯服务器中转（管理员）</div>
-                        <div className="set-sub">关闭后停用全网中转</div>
+                        <div className="set-title">阿里中转</div>
+                        <div className="set-sub">关闭后仅保留打洞</div>
                       </div>
                     </div>
                     <div className="set-item-right">
                       <button
-                        disabled={relayPolicyBusy}
+                        disabled={pureRelayBusy}
                         className={`switch ${(health?.allow_pure_relay ?? allowPureRelay) ? "on" : ""}`}
+                        aria-label="阿里中转"
                         onClick={async () => {
                           if (!token) {
                             onToast("请先登录管理员账号");
@@ -1776,9 +1813,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           }
                           const cur = health?.allow_pure_relay ?? allowPureRelay;
                           const target = !cur;
-                          setRelayPolicyBusy(true);
+                          setPureRelayBusy(true);
                           try {
-                            const res = await hubSetRelayPolicy(prefs.hubHttp, token, target);
+                            const res = await hubSetRelayPolicy(prefs.hubHttp, token, {
+                              allow_pure_relay: target,
+                            });
                             const nextAllow = Boolean(res.allow_pure_relay);
                             setHealth((prev) =>
                               prev ? { ...prev, allow_pure_relay: nextAllow } : prev
@@ -1787,13 +1826,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             if (!nextAllow && prefs.forceRelay) {
                               void onUpdatePrefs({ forceRelay: false });
                             }
-                            onToast(
-                              nextAllow ? "已开启全网纯服务器中转" : "已关闭纯服务器中转"
-                            );
+                            onToast(nextAllow ? "已开启阿里中转" : "已关闭阿里中转");
                           } catch (e: unknown) {
                             onToast(`切换失败: ${e instanceof Error ? e.message : String(e)}`);
                           } finally {
-                            setRelayPolicyBusy(false);
+                            setPureRelayBusy(false);
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="set-item">
+                    <div className="set-item-left">
+                      <span className="set-icon">
+                        <Globe size={17} />
+                      </span>
+                      <div className="set-meta">
+                        <div className="set-title">边缘中转</div>
+                        <div className="set-sub">直连失败自动协助</div>
+                      </div>
+                    </div>
+                    <div className="set-item-right">
+                      <button
+                        disabled={cfRelayBusy}
+                        className={`switch ${(health?.allow_cf_relay ?? allowCfRelay) ? "on" : ""}`}
+                        aria-label="边缘中转"
+                        onClick={async () => {
+                          if (!token) {
+                            onToast("请先登录管理员账号");
+                            return;
+                          }
+                          const cur = health?.allow_cf_relay ?? allowCfRelay;
+                          const target = !cur;
+                          setCfRelayBusy(true);
+                          try {
+                            const res = await hubSetRelayPolicy(prefs.hubHttp, token, {
+                              allow_cf_relay: target,
+                            });
+                            const nextAllow = Boolean(res.allow_cf_relay);
+                            setHealth((prev) =>
+                              prev ? { ...prev, allow_cf_relay: nextAllow } : prev
+                            );
+                            onAllowCfRelayChanged?.(nextAllow);
+                            onToast(nextAllow ? "已开启边缘中转" : "已关闭边缘中转");
+                          } catch (e: unknown) {
+                            onToast(`切换失败: ${e instanceof Error ? e.message : String(e)}`);
+                          } finally {
+                            setCfRelayBusy(false);
                           }
                         }}
                       />
@@ -1801,7 +1881,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
 
                   <div className="set-item is-stacked">
-                    <div className="set-title">节点配置（管理员）</div>
+                    <div className="set-title">节点配置</div>
                     <div className="inline-row">
                       <input
                         className="input mono"
@@ -1834,22 +1914,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </button>
                     </div>
                   </div>
-                </>
-              ) : (
-                <div className="set-item">
-                  <div className="set-item-left">
-                    <span className="set-icon">
-                      <Server size={17} />
-                    </span>
-                    <div className="set-meta">
-                      <div className="set-title">节点配置</div>
-                      <div className="set-sub">官方加密加速节点</div>
-                    </div>
-                  </div>
-                  <span className="pill-status ok">官方节点</span>
                 </div>
-              )}
-            </div>
+              </>
+            )}
           </div>
         )}
       </div>

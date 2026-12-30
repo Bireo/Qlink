@@ -8,6 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use qlink_proto::signaling::{Ping, Pong, SignalBody, SignalEnvelope};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PHYSICAL_BYPASS_TCP_TIMEOUT: Duration = Duration::from_secs(2);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT_MS: u64 = 35_000;
 
@@ -302,15 +304,132 @@ pub(crate) async fn open_proxied_tcp(proxy: &ParsedProxy, target_host: &str, tar
     }
 }
 
+pub(crate) fn should_attempt_physical_tcp_bypass(
+    ws_url: &str,
+    has_explicit_proxy: bool,
+    bypass_if_index: Option<u32>,
+    overlay_enabled: bool,
+) -> Option<u32> {
+    if has_explicit_proxy || overlay_enabled {
+        return None;
+    }
+    let if_idx = bypass_if_index?;
+    let (host, _) = parse_ws_host_port(ws_url)?;
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return None;
+    }
+    Some(if_idx)
+}
+
+pub(crate) fn filter_physical_bypass_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs
+        .into_iter()
+        .filter(|sa| match sa.ip() {
+            IpAddr::V4(v4) => !crate::nic::is_filtered_virtual_v4(v4) && !v4.is_loopback(),
+            IpAddr::V6(v6) => !v6.is_loopback(),
+        })
+        .collect()
+}
+
+pub(crate) fn sort_physical_bypass_addrs(addrs: &mut [SocketAddr], has_public_v6: bool) {
+    if !has_public_v6 {
+        addrs.sort_by_key(|sa| sa.is_ipv6());
+    }
+}
+
+#[cfg(windows)]
+fn pin_tcp_socket_to_interface(
+    sock: &tokio::net::TcpSocket,
+    if_index: u32,
+    is_v6: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_UNICAST_IF: i32 = 31;
+
+    let raw = sock.as_raw_socket() as usize;
+    let rc = if is_v6 {
+        let v6_idx = if_index;
+        unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                (&v6_idx as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        }
+    } else {
+        let v4_idx = if_index.to_be();
+        unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&v4_idx as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn open_physical_bypass_tcp(
+    host: &str,
+    port: u16,
+    if_index: u32,
+) -> Result<tokio::net::TcpStream> {
+    let resolved: Vec<SocketAddr> =
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| anyhow!("DNS lookup timed out for physical TCP bypass"))??
+            .collect();
+    let mut candidates = filter_physical_bypass_addrs(resolved);
+    sort_physical_bypass_addrs(&mut candidates, crate::nic::local_has_public_v6());
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "no non-virtual IP resolved for physical TCP bypass (likely Fake-IP DNS)"
+        ));
+    }
+    let mut last_err = anyhow!("no candidate connected");
+    for addr in candidates.into_iter().take(4) {
+        let sock = match addr {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        pin_tcp_socket_to_interface(&sock, if_index, addr.is_ipv6())?;
+        match tokio::time::timeout(PHYSICAL_BYPASS_TCP_TIMEOUT, sock.connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last_err = anyhow!("physical TCP connect to {addr} failed: {e}"),
+            Err(_) => last_err = anyhow!("physical TCP connect to {addr} timed out"),
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn connect_signaling(
     ws_url: &str,
 ) -> Result<(SignalSender, mpsc::Receiver<SignalClientEvent>)> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let explicit_proxy = parse_proxy_env(ws_url);
     let (ws_stream, _) = if let (Some(proxy), Some((thost, tport))) =
-        (parse_proxy_env(ws_url), parse_ws_host_port(ws_url))
+        (explicit_proxy.as_ref(), parse_ws_host_port(ws_url))
     {
         tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let tcp = open_proxied_tcp(&proxy, &thost, tport).await?;
+            let tcp = open_proxied_tcp(proxy, &thost, tport).await?;
             let (ws, resp) = tokio_tungstenite::client_async_tls(ws_url, tcp)
                 .await
                 .map_err(|e| anyhow!("proxied WS handshake failed: {e}"))?;
@@ -319,13 +438,79 @@ pub async fn connect_signaling(
         .await
         .map_err(|_| anyhow!("signaling proxy WS connect timeout"))??
     } else {
-        tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(ws_url, None, true),
-        )
+        // On Windows with Mihomo/Clash TUN hijacking default route and no explicit proxy,
+        // pin outgoing signaling TCP to the exact same physical NIC as UDP STUN/QAD/P2P so
+        // TCP signaling and UDP hole-punching never split across TUN vs physical egress.
+        #[cfg(windows)]
+        let bypass_attempt = {
+            let overlay_enabled = crate::nic::OverlayNicPolicy::from_env().is_enabled();
+            if let (Some(if_idx), Some((thost, tport))) = (
+                should_attempt_physical_tcp_bypass(
+                    ws_url,
+                    false,
+                    crate::nic::tun_bypass_if_index(),
+                    overlay_enabled,
+                ),
+                parse_ws_host_port(ws_url),
+            ) {
+                match tokio::time::timeout(CONNECT_TIMEOUT, async {
+                    let tcp = open_physical_bypass_tcp(&thost, tport, if_idx).await?;
+                    let (ws, resp) = tokio_tungstenite::client_async_tls(ws_url, tcp)
+                        .await
+                        .map_err(|e| anyhow!("physical-bypass WS handshake failed: {e}"))?;
+                    Ok::<_, anyhow::Error>((ws, resp))
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => {
+                        tracing::info!(
+                            if_index = if_idx,
+                            host = %thost,
+                            "Connected signaling TCP/WS via physical NIC bypass (unified with UDP)"
+                        );
+                        Some(pair)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            if_index = if_idx,
+                            host = %thost,
+                            error = %e,
+                            "Physical NIC TCP signaling bypass failed; falling back to default system route"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            if_index = if_idx,
+                            host = %thost,
+                            "Physical NIC TCP signaling bypass timed out; falling back to default system route"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let bypass_attempt: Option<(
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::handshake::client::Response,
+        )> = None;
+
+        if let Some(pair) = bypass_attempt {
+            pair
+        } else {
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                tokio_tungstenite::connect_async_with_config(ws_url, None, true),
+            )
             .await
             .map_err(|_| anyhow!("signaling WS connect timeout"))?
             .map_err(|e| anyhow!("signaling WS connect failed: {e}"))?
+        }
     };
 
     let (mut write, mut read) = ws_stream.split();
@@ -515,5 +700,77 @@ mod tests {
             !sender.try_send_ws_relay(&sid, b"overflow"),
             "WS relay queue must cap buffered frames to prevent TCP-over-TCP bufferbloat"
         );
+    }
+
+    #[test]
+    fn physical_tcp_bypass_decision_and_fake_ip_filtering() {
+        use super::{
+            filter_physical_bypass_addrs, should_attempt_physical_tcp_bypass,
+            sort_physical_bypass_addrs, PHYSICAL_BYPASS_TCP_TIMEOUT,
+        };
+        use std::net::SocketAddr;
+
+        assert_eq!(PHYSICAL_BYPASS_TCP_TIMEOUT, std::time::Duration::from_secs(2));
+
+        assert_eq!(
+            should_attempt_physical_tcp_bypass("wss://hub.qlinkapp.top/ws", false, Some(12), false),
+            Some(12)
+        );
+        assert_eq!(
+            should_attempt_physical_tcp_bypass("wss://hub.qlinkapp.top/ws", true, Some(12), false),
+            None,
+            "explicit user proxy must disable physical NIC bypass"
+        );
+        assert_eq!(
+            should_attempt_physical_tcp_bypass("wss://hub.qlinkapp.top/ws", false, Some(12), true),
+            None,
+            "overlay NIC policy must disable physical NIC bypass"
+        );
+        assert_eq!(
+            should_attempt_physical_tcp_bypass("ws://127.0.0.1:9000/ws", false, Some(12), false),
+            None,
+            "loopback hub must never bind physical NIC"
+        );
+        assert_eq!(
+            should_attempt_physical_tcp_bypass("wss://hub.qlinkapp.top/ws", false, None, false),
+            None
+        );
+
+        let mixed: Vec<SocketAddr> = vec![
+            "198.18.0.5:443".parse().unwrap(),
+            "100.64.0.1:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            "8.156.41.13:443".parse().unwrap(),
+            "[2408:4000::1]:443".parse().unwrap(),
+        ];
+        let filtered = filter_physical_bypass_addrs(mixed);
+        assert_eq!(
+            filtered,
+            vec![
+                "8.156.41.13:443".parse::<SocketAddr>().unwrap(),
+                "[2408:4000::1]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        let v6_first_orig: Vec<SocketAddr> = vec![
+            "[2408:4000::1]:443".parse().unwrap(),
+            "[2408:4000::2]:443".parse().unwrap(),
+            "8.156.41.13:443".parse().unwrap(),
+            "8.156.41.14:443".parse().unwrap(),
+        ];
+        let mut no_v6 = v6_first_orig.clone();
+        sort_physical_bypass_addrs(&mut no_v6, false);
+        assert_eq!(
+            no_v6,
+            vec![
+                "8.156.41.13:443".parse::<SocketAddr>().unwrap(),
+                "8.156.41.14:443".parse::<SocketAddr>().unwrap(),
+                "[2408:4000::1]:443".parse::<SocketAddr>().unwrap(),
+                "[2408:4000::2]:443".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        let mut with_v6 = v6_first_orig.clone();
+        sort_physical_bypass_addrs(&mut with_v6, true);
+        assert_eq!(with_v6, v6_first_orig);
     }
 }

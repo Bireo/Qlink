@@ -198,11 +198,29 @@ enum MobileFileAgent {
         return p == rootPath || p.hasPrefix(rootPath + "/")
     }
 
-    // MARK: - Foreground Long-Poll Agent Loop
+    // MARK: - Foreground Pure P2P File Host + Control Loop
 
-    static func runLoop(hubHttp: String, token: String, deviceId: String) async {
+    static func runLoop(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        bridge: QlinkBridge? = nil
+    ) async {
         guard !token.isEmpty, !deviceId.isEmpty else { return }
-        _ = documentsRoot()
+        let rootURL = documentsRoot()
+        let wsUrl = HubAccountClient.httpToWs(hubHttp)
+        if let bridge {
+            _ = await MainActor.run {
+                bridge.enableFileHost(hubUrl: wsUrl, fileRoot: rootURL.path, stunAddr: nil)
+            }
+        }
+        defer {
+            if let bridge {
+                Task { @MainActor in
+                    bridge.disableFileHost()
+                }
+            }
+        }
         let base = HubAccountClient.normalizeHttp(hubHttp)
         let pollUrlStr = "\(base)/api/mobile-files/poll?device_id=\(encodeQueryValue(deviceId))"
         guard let pollURL = URL(string: pollUrlStr) else { return }
@@ -220,13 +238,11 @@ enum MobileFileAgent {
                 if Task.isCancelled { break }
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
-                if status == 404 {
-                    // Older Hub without /api/mobile-files routes; stop quietly.
-                    break
-                }
-                if status == 401 {
-                    // Token invalid or expired; wait before exiting/retrying.
-                    break
+                if status == 404 || status == 401 {
+                    // Older Hub without /api/mobile-files routes or invalid/expired token:
+                    // back off and keep the pure-P2P QUIC file host alive until cancelled.
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    continue
                 }
                 if status == 403 {
                     // Device may not be bound yet; back off briefly and retry.
@@ -348,85 +364,14 @@ enum MobileFileAgent {
                 await sendReply(hubHttp: hubHttp, token: token, reqId: cmd.req_id, error: error.localizedDescription)
             }
 
-        case "push_file":
+        case "push_file", "pull_file":
             let transferId = (cmd.transfer_id?.isEmpty == false) ? cmd.transfer_id! : cmd.req_id
-            do {
-                let (fileURL, _) = try resolveSafeURL(cmd.path, allowRoot: false)
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir) else {
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: "文件不存在")
-                    return
-                }
-                guard !isDir.boolValue else {
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: "暂不支持直接下载文件夹")
-                    return
-                }
-                let base = HubAccountClient.normalizeHttp(hubHttp)
-                let urlStr = "\(base)/api/mobile-files/transfer/\(encodePathSegment(transferId))"
-                guard let url = URL(string: urlStr) else {
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: "无效的传输地址")
-                    return
-                }
-                var req = URLRequest(url: url, timeoutInterval: 300)
-                req.httpMethod = "POST"
-                req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                let (data, resp) = try await transferSession.upload(for: req, fromFile: fileURL)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 500
-                if !(200...299).contains(status) {
-                    let msg = parseErrorMessage(from: data) ?? "发送文件失败 (\(status))"
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: msg)
-                }
-            } catch {
-                await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: error.localizedDescription)
-            }
-
-        case "pull_file":
-            let transferId = (cmd.transfer_id?.isEmpty == false) ? cmd.transfer_id! : cmd.req_id
-            do {
-                let rawName = (cmd.name ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "\\", with: "_")
-                guard !rawName.isEmpty, rawName != ".", rawName != ".." else {
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: "无效文件名")
-                    return
-                }
-                let (dirURL, displayDir) = try resolveSafeURL(cmd.dir, allowRoot: true)
-                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-                let destRel = displayDir == "/" ? "/\(rawName)" : "\(displayDir)/\(rawName)"
-                let (destURL, _) = try resolveSafeURL(destRel, allowRoot: false)
-
-                let base = HubAccountClient.normalizeHttp(hubHttp)
-                let urlStr = "\(base)/api/mobile-files/transfer/\(encodePathSegment(transferId))"
-                guard let url = URL(string: urlStr) else {
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: "无效的传输地址")
-                    return
-                }
-                var req = URLRequest(url: url, timeoutInterval: 300)
-                req.httpMethod = "GET"
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-
-                let (tmpURL, resp) = try await transferSession.download(for: req)
-                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 500
-                guard (200...299).contains(status) else {
-                    let errData = (try? Data(contentsOf: tmpURL)) ?? Data()
-                    let msg = parseErrorMessage(from: errData) ?? "接收文件失败 (\(status))"
-                    await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: msg)
-                    return
-                }
-
-                let fm = FileManager.default
-                if fm.fileExists(atPath: destURL.path) {
-                    try fm.removeItem(at: destURL)
-                }
-                try fm.moveItem(at: tmpURL, to: destURL)
-                let bytes = (try? fm.attributesOfItem(atPath: destURL.path)[.size] as? UInt64) ?? 0
-                await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, bytes: bytes)
-            } catch {
-                await sendReply(hubHttp: hubHttp, token: token, transferId: transferId, error: error.localizedDescription)
-            }
+            await sendReply(
+                hubHttp: hubHttp,
+                token: token,
+                transferId: transferId,
+                error: "手机互传已升级为纯 P2P QUIC 直连，不再经过阿里云服务器转发"
+            )
 
         default:
             await sendReply(hubHttp: hubHttp, token: token, reqId: cmd.req_id, error: "不支持的文件操作: \(cmd.op)")
@@ -538,31 +483,8 @@ enum MobileFileAgent {
         remotePath: String,
         destinationURL: URL
     ) async throws -> UInt64 {
-        let base = HubAccountClient.normalizeHttp(hubHttp)
-        let urlStr = "\(base)/api/mobile-files/download?target_device_id=\(encodeQueryValue(targetDeviceId))&path=\(encodeQueryValue(remotePath))"
-        guard let url = URL(string: urlStr) else {
-            throw makeError("无效的下载地址")
-        }
-        var req = URLRequest(url: url, timeoutInterval: 300)
-        req.httpMethod = "GET"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-
-        let (tmpURL, response) = try await transferSession.download(for: req)
-        defer { try? FileManager.default.removeItem(at: tmpURL) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 500
-        guard (200...299).contains(status) else {
-            let errData = (try? Data(contentsOf: tmpURL)) ?? Data()
-            throw makeError(parseErrorMessage(from: errData) ?? "下载失败 (\(status))", code: status)
-        }
-
-        let fm = FileManager.default
-        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        try fm.moveItem(at: tmpURL, to: destinationURL)
-        return (try? fm.attributesOfItem(atPath: destinationURL.path)[.size] as? UInt64) ?? 0
+        _ = (hubHttp, token, targetDeviceId, remotePath, destinationURL)
+        throw makeError("手机互传已升级为纯 P2P QUIC 直连，请升级客户端后使用直连传输", code: 410)
     }
 
     @discardableResult
@@ -574,29 +496,8 @@ enum MobileFileAgent {
         fileName: String,
         localFileURL: URL
     ) async throws -> UInt64 {
-        let base = HubAccountClient.normalizeHttp(hubHttp)
-        let urlStr = "\(base)/api/mobile-files/upload?target_device_id=\(encodeQueryValue(targetDeviceId))&dir=\(encodeQueryValue(remoteDir))&name=\(encodeQueryValue(fileName))"
-        guard let url = URL(string: urlStr) else {
-            throw makeError("无效的上传地址")
-        }
-        var req = URLRequest(url: url, timeoutInterval: 300)
-        req.httpMethod = "POST"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-
-        let (data, response) = try await transferSession.upload(for: req, fromFile: localFileURL)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 500
-        guard (200...299).contains(status) else {
-            throw makeError(parseErrorMessage(from: data) ?? "上传失败 (\(status))", code: status)
-        }
-        if let dto = try? JSONDecoder().decode(UploadResponseDTO.self, from: data) {
-            if let err = dto.error, !err.isEmpty {
-                throw makeError(err)
-            }
-            return dto.bytes ?? 0
-        }
-        return 0
+        _ = (hubHttp, token, targetDeviceId, remoteDir, fileName, localFileURL)
+        throw makeError("手机互传已升级为纯 P2P QUIC 直连，请升级客户端后使用直连传输", code: 410)
     }
 
     // MARK: - Helpers

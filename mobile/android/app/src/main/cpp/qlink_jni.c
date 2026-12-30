@@ -209,6 +209,13 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAllowPureRelay(
     qlink_client_set_allow_pure_relay((QlinkClient *)(uintptr_t)handle, allow == JNI_TRUE);
 }
 
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetAllowCfRelay(JNIEnv *env, jobject thiz, jlong handle, jboolean allow) {
+    (void)env;
+    (void)thiz;
+    if (!handle) return;
+    qlink_client_set_allow_cf_relay((QlinkClient *)(uintptr_t)handle, allow == JNI_TRUE);
+}
+
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetCellularNetwork(JNIEnv *env, jobject thiz, jlong handle, jboolean isCellular) {
     (void)env;
     (void)thiz;
@@ -616,6 +623,21 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
         int32_t rc = qlink_client_file_list(
             (QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap
         );
+        if (rc < -4) {
+            // Rust signalled exact required capacity (-required_bytes) without truncating JSON!
+            size_t needed = (size_t)(-(int64_t)rc);
+            if (needed > cap && needed <= 32u * 1024u * 1024u) {
+                char *bigger = (char *)calloc(1, needed);
+                if (bigger) {
+                    free(buf);
+                    buf = bigger;
+                    cap = needed;
+                    rc = qlink_client_file_list(
+                        (QlinkClient *)(uintptr_t)h, hub, target, path, forceRelay == JNI_TRUE, buf, cap
+                    );
+                }
+            }
+        }
         if (rc >= 0) {
             result = new_jstring_from_utf8(env, buf);
         } else {
@@ -633,6 +655,76 @@ JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileList(
     (*env)->ReleaseStringUTFChars(env, jTarget, target);
     if (jPath) (*env)->ReleaseStringUTFChars(env, jPath, path);
     return result;
+}
+
+JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeListDirPage(
+    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jPath,
+    jint cursor, jint limit, jstring jQuery, jboolean forceRelay
+) {
+    (void)t;
+    if (!h || !jHub || !jTarget) {
+        return (*env)->NewStringUTF(env, "{\"error\":\"invalid arguments\",\"error_kind\":\"io_error\"}");
+    }
+    const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
+    const char *target = (*env)->GetStringUTFChars(env, jTarget, NULL);
+    const char *path = jPath ? (*env)->GetStringUTFChars(env, jPath, NULL) : "";
+    const char *query = jQuery ? (*env)->GetStringUTFChars(env, jQuery, NULL) : "";
+    if (!hub || !target || (jPath && !path) || (jQuery && !query)) {
+        if (hub) (*env)->ReleaseStringUTFChars(env, jHub, hub);
+        if (target) (*env)->ReleaseStringUTFChars(env, jTarget, target);
+        if (jPath && path) (*env)->ReleaseStringUTFChars(env, jPath, path);
+        if (jQuery && query) (*env)->ReleaseStringUTFChars(env, jQuery, query);
+        return (*env)->NewStringUTF(env, "{\"error\":\"out of memory\",\"error_kind\":\"io_error\"}");
+    }
+    char *json_ptr = qlink_client_list_dir_page(
+        (QlinkClient *)(uintptr_t)h,
+        hub,
+        target,
+        path,
+        cursor < 0 ? 0u : (uint32_t)cursor,
+        limit < 0 ? 0u : (uint32_t)limit,
+        query,
+        forceRelay == JNI_TRUE
+    );
+    jstring result = NULL;
+    if (json_ptr) {
+        result = new_jstring_from_utf8(env, json_ptr);
+        qlink_string_free(json_ptr);
+    } else {
+        result = (*env)->NewStringUTF(env, "{\"error\":\"out of memory\",\"error_kind\":\"io_error\"}");
+    }
+    (*env)->ReleaseStringUTFChars(env, jHub, hub);
+    (*env)->ReleaseStringUTFChars(env, jTarget, target);
+    if (jPath) (*env)->ReleaseStringUTFChars(env, jPath, path);
+    if (jQuery) (*env)->ReleaseStringUTFChars(env, jQuery, query);
+    return result;
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeEnableFileHost(
+    JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jFileRoot, jstring jStunAddr
+) {
+    (void)t;
+    if (!h || !jHub || !jFileRoot) return -1;
+    const char *hub = (*env)->GetStringUTFChars(env, jHub, NULL);
+    const char *root = (*env)->GetStringUTFChars(env, jFileRoot, NULL);
+    const char *stun = jStunAddr ? (*env)->GetStringUTFChars(env, jStunAddr, NULL) : NULL;
+    int32_t rc = -1;
+    if (hub && root && (!jStunAddr || stun)) {
+        rc = qlink_client_enable_file_host((QlinkClient *)(uintptr_t)h, hub, root, stun);
+    }
+    if (hub) (*env)->ReleaseStringUTFChars(env, jHub, hub);
+    if (root) (*env)->ReleaseStringUTFChars(env, jFileRoot, root);
+    if (jStunAddr && stun) (*env)->ReleaseStringUTFChars(env, jStunAddr, stun);
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeDisableFileHost(
+    JNIEnv *env, jobject t, jlong h
+) {
+    (void)env;
+    (void)t;
+    if (!h) return;
+    qlink_client_disable_file_host((QlinkClient *)(uintptr_t)h);
 }
 
 JNIEXPORT jstring JNICALL Java_io_qlink_viewer_QlinkNative_nativeFileDownload(

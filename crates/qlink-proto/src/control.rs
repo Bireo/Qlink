@@ -505,6 +505,21 @@ pub struct HostStatus {
     /// rollback (defaults to `false` for `<= v2.2.9` Hosts where `route_kind >= 3` falls through to Direct IPv4).
     #[prost(bool, tag = "31")]
     pub supports_relay_rollback: bool,
+    /// Host application version string (e.g. `"2.3.1"`), empty for legacy `<= v2.3.0` Hosts.
+    #[prost(string, tag = "32")]
+    pub host_app_version: String,
+    /// Host OS platform (`"windows"` | `"macos"` | `"ios"` | `"android"`).
+    #[prost(string, tag = "33")]
+    pub host_os_platform: String,
+    /// True when the Windows Host is running elevated as `LOCAL SYSTEM` (`QlinkHostService`).
+    #[prost(bool, tag = "34")]
+    pub host_running_as_system: bool,
+    /// Optional structured result from the previous remote self-update (`last-update-result.json`).
+    #[prost(string, tag = "35")]
+    pub last_update_result: String,
+    /// Non-empty when desktop capture is blocked (e.g. `"winlogon_requires_service"`).
+    #[prost(string, tag = "36")]
+    pub capture_blocked_reason: String,
 }
 
 /// Authoritative per-session role enforced at the Host protocol layer (`INP-15`, `INP-16`, `VIEW-01..12`).

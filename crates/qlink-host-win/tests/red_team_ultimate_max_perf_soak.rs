@@ -208,6 +208,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )
@@ -369,6 +370,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_identity.device_id.clone(),
                 force_relay: idx % 3 == 2, // Mix Direct + BackupRelay simultaneously!
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(1200),
             },
         )
@@ -533,6 +535,7 @@ async fn red_team_ultimate_max_perf_7peer_endurance_handle_memory_and_viewer_bin
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         true,

@@ -107,18 +107,32 @@ object MobileFileAgent {
         return fallback to !granted
     }
 
+    @Volatile
+    private var activeNativeClient: QlinkNative? = null
+
     @Synchronized
-    fun start(hubHttp: String, token: String, deviceId: String, context: Context) {
+    fun start(
+        hubHttp: String,
+        token: String,
+        deviceId: String,
+        context: Context,
+        nativeClient: QlinkNative? = null,
+    ) {
         val base = HubAccountClient.normalizeHttp(hubHttp)
         if (token.isBlank() || !deviceId.startsWith("QL-")) {
             stop()
             return
         }
-        val key = "$base|$token|$deviceId"
+        val appCtx = context.applicationContext
+        val (root, _) = resolveRootDir(appCtx)
+        val key = "$base|$token|$deviceId|${root.absolutePath}"
         if (runningKey == key && agentJob?.isActive == true) return
         stop()
         runningKey = key
-        val appCtx = context.applicationContext
+        activeNativeClient = nativeClient
+        if (nativeClient != null) {
+            nativeClient.enableFileHost(HubAccountClient.httpToWs(base), root.absolutePath, null)
+        }
         agentJob = scope.launch {
             pollLoop(base, token, deviceId, appCtx)
         }
@@ -127,6 +141,8 @@ object MobileFileAgent {
     @Synchronized
     fun stop() {
         runningKey = ""
+        activeNativeClient?.disableFileHost()
+        activeNativeClient = null
         agentJob?.cancel()
         agentJob = null
         activePollConn.getAndSet(null)?.let { conn ->
@@ -274,114 +290,14 @@ object MobileFileAgent {
                 }
             }
 
-            "push_file" -> {
+            "push_file", "pull_file" -> {
                 if (transferId.isBlank()) return
-                var conn: HttpURLConnection? = null
-                try {
-                    val (root, _) = resolveRootDir(context)
-                    val file = resolveConfined(root, path)
-                    if (!file.exists() || !file.isFile || !file.canRead()) {
-                        postReply(base, token, transferId = transferId, error = "文件不存在或无读取权限")
-                        return
-                    }
-                    val fileLen = file.length()
-                    conn = (URL("$base/api/mobile-files/transfer/${urlEnc(transferId)}").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = TRANSFER_CONNECT_TIMEOUT_MS
-                        readTimeout = TRANSFER_READ_TIMEOUT_MS
-                        doOutput = true
-                        setRequestProperty("Authorization", "Bearer $token")
-                        setRequestProperty("Content-Type", "application/octet-stream")
-                        if (fileLen >= 0L) {
-                            setFixedLengthStreamingMode(fileLen)
-                        } else {
-                            setChunkedStreamingMode(IO_BUF_SIZE)
-                        }
-                    }
-                    conn.outputStream.use { out ->
-                        file.inputStream().use { inp ->
-                            val buf = ByteArray(IO_BUF_SIZE)
-                            while (true) {
-                                val n = inp.read(buf)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                            }
-                            out.flush()
-                        }
-                    }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        val err = extractError(readResponseText(conn, code), "上传流失败 ($code)")
-                        postReply(base, token, transferId = transferId, error = err)
-                    }
-                } catch (e: Throwable) {
-                    postReply(base, token, transferId = transferId, error = e.message ?: "发送文件失败")
-                } finally {
-                    runCatching { conn?.disconnect() }
-                }
-            }
-
-            "pull_file" -> {
-                if (transferId.isBlank()) return
-                var conn: HttpURLConnection? = null
-                var tmpFile: File? = null
-                try {
-                    val (root, _) = resolveRootDir(context)
-                    val safeName = name.trim().replace('/', '_').replace('\\', '_')
-                    if (safeName.isBlank() || safeName == "." || safeName == "..") {
-                        postReply(base, token, transferId = transferId, error = "无效文件名")
-                        return
-                    }
-                    val parentDir = resolveConfined(root, dir)
-                    if (!parentDir.exists() && !parentDir.mkdirs()) {
-                        postReply(base, token, transferId = transferId, error = "无法创建目标目录")
-                        return
-                    }
-                    val relParent = toRelativePath(root.canonicalFile, parentDir.canonicalFile)
-                    val destRel = if (relParent.isEmpty()) safeName else "$relParent/$safeName"
-                    val destFile = resolveConfined(root, destRel)
-                    destFile.parentFile?.mkdirs()
-
-                    conn = (URL("$base/api/mobile-files/transfer/${urlEnc(transferId)}").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = TRANSFER_CONNECT_TIMEOUT_MS
-                        readTimeout = TRANSFER_READ_TIMEOUT_MS
-                        setRequestProperty("Authorization", "Bearer $token")
-                    }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        val err = extractError(readResponseText(conn, code), "拉取文件流失败 ($code)")
-                        postReply(base, token, transferId = transferId, error = err)
-                        return
-                    }
-                    val tmp = File(destFile.parentFile, ".qlink_pull_${System.currentTimeMillis()}_$safeName")
-                    tmpFile = tmp
-                    var total = 0L
-                    conn.inputStream.use { inp ->
-                        tmp.outputStream().use { out ->
-                            val buf = ByteArray(IO_BUF_SIZE)
-                            while (true) {
-                                val n = inp.read(buf)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                total += n
-                            }
-                            out.flush()
-                        }
-                    }
-                    if (destFile.exists()) destFile.delete()
-                    if (!tmp.renameTo(destFile)) {
-                        tmp.copyTo(destFile, overwrite = true)
-                        tmp.delete()
-                    }
-                    tmpFile = null
-                    postReply(base, token, transferId = transferId, bytes = total)
-                } catch (e: Throwable) {
-                    runCatching { tmpFile?.delete() }
-                    postReply(base, token, transferId = transferId, error = e.message ?: "保存文件失败")
-                } finally {
-                    runCatching { conn?.disconnect() }
-                }
+                postReply(
+                    base,
+                    token,
+                    transferId = transferId,
+                    error = "手机互传已升级为纯 P2P QUIC 直连，不再经过阿里云服务器转发",
+                )
             }
 
             else -> {
@@ -574,40 +490,8 @@ object MobileFileAgent {
         remotePath: String,
         destFile: File,
         onProgress: ((Long) -> Unit)? = null,
-    ): Long = withContext(Dispatchers.IO) {
-        val base = HubAccountClient.normalizeHttp(hubHttp)
-        val url = "$base/api/mobile-files/download?target_device_id=${urlEnc(targetDeviceId)}&path=${urlEnc(remotePath)}"
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = TRANSFER_CONNECT_TIMEOUT_MS
-                readTimeout = TRANSFER_READ_TIMEOUT_MS
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw RuntimeException(extractError(readResponseText(conn, code), "下载失败 ($code)"))
-            }
-            destFile.parentFile?.mkdirs()
-            var total = 0L
-            conn.inputStream.use { inp ->
-                destFile.outputStream().use { out ->
-                    val buf = ByteArray(IO_BUF_SIZE)
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        total += n
-                        onProgress?.invoke(total)
-                    }
-                    out.flush()
-                }
-            }
-            total
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+    ): Long {
+        throw UnsupportedOperationException("手机互传已升级为纯 P2P QUIC 直连，不再经过阿里云服务器转发")
     }
 
     suspend fun uploadRemoteMobileFile(
@@ -618,52 +502,8 @@ object MobileFileAgent {
         fileName: String,
         localFile: File,
         onProgress: ((Long) -> Unit)? = null,
-    ): Long = withContext(Dispatchers.IO) {
-        if (!localFile.exists() || !localFile.isFile) {
-            throw IOException("本地文件不存在")
-        }
-        val base = HubAccountClient.normalizeHttp(hubHttp)
-        val url = "$base/api/mobile-files/upload?target_device_id=${urlEnc(targetDeviceId)}&dir=${urlEnc(remoteDir)}&name=${urlEnc(fileName)}"
-        var conn: HttpURLConnection? = null
-        try {
-            val fileLen = localFile.length()
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = TRANSFER_CONNECT_TIMEOUT_MS
-                readTimeout = TRANSFER_READ_TIMEOUT_MS
-                doOutput = true
-                setRequestProperty("Authorization", "Bearer $token")
-                setRequestProperty("Content-Type", "application/octet-stream")
-                if (fileLen >= 0L) {
-                    setFixedLengthStreamingMode(fileLen)
-                } else {
-                    setChunkedStreamingMode(IO_BUF_SIZE)
-                }
-            }
-            var sent = 0L
-            conn.outputStream.use { out ->
-                localFile.inputStream().use { inp ->
-                    val buf = ByteArray(IO_BUF_SIZE)
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        sent += n
-                        onProgress?.invoke(sent)
-                    }
-                    out.flush()
-                }
-            }
-            val code = conn.responseCode
-            val text = readResponseText(conn, code)
-            if (code !in 200..299) {
-                throw RuntimeException(extractError(text, "上传失败 ($code)"))
-            }
-            val json = runCatching { JSONObject(text) }.getOrNull()
-            json?.optLong("bytes", sent) ?: sent
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
+    ): Long {
+        throw UnsupportedOperationException("手机互传已升级为纯 P2P QUIC 直连，不再经过阿里云服务器转发")
     }
 
     private fun postJsonRpc(

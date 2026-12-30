@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Qlink.App" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+
+    <style name="Theme.Qlink.Splash" parent="Theme.Qlink.App">
+        <item name="android:windowBackground">@drawable/launch_screen_bg</item>
+    </style>
+</resources>

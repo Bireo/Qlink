@@ -111,6 +111,7 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )
@@ -237,6 +238,7 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_id.device_id.clone(),
                 force_relay: i % 2 == 1,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(600),
             },
         )
@@ -714,6 +716,7 @@ async fn stress_inp_01_02_03_04_08_11_14_high_freq_mouse_ordered_keys_and_unicod
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(800),
         },
     )

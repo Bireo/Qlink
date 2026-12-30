@@ -276,6 +276,41 @@ enum IOSAutoHideToolbarMode: Int, CaseIterable {
     }
 }
 
+/// Three-stage balanced iOS background lifecycle state:
+/// active -> warmKeepAlive (bounded grace countdown, 0 video) -> zeroPowerSuspended (0 battery) -> autoResuming.
+enum IOSBackgroundSuspendState: Equatable {
+    case active
+    case warmKeepAlive(remainingSec: Int)
+    case zeroPowerSuspended
+    case autoResuming
+}
+
+/// Persisted snapshot of the last active remote session (used by Home cold-launch resume capsule within 15 min).
+struct IOSLastActiveSession: Equatable {
+    let deviceId: String
+    let deviceName: String
+    let timestamp: Double
+}
+
+/// Ephemeral in-container session snapshot restored upon seamless foreground auto-resume.
+struct IOSSessionResumeSnapshot: Equatable {
+    let deviceId: String
+    let deviceName: String
+    let isLandscape: Bool
+    let zoomScale: CGFloat
+    let inputMode: IOSControlInputMode
+}
+
+/// Single-flight finite state machine for UU-style frosted liquid glass Face ID / Touch ID host unlock.
+enum IOSFaceIdUnlockPhase: Equatable {
+    case hidden
+    case ready
+    case serviceGuide
+    case savePassword
+    case authenticating
+    case unlocking
+}
+
 struct IOSQuickLaunchApp: Codable, Identifiable, Equatable {
     let id: String
     var name: String
@@ -414,7 +449,8 @@ final class RemoteSessionStore: ObservableObject {
     @Published var qualityPreset: IOSQualityPreset
     @Published var customBitrateKbps: Double
     @Published var forceRelayBoost = false
-    @Published var allowPureRelay = true
+    @Published var allowPureRelay = false
+    @Published var allowCfRelay = false
     @Published var annotateMode = false
     @Published var isAssistSession = false
     private(set) var activeTargetDeviceId: String = ""
@@ -432,9 +468,25 @@ final class RemoteSessionStore: ObservableObject {
     @Published var selectedScalePct = 100
     @Published var quickSwitchScreenInTopBar: Bool
     @Published var adaptiveNotchAvoidance: Bool
+    @Published var preferredSessionLandscape: Bool
     @Published var superResLoadingLabel: String? = nil
     @Published var superResPendingAction: String? = nil
     private var superResTimeoutTask: Task<Void, Never>? = nil
+
+    // Three-stage iOS Background Keep-Alive & Seamless Resume
+    @Published var bgGraceDurationSec: Int
+    @Published var bgAutoPipEnabled: Bool
+    @Published var backgroundSuspendState: IOSBackgroundSuspendState = .active
+    @Published var sessionSnapshot: IOSSessionResumeSnapshot? = nil
+    @Published var activeFileTransferCount: Int = 0
+
+    // UU-style Frosted Liquid Glass Face ID Unlock FSM
+    @Published var faceIdUnlockPhase: IOSFaceIdUnlockPhase = .hidden
+    @Published var faceIdUnlockErrorHint: String? = nil
+    var lastConsumedUnlockFeedbackAt: Date = .distantPast
+
+    /// Local first-frame stopwatch baseline so HUD / Network Status ticks from 00:00:00 immediately on first frame.
+    var sessionFirstFrameAt: Date? = nil
 
     // One-click Remote Host Update state (pure-black progress overlay + auto-reconnect)
     @Published var hostUpdateActive: Bool = false
@@ -444,6 +496,11 @@ final class RemoteSessionStore: ObservableObject {
     @Published var hostUpdateFailed: Bool = false
     @Published var hostUpdateAwaitingReconnect: Bool = false
     @Published var hostUpdateSawDisconnect: Bool = false
+    @Published var hostUpdatePromptInfo: RemoteHostUpdateInfo? = nil
+    @Published var hostUpdateExpectedVersion: String? = nil
+    @Published var hostUpdateCheckDoneForSession: Bool = false
+    var hostUpdatePreviousVersion: String = ""
+    var hostUpdatePreviousResult: String = ""
     private var hostUpdateAckTask: Task<Void, Never>? = nil
 
     // Peripherals
@@ -506,7 +563,11 @@ final class RemoteSessionStore: ObservableObject {
         customBitrateKbps = savedBr >= 1000 ? savedBr : 8000
         defaults.removeObject(forKey: "qlink.quality.intent")
         quickSwitchScreenInTopBar = defaults.bool(forKey: "qlink.screen.quick")
-        adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch") as? Bool ?? true
+        adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch.v2") as? Bool ?? false
+        preferredSessionLandscape = defaults.bool(forKey: "qlink.screen.preferredLandscape")
+        let savedBgGrace = defaults.object(forKey: "qlink.bg.graceSec") as? Int ?? 180
+        bgGraceDurationSec = Self.sanitizeBgGraceDuration(savedBgGrace)
+        bgAutoPipEnabled = defaults.bool(forKey: "qlink.bg.autoPip")
         micQuickBarVisible = defaults.bool(forKey: "qlink.mic.bar")
         externalMouseMode = IOSExternalMouseMode(rawValue: defaults.string(forKey: "qlink.ext.mouse.mode") ?? "") ?? .autoDesktopAbsolute
         externalKeyboardEnabled = defaults.object(forKey: "qlink.ext.kb.enabled") as? Bool ?? true
@@ -573,6 +634,58 @@ final class RemoteSessionStore: ObservableObject {
             precisionPointerMode = false
         }
         directTouchLongPressAction = IOSDirectTouchLongPressAction(rawValue: defaults.string(forKey: "qlink.touch.longpress") ?? "") ?? .leftDrag
+        adaptiveNotchAvoidance = defaults.object(forKey: "qlink.screen.notch.v2") as? Bool ?? false
+        preferredSessionLandscape = defaults.bool(forKey: "qlink.screen.preferredLandscape")
+        let savedBgGrace = defaults.object(forKey: "qlink.bg.graceSec") as? Int ?? 180
+        bgGraceDurationSec = Self.sanitizeBgGraceDuration(savedBgGrace)
+        bgAutoPipEnabled = defaults.bool(forKey: "qlink.bg.autoPip")
+    }
+
+    // MARK: - Background Keep-Alive & Cold-Launch LastActiveSession Contract
+
+    static let allowedBgGraceDurations: [Int] = [30, 60, 180, 300]
+
+    static func sanitizeBgGraceDuration(_ raw: Int) -> Int {
+        allowedBgGraceDurations.contains(raw) ? raw : 180
+    }
+
+    static func formatBgGraceDuration(_ sec: Int) -> String {
+        switch sec {
+        case 30: return "30秒"
+        case 60: return "1分钟"
+        case 180: return "3分钟(推荐)"
+        case 300: return "5分钟"
+        default: return "\(sec)秒"
+        }
+    }
+
+    static func saveLastActiveSession(deviceId: String, name: String) {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        let ud = UserDefaults.standard
+        ud.set(cleanId, forKey: "qlink.lastActiveSession.deviceId")
+        ud.set(name.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "qlink.lastActiveSession.deviceName")
+        ud.set(Date().timeIntervalSince1970, forKey: "qlink.lastActiveSession.timestamp")
+    }
+
+    static func loadLastActiveSession(maxAgeSec: TimeInterval = 15 * 60) -> IOSLastActiveSession? {
+        let ud = UserDefaults.standard
+        guard let id = ud.string(forKey: "qlink.lastActiveSession.deviceId"), !id.isEmpty else {
+            return nil
+        }
+        let ts = ud.double(forKey: "qlink.lastActiveSession.timestamp")
+        guard ts > 0, (Date().timeIntervalSince1970 - ts) <= maxAgeSec else {
+            return nil
+        }
+        let name = ud.string(forKey: "qlink.lastActiveSession.deviceName") ?? id
+        return IOSLastActiveSession(deviceId: id, deviceName: name, timestamp: ts)
+    }
+
+    static func clearLastActiveSession() {
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: "qlink.lastActiveSession.deviceId")
+        ud.removeObject(forKey: "qlink.lastActiveSession.deviceName")
+        ud.removeObject(forKey: "qlink.lastActiveSession.timestamp")
     }
 
     private static let legacyUnlockPwdPrefix = "qlink.sec.autounlock.pwd."
@@ -649,6 +762,13 @@ final class RemoteSessionStore: ObservableObject {
     func loadQualityMemory(for deviceId: String) {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         activeTargetDeviceId = cleanId
+        hostUpdateCheckDoneForSession = false
+        hostUpdatePromptInfo = nil
+        if !hostUpdateActive {
+            hostUpdateExpectedVersion = nil
+            hostUpdatePreviousVersion = ""
+            hostUpdatePreviousResult = ""
+        }
         syncPrefsFromDefaults()
         loadAutoUnlockMemory(for: cleanId)
         guard !cleanId.isEmpty,
@@ -736,7 +856,15 @@ final class RemoteSessionStore: ObservableObject {
     }
 
     func formattedDuration(_ secs: UInt64) -> String {
-        String(format: "%02d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
+        let effectiveSecs: UInt64
+        if secs > 0 {
+            effectiveSecs = secs
+        } else if let firstAt = sessionFirstFrameAt {
+            effectiveSecs = UInt64(max(0, Int(Date().timeIntervalSince(firstAt))))
+        } else {
+            effectiveSecs = 0
+        }
+        return String(format: "%02d:%02d:%02d", effectiveSecs / 3600, (effectiveSecs % 3600) / 60, effectiveSecs % 60)
     }
 
     func persist() {
@@ -752,7 +880,10 @@ final class RemoteSessionStore: ObservableObject {
         defaults.set(qualityPreset.rawValue, forKey: "qlink.quality.preset")
         defaults.set(customBitrateKbps, forKey: "qlink.custom.br.kbps")
         defaults.set(quickSwitchScreenInTopBar, forKey: "qlink.screen.quick")
-        defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch")
+        defaults.set(adaptiveNotchAvoidance, forKey: "qlink.screen.notch.v2")
+        defaults.set(preferredSessionLandscape, forKey: "qlink.screen.preferredLandscape")
+        defaults.set(Self.sanitizeBgGraceDuration(bgGraceDurationSec), forKey: "qlink.bg.graceSec")
+        defaults.set(bgAutoPipEnabled, forKey: "qlink.bg.autoPip")
         defaults.set(micQuickBarVisible, forKey: "qlink.mic.bar")
         defaults.set(externalMouseMode.rawValue, forKey: "qlink.ext.mouse.mode")
         defaults.set(externalKeyboardEnabled, forKey: "qlink.ext.kb.enabled")
@@ -921,8 +1052,88 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
-    func startRemoteHostUpdate(bridge: QlinkBridge) {
+    private static func dismissedHostUpdateKey(for deviceId: String) -> String {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "qlink.hostUpdateDismissed.\(cleanId)"
+    }
+
+    func isHostUpdateDismissed(deviceId: String, version: String) -> Bool {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normVer = AppUpdater.normalizedVersion(version)
+        guard !cleanId.isEmpty, !normVer.isEmpty else { return false }
+        let saved = defaults.stringArray(forKey: Self.dismissedHostUpdateKey(for: cleanId)) ?? []
+        return saved.contains { AppUpdater.compareVersions($0, normVer) == .orderedSame }
+    }
+
+    func dismissHostUpdate(deviceId: String, version: String) {
+        let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normVer = AppUpdater.normalizedVersion(version)
+        guard !cleanId.isEmpty, !normVer.isEmpty else { return }
+        let key = Self.dismissedHostUpdateKey(for: cleanId)
+        var saved = defaults.stringArray(forKey: key) ?? []
+        if !saved.contains(where: { AppUpdater.compareVersions($0, normVer) == .orderedSame }) {
+            saved.append(normVer)
+            if saved.count > 12 {
+                saved = Array(saved.suffix(12))
+            }
+            defaults.set(saved, forKey: key)
+        }
+    }
+
+    static func parseHostUpdateFailureReason(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let data = trimmed.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let ok = obj["ok"] as? Bool, ok { return nil }
+            if let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               status == "ok" || status == "success" || status == "succeeded" || status == "up_to_date" {
+                return nil
+            }
+            for key in ["error", "reason", "message", "detail"] {
+                if let val = obj[key] as? String {
+                    let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        return String(clean.prefix(120))
+                    }
+                }
+            }
+            if let status = (obj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !status.isEmpty {
+                return String(status.prefix(120))
+            }
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower == "ok" || lower == "success" || lower == "succeeded" || lower == "up_to_date" {
+            return nil
+        }
+        return String(trimmed.prefix(120))
+    }
+
+    func startRemoteHostUpdate(bridge: QlinkBridge, expectedVersion: String? = nil) {
         hostUpdateAckTask?.cancel()
+        showDrawer = false
+        hostUpdatePromptInfo = nil
+        hostUpdatePreviousVersion = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        hostUpdatePreviousResult = bridge.lastUpdateResult
+        if let expectedVersion {
+            let norm = AppUpdater.normalizedVersion(expectedVersion)
+            if !norm.isEmpty {
+                hostUpdateExpectedVersion = norm
+            }
+        } else if hostUpdateExpectedVersion == nil {
+            Task { @MainActor [weak self] in
+                let info: RemoteHostUpdateInfo?
+                if let cached = await AppUpdater.cachedLatestWindowsHostUpdate() {
+                    info = cached
+                } else {
+                    info = await AppUpdater.fetchLatestWindowsHostUpdate()
+                }
+                guard let self, self.hostUpdateActive, self.hostUpdateExpectedVersion == nil, let info else { return }
+                self.hostUpdateExpectedVersion = info.version
+            }
+        }
         hostUpdateActive = true
         hostUpdateFailed = false
         hostUpdateAwaitingReconnect = false
@@ -939,7 +1150,7 @@ final class RemoteSessionStore: ObservableObject {
         }
     }
 
-    func dismissRemoteHostUpdate() {
+    func dismissRemoteHostUpdate(clearExpectedVersion: Bool = true) {
         hostUpdateAckTask?.cancel()
         hostUpdateAckTask = nil
         hostUpdateActive = false
@@ -949,10 +1160,23 @@ final class RemoteSessionStore: ObservableObject {
         hostUpdateStatusText = ""
         hostUpdateProgress = 0
         hostUpdateStageIndex = 0
+        if clearExpectedVersion {
+            hostUpdateExpectedVersion = nil
+            hostUpdatePreviousVersion = ""
+            hostUpdatePreviousResult = ""
+        }
     }
 
     func handleHostStatusMessage(_ msg: String, bridge: QlinkBridge) {
         if msg.hasPrefix("unlock_failed:") {
+            // When the Face ID unlock FSM handled or is awaiting feedback, RemoteWorkspaceShell
+            // renders `bridge.lastAutoUnlockFeedback` inline without emitting a duplicate error toast.
+            if faceIdUnlockPhase == .unlocking
+                || faceIdUnlockPhase == .serviceGuide
+                || faceIdUnlockErrorHint != nil
+                || Date().timeIntervalSince(lastConsumedUnlockFeedbackAt) < 0.8 {
+                return
+            }
             let detail = String(msg.dropFirst("unlock_failed:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if detail.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED") {
                 showTransientToast(
@@ -1042,6 +1266,12 @@ final class RemoteSessionStore: ObservableObject {
                 hostUpdateFailed = false
                 hostUpdateStageIndex = 1
                 hostUpdateProgress = max(0.08, min(0.90, pct / 100.0))
+                let normDetail = AppUpdater.normalizedVersion(detail)
+                if hostUpdateExpectedVersion == nil,
+                   normDetail.contains("."),
+                   normDetail.first?.isNumber == true {
+                    hostUpdateExpectedVersion = normDetail
+                }
                 let pctInt = Int(pct.rounded())
                 hostUpdateStatusText = detail.isEmpty ? "正在下载更新包 (\(pctInt)%)" : "正在下载 v\(detail) (\(pctInt)%)"
             case "verifying":
@@ -1056,6 +1286,12 @@ final class RemoteSessionStore: ObservableObject {
                 hostUpdateStageIndex = 3
                 hostUpdateProgress = 0.95
                 hostUpdateAwaitingReconnect = true
+                let normDetail = AppUpdater.normalizedVersion(detail)
+                if hostUpdateExpectedVersion == nil,
+                   normDetail.contains("."),
+                   normDetail.first?.isNumber == true {
+                    hostUpdateExpectedVersion = normDetail
+                }
                 hostUpdateStatusText = detail.isEmpty ? "正在安装更新..." : "正在安装 v\(detail)..."
             case "restarting":
                 hostUpdateActive = true

@@ -301,3 +301,18 @@ pub fn pack_files_to_tar_gz(items: &[(String, PathBuf)]) -> Result<(Vec<u8>, u64
     let sha256 = hex::encode(Sha256::digest(&compressed));
     Ok((compressed, total_uncompressed, sha256))
 }
+
+/// Computes lowercase hex SHA-256 of a file on disk in streaming 64 KiB chunks.
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("打开校验文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取校验文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}

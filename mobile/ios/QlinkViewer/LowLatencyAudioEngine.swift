@@ -393,7 +393,10 @@ final class LowLatencyAudioEngine {
         let session = AVAudioSession.sharedInstance()
         let micActive = isMicActiveProvider?() ?? false
         if !micActive {
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            let targetMode: AVAudioSession.Mode = (session.mode == .moviePlayback) ? .moviePlayback : .default
+            if session.category != .playback || session.mode != targetMode {
+                try? session.setCategory(.playback, mode: targetMode, options: [.mixWithOthers])
+            }
         }
         try? session.setPreferredSampleRate(sampleRate)
         try? session.setPreferredIOBufferDuration(0.010)
@@ -434,13 +437,15 @@ final class LowLatencyAudioEngine {
     /// Restores full-bandwidth `.playback` audio output after microphone capture stops.
     /// Pass `reactivate: false` when tearing down / disconnecting so iOS does not keep the audio
     /// session active unnecessarily and clears the orange microphone indicator immediately.
-    func restorePlaybackCategoryIfNeeded(reactivate: Bool = true) {
+    func restorePlaybackCategoryIfNeeded(reactivate: Bool = true, preserveMovieMode: Bool = false) {
         audioQueue.async { [weak self] in
             guard let self else { return }
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
-            if session.category != .playback {
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            let keepMovieMode = preserveMovieMode || session.mode == .moviePlayback
+            let targetMode: AVAudioSession.Mode = keepMovieMode ? .moviePlayback : .default
+            if session.category != .playback || (!keepMovieMode && session.mode != targetMode) {
+                try? session.setCategory(.playback, mode: targetMode, options: [.mixWithOthers])
             }
             if reactivate {
                 try? session.setPreferredSampleRate(48_000)

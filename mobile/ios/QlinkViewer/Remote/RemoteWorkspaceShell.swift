@@ -25,6 +25,14 @@ private struct TopRoundedCornersShape: Shape {
     }
 }
 
+private struct RectClipShape: Shape {
+    let rect: CGRect
+
+    func path(in _: CGRect) -> Path {
+        Path(rect)
+    }
+}
+
 private struct IOSVirtualCursorOverlay: View {
     @ObservedObject var cursor: IOSCursorPositionModel
     let shapeId: Int
@@ -33,6 +41,7 @@ private struct IOSVirtualCursorOverlay: View {
     let videoAspect: CGFloat
     let zoomScale: CGFloat
     let panOffset: CGPoint
+    var keyboardPanY: CGFloat = 0
 
     var body: some View {
         let bw = max(1, size.width)
@@ -47,21 +56,24 @@ private struct IOSVirtualCursorOverlay: View {
         let baseX = vx0 + cursor.norm.x * vidW
         let baseY = vy0 + cursor.norm.y * vidH
         let rawScreenX = (baseX - bw * 0.5) * z + bw * 0.5 + panOffset.x
-        let rawScreenY = (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y
+        let rawScreenY = (baseY - bh * 0.5) * z + bh * 0.5 + panOffset.y + keyboardPanY
 
-        // Strictly clamp projected cursor inside the visible fitted video rect AND viewport bounds [0, bw] x [0, bh]
-        // so zooming or keyboard viewport pan NEVER pushes the virtual cursor off-screen!
-        let fittedLeft = (vx0 - bw * 0.5) * z + bw * 0.5 + panOffset.x
-        let fittedRight = (vx0 + vidW - bw * 0.5) * z + bw * 0.5 + panOffset.x
-        let fittedTop = (vy0 - bh * 0.5) * z + bh * 0.5 + panOffset.y
-        let fittedBottom = (vy0 + vidH - bh * 0.5) * z + bh * 0.5 + panOffset.y
-        let visLeft = min(bw, max(0, fittedLeft))
-        let visRight = min(bw, max(visLeft, fittedRight))
-        let visTop = min(bh, max(0, fittedTop))
-        let visBottom = min(bh, max(visTop, fittedBottom))
+        // Strictly clamp & clip projected cursor inside the visible fittedClipRect
+        // [vx0, vx0 + vidW] x [vy0 + keyboardPanY, vy0 + keyboardPanY + vidH] intersected with [0, bw] x [0, bh]
+        // so portrait zooming or keyboard viewport pan NEVER pushes the virtual cursor into letterbox black bars.
+        let clipLeft = min(bw, max(0, vx0))
+        let clipRight = min(bw, max(clipLeft, vx0 + vidW))
+        let clipTop = min(bh, max(0, vy0 + keyboardPanY))
+        let clipBottom = min(bh, max(clipTop, vy0 + keyboardPanY + vidH))
+        let clipRect = CGRect(
+            x: clipLeft,
+            y: clipTop,
+            width: max(0, clipRight - clipLeft),
+            height: max(0, clipBottom - clipTop)
+        )
 
-        let screenX = min(visRight, max(visLeft, rawScreenX))
-        let screenY = min(visBottom, max(visTop, rawScreenY))
+        let screenX = min(clipRight, max(clipLeft, rawScreenX))
+        let screenY = min(clipBottom, max(clipTop, rawScreenY))
         let arrow = RemoteCursorArrowView(shapeId: shapeId, isDragging: isDragging)
         let hs = arrow.hotspotOffset
 
@@ -73,7 +85,7 @@ private struct IOSVirtualCursorOverlay: View {
                 )
         }
         .frame(width: bw, height: bh, alignment: .topLeading)
-        .clipped()
+        .clipShape(RectClipShape(rect: clipRect))
         .transaction { $0.animation = nil }
     }
 }
@@ -182,7 +194,8 @@ private final class IOSEdgePanDriver: ObservableObject {
     }
 
     private func computeMetrics(pan: CGPoint) -> (
-        bw: CGFloat, bh: CGFloat, maxPanX: CGFloat, maxPanY: CGFloat,
+        clipLeft: CGFloat, clipRight: CGFloat, clipTop: CGFloat, clipBottom: CGFloat,
+        maxPanX: CGFloat, maxPanY: CGFloat,
         marginX: CGFloat, marginY: CGFloat, screenX: CGFloat, screenY: CGFloat
     ) {
         let bw = max(1, stageSize.width)
@@ -192,21 +205,25 @@ private final class IOSEdgePanDriver: ObservableObject {
         let vidH = (bw / bh > aspect) ? bh : bw / aspect
         let vx0 = (bw - vidW) * 0.5
         let vy0 = (bh - vidH) * 0.5
+        let clipLeft = vx0
+        let clipRight = vx0 + vidW
+        let clipTop = vy0 + keyboardPanY
+        let clipBottom = vy0 + keyboardPanY + vidH
         let baseX = vx0 + cursorNorm.x * vidW
         let baseY = vy0 + cursorNorm.y * vidH
         let screenX = (baseX - bw * 0.5) * zoomScale + bw * 0.5 + pan.x
         let screenY = (baseY - bh * 0.5) * zoomScale + bh * 0.5 + pan.y + keyboardPanY
-        let marginX = min(54.0, max(28.0, bw * 0.08))
-        let marginY = min(54.0, max(28.0, bh * 0.08))
-        let maxPanX = max(0, (vidW * zoomScale - bw) * 0.5)
-        let maxPanY = max(0, (vidH * zoomScale - bh) * 0.5)
-        return (bw, bh, maxPanX, maxPanY, marginX, marginY, screenX, screenY)
+        let marginX = min(54.0, max(24.0, vidW * 0.08))
+        let marginY = min(54.0, max(24.0, vidH * 0.10))
+        let maxPanX = max(0, vidW * (zoomScale - 1.0) * 0.5)
+        let maxPanY = max(0, vidH * (zoomScale - 1.0) * 0.5)
+        return (clipLeft, clipRight, clipTop, clipBottom, maxPanX, maxPanY, marginX, marginY, screenX, screenY)
     }
 
     private func isCursorInEdgeBand(pan: CGPoint) -> Bool {
         let m = computeMetrics(pan: pan)
-        return m.screenX < m.marginX || m.screenX > m.bw - m.marginX
-            || m.screenY < m.marginY || m.screenY > m.bh - m.marginY
+        return m.screenX < m.clipLeft + m.marginX || m.screenX > m.clipRight - m.marginX
+            || m.screenY < m.clipTop + m.marginY || m.screenY > m.clipBottom - m.marginY
     }
 
     fileprivate func step(timestamp: CFTimeInterval) {
@@ -225,22 +242,22 @@ private final class IOSEdgePanDriver: ObservableObject {
 
         if isPointerDown {
             let zoomBoost = min(2.1, max(1.0, 0.85 + 0.35 * zoomScale))
-            if m.screenX < m.marginX && currentPan.x < m.maxPanX - 0.5 {
+            if m.screenX < m.clipLeft + m.marginX && currentPan.x < m.maxPanX - 0.5 {
                 inBandX = true
-                let u = min(1.0, max(0.0, (m.marginX - m.screenX) / m.marginX))
+                let u = min(1.0, max(0.0, ((m.clipLeft + m.marginX) - m.screenX) / m.marginX))
                 targetVelX = (420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
-            } else if m.screenX > m.bw - m.marginX && currentPan.x > -m.maxPanX + 0.5 {
+            } else if m.screenX > m.clipRight - m.marginX && currentPan.x > -m.maxPanX + 0.5 {
                 inBandX = true
-                let u = min(1.0, max(0.0, (m.screenX - (m.bw - m.marginX)) / m.marginX))
+                let u = min(1.0, max(0.0, (m.screenX - (m.clipRight - m.marginX)) / m.marginX))
                 targetVelX = -(420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
             }
-            if m.screenY < m.marginY && currentPan.y < m.maxPanY - 0.5 {
+            if m.screenY < m.clipTop + m.marginY && currentPan.y < m.maxPanY - 0.5 {
                 inBandY = true
-                let u = min(1.0, max(0.0, (m.marginY - m.screenY) / m.marginY))
+                let u = min(1.0, max(0.0, ((m.clipTop + m.marginY) - m.screenY) / m.marginY))
                 targetVelY = (420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
-            } else if m.screenY > m.bh - m.marginY && currentPan.y > -m.maxPanY + 0.5 {
+            } else if m.screenY > m.clipBottom - m.marginY && currentPan.y > -m.maxPanY + 0.5 {
                 inBandY = true
-                let u = min(1.0, max(0.0, (m.screenY - (m.bh - m.marginY)) / m.marginY))
+                let u = min(1.0, max(0.0, (m.screenY - (m.clipBottom - m.marginY)) / m.marginY))
                 targetVelY = -(420.0 + 1130.0 * pow(u, 0.85)) * zoomBoost
             }
         }
@@ -326,6 +343,19 @@ final class IOSLivePiPManager: NSObject, ObservableObject, AVPictureInPictureCon
         pip.delegate = self
         pip.canStartPictureInPictureAutomaticallyFromInline = false
         controller = pip
+    }
+
+    func setAutoStartOnBackground(_ enabled: Bool, displayLayer: AVSampleBufferDisplayLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        if enabled {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try? session.setActive(true)
+            prepare(displayLayer: displayLayer)
+            controller?.canStartPictureInPictureAutomaticallyFromInline = true
+        } else {
+            controller?.canStartPictureInPictureAutomaticallyFromInline = false
+        }
     }
 
     func start(displayLayer: AVSampleBufferDisplayLayer) {
@@ -491,6 +521,94 @@ private final class IOSTouchScratchState {
     var longPressTask: Task<Void, Never>? = nil
 }
 
+/// Strictly grace-bounded silent audio keep-alive channel for Stage 1 iOS background grace.
+/// Uses `.playback` with `.mixWithOthers` so WeChat voice calls, Apple Music, and system audio are
+/// NEVER interrupted; unconditionally stopped & deactivated the instant the grace timer expires.
+@MainActor
+private final class IOSBackgroundGraceKeepAlive: ObservableObject {
+    private var player: AVAudioPlayer? = nil
+    private(set) var isActive: Bool = false
+
+    private static let silentWavData: Data = {
+        let sampleRate: UInt32 = 8000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let numSamples: UInt32 = 4000 // 0.5s silence
+        let dataSize: UInt32 = numSamples * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let chunkSize: UInt32 = 36 + dataSize
+
+        var wav = Data(capacity: Int(44 + dataSize))
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+        appendLE(chunkSize)
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+        wav.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+        appendLE(UInt32(16))
+        appendLE(UInt16(1)) // PCM
+        appendLE(channels)
+        appendLE(sampleRate)
+        appendLE(byteRate)
+        appendLE(blockAlign)
+        appendLE(bitsPerSample)
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+        appendLE(dataSize)
+        wav.append(Data(count: Int(dataSize)))
+        return wav
+    }()
+
+    @discardableResult
+    func start(preserveMovieMode: Bool = false) -> Bool {
+        if isActive, let existing = player, existing.isPlaying {
+            return true
+        }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            let targetMode: AVAudioSession.Mode = preserveMovieMode ? .moviePlayback : .default
+            if session.category != .playback || session.mode != targetMode {
+                try session.setCategory(.playback, mode: targetMode, options: [.mixWithOthers])
+            }
+            try session.setActive(true)
+            let p = try AVAudioPlayer(data: Self.silentWavData)
+            p.numberOfLoops = -1
+            p.volume = 0.0
+            p.prepareToPlay()
+            if p.play() {
+                player = p
+                isActive = true
+                return true
+            }
+        } catch {
+            // Best-effort: fallback to UIBackgroundTask window if audio session activation fails.
+        }
+        player = nil
+        isActive = false
+        return false
+    }
+
+    func stop(deactivateSession: Bool) {
+        let wasActive = isActive || player != nil
+        player?.stop()
+        player = nil
+        isActive = false
+        if deactivateSession && wasActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
+}
+
+private struct IOSFrostedCapsulePressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 /// Complete Modular iOS Compact Standard Remote Desktop Workspace Shell (Zero Liquid Glass).
 struct IOSRemoteWorkspaceShell: View {
     @ObservedObject var bridge: QlinkBridge
@@ -498,17 +616,20 @@ struct IOSRemoteWorkspaceShell: View {
     let hubWsUrl: String
     let targetId: String
     let targetName: String
+    var targetOsName: String = ""
     @ObservedObject var store: RemoteSessionStore
     @ObservedObject private var pointerLockManager = QlinkPointerLockManager.shared
     @StateObject private var keymapStore = IOSKeymapStore()
     @State private var cursorBox = IOSCursorModelBox()
     @State private var touchScratch = IOSTouchScratchState()
     @StateObject private var pipManager = IOSLivePiPManager()
+    @StateObject private var bgKeepAlive = IOSBackgroundGraceKeepAlive()
     @StateObject private var edgePanDriver = IOSEdgePanDriver()
     private var cursorModel: IOSCursorPositionModel { cursorBox.model }
 
     let onToggleAudioOutput: (_ enabled: Bool) -> Void
     let onToggleRelayReconnect: (_ forceRelay: Bool) -> Void
+    let onForceRelayReconnect: () -> Void
     let onExit: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -521,19 +642,26 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var keyboardScreenFrame: CGRect = .null
     @State private var liveAspect: CGFloat = 16.0 / 9.0
     @State private var stageSize: CGSize = QlinkOrientationManager.currentWindowBounds().size
+    @State private var interfaceOrientation: UIInterfaceOrientation = Self.currentInterfaceOrientation()
     @State private var resetZoomTick: Int = 0
     @State private var zoomPillDimmed: Bool = false
     @State private var zoomPillIdleTick: Int = 0
-    @State private var dismissedUnlockPillForCurrentLock: Bool = false
-    @State private var authUnlockInFlight: Bool = false
+    @State private var faceIdUnlockWatchdogTask: Task<Void, Never>? = nil
+    @State private var unlockPasswordDraft: String = ""
+    @State private var hudTelemetryReady: Bool = false
+    @State private var hudTelemetryFallbackTask: Task<Void, Never>? = nil
     @State private var middleButtonHeld = false
     @State private var wasBackgrounded = false
+    @State private var autoResumeSawConnecting = false
     @State private var resumeWatchdogTask: Task<Void, Never>? = nil
+    @State private var hostUpdateVerifyTask: Task<Void, Never>? = nil
     @State private var bgTimeoutTask: Task<Void, Never>? = nil
     @State private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     @State private var bgEpoch: UInt64 = 0
     @State private var bgEnteredAt: Date? = nil
     @State private var connectHapticPlayed = false
+    @State private var firstFrameAutoFallbackTried = false
+    @State private var firstFrameStallReason: String? = nil
     @State private var dragButtonHeld = false
     @State private var keymapReleaseToken: Int = 0
     @State private var tapRipple: (id: UInt64, point: CGPoint)? = nil
@@ -602,17 +730,24 @@ struct IOSRemoteWorkspaceShell: View {
         let myToken = drawerDismissToken
         drawerDragging = false
         drawerDismissing = true
+        if store.autoHideToolbar == .always && !store.toolbarCollapsed {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                store.toolbarCollapsed = true
+            }
+        }
         withAnimation(.spring(response: 0.28, dampingFraction: 0.92)) {
             drawerDragOffset = 0
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
             guard drawerDismissToken == myToken else { return }
-            store.showDrawer = false
-            drawerExpanded = false
-            drawerDismissing = false
             if store.autoHideToolbar == .always {
                 store.toolbarCollapsed = true
             }
+            store.showDrawer = false
+            drawerExpanded = false
+            drawerDismissing = false
         }
         bumpUiActivity()
     }
@@ -636,6 +771,19 @@ struct IOSRemoteWorkspaceShell: View {
             completion: { settledLand in
                 if store.isLandscape != settledLand {
                     store.isLandscape = settledLand
+                }
+                let syncOrientation = {
+                    let nextOrient = Self.currentInterfaceOrientation()
+                    if nextOrient != .unknown && interfaceOrientation != nextOrient {
+                        interfaceOrientation = nextOrient
+                    }
+                }
+                syncOrientation()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { syncOrientation() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { syncOrientation() }
+                if !QlinkOrientationManager.isPad {
+                    store.preferredSessionLandscape = settledLand
+                    store.persist()
                 }
             },
             onRejected: {
@@ -832,10 +980,48 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     private func performExit() {
+        let shouldSkipAnimation = !bridge.isConnected
+            || !bridge.hasFirstVideoFrame
+            || store.backgroundSuspendState != .active
+        hostUpdateVerifyTask?.cancel()
+        hostUpdateVerifyTask = nil
+        faceIdUnlockWatchdogTask?.cancel()
+        faceIdUnlockWatchdogTask = nil
+        hudTelemetryFallbackTask?.cancel()
+        hudTelemetryFallbackTask = nil
+        bgEpoch &+= 1
+        bgTimeoutTask?.cancel()
+        bgTimeoutTask = nil
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+        bgKeepAlive.stop(deactivateSession: true)
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        wasBackgrounded = false
+        bgEnteredAt = nil
+        RemoteSessionStore.clearLastActiveSession()
+        store.backgroundSuspendState = .active
+        store.sessionSnapshot = nil
+        store.sessionFirstFrameAt = nil
+        store.faceIdUnlockPhase = .hidden
+        store.faceIdUnlockErrorHint = nil
+        store.hostUpdatePromptInfo = nil
+        store.hostUpdateCheckDoneForSession = false
         store.precisionPointerMode = false
         store.showFloatingHandwriting = false
         QlinkPointerLockManager.setLocked(false)
-        onExit()
+        if shouldSkipAnimation {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                store.isExiting = true
+                onExit()
+            }
+        } else {
+            onExit()
+        }
     }
 
     private func togglePrecisionPointerMode(at centroidNorm: CGPoint? = nil, fromThreeFingerTap: Bool = false) {
@@ -904,41 +1090,376 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private var shouldShowLockScreenUnlockPill: Bool {
+    private var isCaptureBlockedByWinlogonService: Bool {
         bridge.isConnected
+            && bridge.captureBlockedReason.trimmingCharacters(in: .whitespacesAndNewlines) == "winlogon_requires_service"
+    }
+
+    private var isBackgroundGraceDeferred: Bool {
+        store.isPipMode
+            || pipManager.isActive
+            || store.showFileTransferModal
+            || store.activeFileTransferCount > 0
+            || (bridge.activeFileTransfer?.state == "running")
+    }
+
+    private func startBackgroundWarmKeepAlive() {
+        let graceSec = RemoteSessionStore.sanitizeBgGraceDuration(store.bgGraceDurationSec)
+        let mayAutoStartPip = store.bgAutoPipEnabled && AVPictureInPictureController.isPictureInPictureSupported()
+        wasBackgrounded = true
+        bgEnteredAt = Date()
+        if !mayAutoStartPip {
+            bridge.setVideoPaused(true)
+        }
+        if store.faceIdUnlockPhase == .authenticating {
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = nil
+            store.faceIdUnlockPhase = .ready
+        }
+        releaseHeldDragIfNeeded()
+        cancelLongPressHalo()
+        middleButtonHeld = false
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+        bgTimeoutTask?.cancel()
+        bgEpoch &+= 1
+        let token = bgEpoch
+        store.backgroundSuspendState = .warmKeepAlive(remainingSec: graceSec)
+
+        // Capture lightweight snapshot & refresh cold-launch LastActiveSession timestamp
+        store.sessionSnapshot = IOSSessionResumeSnapshot(
+            deviceId: targetId,
+            deviceName: targetName,
+            isLandscape: store.isLandscape,
+            zoomScale: zoomScale,
+            inputMode: store.inputMode
+        )
+        if !store.isAssistSession {
+            RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+        }
+
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        let audioAlive = bgKeepAlive.start(preserveMovieMode: mayAutoStartPip)
+        var startedTaskId: UIBackgroundTaskIdentifier = .invalid
+        startedTaskId = UIApplication.shared.beginBackgroundTask(withName: "io.qlink.remote.bggrace") {
+            let expiringId = startedTaskId
+            startedTaskId = .invalid
+            if expiringId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiringId)
+            }
+            Task { @MainActor in
+                if bgTaskId == expiringId {
+                    bgTaskId = .invalid
+                }
+                guard token == bgEpoch, wasBackgrounded else { return }
+                // If the silent keep-alive channel could not start (e.g. system audio restriction),
+                // gracefully enter Stage 2 zero-power suspension rather than getting abruptly killed.
+                if !bgKeepAlive.isActive && !isBackgroundGraceDeferred {
+                    enterZeroPowerSuspendedState()
+                }
+            }
+        }
+        bgTaskId = startedTaskId
+        _ = audioAlive
+
+        bgTimeoutTask = Task { @MainActor in
+            var remaining = graceSec
+            var videoPausedInBg = !mayAutoStartPip
+            while !Task.isCancelled && token == bgEpoch && wasBackgrounded {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, token == bgEpoch, wasBackgrounded else { return }
+                if !bridge.isConnected {
+                    enterZeroPowerSuspendedState()
+                    return
+                }
+                if isBackgroundGraceDeferred {
+                    // Pause countdown while file transfer or PiP is active; restore video if PiP took over.
+                    if store.isPipMode || pipManager.isActive {
+                        videoPausedInBg = false
+                        bridge.setVideoPaused(false)
+                    }
+                    continue
+                }
+                if !videoPausedInBg {
+                    videoPausedInBg = true
+                    bridge.setVideoPaused(true)
+                }
+                remaining -= 1
+                store.backgroundSuspendState = .warmKeepAlive(remainingSec: max(0, remaining))
+                if remaining <= 0 {
+                    break
+                }
+            }
+            guard !Task.isCancelled, token == bgEpoch, wasBackgrounded else { return }
+            enterZeroPowerSuspendedState()
+        }
+    }
+
+    /// Stage 2: Grace period elapsed — 100% release audio keep-alive & BackgroundTask, gracefully
+    /// disconnect to release Host occupancy (zero battery), and remain in the session container
+    /// without kicking the user back to Home.
+    private func enterZeroPowerSuspendedState() {
+        bgEpoch &+= 1
+        bgTimeoutTask?.cancel()
+        bgTimeoutTask = nil
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+        wasBackgrounded = false
+        bgEnteredAt = nil
+        bgKeepAlive.stop(deactivateSession: true)
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        store.micActive = false
+        bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
+        store.showDrawer = false
+        store.showKeyboard = false
+        store.faceIdUnlockPhase = .hidden
+        store.faceIdUnlockErrorHint = nil
+        faceIdUnlockWatchdogTask?.cancel()
+        faceIdUnlockWatchdogTask = nil
+        autoResumeSawConnecting = false
+        bridge.disconnect()
+        store.backgroundSuspendState = .zeroPowerSuspended
+    }
+
+    /// Stage 3: Seamless foreground auto-resume from zero-power suspension.
+    private func resumeFromBackgroundSuspension() {
+        guard !store.isExiting else { return }
+        bgEpoch &+= 1
+        bgTimeoutTask?.cancel()
+        bgTimeoutTask = nil
+        let shouldDeactivate = (wasBackgrounded || bgKeepAlive.isActive)
+            && (!bridge.isConnected || (!store.soundEnabled && !store.isPipMode && !pipManager.isActive && !store.micActive))
+        bgKeepAlive.stop(deactivateSession: shouldDeactivate)
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        wasBackgrounded = false
+        bgEnteredAt = nil
+        autoResumeSawConnecting = false
+        firstFrameStallReason = nil
+        withAnimation(.easeOut(duration: 0.18)) {
+            store.backgroundSuspendState = .autoResuming
+        }
+        videoController.recreateDisplayLayer()
+        bridge.setVideoPaused(false)
+        onToggleRelayReconnect(store.forceRelayBoost)
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, store.backgroundSuspendState == .autoResuming else { return }
+            if !bridge.isConnected || !bridge.hasFirstVideoFrame {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    enterZeroPowerSuspendedState()
+                }
+                store.showTransientToast("恢复连接超时，请点击「立即恢复连接」重试", duration: 3.5)
+            }
+        }
+    }
+
+    // MARK: - UU-Style Frosted Liquid Glass Face ID Unlock FSM (5 Iron Laws)
+
+    private var canShowFaceIdUnlockCapsule: Bool {
+        let imeActive = imeKeyboardHeight > 24
+        return bridge.isConnected
             && bridge.hasFirstVideoFrame
             && bridge.hostSessionLocked
             && !bridge.authChallengeRequired
             && !store.viewOnly
-            && store.autoUnlockEnabled
-            && !store.autoUnlockPassword.isEmpty
-            && !dismissedUnlockPillForCurrentLock
             && !store.showDrawer
             && !store.showKeyboard
+            && !imeActive
+            && !store.hostUpdateActive
+            && store.hostUpdatePromptInfo == nil
+            && !store.showGuideOverlay
+            && bridge.captureBlockedReason.isEmpty
+            && store.backgroundSuspendState == .active
     }
 
-    private func triggerFaceIdUnlockFromLockPill() {
+    private var effectiveFaceIdUnlockPhase: IOSFaceIdUnlockPhase {
+        guard bridge.isConnected,
+              bridge.hostSessionLocked,
+              !store.viewOnly,
+              !store.showDrawer,
+              !store.hostUpdateActive,
+              store.backgroundSuspendState == .active else {
+            return .hidden
+        }
+        switch store.faceIdUnlockPhase {
+        case .serviceGuide, .savePassword, .authenticating, .unlocking:
+            return store.faceIdUnlockPhase
+        case .hidden, .ready:
+            return canShowFaceIdUnlockCapsule ? .ready : .hidden
+        }
+    }
+
+    private func handleFaceIdCapsuleTap() {
         guard bridge.isConnected,
               bridge.hostSessionLocked,
               !bridge.authChallengeRequired,
+              !store.viewOnly else {
+            return
+        }
+        // Single-Flight Lock: never re-enter while authenticating or unlocking.
+        guard store.faceIdUnlockPhase != .authenticating && store.faceIdUnlockPhase != .unlocking else {
+            return
+        }
+        store.triggerHapticClick()
+        store.faceIdUnlockErrorHint = nil
+
+        // Iron Law 2: Pre-check SYSTEM service privilege BEFORE invoking Face ID.
+        if !bridge.hostRunningAsSystem {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                store.showDrawer = false
+                drawerExpanded = false
+                store.faceIdUnlockPhase = .serviceGuide
+            }
+            return
+        }
+
+        // Iron Law 3: No saved password -> inline frosted password card that chains directly into unlock.
+        if store.autoUnlockPassword.isEmpty {
+            unlockPasswordDraft = ""
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                store.showDrawer = false
+                drawerExpanded = false
+                store.faceIdUnlockPhase = .savePassword
+            }
+            return
+        }
+
+        startFaceIdAuthenticationAndUnlock()
+    }
+
+    private func startFaceIdAuthenticationAndUnlock(allowWhenUnlocked: Bool = false) {
+        guard bridge.isConnected,
+              (allowWhenUnlocked || bridge.hostSessionLocked),
+              !bridge.authChallengeRequired,
               !store.viewOnly,
-              !store.autoUnlockPassword.isEmpty,
-              !authUnlockInFlight else {
+              !store.autoUnlockPassword.isEmpty else {
+            return
+        }
+        guard store.faceIdUnlockPhase != .authenticating && store.faceIdUnlockPhase != .unlocking else {
             return
         }
         if !bridge.hostRunningAsSystem {
-            store.showTransientToast("被控端未开启系统服务模式，请手动解锁或在电脑端开启 QlinkHostService", duration: 4.5)
+            if bridge.hostSessionLocked {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    store.faceIdUnlockPhase = .serviceGuide
+                }
+            } else {
+                store.showTransientToast("被控端未以系统服务运行，无法操作 Windows 锁屏界面", duration: 4.5)
+            }
             return
         }
-        authUnlockInFlight = true
+        store.faceIdUnlockErrorHint = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            store.faceIdUnlockPhase = .authenticating
+        }
+        faceIdUnlockWatchdogTask?.cancel()
+        faceIdUnlockWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard !Task.isCancelled, store.faceIdUnlockPhase == .authenticating else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.faceIdUnlockPhase = bridge.hostSessionLocked ? .ready : .hidden
+            }
+        }
         authenticateWithDeviceOwner(reason: "验证身份以解锁远程电脑") { ok, _ in
-            authUnlockInFlight = false
-            if ok {
-                guard bridge.isConnected, !store.viewOnly else { return }
-                store.triggerAutoUnlockNow(using: bridge)
-                store.showTransientToast("验证通过，正在解锁电脑...")
-            } else {
-                store.showTransientToast("已取消面容解锁")
+            guard store.faceIdUnlockPhase == .authenticating else { return }
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = nil
+            if !ok {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    store.faceIdUnlockPhase = bridge.hostSessionLocked ? .ready : .hidden
+                }
+                store.showTransientToast("已取消身份验证", duration: 1.8)
+                return
+            }
+            guard bridge.isConnected, !store.viewOnly else {
+                store.faceIdUnlockPhase = .hidden
+                return
+            }
+            if !bridge.hostSessionLocked {
+                if allowWhenUnlocked {
+                    store.faceIdUnlockPhase = .hidden
+                    store.triggerAutoUnlockNow(using: bridge)
+                    store.showTransientToast("验证通过，已发送解锁指令")
+                } else {
+                    store.triggerHapticSuccess()
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        store.faceIdUnlockPhase = .hidden
+                        store.faceIdUnlockErrorHint = nil
+                    }
+                }
+                return
+            }
+            withAnimation(.easeOut(duration: 0.16)) {
+                store.faceIdUnlockPhase = .unlocking
+            }
+            store.triggerAutoUnlockNow(using: bridge)
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled, store.faceIdUnlockPhase == .unlocking else { return }
+                if !bridge.hostSessionLocked {
+                    store.triggerHapticSuccess()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        store.faceIdUnlockPhase = .hidden
+                        store.faceIdUnlockErrorHint = nil
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        store.faceIdUnlockPhase = .ready
+                        store.faceIdUnlockErrorHint = "解锁超时，请核对 Windows 密码 / PIN 是否正确"
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleAutoUnlockFeedback(_ feedback: (id: UUID, ok: Bool, reason: String)?) {
+        guard let feedback, store.faceIdUnlockPhase == .unlocking else { return }
+        store.lastConsumedUnlockFeedbackAt = Date()
+        if feedback.ok {
+            if !bridge.hostSessionLocked {
+                faceIdUnlockWatchdogTask?.cancel()
+                faceIdUnlockWatchdogTask = nil
+                store.triggerHapticSuccess()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.faceIdUnlockPhase = .hidden
+                    store.faceIdUnlockErrorHint = nil
+                }
+            }
+            return
+        }
+        faceIdUnlockWatchdogTask?.cancel()
+        faceIdUnlockWatchdogTask = nil
+        let reason = feedback.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if reason.contains("SECURE_DESKTOP_PRIVILEGE_REQUIRED") {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                store.faceIdUnlockErrorHint = nil
+                store.faceIdUnlockPhase = .serviceGuide
+            }
+        } else if reason.contains("UNLOCK_STILL_LOCKED") {
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.faceIdUnlockPhase = .ready
+                store.faceIdUnlockErrorHint = "密码或 PIN 不正确，电脑仍处于锁屏状态"
+            }
+        } else if reason.contains("UNLOCK_DESKTOP_ATTACH_FAILED") || reason.contains("UNLOCK_OPEN_DESKTOP_FAILED") {
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.faceIdUnlockPhase = .ready
+                store.faceIdUnlockErrorHint = "无法接入锁屏安全桌面，请检查系统服务或手动解锁"
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.faceIdUnlockPhase = .ready
+                store.faceIdUnlockErrorHint = reason.isEmpty ? "解锁未通过，请核对锁屏密码" : "解锁失败：\(reason)"
             }
         }
     }
@@ -973,7 +1494,12 @@ struct IOSRemoteWorkspaceShell: View {
         let height = min(bh, bw / max(0.3, min(4, liveAspect))) * zoomScale
         let center = bh * 0.5 + panOffset.y
         let visible = bh - covered
-        let anchor = center + ((keyboardAnchorY ?? cursorModel.norm.y) - 0.5) * height
+        // When Windows Lock Screen is active, ensure the centered PIN/password field (around y=0.62)
+        // is lifted cleanly into the vertical center of the unobstructed area above the keyboard.
+        let effectiveAnchorNormY: CGFloat = bridge.hostSessionLocked
+            ? max(0.62, keyboardAnchorY ?? 0.62)
+            : (keyboardAnchorY ?? cursorModel.norm.y)
+        let anchor = center + (effectiveAnchorNormY - 0.5) * height
         // Expose the insertion point with comfortable clearance above keyboard/IME bar.
         // In portrait (empty letterbox above video) or zoomed-in state, allow lifting into
         // available top headroom + modest bottom clearance so bottom input boxes stay visible.
@@ -981,8 +1507,10 @@ struct IOSRemoteWorkspaceShell: View {
         let bottomSlack = max(0, center + height * 0.5 - visible)
         let topRoom = max(0, center - height * 0.5 - 12)
         let extraClearance: CGFloat = zoomScale > 1.05 ? min(margin, 48) : 0
-        let maxLift = max(bottomSlack + extraClearance, min(max(0, bh - covered - 48), topRoom))
-        let needed = max(0, anchor - max(24, visible - margin))
+        let lockScreenLiftCap: CGFloat = bridge.hostSessionLocked ? max(0, anchor - visible * 0.44) : 0
+        let maxLift = max(bottomSlack + extraClearance, max(min(max(0, bh - covered - 48), topRoom), lockScreenLiftCap))
+        let targetY: CGFloat = bridge.hostSessionLocked ? max(28, visible * 0.48) : max(24, visible - margin)
+        let needed = max(0, anchor - targetY)
         let shift = covered > 16 ? -min(maxLift, needed) : 0
         if shift == 0 || abs(shift - keyboardPanY) > 0.5 { keyboardPanY = shift }
     }
@@ -1042,14 +1570,36 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private func startPiP() {
+    private func ensurePipCallbacks() {
         pipManager.onStateChanged = { active in
             store.isPipMode = active
             videoController.allowBackgroundDecode = active
+            if active {
+                bgKeepAlive.stop(deactivateSession: false)
+                bridge.setVideoPaused(false)
+                bridge.requestIdr()
+            } else if scenePhase == .background && bridge.isConnected && !store.isExiting {
+                if !wasBackgrounded {
+                    startBackgroundWarmKeepAlive()
+                } else if case .warmKeepAlive(let remainingSec) = store.backgroundSuspendState, remainingSec > 0 {
+                    bridge.setVideoPaused(true)
+                    if bgTimeoutTask == nil {
+                        startBackgroundWarmKeepAlive()
+                    } else {
+                        _ = bgKeepAlive.start(preserveMovieMode: false)
+                    }
+                } else {
+                    enterZeroPowerSuspendedState()
+                }
+            }
         }
         pipManager.onError = { msg in
             store.showTransientToast(msg)
         }
+    }
+
+    private func startPiP() {
+        ensurePipCallbacks()
         videoController.allowBackgroundDecode = true
         pipManager.start(displayLayer: videoController.displayLayer)
     }
@@ -1886,6 +2436,12 @@ struct IOSRemoteWorkspaceShell: View {
         return win?.safeAreaInsets ?? .zero
     }
 
+    private static func currentInterfaceOrientation() -> UIInterfaceOrientation {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        return activeScene?.interfaceOrientation ?? .unknown
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -1923,10 +2479,15 @@ struct IOSRemoteWorkspaceShell: View {
                     ? measuredSafeInsets
                     : EdgeInsets(top: winSafe.top, leading: winSafe.left, bottom: winSafe.bottom, trailing: winSafe.right)
                 let imeActive = imeKeyboardHeight > 24
-                let showControlBars = !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
+                let hideOverlayChrome = store.hostUpdateActive
+                    || isCaptureBlockedByWinlogonService
+                    || store.showGuideOverlay
+                    || store.backgroundSuspendState != .active
+                let showControlBars = !hideOverlayChrome && !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
                 let bottomBarContentH: CGFloat = isPad ? 52 : 44
                 let rightRailContentW: CGFloat = isPad ? 58 : 48
                 let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? bottomBarContentH : 0
+                let portraitFixedMouseBottomReserve: CGFloat = (!effectiveLandscape && !store.viewOnly) ? bottomBarContentH : 0
                 let rightReserve: CGFloat = (effectiveLandscape && showControlBars) ? rightRailContentW : 0
                 let bottomBarTotalReserve: CGFloat = (!effectiveLandscape && showControlBars) ? (bottomBarContentH + safeInsets.bottom) : 0
                 let rightRailTotalReserve: CGFloat = (effectiveLandscape && showControlBars) ? (rightRailContentW + safeInsets.trailing) : 0
@@ -1934,10 +2495,22 @@ struct IOSRemoteWorkspaceShell: View {
                 let landscapeDrawerWidth: CGFloat = isPad
                     ? min(392, max(348, shellSize.width * 0.32))
                     : min(336, max(308, screenLong * 0.39))
-                // Single-pass Dynamic Island / Notch anti-occlusion on full-screen video canvas
-                // (never double-deducted because `shellGeo` uses `.ignoresSafeArea(.container)`).
-                let notchLead: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? safeInsets.leading : 0
-                let notchTrail: CGFloat = (store.adaptiveNotchAvoidance && effectiveLandscape) ? safeInsets.trailing : 0
+                // Default Edge-to-Edge full-screen canvas (zero black bars; interactive controls stay in safeInsets).
+                // When user explicitly enables `adaptiveNotchAvoidance`, deduct ONLY the single side containing the
+                // Dynamic Island / Notch according to active `UIWindowScene.interfaceOrientation` (never both sides!).
+                let ifaceOrient = interfaceOrientation != .unknown ? interfaceOrientation : Self.currentInterfaceOrientation()
+                let notchLead: CGFloat = {
+                    guard store.adaptiveNotchAvoidance && effectiveLandscape else { return 0 }
+                    if ifaceOrient == .landscapeRight { return safeInsets.leading }
+                    if ifaceOrient == .landscapeLeft { return 0 }
+                    return safeInsets.leading >= safeInsets.trailing ? safeInsets.leading : 0
+                }()
+                let notchTrail: CGFloat = {
+                    guard store.adaptiveNotchAvoidance && effectiveLandscape else { return 0 }
+                    if ifaceOrient == .landscapeLeft { return safeInsets.trailing }
+                    if ifaceOrient == .landscapeRight { return 0 }
+                    return safeInsets.trailing > safeInsets.leading ? safeInsets.trailing : 0
+                }()
                 let notchTop: CGFloat = (store.adaptiveNotchAvoidance && !effectiveLandscape) ? safeInsets.top : 0
                 let videoTrailPad = max(rightRailTotalReserve, notchTrail)
                 let hudTopPad = max(0, safeInsets.top - notchTop) + 8
@@ -1960,7 +2533,8 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Runtime Virtual Keymap Overlay anchored to the unpadded full-stage coordinate frame
                 // (matching IOSKeymapEditorView so keys NEVER drift when toggling bars or exiting the editor!)
-                if !store.viewOnly
+                if !hideOverlayChrome
+                    && !store.viewOnly
                     && store.keymapEnabled
                     && !store.annotateMode
                     && !store.showKeymapEditor
@@ -2025,7 +2599,8 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Fixed Mouse Buttons + Visual Scroll Slider anchored to the unpadded full-stage coordinate frame
                 // (never drifts when toggling toolbar bars; hidden while typing or editing the keymap)
-                if !store.viewOnly &&
+                if !hideOverlayChrome &&
+                    !store.viewOnly &&
                     !captureCamera && !store.annotateMode &&
                     (usesTrackpad || store.precisionPointerMode) &&
                     store.showMouseButtons &&
@@ -2040,7 +2615,7 @@ struct IOSRemoteWorkspaceShell: View {
                         isLandscape: effectiveLandscape,
                         safeInsets: safeInsets,
                         rightReserve: rightReserve,
-                        bottomReserve: bottomReserve,
+                        bottomReserve: effectiveLandscape ? bottomReserve : portraitFixedMouseBottomReserve,
                         mappedControls: mappedMouseControls,
                         onButton: handleOrbButton,
                         onScroll: { dy in
@@ -2050,19 +2625,23 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Compact Action Drawer (Portrait Expandable 1/3 -> 2/3 BottomSheet / Landscape RightDrawer)
-                if store.showDrawer {
+                if store.showDrawer && !hideOverlayChrome {
                     Color.black.opacity(0.28)
                         .ignoresSafeArea()
                         .transition(.opacity)
                         .onTapGesture {
                             if effectiveLandscape {
+                                if store.autoHideToolbar == .always {
+                                    var tx = Transaction()
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        store.toolbarCollapsed = true
+                                    }
+                                }
                                 withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                                     store.showDrawer = false
                                     drawerExpanded = false
                                     drawerDragOffset = 0
-                                    if store.autoHideToolbar == .always {
-                                        store.toolbarCollapsed = true
-                                    }
                                 }
                                 bumpUiActivity()
                             } else {
@@ -2207,6 +2786,13 @@ struct IOSRemoteWorkspaceShell: View {
                                     onCloseDrawer: {
                                         dismissDrawerSmoothly()
                                     },
+                                    onTriggerFaceIdUnlock: {
+                                        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                            store.showDrawer = false
+                                            drawerExpanded = false
+                                        }
+                                        startFaceIdAuthenticationAndUnlock(allowWhenUnlocked: true)
+                                    },
                                     onRequestExpand: {
                                         if drawerCanExpand && !drawerExpanded {
                                             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
@@ -2264,14 +2850,25 @@ struct IOSRemoteWorkspaceShell: View {
                                 onExitPip: stopPiP,
                                 onExitRemote: performExit,
                                 onCloseDrawer: {
-                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                        store.showDrawer = false
-                                        drawerExpanded = false
-                                        if store.autoHideToolbar == .always {
+                                    if store.autoHideToolbar == .always {
+                                        var tx = Transaction()
+                                        tx.disablesAnimations = true
+                                        withTransaction(tx) {
                                             store.toolbarCollapsed = true
                                         }
                                     }
+                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                        store.showDrawer = false
+                                        drawerExpanded = false
+                                    }
                                     bumpUiActivity()
+                                },
+                                onTriggerFaceIdUnlock: {
+                                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                        store.showDrawer = false
+                                        drawerExpanded = false
+                                    }
+                                    startFaceIdAuthenticationAndUnlock(allowWhenUnlocked: true)
                                 }
                             )
                             .frame(width: landscapeDrawerWidth)
@@ -2285,7 +2882,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Compact Non-Blocking Draggable & Resizable iPad Handwriting Panel
-                if QlinkOrientationManager.isPad && store.showFloatingHandwriting && !store.viewOnly && bridge.isConnected {
+                if !hideOverlayChrome && QlinkOrientationManager.isPad && store.showFloatingHandwriting && !store.viewOnly && bridge.isConnected {
                     IOSFloatingHandwritingPanel(
                         containerSize: shellSize,
                         safeInsets: safeInsets,
@@ -2305,64 +2902,21 @@ struct IOSRemoteWorkspaceShell: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
                 }
 
-                // UU-Remote-style Manual Face ID / Touch ID Unlock Capsule on Windows Lock Screen
-                // (never auto-prompts Face ID; user explicitly taps this pill to verify & unlock).
-                if shouldShowLockScreenUnlockPill {
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 8) {
-                            Button {
-                                triggerFaceIdUnlockFromLockPill()
-                            } label: {
-                                HStack(spacing: 7) {
-                                    if authUnlockInFlight {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(.white)
-                                    } else {
-                                        Image(systemName: SystemPermissionsManager.currentBiometricsState().icon)
-                                            .font(.system(size: 15, weight: .semibold))
-                                    }
-                                    Text(authUnlockInFlight ? "正在验证..." : "使用面容解锁")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.leading, 14)
-                                .padding(.trailing, 8)
-                                .padding(.vertical, 9)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(authUnlockInFlight)
-
-                            Button {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    dismissedUnlockPillForCurrentLock = true
-                                }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(Color.white.opacity(0.72))
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.white.opacity(0.12), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 6)
-                        }
-                        .background(
-                            Capsule()
-                                .fill(.ultraThinMaterial)
-                                .overlay(Capsule().fill(Color(red: 0.04, green: 0.44, blue: 0.96).opacity(0.72)))
-                                .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
-                        )
-                        .shadow(color: Color.black.opacity(0.32), radius: 14, y: 6)
-                        .padding(.bottom, effectiveLandscape ? max(16, safeInsets.bottom + 8) : (safeInsets.bottom + (store.toolbarCollapsed ? 22 : 68)))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                // UU-Style Neutral Dark Frosted Liquid Glass Face ID / Touch ID Unlock Capsule
+                // (NO × close button, NO solid blue fill, strict single-flight FSM; auto-hides on keyboard/drawer/unlock).
+                let unlockPhase = effectiveFaceIdUnlockPhase
+                if unlockPhase == .ready || unlockPhase == .authenticating || unlockPhase == .unlocking {
+                    faceIdUnlockCapsuleView(
+                        phase: unlockPhase,
+                        effectiveLandscape: effectiveLandscape,
+                        safeInsets: safeInsets
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(35)
                 }
 
                 // Compact Tri-Modal Keyboard (Portrait + Landscape ergonomic layout; toolbar hides into floating orb!)
-                if store.showKeyboard && !store.viewOnly {
+                if !hideOverlayChrome && store.showKeyboard && !store.viewOnly {
                     VStack {
                         Spacer()
                         IOSTriModalKeyboardPanel(
@@ -2397,7 +2951,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Portrait Bottom Action Bar (only after first video frame — never leak over black connecting screen!)
-                if bridge.isConnected && bridge.hasFirstVideoFrame && !store.viewOnly && !effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                if !hideOverlayChrome && bridge.isConnected && bridge.hasFirstVideoFrame && !store.viewOnly && !effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     VStack {
                         Spacer()
                         IOSPortraitBottomActionBar(
@@ -2435,7 +2989,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Landscape Right Action Rail (only after first video frame — never leak over black connecting screen!)
-                if bridge.isConnected && bridge.hasFirstVideoFrame && !store.viewOnly && effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
+                if !hideOverlayChrome && bridge.isConnected && bridge.hasFirstVideoFrame && !store.viewOnly && effectiveLandscape && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor {
                     HStack {
                         Spacer()
                         IOSLandscapeRightActionRail(
@@ -2473,7 +3027,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Req 14: Watch-Only Mode minimal controls — Annotate & Clear (Rotate/Exit live in the Floating Orb drawer)
-                if (store.viewOnly || store.annotateMode) && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                if !hideOverlayChrome && (store.viewOnly || store.annotateMode) && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
                     VStack {
                         HStack {
                             Spacer()
@@ -2525,13 +3079,87 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
+                // Landscape Mid-Right Edge Pull Handle `<` (anchored strictly at vertical midpoint on trailing edge,
+                // completely clear of top iOS Control Center pull-down zone; tap or swipe left to expand controls).
+                let showLandscapeEdgeHandle = !hideOverlayChrome
+                    && effectiveLandscape
+                    && store.toolbarCollapsed
+                    && !store.showKeyboard
+                    && !imeActive
+                    && !store.viewOnly
+                    && !store.showKeymapEditor
+                    && !store.showDrawer
+                    && bridge.isConnected
+                    && bridge.hasFirstVideoFrame
+                if showLandscapeEdgeHandle {
+                    HStack {
+                        Spacer()
+                        VStack {
+                            Spacer()
+                            Button {
+                                store.triggerHapticClick()
+                                if store.autoHideToolbar != .always {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        store.toolbarCollapsed = false
+                                    }
+                                }
+                                openDrawerSmoothly()
+                            } label: {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(.ultraThinMaterial)
+                                        .environment(\.colorScheme, .dark)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(Color.black.opacity(0.46))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.6)
+                                        )
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Color.white.opacity(0.88))
+                                }
+                                .frame(width: 22, height: 54)
+                                .shadow(color: Color.black.opacity(0.28), radius: 8, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .gesture(
+                                DragGesture(minimumDistance: 12)
+                                    .onEnded { val in
+                                        if val.translation.width < -14 {
+                                            store.triggerHapticClick()
+                                            if store.autoHideToolbar != .always {
+                                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                                    store.toolbarCollapsed = false
+                                                }
+                                            }
+                                            openDrawerSmoothly()
+                                        }
+                                    }
+                            )
+                            .padding(.trailing, max(4, safeInsets.trailing > 0 ? 4 : 2))
+                            Spacer()
+                        }
+                    }
+                    .ignoresSafeArea(.keyboard)
+                    .transition(.opacity)
+                }
+
                 // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
-                // Shown whenever toolbar is collapsed, Keyboard/IME is open, OR in Watch-Only Mode so user can always restore toolbar.
-                if (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                // Shown in portrait collapsed mode, whenever Keyboard/IME is open, or in Watch-Only Mode.
+                if !hideOverlayChrome && !showLandscapeEdgeHandle && (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    let orbSafeInsets = EdgeInsets(
+                        top: effectiveLandscape ? max(safeInsets.top, 68) : safeInsets.top,
+                        leading: safeInsets.leading,
+                        bottom: safeInsets.bottom,
+                        trailing: safeInsets.trailing
+                    )
                     GeometryReader { orbGeo in
                         IOSFloatingControlOrb(
                             canvasSize: orbGeo.size,
-                            safeInsets: safeInsets,
+                            safeInsets: orbSafeInsets,
                             isLandscape: effectiveLandscape,
                             avoidKeyboardBottom: store.showKeyboard || imeActive,
                             onExpandToolbar: {
@@ -2541,14 +3169,16 @@ struct IOSRemoteWorkspaceShell: View {
                                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                         store.showKeyboard = false
-                                        store.toolbarCollapsed = false
+                                        if store.autoHideToolbar != .always {
+                                            store.toolbarCollapsed = false
+                                        }
                                     }
                                     bumpUiActivity()
                                 } else if effectiveLandscape {
-                                    // In landscape collapsed floating-orb mode, tapping the orb expands BOTH
-                                    // the right toolbar rail and the action drawer simultaneously.
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                        store.toolbarCollapsed = false
+                                    if store.autoHideToolbar != .always {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                            store.toolbarCollapsed = false
+                                        }
                                     }
                                     openDrawerSmoothly()
                                 } else {
@@ -2631,7 +3261,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             // Unified Super-Resolution Switching Loading Pill (shifts into left canvas when landscape drawer is open)
-            if let srLoading = store.superResLoadingLabel {
+            if !hideOverlayChrome, let srLoading = store.superResLoadingLabel {
                 VStack {
                     HStack(spacing: 8) {
                         ProgressView()
@@ -2664,7 +3294,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             // Smart Text-Field Input Pill (appears for 4s in Touch mode when Host reports I-Beam cursor after a tap)
-            if showTextFieldInputPill && !usesTrackpad && !store.viewOnly && !store.showKeyboard && !imeActive && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+            if !hideOverlayChrome && showTextFieldInputPill && !usesTrackpad && !store.viewOnly && !store.showKeyboard && !imeActive && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
                 VStack {
                     Spacer()
                     Button {
@@ -2696,7 +3326,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             // Active Drag Badge in Direct Touch Mode
-            if dragButtonHeld && !usesTrackpad && !store.tabletTouchMode && !store.precisionPointerMode && bridge.isConnected && bridge.hasFirstVideoFrame {
+            if !hideOverlayChrome && dragButtonHeld && !usesTrackpad && !store.tabletTouchMode && !store.precisionPointerMode && bridge.isConnected && bridge.hasFirstVideoFrame {
                 VStack {
                     HStack(spacing: 5) {
                         Circle()
@@ -2718,7 +3348,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
 
             // Top-Center Fullscreen Window Guide Capsule (cancelable, visible across all modes)
-            if store.fullscreenWindowGuideActive && bridge.isConnected && !store.viewOnly {
+            if !hideOverlayChrome && store.fullscreenWindowGuideActive && bridge.isConnected && !store.viewOnly {
                 VStack {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -2748,36 +3378,28 @@ struct IOSRemoteWorkspaceShell: View {
                 }
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
-
-            // Transient Toast (top-center floating pill avoiding bottom virtual mouse controls & drawer)
-            if let toast = store.inlineToast {
-                VStack {
-                    Text(toast)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.92))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6))
-                        .padding(.top, safeInsets.top + (store.fullscreenWindowGuideActive ? 48 : 12))
-                        .padding(.horizontal, 20)
-                        .padding(
-                            .trailing,
-                            (effectiveLandscape && store.showDrawer)
-                                ? (safeInsets.trailing + landscapeDrawerWidth + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
-                                : 0
-                        )
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
                 }
                 .onChange(of: shellSize) { newSize in
                     let actualLand = newSize.width > newSize.height
                     if store.isLandscape != actualLand {
                         store.isLandscape = actualLand
                     }
+                    let nextOrient = Self.currentInterfaceOrientation()
+                    if nextOrient != .unknown && interfaceOrientation != nextOrient {
+                        interfaceOrientation = nextOrient
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                    let syncOrientation = {
+                        let nextOrient = Self.currentInterfaceOrientation()
+                        if nextOrient != .unknown && interfaceOrientation != nextOrient {
+                            interfaceOrientation = nextOrient
+                        }
+                    }
+                    syncOrientation()
+                    DispatchQueue.main.async { syncOrientation() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { syncOrientation() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { syncOrientation() }
                 }
             }
             .ignoresSafeArea(.container)
@@ -2806,6 +3428,24 @@ struct IOSRemoteWorkspaceShell: View {
             }
             .onChange(of: store.activePointerSource) { _ in
                 syncHostCursorVisibility()
+            }
+
+            // Proactive Centered Frosted Liquid-Glass Remote Host Update Prompt (never overlaps drawer)
+            if let promptInfo = store.hostUpdatePromptInfo, !store.hostUpdateActive, !store.isExiting {
+                proactiveHostUpdateModal(info: promptInfo)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(92)
+            }
+
+            // UU-Style Frosted Glass Face ID Modals (Service Guide / Save Password Card — dimmed backdrop, never overlaps drawer)
+            if effectiveFaceIdUnlockPhase == .serviceGuide, !store.isExiting {
+                faceIdServiceGuideModal
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(93)
+            } else if effectiveFaceIdUnlockPhase == .savePassword, !store.isExiting {
+                faceIdSavePasswordModal
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(93)
             }
 
             // Immersive Keymap Editor (handles its own safe area)
@@ -2878,6 +3518,41 @@ struct IOSRemoteWorkspaceShell: View {
                 .transition(.move(edge: .trailing))
                 .zIndex(97)
             }
+
+            // Transient Toast (top-center floating pill above modals at zIndex 98, never covering drawer toggles)
+            if let toast = store.inlineToast {
+                let winSafe = Self.currentWindowSafeInsets()
+                let toastSafeTop = hasMeasuredSafeInsets ? measuredSafeInsets.top : winSafe.top
+                let toastSafeTrail = hasMeasuredSafeInsets ? measuredSafeInsets.trailing : winSafe.right
+                let isPad = QlinkOrientationManager.isPad
+                let screenLong = max(stageSize.width, stageSize.height)
+                let toastDrawerW: CGFloat = isPad
+                    ? min(392, max(348, stageSize.width * 0.32))
+                    : min(336, max(308, screenLong * 0.39))
+                VStack {
+                    Text(toast)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.94))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
+                        .shadow(color: Color.black.opacity(0.32), radius: 10, y: 3)
+                        .padding(.top, toastSafeTop + (store.fullscreenWindowGuideActive ? 48 : 12))
+                        .padding(.horizontal, 20)
+                        .padding(
+                            .trailing,
+                            (store.isLandscape && store.showDrawer)
+                                ? (toastSafeTrail + toastDrawerW + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
+                                : 0
+                        )
+                    Spacer()
+                }
+                .ignoresSafeArea(.container)
+                .allowsHitTesting(false)
+                .zIndex(98)
+            }
         }
         .alert("需要远程协助验证码", isPresented: $bridge.authChallengeRequired) {
             TextField("输入被控电脑 6 位验证码", text: $assistCodeDraft)
@@ -2937,9 +3612,26 @@ struct IOSRemoteWorkspaceShell: View {
             // Never carry stale `micActive = true` across remote sessions!
             store.micActive = false
             bridge.setMicCaptureEnabled(false)
+            store.backgroundSuspendState = .active
+            store.faceIdUnlockPhase = .hidden
+            store.faceIdUnlockErrorHint = nil
+            hudTelemetryReady = (bridge.lastTelemetryAt != .distantPast)
+            if !store.hostUpdateActive {
+                store.hostUpdateCheckDoneForSession = false
+                store.hostUpdatePromptInfo = nil
+            }
             let actualLand = QlinkOrientationManager.isCurrentWindowLandscape()
             if store.isLandscape != actualLand {
                 store.isLandscape = actualLand
+            }
+            interfaceOrientation = Self.currentInterfaceOrientation()
+            // Restore persisted user landscape preference when entering a remote session on iPhone.
+            if !QlinkOrientationManager.isPad && store.preferredSessionLandscape && !actualLand {
+                QlinkOrientationManager.setLandscape(true) { settledLand in
+                    if store.isLandscape != settledLand {
+                        store.isLandscape = settledLand
+                    }
+                }
             }
             liveAspect = videoController.videoAspect
             videoController.onVideoAspectChanged = { aspect in
@@ -2947,8 +3639,18 @@ struct IOSRemoteWorkspaceShell: View {
             }
             setupHardwarePeripherals()
             syncHostSettingsIfConnected()
-            if bridge.isConnected && bridge.hostSessionLocked {
-                dismissedUnlockPillForCurrentLock = false
+            if bridge.isConnected && !store.isAssistSession {
+                RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+            }
+            if bridge.hasFirstVideoFrame {
+                if store.sessionFirstFrameAt == nil {
+                    store.sessionFirstFrameAt = Date()
+                }
+                if store.bgAutoPipEnabled {
+                    ensurePipCallbacks()
+                    videoController.allowBackgroundDecode = true
+                    pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
+                }
             }
             lastPasteboardChangeCount = UIPasteboard.general.changeCount
             bridge.onRemoteClipboard = { text in
@@ -3008,19 +3710,73 @@ struct IOSRemoteWorkspaceShell: View {
         }
         .onChange(of: bridge.isConnected) { connected in
             if connected {
+                if store.backgroundSuspendState == .autoResuming {
+                    autoResumeSawConnecting = true
+                }
                 syncHostSettingsIfConnected()
-                if bridge.hostSessionLocked {
-                    dismissedUnlockPillForCurrentLock = false
+                if !store.isAssistSession {
+                    RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+                }
+                if bridge.lastTelemetryAt != .distantPast {
+                    hudTelemetryReady = true
                 }
             } else {
+                firstFrameStallReason = nil
                 connectHapticPlayed = false
-                dismissedUnlockPillForCurrentLock = false
-                authUnlockInFlight = false
+                hudTelemetryReady = false
+                hudTelemetryFallbackTask?.cancel()
+                hudTelemetryFallbackTask = nil
+                store.sessionFirstFrameAt = nil
+                faceIdUnlockWatchdogTask?.cancel()
+                faceIdUnlockWatchdogTask = nil
+                store.faceIdUnlockPhase = .hidden
+                store.faceIdUnlockErrorHint = nil
+                hostUpdateVerifyTask?.cancel()
+                hostUpdateVerifyTask = nil
+                store.hostUpdatePromptInfo = nil
                 store.micActive = false
                 bridge.setMicCaptureEnabled(false)
                 store.showKeyboard = false
+                store.showFloatingHandwriting = false
                 interruptRemoteInput()
                 store.precisionPointerMode = false
+                if store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
+                    store.hostUpdateSawDisconnect = true
+                    store.hostUpdateStageIndex = 4
+                    store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+                }
+                if store.backgroundSuspendState == .autoResuming && autoResumeSawConnecting {
+                    resumeWatchdogTask?.cancel()
+                    resumeWatchdogTask = nil
+                    autoResumeSawConnecting = false
+                    store.backgroundSuspendState = .active
+                }
+            }
+        }
+        .onChange(of: bridge.statusText) { status in
+            guard store.backgroundSuspendState == .autoResuming else { return }
+            if bridge.isConnected
+                || status.contains("连接信令")
+                || status.contains("初始化")
+                || status.contains("优化")
+                || status.contains("加密")
+                || status.contains("同步") {
+                autoResumeSawConnecting = true
+            } else if autoResumeSawConnecting
+                        && !bridge.isConnected
+                        && (status.contains("断开") || status.contains("失败") || status.contains("超时") || status.contains("不在线")) {
+                resumeWatchdogTask?.cancel()
+                resumeWatchdogTask = nil
+                autoResumeSawConnecting = false
+                store.backgroundSuspendState = .active
+            }
+        }
+        .onChange(of: firstFrameStallReason) { reason in
+            if reason != nil && store.backgroundSuspendState == .autoResuming {
+                resumeWatchdogTask?.cancel()
+                resumeWatchdogTask = nil
+                autoResumeSawConnecting = false
+                store.backgroundSuspendState = .active
             }
         }
         .onChange(of: bridge.cursorShapeId) { shape in
@@ -3035,39 +3791,183 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
         }
-        .onChange(of: bridge.hostSessionLocked) { _ in
-            dismissedUnlockPillForCurrentLock = false
-        }
-        .onChange(of: bridge.authChallengeRequired) { needed in
-            if !needed && bridge.isConnected {
-                syncHostSettingsIfConnected()
-                if bridge.hostSessionLocked {
-                    dismissedUnlockPillForCurrentLock = false
+        .onChange(of: bridge.hostSessionLocked) { locked in
+            if !locked {
+                let wasUnlocking = (store.faceIdUnlockPhase == .unlocking || store.faceIdUnlockPhase == .authenticating)
+                faceIdUnlockWatchdogTask?.cancel()
+                faceIdUnlockWatchdogTask = nil
+                if wasUnlocking {
+                    store.triggerHapticSuccess()
+                }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.faceIdUnlockPhase = .hidden
+                    store.faceIdUnlockErrorHint = nil
+                }
+            } else {
+                if store.showKeyboard || imeKeyboardHeight > 16 {
+                    updateKeyboardViewportPan()
                 }
             }
         }
+        .onChange(of: bridge.lastAutoUnlockFeedback?.id) { _ in
+            handleAutoUnlockFeedback(bridge.lastAutoUnlockFeedback)
+        }
+        .onChange(of: bridge.authChallengeRequired) { needed in
+            if needed && store.backgroundSuspendState == .autoResuming {
+                resumeWatchdogTask?.cancel()
+                resumeWatchdogTask = nil
+                store.backgroundSuspendState = .active
+            } else if !needed && bridge.isConnected {
+                syncHostSettingsIfConnected()
+            }
+        }
         .onReceive(bridge.telemetryStore.$telemetry) { _ in
+            if !hudTelemetryReady && bridge.lastTelemetryAt != .distantPast {
+                hudTelemetryReady = true
+                hudTelemetryFallbackTask?.cancel()
+                hudTelemetryFallbackTask = nil
+            }
             store.reconcileSuperResConfirmation(bridge: bridge)
         }
         .onChange(of: bridge.hostStatusMessageSeq) { _ in
             store.handleHostStatusMessage(bridge.lastHostStatusMessage, bridge: bridge)
         }
-        .onChange(of: bridge.isConnected) { connected in
-            if store.hostUpdateActive && store.hostUpdateAwaitingReconnect && !connected {
-                store.hostUpdateSawDisconnect = true
-                store.hostUpdateStageIndex = 4
-                store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+        .onChange(of: store.hostUpdateActive) { active in
+            if active {
+                store.showDrawer = false
+                drawerExpanded = false
+                store.showKeyboard = false
+                store.showFloatingHandwriting = false
+                store.hostUpdatePromptInfo = nil
+                interruptRemoteInput()
+            } else {
+                hostUpdateVerifyTask?.cancel()
+                hostUpdateVerifyTask = nil
             }
         }
+        .onChange(of: targetId) { _ in
+            firstFrameStallReason = nil
+            firstFrameAutoFallbackTried = false
+        }
         .onChange(of: bridge.hasFirstVideoFrame) { ready in
+            if ready {
+                firstFrameStallReason = nil
+                firstFrameAutoFallbackTried = false
+            }
             if ready && !connectHapticPlayed {
                 connectHapticPlayed = true
                 store.triggerHapticSuccess()
             }
-            if ready && bridge.isConnected && store.hostUpdateActive && store.hostUpdateAwaitingReconnect && store.hostUpdateSawDisconnect {
-                store.dismissRemoteHostUpdate()
-                store.triggerHapticSuccess()
-                store.showTransientToast("被控端更新完成，已自动恢复连接")
+            if ready {
+                if store.sessionFirstFrameAt == nil {
+                    store.sessionFirstFrameAt = Date()
+                }
+                if !store.isAssistSession {
+                    RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+                }
+                if bridge.lastTelemetryAt != .distantPast {
+                    hudTelemetryReady = true
+                } else {
+                    hudTelemetryFallbackTask?.cancel()
+                    hudTelemetryFallbackTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_600_000_000)
+                        guard !Task.isCancelled, bridge.hasFirstVideoFrame else { return }
+                        hudTelemetryReady = true
+                    }
+                }
+                if store.bgAutoPipEnabled {
+                    ensurePipCallbacks()
+                    videoController.allowBackgroundDecode = true
+                    pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
+                }
+                if store.backgroundSuspendState == .autoResuming {
+                    resumeWatchdogTask?.cancel()
+                    resumeWatchdogTask = nil
+                    if let snap = store.sessionSnapshot {
+                        store.inputMode = snap.inputMode
+                        if !QlinkOrientationManager.isPad && snap.isLandscape != QlinkOrientationManager.isCurrentWindowLandscape() {
+                            QlinkOrientationManager.setLandscape(snap.isLandscape) { settledLand in
+                                if store.isLandscape != settledLand {
+                                    store.isLandscape = settledLand
+                                }
+                            }
+                        }
+                        if snap.zoomScale > 1.01 {
+                            zoomScale = min(5.0, snap.zoomScale)
+                        }
+                    }
+                    store.sessionSnapshot = nil
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        store.backgroundSuspendState = .active
+                    }
+                }
+                triggerPostReconnectHostUpdateVerificationIfReady()
+            } else {
+                store.sessionFirstFrameAt = nil
+            }
+        }
+        .onChange(of: store.bgAutoPipEnabled) { enabled in
+            if bridge.hasFirstVideoFrame {
+                if enabled {
+                    ensurePipCallbacks()
+                    videoController.allowBackgroundDecode = true
+                }
+                pipManager.setAutoStartOnBackground(enabled, displayLayer: videoController.displayLayer)
+            }
+        }
+        .onChange(of: bridge.hostAppVersion) { _ in
+            triggerPostReconnectHostUpdateVerificationIfReady()
+        }
+        .onChange(of: bridge.lastUpdateResult) { _ in
+            triggerPostReconnectHostUpdateVerificationIfReady()
+        }
+        .onChange(of: bridge.captureBlockedReason) { _ in
+            if isCaptureBlockedByWinlogonService && store.backgroundSuspendState == .autoResuming {
+                resumeWatchdogTask?.cancel()
+                resumeWatchdogTask = nil
+                store.backgroundSuspendState = .active
+            }
+            triggerPostReconnectHostUpdateVerificationIfReady()
+        }
+        .task(id: "\(targetId)|\(bridge.isConnected ? 1 : 0)|\(bridge.hasFirstVideoFrame ? 1 : 0)") {
+            guard bridge.isConnected,
+                  bridge.hasFirstVideoFrame,
+                  !store.isExiting,
+                  !store.hostUpdateActive,
+                  !store.hostUpdateCheckDoneForSession,
+                  !bridge.authChallengeRequired,
+                  !store.viewOnly,
+                  !isCaptureBlockedByWinlogonService else { return }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled,
+                  bridge.isConnected,
+                  bridge.hasFirstVideoFrame,
+                  !store.isExiting,
+                  !store.hostUpdateActive,
+                  !store.hostUpdateCheckDoneForSession,
+                  !isCaptureBlockedByWinlogonService else { return }
+            store.hostUpdateCheckDoneForSession = true
+            guard let latest = await AppUpdater.fetchLatestWindowsHostUpdate() else { return }
+            guard !Task.isCancelled,
+                  bridge.isConnected,
+                  !store.isExiting,
+                  !store.hostUpdateActive else { return }
+            let rawPlatform = bridge.hostOsPlatform.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveOs = (rawPlatform.isEmpty ? targetOsName : rawPlatform)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let isWindowsHost = effectiveOs.isEmpty || effectiveOs.contains("win")
+            guard isWindowsHost else { return }
+            let remoteVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveRemoteVer = remoteVer.isEmpty ? "2.3.0" : remoteVer
+            guard AppUpdater.compareVersions(effectiveRemoteVer, latest.version) == .orderedAscending,
+                  !store.isHostUpdateDismissed(deviceId: targetId, version: latest.version) else {
+                return
+            }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                store.showDrawer = false
+                drawerExpanded = false
+                store.hostUpdatePromptInfo = latest
             }
         }
         .task(id: store.hostUpdateAwaitingReconnect) {
@@ -3125,129 +4025,111 @@ struct IOSRemoteWorkspaceShell: View {
                 zoomPillDimmed = true
             }
         }
+        .onChange(of: pipManager.isActive) { active in
+            if active {
+                bgKeepAlive.stop(deactivateSession: false)
+                bridge.setVideoPaused(false)
+            }
+        }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
                 interruptRemoteInput()
             }
-            // Native iOS Background Lifecycle Guard:
-            // - Respects iOS `beginBackgroundTask` budget (~25-30s) plus a 35s soft ceiling.
-            // - Exempts PiP, file-transfer sheet, and user-initiated exit (zero false-kill!).
-            // - Gracefully releases inputs, audio, and Host control before iOS suspends or times out.
-            let bgAutoDisconnectSec: TimeInterval = 35.0
+            // Three-Stage Balanced iOS Background Lifecycle (Module 7 / C7):
+            // - Stage 1 (WarmKeepAlive): pause video immediately (0 video traffic), hold a strictly
+            //   grace-bounded silent `.playback + .mixWithOthers` channel & UIBackgroundTask for
+            //   `store.bgGraceDurationSec` (default 180s; auto-paused during file transfer / PiP).
+            // - Stage 2 (ZeroPowerSuspended): when grace hits 0, unconditionally stop audio/task,
+            //   gracefully disconnect to free Host occupancy (0 battery), stay in session container.
+            // - Stage 3 (AutoResume): return within grace -> 0ms instant IDR resume; return from
+            //   sleep -> seamless in-place `.autoResuming` reconnect restoring orientation & mode.
             if phase == .background {
-                // Release microphone capture & audio session immediately on non-PiP backgrounding so
-                // iOS clears the orange mic indicator on Home Screen / Dynamic Island right away.
+                guard !store.isExiting else { return }
+                if store.backgroundSuspendState == .zeroPowerSuspended {
+                    bgKeepAlive.stop(deactivateSession: true)
+                    return
+                }
+                let willStartWarmKeepAlive = bridge.isConnected && !store.isPipMode && !pipManager.isActive
+                // Release microphone capture immediately on non-PiP backgrounding so iOS clears
+                // the orange mic indicator right away; skip async session deactivation when
+                // transitioning straight into Stage 1 warm keep-alive so it cannot kill the silent session.
                 if !store.isPipMode && !pipManager.isActive && (store.micActive || bridge.isMicCaptureActive) {
                     store.micActive = false
-                    bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
+                    bridge.setMicCaptureEnabled(false, deactivateOnStop: !willStartWarmKeepAlive)
                 }
-                let exempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
-                if !exempt && bridge.isConnected {
-                    wasBackgrounded = true
-                    bridge.setVideoPaused(true)
-                    releaseHeldDragIfNeeded()
-                    cancelLongPressHalo()
-                    middleButtonHeld = false
-                    resumeWatchdogTask?.cancel()
-                    bgTimeoutTask?.cancel()
-                    bgEpoch &+= 1
-                    let token = bgEpoch
-                    bgEnteredAt = Date()
-                    if bgTaskId != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTaskId)
-                        bgTaskId = .invalid
-                    }
-                    bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "io.qlink.remote.bggrace") {
-                        Task { @MainActor in
-                            guard token == bgEpoch, wasBackgrounded, bridge.isConnected else {
-                                if bgTaskId != .invalid {
-                                    UIApplication.shared.endBackgroundTask(bgTaskId)
-                                    bgTaskId = .invalid
-                                }
-                                return
-                            }
-                            let stillExempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
-                            if !stillExempt {
-                                wasBackgrounded = false
-                                bgEnteredAt = nil
-                                bgTimeoutTask?.cancel()
-                                store.micActive = false
-                                bridge.setMicCaptureEnabled(false)
-                                store.showTransientToast("后台超时，已断开")
-                                performExit()
-                            }
-                            if bgTaskId != .invalid {
-                                UIApplication.shared.endBackgroundTask(bgTaskId)
-                                bgTaskId = .invalid
-                            }
-                        }
-                    }
-                    bgTimeoutTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: UInt64(bgAutoDisconnectSec * 1_000_000_000))
-                        guard !Task.isCancelled, token == bgEpoch, wasBackgrounded, bridge.isConnected else { return }
-                        let stillExempt = store.isPipMode || pipManager.isActive || store.isExiting || store.showFileTransferModal
-                        if !stillExempt {
-                            wasBackgrounded = false
-                            bgEnteredAt = nil
-                            store.micActive = false
-                            bridge.setMicCaptureEnabled(false)
-                            store.showTransientToast("后台超时，已断开")
-                            performExit()
-                        }
-                        if bgTaskId != .invalid {
-                            UIApplication.shared.endBackgroundTask(bgTaskId)
-                            bgTaskId = .invalid
-                        }
-                    }
+                if willStartWarmKeepAlive {
+                    startBackgroundWarmKeepAlive()
+                }
+            } else if phase == .inactive {
+                if bridge.isConnected
+                    && !store.isExiting
+                    && store.backgroundSuspendState != .zeroPowerSuspended
+                    && store.faceIdUnlockPhase != .authenticating
+                    && !store.isPipMode
+                    && !pipManager.isActive
+                    && !store.bgAutoPipEnabled
+                    && !store.micActive
+                    && !bridge.isMicCaptureActive {
+                    _ = bgKeepAlive.start(preserveMovieMode: false)
                 }
             } else if phase == .active {
-                // Immediately invalidate any pending background timer & release UIBackgroundTask first!
+                // Immediately invalidate any pending Stage 1 countdown & stop silent keep-alive!
                 bgEpoch &+= 1
                 bgTimeoutTask?.cancel()
                 bgTimeoutTask = nil
+                let hadBgKeepAlive = bgKeepAlive.isActive
+                let shouldDeactivate = (wasBackgrounded || hadBgKeepAlive)
+                    && (!bridge.isConnected || (!store.soundEnabled && !store.isPipMode && !pipManager.isActive && !store.micActive))
+                bgKeepAlive.stop(deactivateSession: shouldDeactivate)
+                if bridge.isConnected && store.soundEnabled {
+                    bridge.audioEngine.restorePlaybackCategoryIfNeeded(
+                        reactivate: true,
+                        preserveMovieMode: store.isPipMode || pipManager.isActive || store.bgAutoPipEnabled
+                    )
+                }
                 if bgTaskId != .invalid {
                     UIApplication.shared.endBackgroundTask(bgTaskId)
                     bgTaskId = .invalid
                 }
-                if wasBackgrounded && !store.isPipMode {
-                    let elapsedBgSec = bgEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
+
+                if store.backgroundSuspendState == .zeroPowerSuspended {
+                    // Stage 3B: Slept cleanly -> seamlessly auto-resume in-place without kicking user home.
+                    resumeFromBackgroundSuspension()
+                } else if wasBackgrounded && !store.isPipMode {
+                    // Stage 3A: Returned within Stage 1 warm grace window -> 0ms instant resume!
                     wasBackgrounded = false
                     bgEnteredAt = nil
-                    if bridge.isConnected && elapsedBgSec >= bgAutoDisconnectSec {
-                        bridge.setVideoPaused(false)
-                        store.micActive = false
-                        bridge.setMicCaptureEnabled(false)
-                        store.showTransientToast("后台超时，已断开")
-                        performExit()
+                    videoController.recreateDisplayLayer()
+                    bridge.setVideoPaused(false)
+                    if !bridge.isConnected {
+                        resumeFromBackgroundSuspension()
                     } else {
-                        videoController.recreateDisplayLayer()
-                        bridge.setVideoPaused(false)
-                        if !bridge.isConnected {
-                            onToggleRelayReconnect(store.forceRelayBoost)
-                        } else {
-                            let prevSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
-                            bridge.requestIdr()
-                            resumeWatchdogTask?.cancel()
-                            resumeWatchdogTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                guard !Task.isCancelled else { return }
-                                let curSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
-                                // Confirm that the recreated layer is accepting new video samples.
-                                if !bridge.isConnected || curSubmittedAt <= prevSubmittedAt {
-                                    onToggleRelayReconnect(store.forceRelayBoost)
-                                }
+                        store.backgroundSuspendState = .active
+                        let prevSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
+                        bridge.requestIdr()
+                        resumeWatchdogTask?.cancel()
+                        resumeWatchdogTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            guard !Task.isCancelled else { return }
+                            let curSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
+                            // Confirm that the recreated layer is accepting new video samples.
+                            if !bridge.isConnected || curSubmittedAt <= prevSubmittedAt {
+                                resumeFromBackgroundSuspension()
                             }
                         }
                     }
                 } else if bridge.isConnected {
                     bridge.setVideoPaused(false)
+                    if store.backgroundSuspendState != .active {
+                        store.backgroundSuspendState = .active
+                    }
                 }
                 // Update changeCount silently without reading UIPasteboard.general.string (zero privacy banner!).
                 lastPasteboardChangeCount = UIPasteboard.general.changeCount
             }
         }
         .onChange(of: store.showTerminalModal || store.showFileTransferModal || store.showPortForwardModal ||
-                  store.showGuideOverlay || bridge.authChallengeRequired) { blocked in
+                  store.showGuideOverlay || bridge.authChallengeRequired || store.hostUpdatePromptInfo != nil || store.hostUpdateActive) { blocked in
             if blocked { interruptRemoteInput() }
         }
         .onChange(of: store.annotateMode) { _ in interruptRemoteInput() }
@@ -3264,11 +4146,6 @@ struct IOSRemoteWorkspaceShell: View {
                 bridge.setMicCaptureEnabled(true)
             }
             syncHostCursorVisibility()
-        }
-        .onChange(of: bridge.isConnected) { connected in
-            if !connected {
-                store.showFloatingHandwriting = false
-            }
         }
         .onChange(of: store.inputMode) { mode in
             interruptRemoteInput()
@@ -3362,9 +4239,70 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .task(id: "\(bridge.isConnected)|\(bridge.hasFirstVideoFrame)") {
-            guard bridge.isConnected && !bridge.hasFirstVideoFrame else { return }
+            guard bridge.isConnected && !bridge.hasFirstVideoFrame else {
+                if bridge.hasFirstVideoFrame {
+                    firstFrameStallReason = nil
+                    firstFrameAutoFallbackTried = false
+                }
+                return
+            }
+            firstFrameStallReason = nil
+            var waitStartedAt = CFAbsoluteTimeGetCurrent()
+            var codecFallbackSent = false
+            var stallHandled = false
             while !Task.isCancelled && bridge.isConnected && !bridge.hasFirstVideoFrame {
-                if !bridge.authChallengeRequired {
+                if bridge.authChallengeRequired
+                    || isCaptureBlockedByWinlogonService
+                    || store.hostUpdateActive
+                    || store.backgroundSuspendState == .zeroPowerSuspended
+                    || scenePhase != .active
+                {
+                    waitStartedAt = CFAbsoluteTimeGetCurrent()
+                    codecFallbackSent = false
+                    stallHandled = false
+                    firstFrameStallReason = nil
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    continue
+                }
+                if stallHandled {
+                    if let mapped = Self.localizedFirstFrameBlockedReason(bridge.captureBlockedReason),
+                       firstFrameStallReason != mapped {
+                        firstFrameStallReason = mapped
+                    }
+                    bridge.requestIdr()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                let elapsed = CFAbsoluteTimeGetCurrent() - waitStartedAt
+                if elapsed >= 3.0 && !codecFallbackSent {
+                    codecFallbackSent = true
+                    bridge.requestCodecFallback(fromCodec: 2, toCodec: 1, reason: "first_frame_timeout")
+                    bridge.requestIdr()
+                } else if elapsed >= 6.0 {
+                    let blocked = bridge.captureBlockedReason.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let onRelayPath = bridge.telemetry.isRelayOnly
+                    let noVideoArrived = (bridge.lastVideoFrameAt == .distantPast)
+                    if blocked.isEmpty
+                        && !firstFrameAutoFallbackTried
+                        && !onRelayPath
+                        && noVideoArrived
+                        && (store.allowPureRelay || store.allowCfRelay)
+                    {
+                        firstFrameAutoFallbackTried = true
+                        onForceRelayReconnect()
+                        return
+                    }
+                    stallHandled = true
+                    if let mapped = Self.localizedFirstFrameBlockedReason(blocked) {
+                        firstFrameStallReason = mapped
+                    } else if noVideoArrived {
+                        firstFrameStallReason = "未收到远程画面数据，请检查网络后重试"
+                    } else {
+                        firstFrameStallReason = "被控端桌面画面准备超时，请重试"
+                    }
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                } else {
                     bridge.requestIdr()
                 }
                 try? await Task.sleep(nanoseconds: 400_000_000)
@@ -3380,23 +4318,33 @@ struct IOSRemoteWorkspaceShell: View {
             videoController.allowBackgroundDecode = false
             textFieldPillTask?.cancel()
             longPressHaloShowTask?.cancel()
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = nil
+            hudTelemetryFallbackTask?.cancel()
+            hudTelemetryFallbackTask = nil
             bridge.onMicCaptureStateChanged = nil
             bridge.onMicPermissionDenied = nil
             bgEpoch &+= 1
             bgTimeoutTask?.cancel()
             bgTimeoutTask = nil
             resumeWatchdogTask?.cancel()
+            resumeWatchdogTask = nil
+            bgKeepAlive.stop(deactivateSession: true)
             if bgTaskId != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTaskId)
                 bgTaskId = .invalid
             }
+            store.backgroundSuspendState = .active
+            store.sessionFirstFrameAt = nil
+            firstFrameStallReason = nil
+            firstFrameAutoFallbackTried = false
+            store.faceIdUnlockPhase = .hidden
+            store.faceIdUnlockErrorHint = nil
             store.precisionPointerMode = false
             QlinkPointerLockManager.setLocked(false)
             teardownHardwarePeripherals()
             interruptRemoteInput()
             edgePanDriver.stop(reset: true)
-            dismissedUnlockPillForCurrentLock = false
-            authUnlockInFlight = false
             store.canvasExtraTouchActive = false
             pipManager.teardown()
             store.micActive = false
@@ -3410,7 +4358,9 @@ struct IOSRemoteWorkspaceShell: View {
             drawerExpanded = false
             drawerDragOffset = 0
         }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(store.showFileTransferModal ? .light : .dark)
+        .statusBarHidden(!store.showFileTransferModal)
         // Keep the stage and orientation fixed while the IME is appearing. Only the
         // input dock moves with the measured keyboard overlap.
         .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
@@ -3611,8 +4561,17 @@ struct IOSRemoteWorkspaceShell: View {
                     .allowsHitTesting(false)
                 }
 
-                // Zoom-aware Windows-11-style Virtual Cursor Overlay (auto-switches cleanly on 3D camera / GCMouse / precision pointer)
-                if shouldUseLocalVirtualCursor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                // Frame-Level Single-Owner Cursor Binding (Module 5 / C4-2):
+                // On modern Windows Hosts supporting `cursor_omitted`, display local virtual cursor ONLY when
+                // Host omitted its cursor on the decoded frame; on macOS / legacy v2.3.0 Hosts, stay visible.
+                if shouldUseLocalVirtualCursor
+                    && (!bridge.supportsCursorOmittedFlag || bridge.lastFrameCursorOmitted)
+                    && bridge.isConnected
+                    && bridge.hasFirstVideoFrame
+                    && !store.hostUpdateActive
+                    && !isCaptureBlockedByWinlogonService
+                    && !store.showGuideOverlay
+                    && store.backgroundSuspendState == .active {
                     IOSVirtualCursorOverlay(
                         cursor: cursorModel,
                         shapeId: middleButtonHeld ? 12 : bridge.cursorShapeId,
@@ -3620,7 +4579,8 @@ struct IOSRemoteWorkspaceShell: View {
                         size: geo.size,
                         videoAspect: effectiveAspect,
                         zoomScale: zoomScale,
-                        panOffset: CGPoint(x: panOffset.x, y: panOffset.y + keyboardPanY)
+                        panOffset: panOffset,
+                        keyboardPanY: keyboardPanY
                     )
                     .allowsHitTesting(false)
                 }
@@ -3635,6 +4595,17 @@ struct IOSRemoteWorkspaceShell: View {
                         let vidH = (bw / bh > aspect) ? bh : bw / aspect
                         let vx0 = (bw - vidW) * 0.5
                         let vy0 = (bh - vidH) * 0.5
+                        let clipLeft = min(bw, max(0, vx0))
+                        let clipRight = min(bw, max(clipLeft, vx0 + vidW))
+                        let clipTop = min(bh, max(0, vy0 + keyboardPanY))
+                        let clipBottom = min(bh, max(clipTop, vy0 + keyboardPanY + vidH))
+                        let clipRect = CGRect(
+                            x: clipLeft,
+                            y: clipTop,
+                            width: max(0, clipRight - clipLeft),
+                            height: max(0, clipBottom - clipTop)
+                        )
+                        ctx.clip(to: Path(clipRect))
                         let z = max(1.0, zoomScale)
                         func normToScreen(_ norm: CGPoint) -> CGPoint {
                             let baseX = vx0 + norm.x * vidW
@@ -3704,15 +4675,28 @@ struct IOSRemoteWorkspaceShell: View {
                     }
                 }
 
-                // Top-left Compact Expandable Network HUD (only after first frame)
-                if bridge.isConnected && bridge.hasFirstVideoFrame && store.showDesktopNetworkHud {
+                // Top-left Compact Expandable Network HUD (only after first frame + telemetry ready so never flashes orange "恢复中")
+                if bridge.isConnected
+                    && bridge.hasFirstVideoFrame
+                    && hudTelemetryReady
+                    && store.showDesktopNetworkHud
+                    && !store.hostUpdateActive
+                    && !isCaptureBlockedByWinlogonService
+                    && !store.showGuideOverlay
+                    && store.backgroundSuspendState == .active {
                     IOSRemoteNetworkHudView(bridge: bridge, store: store)
                         .padding(.leading, hudLeadPad)
                         .padding(.top, hudTopPad)
                 }
 
                 // Ultra-compact translucent Zoom Reset Pill tucked in top-end safe corner, auto-dimming to 0.38 after 2s idle
-                if bridge.isConnected && bridge.hasFirstVideoFrame && zoomScale > 1.03 {
+                if bridge.isConnected
+                    && bridge.hasFirstVideoFrame
+                    && zoomScale > 1.03
+                    && !store.hostUpdateActive
+                    && !isCaptureBlockedByWinlogonService
+                    && !store.showGuideOverlay
+                    && store.backgroundSuspendState == .active {
                     HStack {
                         Spacer()
                         Button {
@@ -3756,13 +4740,28 @@ struct IOSRemoteWorkspaceShell: View {
                     )
                     .opacity(store.isExiting ? 0 : 1)
                     .transition(.identity)
+                } else if !store.isExiting && store.backgroundSuspendState == .zeroPowerSuspended {
+                    iosBackgroundSuspendedOverlay
+                        .opacity(store.isExiting ? 0 : 1)
+                        .transition(.opacity)
+                } else if !store.isExiting && store.backgroundSuspendState == .autoResuming && firstFrameStallReason == nil && !isCaptureBlockedByWinlogonService && !bridge.authChallengeRequired {
+                    iosAutoResumingOverlay
+                        .opacity(store.isExiting ? 0 : 1)
+                        .transition(.opacity)
+                } else if !store.isExiting && isCaptureBlockedByWinlogonService {
+                    winlogonServiceBlockedOverlay
+                        .opacity(store.isExiting ? 0 : 1)
+                        .transition(.opacity)
                 } else if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
                     let isDisconnectedOrFailed = !bridge.isConnected && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
+                    let isFirstFrameStalled = bridge.isConnected && !bridge.hasFirstVideoFrame && !bridge.authChallengeRequired && firstFrameStallReason != nil
                     let stageText: String = bridge.authChallengeRequired
                         ? "等待输入协助验证码"
-                        : (bridge.isConnected
-                            ? "同步桌面画面..."
-                            : (bridge.statusText.isEmpty ? "连接信令服务..." : bridge.statusText))
+                        : (isFirstFrameStalled
+                            ? (firstFrameStallReason ?? "被控端桌面画面准备超时，请重试")
+                            : (bridge.isConnected
+                                ? "同步桌面画面..."
+                                : (bridge.statusText.isEmpty ? "连接信令服务..." : bridge.statusText)))
                     let stageIndex: Int = {
                         if bridge.isConnected { return 4 }
                         if stageText.contains("加密通道") { return 3 }
@@ -3772,15 +4771,809 @@ struct IOSRemoteWorkspaceShell: View {
                     }()
                     IOSBlackConnectingOverlay(
                         statusText: stageText,
-                        stageIndex: isDisconnectedOrFailed ? -1 : stageIndex,
-                        showReconnect: isDisconnectedOrFailed,
-                        onReconnect: { onToggleRelayReconnect(store.forceRelayBoost) },
+                        stageIndex: (isDisconnectedOrFailed || isFirstFrameStalled) ? -1 : stageIndex,
+                        showReconnect: isDisconnectedOrFailed || isFirstFrameStalled,
+                        onReconnect: {
+                            firstFrameStallReason = nil
+                            if firstFrameAutoFallbackTried && bridge.telemetry.isRelayOnly && (store.allowPureRelay || store.allowCfRelay) {
+                                onForceRelayReconnect()
+                            } else {
+                                onToggleRelayReconnect(store.forceRelayBoost)
+                            }
+                        },
                         onExit: performExit
                     )
                     .opacity(store.isExiting ? 0 : 1)
                     .transition(.identity)
                 }
             }
+        }
+    }
+
+    private static func localizedFirstFrameBlockedReason(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "winlogon_requires_service" {
+            return "被控电脑正处于 Windows 锁屏界面，请先安装并启动系统服务或手动解锁电脑后重试"
+        }
+        if trimmed.hasPrefix("first_frame_timeout:no_encoder:") {
+            return "被控端视频编码器不可用，请检查显卡驱动或重启被控端后重试"
+        }
+        if trimmed.hasPrefix("first_frame_timeout:") {
+            return "被控端桌面画面采集超时，请检查显示器状态后重试"
+        }
+        let hasCjk = trimmed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if hasCjk {
+            return trimmed
+        }
+        return "被控端桌面画面准备异常，请重试"
+    }
+
+    private func triggerPostReconnectHostUpdateVerificationIfReady() {
+        guard bridge.isConnected,
+              store.hostUpdateActive,
+              store.hostUpdateAwaitingReconnect,
+              store.hostUpdateSawDisconnect,
+              hostUpdateVerifyTask == nil else {
+            return
+        }
+        guard bridge.hasFirstVideoFrame
+            || isCaptureBlockedByWinlogonService
+            || !bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !bridge.lastUpdateResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+
+        store.hostUpdateProgress = 0.99
+        store.hostUpdateStatusText = "已恢复连接，正在核验被控端版本..."
+
+        hostUpdateVerifyTask = Task { @MainActor in
+            if store.hostUpdateExpectedVersion == nil {
+                if let cached = await AppUpdater.cachedLatestWindowsHostUpdate() {
+                    store.hostUpdateExpectedVersion = cached.version
+                }
+            }
+
+            // Wait briefly (up to 2.5s) for post-reconnect HostStatus (`hostAppVersion` / `lastUpdateResult`) to arrive.
+            for _ in 0..<10 {
+                guard !Task.isCancelled,
+                      store.hostUpdateActive,
+                      store.hostUpdateAwaitingReconnect,
+                      bridge.isConnected else {
+                    hostUpdateVerifyTask = nil
+                    return
+                }
+                let actualVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+                let expectedVer = store.hostUpdateExpectedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawResult = bridge.lastUpdateResult
+                let isFreshResult = !rawResult.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && rawResult != store.hostUpdatePreviousResult
+                let freshFailure = isFreshResult ? RemoteSessionStore.parseHostUpdateFailureReason(rawResult) : nil
+
+                if freshFailure != nil {
+                    break
+                }
+                if !expectedVer.isEmpty,
+                   !actualVer.isEmpty,
+                   AppUpdater.compareVersions(actualVer, expectedVer) != .orderedAscending {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+
+            guard !Task.isCancelled,
+                  store.hostUpdateActive,
+                  store.hostUpdateAwaitingReconnect,
+                  bridge.isConnected else {
+                hostUpdateVerifyTask = nil
+                return
+            }
+
+            let actualVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expectedVer = store.hostUpdateExpectedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let prevVer = store.hostUpdatePreviousVersion
+            let rawResult = bridge.lastUpdateResult
+            let resultChanged = rawResult != store.hostUpdatePreviousResult
+            let failureReason = (resultChanged || actualVer == prevVer)
+                ? RemoteSessionStore.parseHostUpdateFailureReason(rawResult)
+                : nil
+
+            let verifiedSuccess: Bool
+            if failureReason != nil {
+                verifiedSuccess = false
+            } else if !expectedVer.isEmpty {
+                verifiedSuccess = !actualVer.isEmpty
+                    && AppUpdater.compareVersions(actualVer, expectedVer) != .orderedAscending
+            } else {
+                verifiedSuccess = !actualVer.isEmpty
+                    && (prevVer.isEmpty || AppUpdater.compareVersions(actualVer, prevVer) == .orderedDescending)
+            }
+
+            hostUpdateVerifyTask = nil
+            store.dismissRemoteHostUpdate()
+
+            if verifiedSuccess {
+                store.triggerHapticSuccess()
+                store.showTransientToast("被控端已成功更新至 v\(AppUpdater.normalizedVersion(actualVer))", duration: 3.5)
+            } else {
+                let failMsg: String
+                if let reason = failureReason {
+                    failMsg = "被控端更新未完成：\(reason)"
+                } else if !actualVer.isEmpty && !expectedVer.isEmpty {
+                    failMsg = "被控端更新未完成：当前仍为 v\(AppUpdater.normalizedVersion(actualVer))（目标 v\(AppUpdater.normalizedVersion(expectedVer))）"
+                } else if !expectedVer.isEmpty {
+                    failMsg = "被控端更新未完成：重连后版本未升级至 v\(AppUpdater.normalizedVersion(expectedVer))，请在电脑端检查"
+                } else {
+                    failMsg = "被控端更新未完成：重连后未检测到版本升级，请在电脑端手动更新"
+                }
+                store.showTransientToast(failMsg, duration: 5.5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func proactiveHostUpdateModal(info: RemoteHostUpdateInfo) -> some View {
+        let targetVerLabel = AppUpdater.normalizedVersion(info.version)
+        let rawHostVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentVersionLabel = rawHostVer.isEmpty
+            ? "v2.3.0 或更早"
+            : "v\(AppUpdater.normalizedVersion(rawHostVer))"
+        let bullets = Array(info.notes.prefix(3))
+
+        ZStack {
+            Color.black.opacity(0.50)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        store.hostUpdatePromptInfo = nil
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .fill(RemotePalette.primaryBlue.opacity(0.22))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(RemotePalette.primaryBlue)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("被控端可更新至 v\(targetVerLabel)")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Text("当前版本 \(currentVersionLabel)")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.66))
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(bullets.enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .top, spacing: 7) {
+                            Circle()
+                                .fill(RemotePalette.primaryBlue.opacity(0.9))
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 6)
+                            Text(line)
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
+                VStack(spacing: 9) {
+                    Button {
+                        store.triggerHapticClick()
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            store.hostUpdatePromptInfo = nil
+                            store.showDrawer = false
+                            drawerExpanded = false
+                        }
+                        store.hostUpdateExpectedVersion = info.version
+                        store.startRemoteHostUpdate(bridge: bridge, expectedVersion: info.version)
+                    } label: {
+                        Text("立即一键更新")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                store.hostUpdatePromptInfo = nil
+                            }
+                        } label: {
+                            Text("稍后再说")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 36)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.dismissHostUpdate(deviceId: targetId, version: info.version)
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                store.hostUpdatePromptInfo = nil
+                            }
+                        } label: {
+                            Text("忽略此版本")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 36)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 344)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.66))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.9
+                    )
+            )
+            .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+            .padding(.horizontal, 20)
+        }
+    }
+
+    @ViewBuilder
+    private var winlogonServiceBlockedOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.88).ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.orange.opacity(0.18))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 23, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.28))
+                }
+
+                Text("Windows 锁屏画面暂不可见")
+                    .font(.system(size: 16.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+
+                Text("被控电脑正处于 Windows 锁屏界面，但尚未安装或启动「QlinkHostService」系统服务，无法捕获安全桌面。\n请在电脑端安装并启动系统服务（或先手动解锁电脑）后重试。")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.triggerHapticClick()
+                        bridge.requestIdr()
+                        onToggleRelayReconnect(store.forceRelayBoost)
+                    } label: {
+                        Text("重试连接")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        performExit()
+                    } label: {
+                        Text("退出远控")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+            }
+            .padding(22)
+            .frame(maxWidth: 352)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.72))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.9
+                    )
+            )
+            .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+            .padding(.horizontal, 20)
+        }
+    }
+
+    // MARK: - UU-Style Frosted Liquid Glass Face ID Unlock Views
+
+    @ViewBuilder
+    private func faceIdUnlockCapsuleView(
+        phase: IOSFaceIdUnlockPhase,
+        effectiveLandscape: Bool,
+        safeInsets: EdgeInsets
+    ) -> some View {
+        let bioState = SystemPermissionsManager.currentBiometricsState()
+        let isBusy = (phase == .authenticating || phase == .unlocking)
+        let readyLabel: String = {
+            if bioState.icon == "touchid" { return "使用触控 ID 解锁电脑" }
+            if bioState.icon == "faceid" { return "使用面容 ID 解锁电脑" }
+            return "使用设备密码解锁电脑"
+        }()
+        let captionText: String = {
+            switch phase {
+            case .authenticating: return "正在验证..."
+            case .unlocking: return "正在解锁电脑..."
+            default: return readyLabel
+            }
+        }()
+
+        VStack(spacing: 10) {
+            Spacer()
+
+            if phase == .ready, let hint = store.faceIdUnlockErrorHint, !hint.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.28))
+                    Text(hint)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        store.triggerHapticClick()
+                        unlockPasswordDraft = ""
+                        store.faceIdUnlockErrorHint = nil
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            store.faceIdUnlockPhase = .savePassword
+                        }
+                    } label: {
+                        Text("修改密码")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.black.opacity(0.56))
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
+                )
+                .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+                .padding(.horizontal, 20)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+
+            Button {
+                handleFaceIdCapsuleTap()
+            } label: {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: bioState.icon)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                    }
+                    Text(captionText)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10.5)
+                .background(
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                        .overlay(Capsule().fill(Color.black.opacity(0.48)))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.6
+                        )
+                )
+                .shadow(color: Color.black.opacity(0.36), radius: 14, y: 6)
+            }
+            .buttonStyle(IOSFrostedCapsulePressStyle())
+            .disabled(isBusy)
+            .padding(.bottom, effectiveLandscape ? max(16, safeInsets.bottom + 8) : (safeInsets.bottom + (store.toolbarCollapsed ? 24 : 68)))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var faceIdServiceGuideModal: some View {
+        ZStack {
+            Color.black.opacity(0.54)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        store.faceIdUnlockPhase = .ready
+                    }
+                }
+
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.28))
+                }
+
+                Text("需开启被控端系统服务")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text("当前电脑端未以「QlinkHostService」系统服务运行，Windows 会拦截锁屏界面的自动解锁注入。请在电脑端开启系统服务后重试，或直接唤起键盘输入密码。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.80))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        store.faceIdUnlockPhase = .ready
+                    }
+                } label: {
+                    Text("我知道了")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Color.white.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            }
+            .padding(20)
+            .frame(maxWidth: 332)
+            .background(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.70))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.7
+                    )
+            )
+            .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
+            .padding(.horizontal, 24)
+        }
+    }
+
+    @ViewBuilder
+    private var faceIdSavePasswordModal: some View {
+        let canSave = !unlockPasswordDraft.isEmpty
+        let dismissModalKeyboard = {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+        ZStack {
+            Color.black.opacity(0.56)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    dismissModalKeyboard()
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        store.faceIdUnlockPhase = .ready
+                    }
+                }
+
+            GeometryReader { modalGeo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack {
+                        Spacer(minLength: 0)
+                        VStack(alignment: .leading, spacing: store.isLandscape ? 10 : 14) {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.10))
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: SystemPermissionsManager.currentBiometricsState().icon)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("保存锁屏密码以一键解锁")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(.white)
+                                    Text("仅加密保存在本机钥匙串，绝不上传云端")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.white.opacity(0.66))
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            SecureField("输入 Windows 锁屏密码 / PIN", text: $unlockPasswordDraft)
+                                .textContentType(.password)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .font(.system(size: 14.5))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.7)
+                                )
+                                .environment(\.colorScheme, .dark)
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    dismissModalKeyboard()
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        unlockPasswordDraft = ""
+                                        store.faceIdUnlockPhase = .ready
+                                    }
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    let pwd = unlockPasswordDraft
+                                    guard !pwd.isEmpty else { return }
+                                    dismissModalKeyboard()
+                                    store.autoUnlockPassword = pwd
+                                    store.autoUnlockEnabled = true
+                                    store.persist()
+                                    unlockPasswordDraft = ""
+                                    store.faceIdUnlockErrorHint = nil
+                                    store.faceIdUnlockPhase = .ready
+                                    // One-step seamless handoff straight into biometric authentication & unlock!
+                                    startFaceIdAuthenticationAndUnlock()
+                                } label: {
+                                    Text("保存并解锁")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                        .background(
+                                            canSave ? Color.white.opacity(0.24) : Color.white.opacity(0.08),
+                                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                .strokeBorder(Color.white.opacity(canSave ? 0.30 : 0.10), lineWidth: 0.6)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!canSave)
+                            }
+                        }
+                        .padding(store.isLandscape ? 16 : 20)
+                        .frame(maxWidth: 340)
+                        .background(
+                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .fill(.ultraThinMaterial)
+                                .environment(\.colorScheme, .dark)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                        .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.74))
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 0.7
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: modalGeo.size.height)
+                }
+            }
+        }
+    }
+
+    // MARK: - Three-Stage Background Sleep & Seamless Auto-Resume Overlays
+
+    @ViewBuilder
+    private var iosBackgroundSuspendedOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.86).ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "moon.zzz.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                }
+
+                Text("远控已自动休眠省电")
+                    .font(.system(size: 16.5, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text("后台保活宽限期已到期，已释放「\(targetName)」占用并停止所有后台耗电。点击下方即可秒速恢复连接。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.76))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.triggerHapticClick()
+                        resumeFromBackgroundSuspension()
+                    } label: {
+                        Text("立即恢复连接")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(RemotePalette.primaryBlue, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        performExit()
+                    } label: {
+                        Text("退出远控")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 40)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+            }
+            .padding(22)
+            .frame(maxWidth: 344)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Color(red: 0.08, green: 0.09, blue: 0.12).opacity(0.72))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.8
+                    )
+            )
+            .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+            .padding(.horizontal, 20)
+        }
+    }
+
+    @ViewBuilder
+    private var iosAutoResumingOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.78).ignoresSafeArea()
+
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                Text("正在恢复连接...")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, .dark)
+                    .overlay(Capsule().fill(Color.black.opacity(0.50)))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.7
+                    )
+            )
+            .shadow(color: .black.opacity(0.38), radius: 16, y: 6)
         }
     }
 }

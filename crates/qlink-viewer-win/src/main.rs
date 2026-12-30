@@ -1437,6 +1437,7 @@ async fn main() -> Result<()> {
             stun_addr: args.stun,
             target_device_id: target.clone(),
             force_relay: cli_force_relay_active,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(args.p2p_grace_ms),
         },
         relay_assist_session,
@@ -1517,7 +1518,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| identity.device_id.clone());
     let _ = session
         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
-            client_version: "2.3.1".into(),
+            client_version: "2.3.2".into(),
             platform: "windows".into(),
             codecs: advertised_codecs,
             supports_444: hevc_444_hw_decode,
@@ -1771,6 +1772,7 @@ async fn main() -> Result<()> {
                 stun_addr: args.stun,
                 target_device_id: target.clone(),
                 force_relay: cli_force_relay_active,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(args.p2p_grace_ms),
             },
             !args.disallow_pure_relay,

@@ -1371,6 +1371,7 @@ async fn c1_delay_gradient_25_50ms_and_net_sqc_fast_response_and_e2e_telemetry()
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(600),
         },
     )

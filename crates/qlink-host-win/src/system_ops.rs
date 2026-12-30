@@ -1033,6 +1033,98 @@ pub fn is_workstation_locked() -> bool {
     false
 }
 
+/// Maximum closed-loop verification window waiting for Windows to leave the Lock Screen
+/// and switch the active input desktop back to `WinSta0\Default` (C1-6: 4.5s).
+const UNLOCK_VERIFY_TIMEOUT_MS: u64 = 4_500;
+const UNLOCK_VERIFY_POLL_MS: u64 = 150;
+
+/// Returns `true` when the active input desktop is confirmed to be `WinSta0\Default`.
+/// Prevents false-positive unlock completion during the brief window where `WTSSessionInfoEx`
+/// already reports `WTS_SESSIONSTATE_UNLOCK` while Windows is still switching off `Winlogon`.
+#[cfg(windows)]
+fn is_input_desktop_default() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_READOBJECTS, UOI_NAME,
+    };
+
+    unsafe {
+        let Ok(hdesk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+        else {
+            return false;
+        };
+        let mut name_buf = [0u16; 128];
+        let mut needed = 0u32;
+        let got_name = GetUserObjectInformationW(
+            HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(name_buf.as_mut_ptr() as *mut std::ffi::c_void),
+            (name_buf.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+        .is_ok();
+        let _ = CloseDesktop(hdesk);
+        got_name && utf16_to_string(&name_buf).eq_ignore_ascii_case("Default")
+    }
+}
+
+/// Polls `probe_unlocked` every `poll_interval` up to `timeout`, returning `Ok(())` only when
+/// confirmed unlocked or `Err("UNLOCK_STILL_LOCKED: ...")` on timeout.
+fn verify_workstation_unlocked_loop<F>(
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut probe_unlocked: F,
+) -> Result<()>
+where
+    F: FnMut() -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if probe_unlocked() {
+            return Ok(());
+        }
+        std::thread::sleep(poll_interval);
+    }
+    if probe_unlocked() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "UNLOCK_STILL_LOCKED: 已投递解锁凭据但系统仍处于锁屏界面，请确认解锁密码/PIN是否正确或输入框处于焦点"
+    ))
+}
+
+/// Closed-loop unlock verifier that prefers `WinSta0\Default` desktop confirmation, while falling
+/// back to sustained `!is_locked()` if a post-unlock UAC secure desktop briefly takes focus.
+fn verify_workstation_unlocked_with_desktop<FLocked, FDefault>(
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    uac_stable_grace: std::time::Duration,
+    mut is_locked: FLocked,
+    mut is_default_desktop: FDefault,
+) -> Result<()>
+where
+    FLocked: FnMut() -> bool,
+    FDefault: FnMut() -> bool,
+{
+    let mut unlocked_since: Option<std::time::Instant> = None;
+    let res = verify_workstation_unlocked_loop(timeout, poll_interval, || {
+        if is_locked() {
+            unlocked_since = None;
+            return false;
+        }
+        if is_default_desktop() {
+            return true;
+        }
+        let since = *unlocked_since.get_or_insert_with(std::time::Instant::now);
+        since.elapsed() >= uac_stable_grace
+    });
+    if res.is_err() && unlocked_since.is_some() && !is_locked() {
+        return Ok(());
+    }
+    res
+}
+
 /// Attaches this clean OS thread to the active input desktop (`Winlogon` when running as SYSTEM
 /// service) using the progressive access mask (`MAXIMUM_ALLOWED -> 0x01FF -> READ|WRITE|CREATEWINDOW`),
 /// wakes the display, dismisses any lock-screen curtain without blindly typing `VK_SPACE` into a
@@ -1040,7 +1132,7 @@ pub fn is_workstation_locked() -> bool {
 /// Always zeroizes the password buffer before returning.
 #[cfg(windows)]
 pub fn unlock_workstation_session(mut password: String) -> Result<()> {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::Win32::System::Power::{
         SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -1056,6 +1148,7 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_MOVE, MOUSEINPUT, VIRTUAL_KEY, VK_BACK,
         VK_CONTROL, VK_RETURN, VK_SHIFT,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
     const ACCESS_MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const DESKTOP_FULL_ACCESS: u32 = 0x01FF;
@@ -1126,7 +1219,10 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                             "SECURE_DESKTOP_PRIVILEGE_REQUIRED: Windows denied OpenInputDesktop on Winlogon (requires running QlinkHostService as LOCAL SYSTEM)"
                         )
                     } else {
-                        anyhow!("UNLOCK_OPEN_DESKTOP_FAILED(0x{:08x}): {e}", e.code().0 as u32)
+                        anyhow!(
+                            "UNLOCK_DESKTOP_ATTACH_FAILED(0x{:08x}): OpenInputDesktop failed ({e})",
+                            e.code().0 as u32
+                        )
                     }
                 })?;
 
@@ -1269,35 +1365,59 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         }
 
         // 3. Dismiss Lock Screen curtain safely WITHOUT blind `VK_SPACE` (which corrupts already-focused PIN boxes).
-        let mut total_sent = 0u32;
+        //    Track wake/curtain/clear events separately from actual credential injection (`cred_sent`)
+        //    so the post-injection 0-event privilege check cannot be masked by prep keystrokes.
+        let mut _prep_sent = 0u32;
         if is_cad_required_for_logon() {
             if send_ctrl_alt_del() {
                 std::thread::sleep(Duration::from_millis(500));
             } else {
-                total_sent = total_sent.saturating_add(send_vk(VK_SHIFT));
+                _prep_sent = _prep_sent.saturating_add(send_vk(VK_SHIFT));
                 std::thread::sleep(Duration::from_millis(500));
             }
         } else {
             // Non-character modifier tap lifts the lock-screen spotlight curtain without inserting a character.
-            total_sent = total_sent.saturating_add(send_vk(VK_SHIFT));
+            _prep_sent = _prep_sent.saturating_add(send_vk(VK_SHIFT));
             std::thread::sleep(Duration::from_millis(500));
         }
 
+        // Abort before typing if the session already unlocked locally during wake/curtain dismissal.
+        if !is_workstation_locked() {
+            desktop_guard.restore_now();
+            return Ok(());
+        }
+
+        // 3.5 Ensure LogonUI foreground window is active so PIN/password box receives keyboard focus
+        //     without clicking blindly or injecting stray characters.
+        unsafe {
+            let mut fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                _prep_sent = _prep_sent.saturating_add(send_vk(VK_SHIFT));
+                std::thread::sleep(Duration::from_millis(200));
+                fg = GetForegroundWindow();
+            }
+            if !fg.0.is_null() {
+                let _ = SetForegroundWindow(fg);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+
         // 4. Clear any stray characters in the focused PIN/password box before typing credential.
-        total_sent = total_sent.saturating_add(send_ctrl_a());
+        _prep_sent = _prep_sent.saturating_add(send_ctrl_a());
         std::thread::sleep(Duration::from_millis(30));
-        total_sent = total_sent.saturating_add(send_vk(VK_BACK));
+        _prep_sent = _prep_sent.saturating_add(send_vk(VK_BACK));
         std::thread::sleep(Duration::from_millis(60));
 
         // 5. Type each credential character: prefer hardware virtual-key + scan code for ASCII
         //    (Windows 11 LogonUI XAML PIN boxes ignore KEYEVENTF_UNICODE / VK_PACKET!), falling back
         //    to KEYEVENTF_UNICODE only for non-ASCII characters; then press Enter.
+        let mut cred_sent = 0u32;
         for &unit in &wide {
             let sent_hw = char::from_u32(unit as u32)
                 .filter(|c| c.is_ascii() && !c.is_ascii_control())
                 .is_some_and(crate::input::send_ascii_via_vk_scancode);
             if sent_hw {
-                total_sent = total_sent.saturating_add(2);
+                cred_sent = cred_sent.saturating_add(2);
             } else {
                 unsafe {
                     let pair = [
@@ -1326,7 +1446,7 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
                             },
                         },
                     ];
-                    total_sent = total_sent.saturating_add(SendInput(
+                    cred_sent = cred_sent.saturating_add(SendInput(
                         &pair,
                         std::mem::size_of::<INPUT>() as i32,
                     ));
@@ -1336,31 +1456,27 @@ pub fn unlock_workstation_session(mut password: String) -> Result<()> {
         }
 
         std::thread::sleep(Duration::from_millis(100));
-        total_sent = total_sent.saturating_add(send_vk(VK_RETURN));
+        cred_sent = cred_sent.saturating_add(send_vk(VK_RETURN));
 
         // 6. Restore original thread desktop & close handle cleanly BEFORE polling unlock result.
         desktop_guard.restore_now();
 
-        if total_sent == 0 {
+        if cred_sent == 0 {
             return Err(anyhow!(
                 "SECURE_DESKTOP_PRIVILEGE_REQUIRED: SendInput delivered 0 events to Winlogon (requires QlinkHostService as LOCAL SYSTEM)"
             ));
         }
 
-        // 7. Closed-loop verification: wait up to 4.0s for Windows 10/11 to leave lock state (polling every 150ms).
-        let deadline = Instant::now() + Duration::from_millis(4000);
-        while Instant::now() < deadline {
-            if !is_workstation_locked() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        if !is_workstation_locked() {
-            return Ok(());
-        }
-        Err(anyhow!(
-            "UNLOCK_STILL_LOCKED: 已投递解锁凭据但系统仍处于锁屏界面，请确认解锁密码/PIN是否正确或输入框处于焦点"
-        ))
+        // 7. Closed-loop verification: wait up to 4.5s for Windows 10/11 to leave lock state
+        //    and switch back to `WinSta0\Default` (with UAC grace so a post-unlock secure desktop
+        //    never causes a false wrong-password error while `!is_workstation_locked()` holds).
+        verify_workstation_unlocked_with_desktop(
+            Duration::from_millis(UNLOCK_VERIFY_TIMEOUT_MS),
+            Duration::from_millis(UNLOCK_VERIFY_POLL_MS),
+            Duration::from_millis(900),
+            is_workstation_locked,
+            is_input_desktop_default,
+        )
     })();
 
     zeroize_u16_vec(&mut wide);
@@ -1769,5 +1885,49 @@ mod tests {
         );
         assert_eq!(parse_fullscreen_window_arg("window:toggle_fullscreen:nan,0.5"), None);
         assert_eq!(parse_fullscreen_window_arg("quality:fps=60"), None);
+    }
+
+    #[test]
+    fn c1_6_unlock_closed_loop_verifier_enforces_4500ms_budget_and_error_code() {
+        assert_eq!(UNLOCK_VERIFY_TIMEOUT_MS, 4_500);
+        assert_eq!(UNLOCK_VERIFY_POLL_MS, 150);
+
+        // Transitions to unlocked on 3rd probe -> returns Ok(())
+        let mut polls = 0u32;
+        let ok = verify_workstation_unlocked_loop(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(5),
+            || {
+                polls += 1;
+                polls >= 3
+            },
+        );
+        assert!(ok.is_ok(), "expected unlock verification to succeed once desktop returns to Default");
+        assert_eq!(polls, 3);
+
+        // Remains locked past timeout -> returns exact UNLOCK_STILL_LOCKED error code
+        let err = verify_workstation_unlocked_loop(
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_millis(5),
+            || false,
+        )
+        .expect_err("still-locked probe must fail with UNLOCK_STILL_LOCKED");
+        assert!(
+            err.to_string().contains("UNLOCK_STILL_LOCKED"),
+            "error must preserve UNLOCK_STILL_LOCKED prefix, got: {err}"
+        );
+
+        // Post-unlock UAC desktop switch: !is_locked() holds while desktop stays non-Default -> Ok(())
+        let uac_ok = verify_workstation_unlocked_with_desktop(
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(15),
+            || false,
+            || false,
+        );
+        assert!(
+            uac_ok.is_ok(),
+            "sustained !is_workstation_locked() during post-unlock UAC must not falsely fail"
+        );
     }
 }

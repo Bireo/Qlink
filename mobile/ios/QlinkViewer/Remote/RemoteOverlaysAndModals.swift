@@ -8,6 +8,7 @@ struct IOSRemoteNetworkHudView: View {
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var store: RemoteSessionStore
     @State private var compact = false
+    @State private var localSessionAnchor: Date? = nil
 
     init(bridge: QlinkBridge, store: RemoteSessionStore) {
         self.bridge = bridge
@@ -15,12 +16,71 @@ struct IOSRemoteNetworkHudView: View {
         self.store = store
     }
 
+    /// Strictly monotonic RTT -> 5-dot signal quality mapping (lower RTT never yields fewer lit dots).
+    private static func signalDotCount(connected: Bool, stalled: Bool, rttMs: Float) -> Int {
+        guard connected && !stalled else { return 0 }
+        if rttMs < 30 { return 5 }
+        if rttMs < 60 { return 4 }
+        if rttMs < 120 { return 3 }
+        if rttMs < 220 { return 2 }
+        return 1
+    }
+
+    private static func displayAlignedHeight(activeHeight: UInt32, activeDisplayHeight: UInt32?) -> UInt32 {
+        let rawH = activeHeight > 0 ? activeHeight : (activeDisplayHeight ?? 1080)
+        // Restore odd physical display height (e.g. 1179) when H.264/HEVC encoder aligns it to even (1178).
+        if rawH > 0 && rawH % 2 == 0 {
+            if let dispH = activeDisplayHeight, dispH % 2 == 1, abs(Int(dispH) - Int(rawH)) <= 2 {
+                return dispH
+            }
+            let nb = UIScreen.main.nativeBounds
+            let devShort = UInt32(round(min(nb.width, nb.height)))
+            let devLong = UInt32(round(max(nb.width, nb.height)))
+            if devShort % 2 == 1 && abs(Int(devShort) - Int(rawH)) <= 2 {
+                return devShort
+            }
+            if devLong % 2 == 1 && abs(Int(devLong) - Int(rawH)) <= 2 {
+                return devLong
+            }
+        }
+        return rawH
+    }
+
+    @ViewBuilder
+    private func signalDotsView(count: Int, stalled: Bool, relayWarn: Bool) -> some View {
+        let litColor: Color = {
+            if relayWarn { return Color(red: 1.0, green: 0.78, blue: 0.14) }
+            if stalled || count == 0 { return RemotePalette.warningOrange }
+            if count >= 4 { return RemotePalette.onlineGreen }
+            if count >= 2 { return RemotePalette.warningOrange }
+            return RemotePalette.dangerRed
+        }()
+        HStack(spacing: 2.5) {
+            ForEach(0..<5, id: \.self) { idx in
+                Circle()
+                    .fill(idx < count ? litColor : Color.white.opacity(0.22))
+                    .frame(width: 4, height: 4)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func syncLocalSessionAnchor() {
+        if bridge.isConnected && bridge.hasFirstVideoFrame {
+            if localSessionAnchor == nil {
+                localSessionAnchor = Date()
+            }
+        } else {
+            localSessionAnchor = nil
+        }
+    }
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let now = context.date
             let t = telemetryStore.telemetry
             let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
-            let encH = t.activeHeight > 0 ? t.activeHeight : (activeDisp?.height ?? 1080)
+            let encH = Self.displayAlignedHeight(activeHeight: t.activeHeight, activeDisplayHeight: activeDisp?.height)
             let tierTag = store.customBitrateMode ? "自定义" : store.qualityPreset.label
             let srBadge = store.activeSuperResTierLabel(bridge: bridge).map { " · 超分\($0)" } ?? ""
             let resText = "\(String(encH))P · \(tierTag)\(srBadge)"
@@ -33,13 +93,22 @@ struct IOSRemoteNetworkHudView: View {
             let inFpsTransition = store.superResPendingAction != nil
                 || now.timeIntervalSince(store.lastFpsSwitchAt) < 2.5
             let shownFps = t.displayFps
-            let frameAge = bridge.lastSubmittedFrameAt.map { now.timeIntervalSince($0) } ?? .infinity
-            let telemetryAge = now.timeIntervalSince(bridge.lastTelemetryAt)
-            let isDeadSocket = bridge.hasFirstVideoFrame && telemetryAge >= 2.5
+            let frameAge = bridge.lastSubmittedFrameAt.map { max(0, now.timeIntervalSince($0)) } ?? .infinity
+            let anchorDate = store.sessionFirstFrameAt ?? localSessionAnchor
+            let sessionAge: TimeInterval = anchorDate.map { max(0, now.timeIntervalSince($0)) } ?? 0
+            // Prevent false orange "● 恢复中" flash on brand-new connections before first telemetry arrives.
+            let hasFreshTelemetry = bridge.lastTelemetryAt != .distantPast
+                && (anchorDate.map { bridge.lastTelemetryAt >= $0.addingTimeInterval(-1.5) } ?? true)
+            let telemetryAge: TimeInterval = hasFreshTelemetry ? max(0, now.timeIntervalSince(bridge.lastTelemetryAt)) : 0
+            let inConnectGrace = bridge.isConnected && (anchorDate == nil || sessionAge < 3.5)
+            let isDeadSocket = bridge.hasFirstVideoFrame
+                && !inConnectGrace
+                && (hasFreshTelemetry ? telemetryAge >= 2.5 : sessionAge >= 4.0)
             // Treat a connected, live-telemetry, clean link as healthy static idle even when
             // Windows DXGI pauses output (`frameAge >= 3.5` or `shownFps < 0.5`), keeping live RTT visible.
             let isCleanStatic = bridge.isConnected
                 && !isDeadSocket
+                && hasFreshTelemetry
                 && telemetryAge < 2.5
                 && shownFps < 15.0
                 && t.kbps < 650.0
@@ -49,14 +118,23 @@ struct IOSRemoteNetworkHudView: View {
             let isStalledRecovering = bridge.hasFirstVideoFrame
                 && (!bridge.isConnected
                     || isDeadSocket
-                    || (frameAge >= 1.5 && !isCleanStatic)
-                    || (shownFps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
+                    || (!inConnectGrace && frameAge >= 1.5 && !isCleanStatic)
+                    || (!inConnectGrace && shownFps < 1.0 && (t.fecUnrecFrames > 0 || t.lossPct >= 1.0)))
             let steadyFpsActive = !inFpsTransition
                 && !isStalledRecovering
                 && shownFps >= 1.0
                 && t.activeFps >= 15
                 && Int(t.activeFps) + 2 < expectedMaxFps
-            let isStaticIdle = !isStalledRecovering && isCleanStatic
+            let isStaticIdle = !isStalledRecovering && !inConnectGrace && isCleanStatic
+            let localElapsedSecs: UInt64 = (bridge.isConnected && bridge.hasFirstVideoFrame && anchorDate != nil)
+                ? UInt64(max(0, Int(sessionAge)))
+                : 0
+            let effectiveConnectedSecs = max(t.connectedSecs, localElapsedSecs)
+            let signalDots = Self.signalDotCount(
+                connected: bridge.isConnected,
+                stalled: isStalledRecovering,
+                rttMs: t.rttMs
+            )
             let isPad = QlinkOrientationManager.isPad
 
             Button {
@@ -64,15 +142,7 @@ struct IOSRemoteNetworkHudView: View {
             } label: {
                 if compact {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(
-                                relayWarn
-                                    ? RemotePalette.dangerRed
-                                    : (isStalledRecovering
-                                        ? RemotePalette.warningOrange
-                                        : (t.rttMs < 60 ? RemotePalette.onlineGreen : RemotePalette.warningOrange))
-                            )
-                            .frame(width: 6, height: 6)
+                        signalDotsView(count: signalDots, stalled: isStalledRecovering, relayWarn: relayWarn)
                         if relayWarn {
                             Text("纯中转")
                                 .font(.system(size: 9.5, weight: .bold))
@@ -136,7 +206,6 @@ struct IOSRemoteNetworkHudView: View {
                     }()
                     let lines: [String] = {
                         var arr = [
-                            store.formattedDuration(t.connectedSecs),
                             t.routeName,
                             fpsLine,
                             kbpsStr,
@@ -198,6 +267,14 @@ struct IOSRemoteNetworkHudView: View {
                                 .padding(.bottom, 1)
                                 .allowsHitTesting(false)
                         }
+                        HStack(spacing: 5) {
+                            Text(store.formattedDuration(effectiveConnectedSecs))
+                                .font(.system(size: isPad ? 10.5 : 9.5, weight: .regular, design: .monospaced))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .foregroundStyle(Color.white.opacity(0.88))
+                            signalDotsView(count: signalDots, stalled: isStalledRecovering, relayWarn: relayWarn)
+                        }
                         // Stable positional identity (`id: \.offset`) prevents SwiftUI from running
                         // insert/remove slide animations on text changes during external `withAnimation` calls!
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
@@ -233,6 +310,9 @@ struct IOSRemoteNetworkHudView: View {
                 tx.animation = nil
             }
         }
+        .onAppear { syncLocalSessionAnchor() }
+        .onChange(of: bridge.isConnected) { _ in syncLocalSessionAnchor() }
+        .onChange(of: bridge.hasFirstVideoFrame) { _ in syncLocalSessionAnchor() }
     }
 }
 
@@ -655,15 +735,28 @@ private struct IOSFloatingMouseOrbButton: View {
 
     private var clampedRestingCenter: CGPoint {
         let norm = store.mouseControlPosition(for: controlId, isLandscape: isLandscape, isPad: isPad)
-        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
+        let defaultPos = store.defaultMouseControlPosition(for: controlId, isLandscape: isLandscape, isPad: isPad)
+        let rawY: CGFloat
+        if !isLandscape && abs(norm.x - defaultPos.x) < 0.001 && abs(norm.y - defaultPos.y) < 0.001 {
+            // Keep default portrait orbs stably anchored inside the bottom black-bar safe zone below the desktop.
+            let stableReserve = max(bottomReserve, isPad ? 52 : 44)
+            let half = max(24, size * 0.5 + 4)
+            let safeFloorY = stageSize.height - safeInsets.bottom - stableReserve - half
+            rawY = max(norm.y * stageSize.height, min(safeFloorY, stageSize.height * 0.80))
+        } else {
+            rawY = norm.y * stageSize.height
+        }
+        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: rawY))
     }
 
     private func clampCenter(_ raw: CGPoint) -> CGPoint {
         let half = max(24, size * 0.5 + 4)
+        // Portrait uses a stable floor reserve so hiding/showing the bottom bar never jumps orbs onto the taskbar.
+        let stableBottomReserve: CGFloat = isLandscape ? bottomReserve : max(bottomReserve, isPad ? 52 : 44)
         let minX = safeInsets.leading + half
         let maxX = max(minX, stageSize.width - safeInsets.trailing - rightReserve - half)
         let minY = safeInsets.top + half
-        let maxY = max(minY, stageSize.height - safeInsets.bottom - bottomReserve - half)
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - stableBottomReserve - half)
         return CGPoint(
             x: min(maxX, max(minX, raw.x)),
             y: min(maxY, max(minY, raw.y))
@@ -857,16 +950,28 @@ private struct IOSFloatingMouseScrollTrack: View {
 
     private var clampedRestingCenter: CGPoint {
         let norm = store.mouseControlPosition(for: .scroll, isLandscape: isLandscape, isPad: isPad)
-        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: norm.y * stageSize.height))
+        let defaultPos = store.defaultMouseControlPosition(for: .scroll, isLandscape: isLandscape, isPad: isPad)
+        let rawY: CGFloat
+        if !isLandscape && abs(norm.x - defaultPos.x) < 0.001 && abs(norm.y - defaultPos.y) < 0.001 {
+            let stableReserve = max(bottomReserve, isPad ? 52 : 44)
+            let halfH = trackH * 0.5 + 6
+            let safeFloorY = stageSize.height - safeInsets.bottom - stableReserve - halfH
+            rawY = max(norm.y * stageSize.height, min(safeFloorY, stageSize.height * 0.80))
+        } else {
+            rawY = norm.y * stageSize.height
+        }
+        return clampCenter(CGPoint(x: norm.x * stageSize.width, y: rawY))
     }
 
     private func clampCenter(_ raw: CGPoint) -> CGPoint {
         let halfW = max(22, trackW * 0.5 + 8)
         let halfH = trackH * 0.5 + 6
+        // Portrait uses a stable floor reserve so hiding/showing the bottom bar never jumps the scroll track.
+        let stableBottomReserve: CGFloat = isLandscape ? bottomReserve : max(bottomReserve, isPad ? 52 : 44)
         let minX = safeInsets.leading + halfW
         let maxX = max(minX, stageSize.width - safeInsets.trailing - rightReserve - halfW)
         let minY = safeInsets.top + halfH
-        let maxY = max(minY, stageSize.height - safeInsets.bottom - bottomReserve - halfH)
+        let maxY = max(minY, stageSize.height - safeInsets.bottom - stableBottomReserve - halfH)
         return CGPoint(
             x: min(maxX, max(minX, raw.x)),
             y: min(maxY, max(minY, raw.y))
@@ -1084,79 +1189,118 @@ struct IOSOnboardingGuideOverlay: View {
     let onDismiss: () -> Void
 
     var body: some View {
+        let currentStep = max(0, min(2, step))
         ZStack {
-            Color.black.opacity(0.82).ignoresSafeArea()
+            Color.black.opacity(0.84).ignoresSafeArea()
 
-            if step == 0 {
-                VStack(spacing: 18) {
-                    Text("双模手势操作指南").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-                    HStack(spacing: 22) {
-                        gestureBadge("hand.point.up.left", "直触滑动滚轮")
-                        gestureBadge("hand.tap", "长按拖动")
-                        gestureBadge("arrow.up.and.down", "双击拖拽/双指缩放")
-                    }
-                    Text("屏幕触控：轻点左键 · 滑动滚轮 · 长按拖动 · 三指长按右键 · 三指轻点切换虚拟鼠标 · 双指缩放\n鼠标指针：单指控光标 · 双指轻点右键 · 长按悬浮鼠标按键可拖移")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(RemotePalette.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
-                    Button { withAnimation { step = 1 } } label: {
-                        Text("下一步 (1/3)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 8)
-                            .background(RemotePalette.primaryBlue, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else if step == 1 {
-                VStack {
-                    HStack(spacing: 2) {
-                        hotZone(Color.orange.opacity(0.82), "返回与隐藏", "底栏一键隐藏为小悬浮钮或退出")
-                        hotZone(Color.green.opacity(0.76), "三模键盘", "支持单次粘滞 Ctrl/Shift 与符号直出")
-                        hotZone(RemotePalette.primaryBlue.opacity(0.84), "指针速度调节", "操作面板内可自由调节指针灵敏度")
-                    }
-                    .frame(height: 82)
-                    Spacer()
-                    HStack(spacing: 10) {
-                        Button { withAnimation { step = 0 } } label: {
-                            Image(systemName: "chevron.left").foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(RemotePalette.cardSurfaceAlt, in: Circle())
+            GeometryReader { geo in
+                let isLandscape = geo.size.width > geo.size.height
+                let barName = isLandscape ? "侧栏" : "底栏"
+                let sidePad: CGFloat = isLandscape ? 28 : 20
+                // Keep Step 2 / Step 3 strictly below top-left HUD zone inside the safe area.
+                let topHudClearance: CGFloat = isLandscape ? 20 : 48
+                let bottomPad: CGFloat = isLandscape ? 14 : 24
+
+                VStack(spacing: 0) {
+                    // Unified title matching menu item ("操控指南")
+                    Text("操控指南")
+                        .font(.system(size: isLandscape ? 16 : 18, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.top, topHudClearance)
+
+                    Spacer(minLength: isLandscape ? 12 : 20)
+
+                    Group {
+                        if currentStep == 0 {
+                            VStack(spacing: isLandscape ? 12 : 18) {
+                                HStack(spacing: isLandscape ? 26 : 22) {
+                                    gestureBadge("hand.point.up.left", "直触滑动滚轮")
+                                    gestureBadge("hand.tap", "长按拖动")
+                                    gestureBadge("arrow.up.and.down", "双击拖拽/双指缩放")
+                                }
+                                Text("屏幕触控：轻点左键 · 滑动滚轮 · 长按拖动 · 三指长按右键 · 三指轻点切换虚拟鼠标 · 双指缩放\n鼠标指针：单指控光标 · 双指轻点右键 · 长按悬浮鼠标按键可拖移")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(RemotePalette.textSecondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 520)
+                            }
+                        } else if currentStep == 1 {
+                            VStack(spacing: isLandscape ? 10 : 14) {
+                                HStack(spacing: 6) {
+                                    hotZone(Color.orange.opacity(0.84), "返回与隐藏", "\(barName)一键隐藏为小悬浮钮或退出")
+                                    hotZone(Color.green.opacity(0.78), "三模键盘", "支持单次粘滞 Ctrl/Shift 与符号直出")
+                                    hotZone(RemotePalette.primaryBlue.opacity(0.86), "指针速度调节", "操作面板内可自由调节指针灵敏度")
+                                }
+                                .frame(maxWidth: isLandscape ? 580 : .infinity)
+                                .frame(height: isLandscape ? 78 : 92)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                Text("通过\(barName)可快速切出键盘、控制中心与窗口操作")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(RemotePalette.textSecondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                        } else {
+                            VStack(spacing: isLandscape ? 10 : 14) {
+                                Image(systemName: "gamecontroller.fill")
+                                    .font(.system(size: isLandscape ? 28 : 34))
+                                    .foregroundStyle(RemotePalette.primaryBlue)
+                                Text("控制中心开启按键映射")
+                                    .font(.system(size: isLandscape ? 15.5 : 17, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text("在\(barName)打开控制中心，内置办公与游戏预设方案，支持自由调整按键布局、透明度与组合键。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(RemotePalette.textSecondary)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: 460)
+                            }
                         }
-                        Button { withAnimation { step = 2 } } label: {
-                            Text("下一步 (2/3)").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                                .padding(.horizontal, 20).padding(.vertical, 8)
+                    }
+                    .id(currentStep)
+                    .transition(.opacity)
+                    .padding(.horizontal, sidePad)
+
+                    Spacer(minLength: isLandscape ? 12 : 24)
+
+                    // Single stable step-navigation footer with explicit `.id(currentStep)` to prevent
+                    // duplicate "下一步" ghost buttons during rapid step switching.
+                    HStack(spacing: 10) {
+                        if currentStep > 0 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    step = max(0, currentStep - 1)
+                                }
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(RemotePalette.cardSurfaceAlt, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button {
+                            if currentStep < 2 {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    step = min(2, currentStep + 1)
+                                }
+                            } else {
+                                onDismiss()
+                            }
+                        } label: {
+                            Text(currentStep == 0 ? "下一步 (1/3)" : (currentStep == 1 ? "下一步 (2/3)" : "知道了 (3/3)"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 8)
                                 .background(RemotePalette.primaryBlue, in: Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.bottom, 28)
+                    .id(currentStep)
+                    .transition(.opacity)
+                    .padding(.bottom, bottomPad)
                 }
-            } else {
-                VStack(spacing: 14) {
-                    Image(systemName: "gamecontroller.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(RemotePalette.primaryBlue)
-                    Text("控制中心开启按键映射").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-                    Text("内置办公与游戏预设方案，支持自由调整按键布局、透明度与组合键。")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(RemotePalette.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                    HStack(spacing: 10) {
-                        Button { withAnimation { step = 1 } } label: {
-                            Image(systemName: "chevron.left").foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(RemotePalette.cardSurfaceAlt, in: Circle())
-                        }
-                        Button(action: onDismiss) {
-                            Text("知道了 (3/3)").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                                .padding(.horizontal, 20).padding(.vertical, 8)
-                                .background(RemotePalette.primaryBlue, in: Capsule())
-                        }
-                    }
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.easeOut(duration: 0.16), value: currentStep)
             }
         }
     }

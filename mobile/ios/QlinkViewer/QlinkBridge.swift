@@ -4,11 +4,87 @@ import Network
 import QlinkCore
 #if os(iOS)
 import AVFAudio
+import Security
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
 import VideoToolbox
+
+#if os(iOS)
+private enum QlinkIdentityKeychain {
+    enum LoadResult {
+        case found(Data)
+        case notFound
+        case unavailable(OSStatus)
+    }
+
+    private static var service: String {
+        "\(Bundle.main.bundleIdentifier ?? "io.qlink.ios").device-identity"
+    }
+    private static let account = "ed25519-identity-json"
+
+    static func isValidIdentityJson(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: data, options: []),
+              let dict = obj as? [String: Any],
+              let deviceId = dict["device_id"] as? String,
+              !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let secretHex = dict["secret_key_hex"] as? String,
+              secretHex.count == 64,
+              secretHex.utf8.allSatisfy({
+                  ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102)
+              }) else {
+            return false
+        }
+        return true
+    }
+
+    static func load() -> LoadResult {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            if let data = item as? Data, isValidIdentityJson(data) {
+                return .found(data)
+            }
+            return .notFound
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .unavailable(status)
+        }
+    }
+
+    static func save(_ data: Data) {
+        guard isValidIdentityJson(data) else { return }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let attrsToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attrsToUpdate as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        // Never call SecItemDelete on transient errors (e.g. errSecInteractionNotAllowed).
+    }
+}
+#endif
 
 struct RemoteDirEntry: Codable, Identifiable, Equatable {
     let name: String
@@ -21,6 +97,49 @@ struct RemoteDirEntry: Codable, Identifiable, Equatable {
 struct RemoteDirListing: Codable {
     let path: String
     let entries: [RemoteDirEntry]
+}
+
+struct RemoteDirPage: Codable {
+    let path: String
+    let entries: [RemoteDirEntry]
+    let total_count: UInt32
+    let next_cursor: UInt32
+    let has_more: Bool
+    let skipped_count: UInt32
+    let error_kind: String
+    let error: String?
+
+    init(
+        path: String,
+        entries: [RemoteDirEntry],
+        total_count: UInt32 = 0,
+        next_cursor: UInt32 = 0,
+        has_more: Bool = false,
+        skipped_count: UInt32 = 0,
+        error_kind: String = "",
+        error: String? = nil
+    ) {
+        self.path = path
+        self.entries = entries
+        self.total_count = total_count
+        self.next_cursor = next_cursor
+        self.has_more = has_more
+        self.skipped_count = skipped_count
+        self.error_kind = error_kind
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = (try? c.decode(String.self, forKey: .path)) ?? ""
+        entries = (try? c.decode([RemoteDirEntry].self, forKey: .entries)) ?? []
+        total_count = (try? c.decode(UInt32.self, forKey: .total_count)) ?? UInt32(entries.count)
+        next_cursor = (try? c.decode(UInt32.self, forKey: .next_cursor)) ?? 0
+        has_more = (try? c.decode(Bool.self, forKey: .has_more)) ?? false
+        skipped_count = (try? c.decode(UInt32.self, forKey: .skipped_count)) ?? 0
+        error_kind = (try? c.decode(String.self, forKey: .error_kind)) ?? ""
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
 }
 
 struct RemoteDisplayInfo: Codable, Identifiable, Equatable {
@@ -248,6 +367,8 @@ final class QlinkTelemetryStore: ObservableObject {
 @MainActor
 final class QlinkBridge: ObservableObject {
     @Published var isConnected = false
+    /// Flips to true as soon as the Rust FFI client and video caps finish initializing.
+    @Published private(set) var isCoreReady = false
     // Apple surfaces use a successful submission as their readiness signal.
     @Published private(set) var hasFirstVideoFrame = false
     @Published var statusText = "未连接"
@@ -268,6 +389,10 @@ final class QlinkBridge: ObservableObject {
     @Published var hostMuted = false
     @Published var hostSessionLocked = false
     @Published var hostRunningAsSystem = true
+    @Published var hostAppVersion: String = ""
+    @Published var hostOsPlatform: String = ""
+    @Published var lastUpdateResult: String = ""
+    @Published var captureBlockedReason: String = ""
     @Published var gamepadDriverReady = false
 
     @Published var ptyOutput = ""
@@ -278,8 +403,18 @@ final class QlinkBridge: ObservableObject {
     @Published var authRejectedMessage: String? = nil
     @Published var lastHostStatusMessage: String = ""
     @Published var hostStatusMessageSeq: UInt64 = 0
+    @Published var lastAutoUnlockFeedback: (id: UUID, ok: Bool, reason: String)? = nil
     @Published var cursorShapeId: Int = 0
     @Published var remoteCursorVisible: Bool = true
+    @Published var lastFrameCursorOmitted: Bool = false
+    private var hasVideoFrameCursorOmittedState: Bool = false
+    /// Only modern Windows Hosts (v2.3.1+) emit per-frame `cursor_omitted` telemetry;
+    /// macOS Hosts and legacy v2.3.0 Windows Hosts do not, so never suppress the local virtual cursor there.
+    var supportsCursorOmittedFlag: Bool {
+        let plat = hostOsPlatform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (!hostAppVersion.isEmpty && (plat.isEmpty || plat == "windows"))
+            || lastFrameCursorOmitted
+    }
     var activeFileTransfer: FileTransferProgress? {
         get { telemetryStore.activeFileTransfer }
         set { telemetryStore.activeFileTransfer = newValue }
@@ -294,7 +429,22 @@ final class QlinkBridge: ObservableObject {
     private var micToggleGeneration: UInt64 = 0
     var isMicCaptureActive: Bool { desiredMicEnabled || micCaptureEngine != nil }
 
+    private struct PendingConnectRequest {
+        let hubUrl: String
+        let targetId: String
+        let forceRelay: Bool
+        let relayAssist: Bool
+        let allowPureRelay: Bool
+        let allowCfRelay: Bool
+    }
+
     private var handle: OpaquePointer?
+    private var pendingAllowPureRelay: Bool? = nil
+    private var pendingAllowCfRelay: Bool? = nil
+    private var pendingForceTakeover: Bool? = nil
+    private var pendingSenderName: String? = nil
+    private var pendingAssistCode: String? = nil
+    private var pendingConnectRequest: PendingConnectRequest? = nil
     private nonisolated let mediaCallbacks = MediaCallbackBox()
     private var lastTelemetryExAt: Date = .distantPast
     private(set) var lastTelemetryAt: Date = .distantPast
@@ -322,60 +472,190 @@ final class QlinkBridge: ObservableObject {
     var onMicPermissionDenied: (() -> Void)?
 
     init() {
+        let cbBox = self.mediaCallbacks
+        let video = videoController
+        onVideoFrame = { codec, keyframe, ts90k, data in
+            video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
+        }
+        let audio = audioEngine
+        onAudioPcm = { [weak cbBox] sr, ch, samples in
+            guard let cbBox, !cbBox.audioOutputMuted else { return }
+            audio.writePcm(sampleRate: sr, channels: ch, samples: samples)
+        }
+        video.onNeedIdr = { [weak self] in
+            Task { @MainActor in self?.requestIdr() }
+        }
+        video.onRequestCodecFallback = { [weak self] fromCodec, toCodec, reason in
+            Task { @MainActor in
+                self?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason)
+            }
+        }
+        video.onFirstFrameSubmitted = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isConnected, self.lastSubmittedFrameAt != nil else { return }
+                self.hasFirstVideoFrame = true
+            }
+        }
+        self.audioEngine.isMicActiveProvider = { [weak self] in
+            self?.micCaptureEngine != nil
+        }
+        self.videoController.onDecodeSubmit = { [weak self] decMs, submitMs in
+            if let rawH = self?.mediaCallbacks.rawHandle {
+                qlink_client_record_decode_present(rawH, decMs, submitMs)
+            }
+        }
+        self.videoController.onLocalFrameDropped = { [weak self] count in
+            if let rawH = self?.mediaCallbacks.rawHandle {
+                qlink_client_record_local_drop(rawH, count)
+            }
+        }
+
+        #if os(iOS)
+        // Snapshot UIScreen metrics on MainActor (<0.1ms), then move Rust FFI init +
+        // identity disk I/O + VideoToolbox hardware probe off the main thread so first frame never stalls.
+        let bounds = UIScreen.main.nativeBounds
+        let dispLong = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
+        let dispShort = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
+        let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
+        let identityDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ffiControlQueue.async { [weak self] in
+            let createdHandle: OpaquePointer?
+            var identityURL: URL? = nil
+            var preCreateKeychainResult: QlinkIdentityKeychain.LoadResult? = nil
+            if let dir = identityDir {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let url = dir.appendingPathComponent("qlink-ios-identity.json")
+                identityURL = url
+                let fileExists = FileManager.default.fileExists(atPath: url.path)
+                let existingData = fileExists ? (try? Data(contentsOf: url)) : nil
+                let hasValidSandboxFile = existingData.map { QlinkIdentityKeychain.isValidIdentityJson($0) } ?? false
+                if !hasValidSandboxFile {
+                    let kcRes = QlinkIdentityKeychain.load()
+                    preCreateKeychainResult = kcRes
+                    switch kcRes {
+                    case .found(let restored):
+                        try? restored.write(to: url, options: .atomic)
+                    case .notFound, .unavailable:
+                        if fileExists {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                    }
+                }
+                createdHandle = url.path.withCString { qlink_client_create($0) }
+            } else {
+                createdHandle = qlink_client_create(nil)
+            }
+            if createdHandle != nil, let url = identityURL {
+                let kcRes = preCreateKeychainResult ?? QlinkIdentityKeychain.load()
+                if case .notFound = kcRes,
+                   let diskData = try? Data(contentsOf: url),
+                   QlinkIdentityKeychain.isValidIdentityJson(diskData) {
+                    QlinkIdentityKeychain.save(diskData)
+                }
+            }
+            var devId = ""
+            if let h = createdHandle {
+                var buf = [CChar](repeating: 0, count: 64)
+                let len = qlink_client_device_id(h, &buf, buf.count)
+                if len > 0 {
+                    devId = String(cString: buf)
+                }
+                // M5: Probe real VideoToolbox HEVC hardware decode + real HW 4K capability off-main-thread.
+                let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
+                let codecMask: UInt32 = hwHevc
+                    ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC))
+                    : UInt32(QLINK_CODEC_MASK_H264)
+                let capW: UInt32 = hwHevc ? 3840 : dispLong
+                let capH: UInt32 = hwHevc ? 2160 : dispShort
+                qlink_client_set_video_caps(h, codecMask, capW, capH, maxFps)
+            }
+            let rawBits = createdHandle.map { UInt(bitPattern: $0) } ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    if rawBits != 0, let orphan = OpaquePointer(bitPattern: rawBits) {
+                        qlink_client_destroy(orphan)
+                    }
+                    return
+                }
+                if rawBits != 0, let h = OpaquePointer(bitPattern: rawBits) {
+                    DevTelemetry.start()
+                    self.handle = h
+                    cbBox.rawHandle = h
+                    if !devId.isEmpty {
+                        self.localDeviceId = devId
+                        if self.pendingConnectRequest == nil {
+                            self.statusText = "本机就绪"
+                        }
+                    }
+                    qlink_client_set_allow_pure_relay(h, self.pendingAllowPureRelay ?? false)
+                    qlink_client_set_allow_cf_relay(h, self.pendingAllowCfRelay ?? false)
+                    if let pendingTakeover = self.pendingForceTakeover {
+                        qlink_client_set_force_takeover(h, pendingTakeover)
+                    }
+                    if let pendingName = self.pendingSenderName {
+                        self.setSenderName(pendingName)
+                    }
+                    if let pendingCode = self.pendingAssistCode {
+                        self.setAssistCode(pendingCode)
+                    }
+                    self.registerEventCallback(h)
+                    self.reportCurrentThermalState()
+                    NotificationCenter.default.addObserver(
+                        forName: ProcessInfo.thermalStateDidChangeNotification,
+                        object: nil,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.reportCurrentThermalState()
+                        }
+                    }
+                    // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
+                    self.pathMonitor.pathUpdateHandler = { path in
+                        let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+                        if let rawH = cbBox.rawHandle {
+                            qlink_client_set_cellular_network(rawH, isCellular)
+                        }
+                        let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
+                        let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
+                        if cbBox.updateNetPathKey(key) {
+                            qlink_client_notify_network_changed()
+                        }
+                    }
+                    self.pathMonitor.start(queue: self.pathMonitorQueue)
+                    self.isCoreReady = true
+                    if let pending = self.pendingConnectRequest {
+                        self.pendingConnectRequest = nil
+                        self.connect(
+                            hubUrl: pending.hubUrl,
+                            targetId: pending.targetId,
+                            forceRelay: pending.forceRelay,
+                            relayAssist: pending.relayAssist,
+                            allowPureRelay: pending.allowPureRelay,
+                            allowCfRelay: pending.allowCfRelay
+                        )
+                    }
+                } else {
+                    self.isCoreReady = true
+                    if self.pendingConnectRequest != nil {
+                        self.pendingConnectRequest = nil
+                        self.statusText = "核心初始化失败，请重试"
+                    }
+                }
+            }
+        }
+        #else
         DevTelemetry.start()
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         if let dir {
-            #if os(macOS)
             let appDir = dir.appendingPathComponent("Qlink", isDirectory: true)
             try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
             let path = appDir.appendingPathComponent("qlink-macos-identity.json").path
-            #else
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let path = dir.appendingPathComponent("qlink-ios-identity.json").path
-            #endif
             self.handle = path.withCString { qlink_client_create($0) }
         } else {
             self.handle = qlink_client_create(nil)
         }
         if let h = self.handle {
-            let cbBox = self.mediaCallbacks
             cbBox.rawHandle = h
-            let video = videoController
-            onVideoFrame = { codec, keyframe, ts90k, data in
-                video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec)
-            }
-            let audio = audioEngine
-            onAudioPcm = { [weak cbBox] sr, ch, samples in
-                guard let cbBox, !cbBox.audioOutputMuted else { return }
-                audio.writePcm(sampleRate: sr, channels: ch, samples: samples)
-            }
-            video.onNeedIdr = { [weak self] in
-                Task { @MainActor in self?.requestIdr() }
-            }
-            video.onRequestCodecFallback = { [weak self] fromCodec, toCodec, reason in
-                Task { @MainActor in
-                    self?.requestCodecFallback(fromCodec: fromCodec, toCodec: toCodec, reason: reason)
-                }
-            }
-            video.onFirstFrameSubmitted = { [weak self] in
-                Task { @MainActor in
-                    guard let self, self.isConnected, self.lastSubmittedFrameAt != nil else { return }
-                    self.hasFirstVideoFrame = true
-                }
-            }
-            self.audioEngine.isMicActiveProvider = { [weak self] in
-                self?.micCaptureEngine != nil
-            }
-            self.videoController.onDecodeSubmit = { [weak self] decMs, submitMs in
-                if let rawH = self?.mediaCallbacks.rawHandle {
-                    qlink_client_record_decode_present(rawH, decMs, submitMs)
-                }
-            }
-            self.videoController.onLocalFrameDropped = { [weak self] count in
-                if let rawH = self?.mediaCallbacks.rawHandle {
-                    qlink_client_record_local_drop(rawH, count)
-                }
-            }
             var buf = [CChar](repeating: 0, count: 64)
             let len = qlink_client_device_id(h, &buf, buf.count)
             if len > 0 {
@@ -383,19 +663,8 @@ final class QlinkBridge: ObservableObject {
                 self.statusText = "本机就绪"
             }
             registerEventCallback(h)
-            // M5: Probe real VideoToolbox HEVC hardware decode + real HW 4K capability + thermal state.
-            // Every Apple SoC with HW HEVC decode (A10+ / iPhone 7+) natively decodes 4K60 HEVC;
-            // advertise 3840x2160 so UHD / Original / 4K are never clamped by iPhone short-edge (1179px)!
             let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
             let codecMask: UInt32 = hwHevc ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC)) : UInt32(QLINK_CODEC_MASK_H264)
-            #if os(iOS)
-            let bounds = UIScreen.main.nativeBounds
-            let dispLong = min(3840, max(1280, UInt32(max(bounds.width, bounds.height))))
-            let dispShort = min(2160, max(720, UInt32(min(bounds.width, bounds.height))))
-            let capW: UInt32 = hwHevc ? 3840 : dispLong
-            let capH: UInt32 = hwHevc ? 2160 : dispShort
-            let maxFps = UInt32(max(60, min(120, UIScreen.main.maximumFramesPerSecond)))
-            #else
             let screen = NSScreen.main
             let scale = screen?.backingScaleFactor ?? 2.0
             let size = screen?.frame.size ?? CGSize(width: 1920, height: 1080)
@@ -404,7 +673,6 @@ final class QlinkBridge: ObservableObject {
             let capW: UInt32 = hwHevc ? 3840 : dispLong
             let capH: UInt32 = hwHevc ? 2160 : dispShort
             let maxFps: UInt32 = UInt32(max(60, min(144, screen?.maximumFramesPerSecond ?? 60)))
-            #endif
             qlink_client_set_video_caps(h, codecMask, capW, capH, maxFps)
             reportCurrentThermalState()
             NotificationCenter.default.addObserver(
@@ -416,7 +684,6 @@ final class QlinkBridge: ObservableObject {
                     self?.reportCurrentThermalState()
                 }
             }
-            // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
             pathMonitor.pathUpdateHandler = { path in
                 let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
                 if let rawH = cbBox.rawHandle {
@@ -430,6 +697,8 @@ final class QlinkBridge: ObservableObject {
             }
             pathMonitor.start(queue: pathMonitorQueue)
         }
+        self.isCoreReady = true
+        #endif
     }
 
     private func registerEventCallback(_ h: OpaquePointer) {
@@ -503,6 +772,15 @@ final class QlinkBridge: ObservableObject {
                 } else if authMsg == "sys_service:1" {
                     hostRunningAsSystem = true
                 } else {
+                    if authMsg.hasPrefix("unlock_failed:") {
+                        let detail = String(authMsg.dropFirst("unlock_failed:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        lastAutoUnlockFeedback = (id: UUID(), ok: false, reason: detail)
+                    } else if authMsg == "unlock_ok" || authMsg.hasPrefix("unlock_ok:") {
+                        let detail = authMsg.hasPrefix("unlock_ok:")
+                            ? String(authMsg.dropFirst("unlock_ok:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            : ""
+                        lastAutoUnlockFeedback = (id: UUID(), ok: true, reason: detail)
+                    }
                     lastHostStatusMessage = authMsg
                     hostStatusMessageSeq &+= 1
                 }
@@ -511,6 +789,29 @@ final class QlinkBridge: ObservableObject {
             if let m = obj["host_muted"] as? Bool, hostMuted != m { hostMuted = m }
             if let locked = obj["session_locked"] as? Bool, hostSessionLocked != locked {
                 hostSessionLocked = locked
+            }
+            let hasStructuredHostMeta = !((obj["host_app_version"] as? String)?.isEmpty ?? true)
+            if let asSys = obj["host_running_as_system"] as? Bool,
+               (hasStructuredHostMeta || asSys),
+               hostRunningAsSystem != asSys {
+                hostRunningAsSystem = asSys
+            }
+            if let appVer = obj["host_app_version"] as? String, hostAppVersion != appVer {
+                hostAppVersion = appVer
+            }
+            if let osPlat = obj["host_os_platform"] as? String, hostOsPlatform != osPlat {
+                hostOsPlatform = osPlat
+            }
+            if let updRes = obj["last_update_result"] as? String, lastUpdateResult != updRes {
+                lastUpdateResult = updRes
+            }
+            if let blocked = obj["capture_blocked_reason"] as? String, captureBlockedReason != blocked {
+                captureBlockedReason = blocked
+            }
+            if !hasVideoFrameCursorOmittedState,
+               let omitted = obj["hw_cursor_omitted_active"] as? Bool,
+               lastFrameCursorOmitted != omitted {
+                lastFrameCursorOmitted = omitted
             }
             if let g = obj["gamepad_driver_ready"] as? Bool, gamepadDriverReady != g { gamepadDriverReady = g }
             if let d = obj["active_display"] as? NSNumber, activeDisplayIndex != d.uint32Value { activeDisplayIndex = d.uint32Value }
@@ -567,6 +868,12 @@ final class QlinkBridge: ObservableObject {
             }
             if let vis = obj["visible"] as? Bool {
                 if remoteCursorVisible != vis { remoteCursorVisible = vis }
+            }
+
+        case "cursor_omitted_state":
+            hasVideoFrameCursorOmittedState = true
+            if let omitted = obj["cursor_omitted"] as? Bool, lastFrameCursorOmitted != omitted {
+                lastFrameCursorOmitted = omitted
             }
 
         case "pty_ready":
@@ -631,8 +938,16 @@ final class QlinkBridge: ObservableObject {
     }
 
     func setAllowPureRelay(_ allow: Bool) {
+        pendingAllowPureRelay = allow
         if let h = handle {
             qlink_client_set_allow_pure_relay(h, allow)
+        }
+    }
+
+    func setAllowCfRelay(_ allow: Bool) {
+        pendingAllowCfRelay = allow
+        if let h = handle {
+            qlink_client_set_allow_cf_relay(h, allow)
         }
     }
 
@@ -643,15 +958,17 @@ final class QlinkBridge: ObservableObject {
     }
 
     func setForceTakeover(_ enable: Bool) {
+        pendingForceTakeover = enable
         if let h = handle {
             qlink_client_set_force_takeover(h, enable)
         }
     }
 
     func setSenderName(_ name: String) {
-        guard let h = handle else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        pendingSenderName = trimmed
+        guard let h = handle else { return }
         trimmed.withCString { qlink_client_set_sender_name(h, $0) }
     }
 
@@ -674,8 +991,24 @@ final class QlinkBridge: ObservableObject {
         return (pk, ts, sig)
     }
 
-    func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = true) {
-        guard let h = handle else { return }
+    func connect(hubUrl: String, targetId: String, forceRelay: Bool, relayAssist: Bool = false, allowPureRelay: Bool = false, allowCfRelay: Bool = false) {
+        guard let h = handle else {
+            pendingConnectRequest = PendingConnectRequest(
+                hubUrl: hubUrl,
+                targetId: targetId,
+                forceRelay: forceRelay,
+                relayAssist: relayAssist,
+                allowPureRelay: allowPureRelay,
+                allowCfRelay: allowCfRelay
+            )
+            pendingAllowPureRelay = allowPureRelay
+            pendingAllowCfRelay = allowCfRelay
+            isConnected = false
+            hasFirstVideoFrame = false
+            statusText = "正在初始化连接..."
+            return
+        }
+        pendingConnectRequest = nil
         DevTelemetry.log(
             level: "INFO",
             domain: "ffi.session",
@@ -688,13 +1021,22 @@ final class QlinkBridge: ObservableObject {
         let isCellular = curPath.usesInterfaceType(.cellular) && !curPath.usesInterfaceType(.wifi) && !curPath.usesInterfaceType(.wiredEthernet)
         setCellularNetwork(isCellular)
         qlink_client_set_allow_pure_relay(h, allowPureRelay)
+        qlink_client_set_allow_cf_relay(h, allowCfRelay)
         setMicCaptureEnabled(false, deactivateOnStop: false)
         isConnected = false
         hasFirstVideoFrame = false
         hostSessionLocked = false
         hostRunningAsSystem = true
+        hostAppVersion = ""
+        hostOsPlatform = ""
+        lastUpdateResult = ""
+        captureBlockedReason = ""
+        lastFrameCursorOmitted = false
+        hasVideoFrameCursorOmittedState = false
+        lastAutoUnlockFeedback = nil
         lastVideoFrameAt = .distantPast
         lastTelemetryExAt = .distantPast
+        lastTelemetryAt = .distantPast
         telemetry = RemoteTelemetry(routeName: "智能选路")
         statusText = "连接信令服务..."
         audioEngine.resetForNewSession()
@@ -710,6 +1052,7 @@ final class QlinkBridge: ObservableObject {
                 if code == QLINK_STATE_CONNECTING || code == QLINK_STATE_DISCONNECTED || code == QLINK_STATE_ERROR {
                     bridge.audioEngine.resetForNewSession()
                     if code == QLINK_STATE_CONNECTING {
+                        bridge.lastVideoFrameAt = .distantPast
                         bridge.videoController.resetForNewSession()
                     }
                 }
@@ -719,6 +1062,13 @@ final class QlinkBridge: ObservableObject {
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.hostAppVersion = ""
+                        bridge.hostOsPlatform = ""
+                        bridge.lastUpdateResult = ""
+                        bridge.captureBlockedReason = ""
+                        bridge.lastFrameCursorOmitted = false
+                        bridge.hasVideoFrameCursorOmittedState = false
+                        bridge.lastAutoUnlockFeedback = nil
                         bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_CONNECTED:
@@ -734,12 +1084,26 @@ final class QlinkBridge: ObservableObject {
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.hostAppVersion = ""
+                        bridge.hostOsPlatform = ""
+                        bridge.lastUpdateResult = ""
+                        bridge.captureBlockedReason = ""
+                        bridge.lastFrameCursorOmitted = false
+                        bridge.hasVideoFrameCursorOmittedState = false
+                        bridge.lastAutoUnlockFeedback = nil
                         bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         bridge.statusText = QlinkBridge.localizeStatusDetail(detail)
                     case QLINK_STATE_DISCONNECTED:
                         bridge.isConnected = false
                         bridge.hasFirstVideoFrame = false
                         bridge.hostSessionLocked = false
+                        bridge.hostAppVersion = ""
+                        bridge.hostOsPlatform = ""
+                        bridge.lastUpdateResult = ""
+                        bridge.captureBlockedReason = ""
+                        bridge.lastFrameCursorOmitted = false
+                        bridge.hasVideoFrameCursorOmittedState = false
+                        bridge.lastAutoUnlockFeedback = nil
                         bridge.setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
                         let localized = QlinkBridge.localizeStatusDetail(detail)
                         if detail.contains("接管") || detail.contains("主动断开") {
@@ -817,8 +1181,9 @@ final class QlinkBridge: ObservableObject {
     }
 
     func setAssistCode(_ code: String) {
-        guard let h = handle else { return }
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingAssistCode = trimmed
+        guard let h = handle else { return }
         if trimmed.isEmpty {
             qlink_client_set_assist_code(h, nil)
         } else {
@@ -1278,37 +1643,86 @@ final class QlinkBridge: ObservableObject {
         portForwards.removeAll { $0.localPort == localPort }
     }
 
-    func listRemoteDir(
+    func listRemoteDirPage(
         hubUrl: String,
         targetId: String,
         remotePath: String,
+        cursor: UInt32 = 0,
+        limit: UInt32 = 500,
+        query: String = "",
         forceRelay: Bool = false
-    ) async throws -> RemoteDirListing {
-        guard let h = handle else { throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"]) }
+    ) async throws -> RemoteDirPage {
+        guard let h = handle else {
+            throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "通信引擎未就绪"])
+        }
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let cap = 512 * 1024
-                var buf = [CChar](repeating: 0, count: cap)
-                let rc: Int32 = hubUrl.withCString { cHub in
+                let ptr: UnsafeMutablePointer<CChar>? = hubUrl.withCString { cHub in
                     targetId.withCString { cTarget in
                         remotePath.withCString { cPath in
-                            qlink_client_file_list(h, cHub, cTarget, cPath, forceRelay, &buf, cap)
+                            query.withCString { cQuery in
+                                qlink_client_list_dir_page(h, cHub, cTarget, cPath, cursor, limit, cQuery, forceRelay)
+                            }
                         }
                     }
                 }
-                let text = String(cString: buf)
-                if rc < 0 {
-                    cont.resume(throwing: NSError(domain: "Qlink", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: text.isEmpty ? "目录读取失败" : text]))
+                guard let ptr else {
+                    cont.resume(throwing: NSError(domain: "Qlink", code: -2, userInfo: [NSLocalizedDescriptionKey: "目录读取失败（内存不足）"]))
                     return
                 }
+                defer { qlink_string_free(ptr) }
+                let text = String(cString: ptr)
                 guard let data = text.data(using: .utf8),
-                      let parsed = try? JSONDecoder().decode(RemoteDirListing.self, from: data) else {
+                      let parsed = try? JSONDecoder().decode(RemoteDirPage.self, from: data) else {
                     cont.resume(throwing: NSError(domain: "Qlink", code: -5, userInfo: [NSLocalizedDescriptionKey: "目录数据解析失败"]))
                     return
                 }
                 cont.resume(returning: parsed)
             }
         }
+    }
+
+    func listRemoteDir(
+        hubUrl: String,
+        targetId: String,
+        remotePath: String,
+        forceRelay: Bool = false
+    ) async throws -> RemoteDirListing {
+        let page = try await listRemoteDirPage(
+            hubUrl: hubUrl,
+            targetId: targetId,
+            remotePath: remotePath,
+            cursor: 0,
+            limit: 2000,
+            query: "",
+            forceRelay: forceRelay
+        )
+        if let err = page.error, !err.isEmpty, page.entries.isEmpty {
+            throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: err])
+        }
+        return RemoteDirListing(path: page.path, entries: page.entries)
+    }
+
+    @discardableResult
+    func enableFileHost(hubUrl: String, fileRoot: String, stunAddr: String? = nil) -> Bool {
+        guard let h = handle else { return false }
+        let rc: Int32 = hubUrl.withCString { cHub in
+            fileRoot.withCString { cRoot in
+                if let stun = stunAddr, !stun.isEmpty {
+                    return stun.withCString { cStun in
+                        qlink_client_enable_file_host(h, cHub, cRoot, cStun)
+                    }
+                } else {
+                    return qlink_client_enable_file_host(h, cHub, cRoot, nil)
+                }
+            }
+        }
+        return rc == 0
+    }
+
+    func disableFileHost() {
+        guard let h = handle else { return }
+        qlink_client_disable_file_host(h)
     }
 
     func downloadRemoteFile(
@@ -1544,6 +1958,7 @@ final class QlinkBridge: ObservableObject {
     }
 
     func disconnect() {
+        pendingConnectRequest = nil
         DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
         setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
         audioEngine.resetForNewSession()
@@ -1552,6 +1967,15 @@ final class QlinkBridge: ObservableObject {
         hasFirstVideoFrame = false
         hostSessionLocked = false
         hostRunningAsSystem = true
+        hostAppVersion = ""
+        hostOsPlatform = ""
+        lastUpdateResult = ""
+        captureBlockedReason = ""
+        lastFrameCursorOmitted = false
+        hasVideoFrameCursorOmittedState = false
+        lastAutoUnlockFeedback = nil
+        lastTelemetryAt = .distantPast
+        lastTelemetryExAt = .distantPast
         ptyConnected = false
         authChallengeRequired = false
         authRejectedMessage = nil

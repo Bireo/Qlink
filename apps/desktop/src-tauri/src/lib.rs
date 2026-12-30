@@ -70,6 +70,7 @@ const SINGLE_INSTANCE_WAKE_EVENT: &str = if IS_LAB_CHANNEL {
 const WM_QLINK_SHOW_MAIN: u32 = 0x0501; // WM_USER + 0x101
 const DEFAULT_HUB_HTTP: &str = "https://8.156.41.13";
 static MAIN_CHROME_APPLIED: AtomicBool = AtomicBool::new(false);
+static MAIN_INITIAL_SHOW_PENDING: AtomicBool = AtomicBool::new(false);
 static MAIN_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 static MAIN_THEME_PREF: std::sync::OnceLock<Mutex<Option<(bool, bool)>>> =
     std::sync::OnceLock::new();
@@ -409,10 +410,30 @@ struct RemoteDirEntry {
     size: u64,
 }
 
-fn default_identity_path() -> PathBuf {
+fn user_config_identity_path() -> PathBuf {
     directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
         .map(|d| d.config_dir().join("host-identity.json"))
         .unwrap_or_else(|| PathBuf::from("qlink-host-identity.json"))
+}
+
+#[cfg(windows)]
+fn canonical_machine_identity_path() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Qlink").join("host-identity.json")
+}
+
+fn default_identity_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let machine = canonical_machine_identity_path();
+        if machine.is_file() && std::fs::File::open(&machine).is_ok() {
+            return machine;
+        }
+    }
+    user_config_identity_path()
 }
 
 fn default_hub_data_path() -> PathBuf {
@@ -850,7 +871,7 @@ fn set_assist_code(state: State<'_, AppState>, code: String) -> Result<String, S
 }
 
 fn assist_code_path() -> PathBuf {
-    default_identity_path().with_file_name("assist-code.txt")
+    user_config_identity_path().with_file_name("assist-code.txt")
 }
 
 /// Loads the persisted assistance code so it survives restarts and app updates
@@ -1665,8 +1686,16 @@ async fn get_local_mac_addresses() -> Vec<String> {
 
 #[tauri::command]
 fn hide_to_tray(window: tauri::WebviewWindow) {
+    MAIN_INITIAL_SHOW_PENDING.store(false, Ordering::Release);
     let _ = window.set_skip_taskbar(true);
     let _ = window.hide();
+}
+
+#[tauri::command]
+fn frontend_ready(app: AppHandle) {
+    if MAIN_INITIAL_SHOW_PENDING.swap(false, Ordering::AcqRel) {
+        show_and_focus_main_window(&app);
+    }
 }
 
 #[tauri::command]
@@ -2225,7 +2254,14 @@ fn set_device_unlock_config(
 }
 
 fn show_and_focus_main_window(app: &AppHandle) {
+    MAIN_INITIAL_SHOW_PENDING.store(false, Ordering::Release);
     if let Some(win) = app.get_webview_window("main") {
+        if !MAIN_CHROME_APPLIED.swap(true, Ordering::AcqRel) {
+            let (dark, follow) = lock_unpoisoned(main_theme_pref_slot())
+                .unwrap_or_else(|| (detect_os_dark_theme(), true));
+            apply_window_theme_chrome(&win, dark, follow);
+        }
+
         let _ = win.set_skip_taskbar(false);
 
         #[cfg(windows)]
@@ -2293,12 +2329,6 @@ fn show_and_focus_main_window(app: &AppHandle) {
                     let _ = AttachThreadInput(fg_tid, cur_tid, 0);
                 }
             }
-        }
-
-        if !MAIN_CHROME_APPLIED.swap(true, Ordering::AcqRel) {
-            let (dark, follow) = lock_unpoisoned(main_theme_pref_slot())
-                .unwrap_or_else(|| (detect_os_dark_theme(), true));
-            apply_window_theme_chrome(&win, dark, follow);
         }
     }
 }
@@ -2778,6 +2808,8 @@ fn set_window_theme_bg(
         if win.is_visible().unwrap_or(false) {
             apply_window_theme_chrome(&win, actual_dark, follow);
             MAIN_CHROME_APPLIED.store(true, Ordering::Release);
+        } else {
+            MAIN_CHROME_APPLIED.store(false, Ordering::Release);
         }
     }
     Ok(actual_dark)
@@ -3633,7 +3665,18 @@ fn host_service_bin_path_matches_args(
     for i in 0..desired_args.len() {
         let is_identity_val = i > 0 && desired_args[i - 1] == "--identity";
         let eq = if is_identity_val {
-            actual[i].eq_ignore_ascii_case(&desired_args[i])
+            let actual_norm = normalize_win_path_for_cmp(&actual[i]);
+            let desired_norm = normalize_win_path_for_cmp(&desired_args[i]);
+            let mut matched = actual_norm.eq_ignore_ascii_case(&desired_norm);
+            #[cfg(windows)]
+            if !matched {
+                let machine_norm =
+                    normalize_win_path_for_cmp(&canonical_machine_identity_path().to_string_lossy());
+                if actual_norm.eq_ignore_ascii_case(&machine_norm) {
+                    matched = true;
+                }
+            }
+            matched
         } else {
             actual[i] == desired_args[i]
         };
@@ -3856,15 +3899,45 @@ fn install_host_service_with_opts(
     #[cfg(windows)]
     {
         let bin = resolve_companion_bin(app, "qlink-host-win")?;
+        // Mirror any existing user-profile identity into `%ProgramData%\Qlink\host-identity.json`
+        // when elevated so `QlinkHostService` (pre-login SYSTEM) and Desktop share one canonical ID.
+        let effective_identity_path = if is_current_process_elevated() {
+            let machine = canonical_machine_identity_path();
+            if let Some(parent) = machine.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if !machine.is_file() && identity_path.is_file() {
+                if let Ok(bytes) = std::fs::read(identity_path) {
+                    if !bytes.is_empty() {
+                        let tmp = machine.with_extension("json.tmp");
+                        if std::fs::write(&tmp, &bytes).is_ok()
+                            && std::fs::rename(&tmp, &machine).is_err()
+                        {
+                            let _ = std::fs::write(&machine, &bytes);
+                            let _ = std::fs::remove_file(&tmp);
+                        }
+                    }
+                }
+            }
+            if machine.is_file() { machine } else { identity_path.to_path_buf() }
+        } else {
+            identity_path.to_path_buf()
+        };
         if let Some(host_opts) = opts {
-            let _ = write_host_service_env_file(identity_path, host_opts);
+            let _ = write_host_service_env_file(&effective_identity_path, host_opts);
         }
         let mut probe_cmd = Command::new(&bin);
         probe_cmd.arg("--install-service");
         if let Some(host_opts) = opts {
-            append_host_launch_args(&mut probe_cmd, identity_path, fallback_assist_code, host_opts, false)?;
+            append_host_launch_args(
+                &mut probe_cmd,
+                &effective_identity_path,
+                fallback_assist_code,
+                host_opts,
+                false,
+            )?;
         } else {
-            probe_cmd.arg("--identity").arg(identity_path);
+            probe_cmd.arg("--identity").arg(&effective_identity_path);
         }
         let args: Vec<String> = probe_cmd
             .get_args()
@@ -4656,7 +4729,7 @@ fn launch_viewer(
     if let Some(code) = assist_code {
         cmd.arg("--assist-code").arg(code);
     }
-    let disallow_pure_relay = opts.disallow_pure_relay.unwrap_or(false);
+    let disallow_pure_relay = opts.disallow_pure_relay.unwrap_or(true);
     if disallow_pure_relay {
         cmd.arg("--disallow-pure-relay");
     } else if opts.force_relay.unwrap_or(false) {
@@ -5322,7 +5395,7 @@ async fn remote_upload_file(
     ))
 }
 
-fn normalize_mobile_hub_url(raw: &str) -> Result<String, String> {
+fn mobile_hub_to_ws_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty()
         || trimmed.len() > 512
@@ -5330,554 +5403,31 @@ fn normalize_mobile_hub_url(raw: &str) -> Result<String, String> {
     {
         return Err("无效的 Hub 服务地址".into());
     }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Hub 服务地址必须以 http:// 或 https:// 开头".into());
-    }
-    Ok(trimmed.to_string())
-}
-
-fn validate_bearer_token(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 4096
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("wss://")
+        || trimmed.starts_with("ws://"))
     {
-        return Err("登录凭证无效，请重新登录".into());
+        return Err("Hub 服务地址必须以 http://、https://、ws:// 或 wss:// 开头".into());
     }
-    Ok(trimmed.to_string())
+    let ws_url = http_to_ws_url(trimmed);
+    validate_ws_url(&ws_url).map(str::to_string)
 }
 
-fn url_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.as_bytes() {
-        let unreserved = matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(*b as char);
-        } else {
-            out.push('%');
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
+fn normalize_mobile_remote_file_path(remote_path: &str) -> String {
+    let normalized = remote_path.trim().replace('\\', "/");
+    let stripped = normalized.trim_start_matches('/');
+    format!("/{stripped}")
 }
 
-fn extract_hub_error_msg(status_code: u32, body: &[u8]) -> String {
-    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return msg.to_string();
-        }
-    }
-    let text = String::from_utf8_lossy(body).trim().to_string();
-    if !text.is_empty() && text.len() <= 240 {
-        return format!("HTTP {status_code}: {text}");
-    }
-    format!("请求失败 (HTTP {status_code})")
-}
-
-#[cfg(windows)]
-mod winhttp_mobile {
-    use super::*;
-    use std::ffi::c_void;
-    use std::io::Read;
-
-    #[repr(C)]
-    struct UrlComponentsW {
-        dw_struct_size: u32,
-        lpsz_scheme: *mut u16,
-        dw_scheme_length: u32,
-        n_scheme: i32,
-        lpsz_host_name: *mut u16,
-        dw_host_name_length: u32,
-        n_port: u16,
-        lpsz_user_name: *mut u16,
-        dw_user_name_length: u32,
-        lpsz_password: *mut u16,
-        dw_password_length: u32,
-        lpsz_url_path: *mut u16,
-        dw_url_path_length: u32,
-        lpsz_extra_info: *mut u16,
-        dw_extra_info_length: u32,
-    }
-
-    #[link(name = "winhttp")]
-    extern "system" {
-        fn WinHttpOpen(
-            agent: *const u16,
-            access_type: u32,
-            proxy: *const u16,
-            proxy_bypass: *const u16,
-            flags: u32,
-        ) -> *mut c_void;
-        fn WinHttpSetTimeouts(
-            handle: *mut c_void,
-            resolve_timeout: i32,
-            connect_timeout: i32,
-            send_timeout: i32,
-            receive_timeout: i32,
-        ) -> i32;
-        fn WinHttpCrackUrl(
-            url: *const u16,
-            url_len: u32,
-            flags: u32,
-            components: *mut UrlComponentsW,
-        ) -> i32;
-        fn WinHttpConnect(
-            session: *mut c_void,
-            server_name: *const u16,
-            server_port: u16,
-            reserved: u32,
-        ) -> *mut c_void;
-        fn WinHttpOpenRequest(
-            connect: *mut c_void,
-            verb: *const u16,
-            object_name: *const u16,
-            version: *const u16,
-            referrer: *const u16,
-            accept_types: *const *const u16,
-            flags: u32,
-        ) -> *mut c_void;
-        fn WinHttpSendRequest(
-            request: *mut c_void,
-            headers: *const u16,
-            headers_len: u32,
-            optional: *const c_void,
-            optional_len: u32,
-            total_len: u32,
-            context: usize,
-        ) -> i32;
-        fn WinHttpWriteData(
-            request: *mut c_void,
-            buffer: *const c_void,
-            bytes_to_write: u32,
-            bytes_written: *mut u32,
-        ) -> i32;
-        fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
-        fn WinHttpQueryHeaders(
-            request: *mut c_void,
-            info_level: u32,
-            name: *const u16,
-            buffer: *mut c_void,
-            buffer_len: *mut u32,
-            index: *mut u32,
-        ) -> i32;
-        fn WinHttpReadData(
-            request: *mut c_void,
-            buffer: *mut c_void,
-            bytes_to_read: u32,
-            bytes_read: *mut u32,
-        ) -> i32;
-        fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
-    }
-
-    struct WinHttpGuard(*mut c_void);
-    impl Drop for WinHttpGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const INTERNET_SCHEME_HTTPS: i32 = 2;
-    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-
-    fn open_request(
-        verb: &str,
-        url: &str,
-    ) -> Result<(WinHttpGuard, WinHttpGuard, WinHttpGuard), String> {
-        let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut host_buf = vec![0u16; 512];
-        let mut path_buf = vec![0u16; 4096];
-        let mut extra_buf = vec![0u16; 8192];
-        let mut comps = UrlComponentsW {
-            dw_struct_size: std::mem::size_of::<UrlComponentsW>() as u32,
-            lpsz_scheme: std::ptr::null_mut(),
-            dw_scheme_length: 0,
-            n_scheme: 0,
-            lpsz_host_name: host_buf.as_mut_ptr(),
-            dw_host_name_length: host_buf.len() as u32,
-            n_port: 0,
-            lpsz_user_name: std::ptr::null_mut(),
-            dw_user_name_length: 0,
-            lpsz_password: std::ptr::null_mut(),
-            dw_password_length: 0,
-            lpsz_url_path: path_buf.as_mut_ptr(),
-            dw_url_path_length: path_buf.len() as u32,
-            lpsz_extra_info: extra_buf.as_mut_ptr(),
-            dw_extra_info_length: extra_buf.len() as u32,
-        };
-        if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut comps) } == 0 {
-            return Err("无效的传输请求地址".into());
-        }
-        let host_w: Vec<u16> = host_buf[..comps.dw_host_name_length as usize]
-            .iter()
-            .copied()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut object_w: Vec<u16> = path_buf[..comps.dw_url_path_length as usize].to_vec();
-        if comps.dw_extra_info_length > 0 {
-            object_w.extend_from_slice(&extra_buf[..comps.dw_extra_info_length as usize]);
-        }
-        if object_w.is_empty() {
-            object_w.push(b'/' as u16);
-        }
-        object_w.push(0);
-
-        let agent_w: Vec<u16> = "Qlink-Desktop/2.1\0".encode_utf16().collect();
-        let mut h_session = unsafe {
-            WinHttpOpen(
-                agent_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
-        };
-        if h_session.is_null() {
-            h_session = unsafe {
-                WinHttpOpen(
-                    agent_w.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                )
-            };
-        }
-        if h_session.is_null() {
-            return Err("初始化系统网络组件失败".into());
-        }
-        let session = WinHttpGuard(h_session);
-        unsafe {
-            WinHttpSetTimeouts(h_session, 10_000, 15_000, 120_000, 120_000);
-        }
-
-        let h_conn = unsafe { WinHttpConnect(h_session, host_w.as_ptr(), comps.n_port, 0) };
-        if h_conn.is_null() {
-            return Err("无法连接 Hub 服务器".into());
-        }
-        let conn = WinHttpGuard(h_conn);
-
-        let verb_w: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
-        let req_flags = if comps.n_scheme == INTERNET_SCHEME_HTTPS {
-            WINHTTP_FLAG_SECURE
-        } else {
-            0
-        };
-        let h_req = unsafe {
-            WinHttpOpenRequest(
-                h_conn,
-                verb_w.as_ptr(),
-                object_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                req_flags,
-            )
-        };
-        if h_req.is_null() {
-            return Err("创建 HTTP 传输请求失败".into());
-        }
-        Ok((session, conn, WinHttpGuard(h_req)))
-    }
-
-    fn query_status_code(h_req: *mut c_void) -> u32 {
-        let mut status_code: u32 = 0;
-        let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
-        unsafe {
-            WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                &mut status_code as *mut u32 as *mut c_void,
-                &mut status_sz,
-                std::ptr::null_mut(),
-            );
-        }
-        status_code
-    }
-
-    fn query_content_length(h_req: *mut c_void) -> u64 {
-        let mut cl_buf = [0u16; 64];
-        let mut cl_sz = (cl_buf.len() * 2) as u32;
-        if unsafe {
-            WinHttpQueryHeaders(
-                h_req,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                std::ptr::null(),
-                cl_buf.as_mut_ptr() as *mut c_void,
-                &mut cl_sz,
-                std::ptr::null_mut(),
-            )
-        } != 0
-        {
-            let n = (cl_sz as usize / 2).min(cl_buf.len());
-            String::from_utf16_lossy(&cl_buf[..n])
-                .trim_matches('\0')
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(0)
-        } else {
-            0
-        }
-    }
-
-    fn read_small_body(h_req: *mut c_void, limit: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
-        while out.len() < limit {
-            let mut n: u32 = 0;
-            let to_read = buf.len().min(limit - out.len()) as u32;
-            let ok = unsafe {
-                WinHttpReadData(h_req, buf.as_mut_ptr() as *mut c_void, to_read, &mut n)
-            };
-            if ok == 0 || n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-        }
-        out
-    }
-
-    pub fn download_to_file(
-        app: &AppHandle,
-        url: &str,
-        token: &str,
-        dest_path: &std::path::Path,
-        tag: Option<&str>,
-    ) -> Result<u64, String> {
-        if let Some(parent) = dest_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建本地保存目录失败: {e}"))?;
-            }
-        }
-        let (_session, _conn, req) = open_request("GET", url)?;
-        let headers_w: Vec<u16> = format!("Authorization: Bearer {token}\r\n")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        if unsafe {
-            WinHttpSendRequest(
-                req.0,
-                headers_w.as_ptr(),
-                u32::MAX,
-                std::ptr::null(),
-                0,
-                0,
-                0,
-            )
-        } == 0
-        {
-            return Err(format!(
-                "连接 Hub 失败 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
-            return Err(format!(
-                "等待手机文件响应超时 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let status = query_status_code(req.0);
-        if !(200..300).contains(&status) {
-            let err_body = read_small_body(req.0, 64 * 1024);
-            return Err(extract_hub_error_msg(status, &err_body));
-        }
-
-        let total = query_content_length(req.0);
-        let part_path = PathBuf::from(format!("{}.qlinkpart", dest_path.display()));
-        let mut file = std::fs::File::create(&part_path)
-            .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut received: u64 = 0;
-        let mut last_emit = Instant::now() - Duration::from_millis(200);
-
-        loop {
-            let mut bytes_read: u32 = 0;
-            let ok = unsafe {
-                WinHttpReadData(
-                    req.0,
-                    buf.as_mut_ptr() as *mut c_void,
-                    buf.len() as u32,
-                    &mut bytes_read,
-                )
-            };
-            if ok == 0 {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("下载中断 ({})", std::io::Error::last_os_error()));
-            }
-            if bytes_read == 0 {
-                break;
-            }
-            if let Err(e) = file.write_all(&buf[..bytes_read as usize]) {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("写入本地文件失败: {e}"));
-            }
-            received += bytes_read as u64;
-            if let Some(t) = tag {
-                if last_emit.elapsed() >= Duration::from_millis(100) {
-                    last_emit = Instant::now();
-                    let _ = app.emit(
-                        "file-transfer-progress",
-                        serde_json::json!({ "tag": t, "done": received, "total": total }),
-                    );
-                }
-            }
-        }
-        if let Err(e) = file.flush() {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            return Err(format!("刷新本地文件失败: {e}"));
-        }
-        drop(file);
-        if let Err(e) = std::fs::rename(&part_path, dest_path) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(format!("保存目标文件失败: {e}"));
-        }
-        if let Some(t) = tag {
-            let _ = app.emit(
-                "file-transfer-progress",
-                serde_json::json!({ "tag": t, "done": received, "total": total.max(received) }),
-            );
-        }
-        Ok(received)
-    }
-
-    pub fn upload_from_file(
-        app: &AppHandle,
-        url: &str,
-        token: &str,
-        local_path: &std::path::Path,
-        tag: Option<&str>,
-    ) -> Result<u64, String> {
-        let mut file =
-            std::fs::File::open(local_path).map_err(|e| format!("打开本地文件失败: {e}"))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| format!("读取本地文件信息失败: {e}"))?
-            .len();
-
-        let (_session, _conn, req) = open_request("POST", url)?;
-        let (headers_str, total_len_arg) = if file_len < u32::MAX as u64 {
-            (
-                format!(
-                    "Authorization: Bearer {token}\r\nContent-Type: application/octet-stream\r\n"
-                ),
-                file_len as u32,
-            )
-        } else {
-            (
-                format!(
-                    "Authorization: Bearer {token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {file_len}\r\n"
-                ),
-                u32::MAX,
-            )
-        };
-        let headers_w: Vec<u16> = headers_str
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        if unsafe {
-            WinHttpSendRequest(
-                req.0,
-                headers_w.as_ptr(),
-                u32::MAX,
-                std::ptr::null(),
-                0,
-                total_len_arg,
-                0,
-            )
-        } == 0
-        {
-            return Err(format!(
-                "发起上传请求失败 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut sent: u64 = 0;
-        let mut last_emit = Instant::now() - Duration::from_millis(200);
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("读取本地文件失败: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let mut offset = 0usize;
-            while offset < n {
-                let mut written: u32 = 0;
-                let ok = unsafe {
-                    WinHttpWriteData(
-                        req.0,
-                        buf[offset..n].as_ptr() as *const c_void,
-                        (n - offset) as u32,
-                        &mut written,
-                    )
-                };
-                if ok == 0 || written == 0 {
-                    return Err(format!(
-                        "上传数据中断 ({})",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                offset += written as usize;
-                sent += written as u64;
-            }
-            if let Some(t) = tag {
-                if last_emit.elapsed() >= Duration::from_millis(100) {
-                    last_emit = Instant::now();
-                    let _ = app.emit(
-                        "file-transfer-progress",
-                        serde_json::json!({ "tag": t, "done": sent, "total": file_len }),
-                    );
-                }
-            }
-        }
-
-        if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
-            return Err(format!(
-                "等待手机保存响应超时 ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let status = query_status_code(req.0);
-        let resp_body = read_small_body(req.0, 64 * 1024);
-        if !(200..300).contains(&status) {
-            return Err(extract_hub_error_msg(status, &resp_body));
-        }
-
-        let reported = serde_json::from_slice::<serde_json::Value>(&resp_body)
-            .ok()
-            .and_then(|v| v.get("bytes").and_then(|b| b.as_u64()))
-            .unwrap_or(sent);
-        if let Some(t) = tag {
-            let _ = app.emit(
-                "file-transfer-progress",
-                serde_json::json!({ "tag": t, "done": file_len, "total": file_len }),
-            );
-        }
-        Ok(reported)
+fn build_mobile_remote_path(remote_dir: &str, file_name: &str) -> String {
+    let dir_norm = remote_dir.trim().replace('\\', "/");
+    let dir = dir_norm.trim_matches('/');
+    let name = file_name.trim().trim_matches('/');
+    if dir.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{dir}/{name}")
     }
 }
 
@@ -5893,36 +5443,45 @@ async fn mobile_download_file(
     local_save_path: String,
     tag: Option<String>,
 ) -> Result<u64, String> {
-    let base = normalize_mobile_hub_url(&hub_http)?;
-    let bearer = validate_bearer_token(&token)?;
+    let _ = &token;
+    let ws_url = mobile_hub_to_ws_url(&hub_http)?;
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
-    let safe_remote = validate_path_arg(&remote_path, "手机文件路径")?;
+    let safe_remote = normalize_mobile_remote_file_path(&validate_path_arg(
+        &remote_path,
+        "手机文件路径",
+    )?);
     let safe_local = validate_path_arg(&local_save_path, "本地保存路径")?;
-    let progress_tag = tag
-        .map(|t| t.chars().filter(|c| !c.is_control()).take(128).collect::<String>())
-        .filter(|t| !t.is_empty());
+    let worker_tag = tag
+        .map(|t| {
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("download:{safe_remote}"));
 
-    let url = format!(
-        "{base}/api/mobile-files/download?target_device_id={}&path={}",
-        url_encode_component(&target_id),
-        url_encode_component(&safe_remote),
-    );
-    let dest = PathBuf::from(safe_local);
+    let result = file_worker_call(
+        &app,
+        state.inner(),
+        &ws_url,
+        &target_id,
+        None,
+        None,
+        "download",
+        "",
+        &safe_remote,
+        &safe_local,
+        &worker_tag,
+        Duration::from_secs(30 * 60),
+    )
+    .await?;
 
-    tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        {
-            winhttp_mobile::download_to_file(&app, &url, &bearer, &dest, progress_tag.as_deref())
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (&app, &url, &bearer, &dest, &progress_tag);
-            Err("当前平台暂不支持手机文件桥接下载".into())
-        }
-    })
-    .await
-    .map_err(|e| format!("下载线程异常: {e}"))?
+    Ok(result
+        .get("transferred")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0))
 }
 
 #[tauri::command]
@@ -5937,8 +5496,8 @@ async fn mobile_upload_file(
     local_file_path: String,
     tag: Option<String>,
 ) -> Result<u64, String> {
-    let base = normalize_mobile_hub_url(&hub_http)?;
-    let bearer = validate_bearer_token(&token)?;
+    let _ = &token;
+    let ws_url = mobile_hub_to_ws_url(&hub_http)?;
     let target_id = validate_device_id(&target_device_id)?;
     ensure_not_self_target(&state, &target_id)?;
     let safe_dir = remote_dir.trim().to_string();
@@ -5954,36 +5513,37 @@ async fn mobile_upload_file(
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .ok_or_else(|| "无效的本地文件名".to_string())?
         .to_string();
-    let progress_tag = tag
-        .map(|t| t.chars().filter(|c| !c.is_control()).take(128).collect::<String>())
-        .filter(|t| !t.is_empty());
+    let remote_virtual_path = build_mobile_remote_path(&safe_dir, &file_name);
+    let worker_tag = tag
+        .map(|t| {
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| format!("upload:{remote_virtual_path}"));
 
-    let url = format!(
-        "{base}/api/mobile-files/upload?target_device_id={}&dir={}&name={}",
-        url_encode_component(&target_id),
-        url_encode_component(&safe_dir),
-        url_encode_component(&file_name),
-    );
+    let result = file_worker_call(
+        &app,
+        state.inner(),
+        &ws_url,
+        &target_id,
+        None,
+        None,
+        "upload",
+        "",
+        &remote_virtual_path,
+        &safe_local,
+        &worker_tag,
+        Duration::from_secs(30 * 60),
+    )
+    .await?;
 
-    tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        {
-            winhttp_mobile::upload_from_file(
-                &app,
-                &url,
-                &bearer,
-                &local_path,
-                progress_tag.as_deref(),
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (&app, &url, &bearer, &local_path, &progress_tag);
-            Err("当前平台暂不支持手机文件桥接上传".into())
-        }
-    })
-    .await
-    .map_err(|e| format!("上传线程异常: {e}"))?
+    Ok(result
+        .get("transferred")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0))
 }
 
 #[tauri::command]
@@ -6187,6 +5747,195 @@ fn spawn_single_instance_wake_listener(app: AppHandle) {
                 let _ = app.run_on_main_thread(move || {
                     show_and_focus_main_window(&app_ui);
                 });
+            }
+        });
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Option<String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const SidAndAttributes);
+        if user.sid.is_null() {
+            return None;
+        }
+        let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        let _ = LocalFree(sid_ptr as *mut c_void);
+        Some(sid_str)
+    }
+}
+
+#[cfg(windows)]
+fn create_graceful_exit_event(
+    primary_name: &str,
+    fallback_name: &str,
+) -> Option<(*mut std::ffi::c_void, String)> {
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn ResetEvent(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    // Grant SYSTEM, Administrators, and current user full access so Session 0 `QlinkHostService`
+    // / headless updaters can signal graceful tray-clean exit across session boundaries.
+    let sddl = match current_user_sid_string() {
+        Some(sid) => format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})"),
+        None => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)".to_string(),
+    };
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let has_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !sd.is_null();
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd,
+            b_inherit_handle: 0,
+        };
+        let attrs = if has_sd {
+            &sa as *const SecurityAttributes as *const c_void
+        } else {
+            std::ptr::null()
+        };
+
+        let mut chosen = None;
+        for name in [primary_name, fallback_name] {
+            let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let ev = CreateEventW(attrs, 0, 0, name_w.as_ptr());
+            if !ev.is_null() {
+                let _ = ResetEvent(ev);
+                chosen = Some((ev, name.to_string()));
+                break;
+            }
+        }
+        if has_sd {
+            let _ = LocalFree(sd);
+        }
+        chosen
+    }
+}
+
+#[cfg(windows)]
+fn spawn_graceful_exit_listener(app: AppHandle) {
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("qlink-graceful-exit".into())
+        .spawn(move || {
+            let Some((ev, _name)) = create_graceful_exit_event(
+                r"Global\QlinkDesktopGracefulExit",
+                r"Local\QlinkDesktopGracefulExit",
+            ) else {
+                return;
+            };
+            let wait_res = unsafe { WaitForSingleObject(ev, INFINITE) };
+            unsafe {
+                let _ = CloseHandle(ev);
+            }
+            if wait_res == WAIT_OBJECT_0 {
+                // Directly invoke Tauri exit so tray icon is removed cleanly, bypassing
+                // `WindowEvent::CloseRequested`'s `close_action == "minimize"` prevent_close().
+                app.exit(0);
             }
         });
 }
@@ -8556,16 +8305,34 @@ pub fn run() {
             let _ = MAIN_APP_HANDLE.set(app.handle().clone());
             #[cfg(windows)]
             spawn_single_instance_wake_listener(app.handle().clone());
+            #[cfg(windows)]
+            spawn_graceful_exit_listener(app.handle().clone());
 
             if let Some(win) = app.get_webview_window("main") {
                 if started_silently {
+                    MAIN_INITIAL_SHOW_PENDING.store(false, Ordering::Release);
                     let _ = win.set_skip_taskbar(true);
                     let _ = win.hide();
                 } else {
                     let os_dark = detect_os_dark_theme();
                     apply_window_theme_chrome(&win, os_dark, true);
                     MAIN_CHROME_APPLIED.store(true, Ordering::Release);
-                    show_and_focus_main_window(&app.handle());
+                    MAIN_INITIAL_SHOW_PENDING.store(true, Ordering::Release);
+
+                    // Wait for React first-frame paint (`frontend_ready`) before revealing the
+                    // window, with a 1200ms fallback so the UI can never stay stuck hidden.
+                    let fallback_app = app.handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("qlink-main-show-fallback".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1200));
+                            if MAIN_INITIAL_SHOW_PENDING.swap(false, Ordering::AcqRel) {
+                                let app_ui = fallback_app.clone();
+                                let _ = fallback_app.run_on_main_thread(move || {
+                                    show_and_focus_main_window(&app_ui);
+                                });
+                            }
+                        });
                 }
             }
 
@@ -8696,6 +8463,7 @@ pub fn run() {
             pick_local_files,
             get_local_mac_addresses,
             hide_to_tray,
+            frontend_ready,
             toggle_window_visibility,
             set_window_compact,
             get_system_dark_theme,
@@ -8993,16 +8761,70 @@ mod red_team_tests {
     }
 
     #[test]
-    fn mobile_file_bridge_url_and_error_helpers() {
-        assert_eq!(url_encode_component("Download/测试 1+2.txt"), "Download%2F%E6%B5%8B%E8%AF%95%201%2B2.txt");
-        assert_eq!(normalize_mobile_hub_url("https://hub.example.com/").unwrap(), "https://hub.example.com");
-        assert!(normalize_mobile_hub_url("ftp://evil.com").is_err());
-        assert!(normalize_mobile_hub_url("https://evil.com\r\nX: 1").is_err());
-        assert!(validate_bearer_token("tok\r\nEvil: 1").is_err());
+    fn mobile_p2p_file_url_and_remote_path_helpers() {
         assert_eq!(
-            extract_hub_error_msg(400, r#"{"error":"手机不在线"}"#.as_bytes()),
-            "手机不在线"
+            mobile_hub_to_ws_url("https://hub.example.com/").unwrap(),
+            "wss://hub.example.com/ws"
         );
+        assert_eq!(
+            mobile_hub_to_ws_url("http://127.0.0.1:9000").unwrap(),
+            "ws://127.0.0.1:9000/ws"
+        );
+        assert_eq!(
+            mobile_hub_to_ws_url("wss://hub.example.com/ws").unwrap(),
+            "wss://hub.example.com/ws"
+        );
+        assert!(mobile_hub_to_ws_url("ftp://evil.com").is_err());
+        assert!(mobile_hub_to_ws_url("https://evil.com\r\nX: 1").is_err());
+
+        assert_eq!(
+            build_mobile_remote_path("Download/Docs", "report.pdf"),
+            "/Download/Docs/report.pdf"
+        );
+        assert_eq!(
+            build_mobile_remote_path("/Download\\", "report.pdf"),
+            "/Download/report.pdf"
+        );
+        assert_eq!(build_mobile_remote_path("", "photo.jpg"), "/photo.jpg");
+        assert_eq!(build_mobile_remote_path("/", "photo.jpg"), "/photo.jpg");
+        assert_eq!(
+            normalize_mobile_remote_file_path(r"Download\a.txt"),
+            "/Download/a.txt"
+        );
+        assert_eq!(
+            normalize_mobile_remote_file_path("///Download/a.txt"),
+            "/Download/a.txt"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn graceful_exit_named_event_creation_and_signaling() {
+        const EVENT_MODIFY_STATE: u32 = 0x0002;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenEventW(desired_access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
+            fn SetEvent(handle: *mut std::ffi::c_void) -> i32;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+
+        let suffix = std::process::id();
+        let primary = format!(r"Global\QlinkDesktopGracefulExitTest-{suffix}");
+        let fallback = format!(r"Local\QlinkDesktopGracefulExitTest-{suffix}");
+        let (ev, actual_name) =
+            create_graceful_exit_event(&primary, &fallback).expect("event creation must succeed");
+        let open_w: Vec<u16> = actual_name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let opener = OpenEventW(EVENT_MODIFY_STATE, 0, open_w.as_ptr());
+            assert!(!opener.is_null(), "OpenEventW must succeed for {actual_name}");
+            assert_ne!(SetEvent(opener), 0);
+            assert_eq!(WaitForSingleObject(ev, 500), WAIT_OBJECT_0);
+            let _ = CloseHandle(opener);
+            let _ = CloseHandle(ev);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// 1:1 macOS adaptation of Windows `apps/desktop/src/components/FileTransferView.tsx`:
 /// - Top target-device capsule switcher + drag-and-drop upload banner
 /// - Dual-pane Finder split: Left = Local Mac filesystem (Desktop/Downloads/Documents/Home/Root + checkboxes + drag-drop),
-///   Right = Remote Device (Desktop QUIC `list/upload/download` vs Mobile Hub HTTP `/api/mobile-files/{list,mkdir,delete,upload,download}`)
+///   Right = Remote Device (pure-P2P QUIC `upload/download` for all targets; directory control via QUIC on desktop or lightweight Hub metadata `/api/mobile-files/{list,mkdir,delete}` on mobile)
 /// - Bottom transfer activity log strip with progress bar, speed, pause/resume/cancel
 struct MacFileTransferView: View {
     @ObservedObject var bridge: QlinkBridge
@@ -994,51 +994,54 @@ struct MacFileTransferView: View {
         remoteDir = path
         remoteInput = path
         let isMob = activeIsMobile
+        let reqPath = isMob ? ((path.isEmpty || path == "DESKTOP" || path == "DRIVES") ? "/" : path) : path
 
         Task {
             do {
-                if isMob {
-                    guard let tok = account?.token, !tok.isEmpty else {
-                        throw NSError(domain: "Qlink", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录态已失效，请重新登录"])
-                    }
-                    let res = try await MobileFileAgent.listRemoteMobileDir(
-                        hubHttp: effectiveHubHttp,
-                        token: tok,
-                        targetDeviceId: tid,
-                        path: path
-                    )
-                    await MainActor.run {
-                        self.remoteDir = res.path
-                        self.remoteInput = res.path
-                        self.remotePermissionBanner = res.permissionNeeded
-                            ? "对方手机未授予全部文件访问权限，当前仅显示 Qlink 接收目录"
-                            : nil
-                        self.remoteEntries = res.entries.sorted { a, b in
-                            if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
-                            return a.name.localizedStandardCompare(b.name) == .orderedAscending
-                        }
-                        self.remoteLoading = false
-                    }
-                } else {
-                    let listing = try await bridge.listRemoteDir(
-                        hubUrl: effectiveHubWs,
-                        targetId: tid,
-                        remotePath: path,
-                        forceRelay: effectiveForceRelay
-                    )
-                    await MainActor.run {
-                        self.remoteDir = listing.path
-                        self.remoteInput = listing.path
-                        self.remoteEntries = listing.entries.sorted { a, b in
-                            if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
-                            return a.name.localizedStandardCompare(b.name) == .orderedAscending
-                        }
-                        self.remoteLoading = false
-                    }
-                }
-            } catch {
+                let listing = try await bridge.listRemoteDir(
+                    hubUrl: effectiveHubWs,
+                    targetId: tid,
+                    remotePath: reqPath,
+                    forceRelay: effectiveForceRelay
+                )
                 await MainActor.run {
-                    let msg = error.localizedDescription
+                    let resolved = listing.path.isEmpty ? reqPath : listing.path
+                    self.remoteDir = resolved
+                    self.remoteInput = resolved
+                    self.remoteEntries = listing.entries.sorted { a, b in
+                        if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
+                        return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                    }
+                    self.remoteLoading = false
+                }
+            } catch let p2pError {
+                // For legacy mobile peers without native P2P file_host, fall back to lightweight
+                // metadata-only directory listing (file download/upload always stays pure P2P QUIC).
+                if isMob, let tok = account?.token, !tok.isEmpty {
+                    do {
+                        let res = try await MobileFileAgent.listRemoteMobileDir(
+                            hubHttp: effectiveHubHttp,
+                            token: tok,
+                            targetDeviceId: tid,
+                            path: reqPath
+                        )
+                        await MainActor.run {
+                            self.remoteDir = res.path
+                            self.remoteInput = res.path
+                            self.remotePermissionBanner = res.permissionNeeded
+                                ? "对方手机未授予全部文件访问权限，当前仅显示 Qlink 接收目录"
+                                : nil
+                            self.remoteEntries = res.entries.sorted { a, b in
+                                if a.is_dir != b.is_dir { return a.is_dir && !b.is_dir }
+                                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                            }
+                            self.remoteLoading = false
+                        }
+                        return
+                    } catch {}
+                }
+                await MainActor.run {
+                    let msg = p2pError.localizedDescription
                     if msg.contains("权限") || msg.contains("允许") || msg.lowercased().contains("permission") || msg.lowercased().contains("disabled") {
                         self.remotePermissionBanner = "远端设备文件访问受限或已关闭协同文件传输：\(msg)"
                     }
@@ -1203,38 +1206,23 @@ struct MacFileTransferView: View {
         addRecord(direction: "download", fileName: safeName, status: "running", detail: "正在下载至 \(destUrl.deletingLastPathComponent().lastPathComponent)", id: recId)
         busyTransferKey = "dl:\(entry.name)"
 
-        let isMob = activeIsMobile
         Task {
             do {
-                let bytes: UInt64
-                if isMob {
-                    guard let tok = account?.token, !tok.isEmpty else {
-                        throw NSError(domain: "Qlink", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录态已失效"])
+                let rc = try await bridge.downloadRemoteFile(
+                    hubUrl: effectiveHubWs,
+                    targetId: tid,
+                    remotePath: remotePath,
+                    localPath: destUrl.path,
+                    forceRelay: effectiveForceRelay
+                )
+                if rc == -2 {
+                    await MainActor.run {
+                        busyTransferKey = nil
+                        updateRecord(id: recId, status: "paused", detail: "已暂停下载")
                     }
-                    bytes = try await MobileFileAgent.downloadRemoteMobileFile(
-                        hubHttp: effectiveHubHttp,
-                        token: tok,
-                        targetDeviceId: tid,
-                        remotePath: remotePath,
-                        destinationURL: destUrl
-                    )
-                } else {
-                    let rc = try await bridge.downloadRemoteFile(
-                        hubUrl: effectiveHubWs,
-                        targetId: tid,
-                        remotePath: remotePath,
-                        localPath: destUrl.path,
-                        forceRelay: effectiveForceRelay
-                    )
-                    if rc == -2 {
-                        await MainActor.run {
-                            busyTransferKey = nil
-                            updateRecord(id: recId, status: "paused", detail: "已暂停下载")
-                        }
-                        return
-                    }
-                    bytes = UInt64(max(0, rc))
+                    return
                 }
+                let bytes = UInt64(max(0, rc))
                 await MainActor.run {
                     busyTransferKey = nil
                     updateRecord(id: recId, status: "done", detail: "已保存 (\(qFormatBytes(bytes)))")
@@ -1289,38 +1277,28 @@ struct MacFileTransferView: View {
                     addRecord(direction: "upload", fileName: safeName, status: "running", detail: "正在上传至 \(activeDeviceLabel)", id: recId)
                 }
                 do {
-                    let bytes: UInt64
+                    let remoteDest: String
                     if isMob {
-                        guard let tok = account?.token, !tok.isEmpty else {
-                            throw NSError(domain: "Qlink", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录态已失效"])
-                        }
-                        bytes = try await MobileFileAgent.uploadRemoteMobileFile(
-                            hubHttp: effectiveHubHttp,
-                            token: tok,
-                            targetDeviceId: tid,
-                            remoteDir: targetRemoteDir,
-                            fileName: safeName,
-                            localFileURL: srcUrl
-                        )
+                        remoteDest = joinMobilePath(base: targetRemoteDir, child: safeName)
                     } else {
-                        let remoteDest = (targetRemoteDir.trimmingCharacters(in: .whitespaces).uppercased() == "DRIVES")
+                        remoteDest = (targetRemoteDir.trimmingCharacters(in: .whitespaces).uppercased() == "DRIVES")
                             ? safeName
                             : joinDesktopPath(base: targetRemoteDir, child: safeName)
-                        let rc = try await bridge.uploadLocalFile(
-                            hubUrl: effectiveHubWs,
-                            targetId: tid,
-                            localPath: srcUrl.path,
-                            remotePath: remoteDest,
-                            forceRelay: effectiveForceRelay
-                        )
-                        if rc == -2 {
-                            await MainActor.run {
-                                updateRecord(id: recId, status: "paused", detail: "已暂停上传")
-                            }
-                            continue
-                        }
-                        bytes = UInt64(max(0, rc))
                     }
+                    let rc = try await bridge.uploadLocalFile(
+                        hubUrl: effectiveHubWs,
+                        targetId: tid,
+                        localPath: srcUrl.path,
+                        remotePath: remoteDest,
+                        forceRelay: effectiveForceRelay
+                    )
+                    if rc == -2 {
+                        await MainActor.run {
+                            updateRecord(id: recId, status: "paused", detail: "已暂停上传")
+                        }
+                        continue
+                    }
+                    let bytes = UInt64(max(0, rc))
                     await MainActor.run {
                         updateRecord(id: recId, status: "done", detail: "上传完成 (\(qFormatBytes(bytes)))")
                         account?.showToast("已发送「\(safeName)」至 \(activeDeviceLabel)")

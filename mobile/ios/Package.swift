@@ -31,6 +31,7 @@ let package = Package(
             exclude: [
                 "Info.plist",
                 "Info-Dev.plist",
+                "LaunchScreen.storyboard",
                 "Assets.xcassets",
                 "DevMonitorOverlay.swift",
                 "QlinkMulticast.entitlements.example",

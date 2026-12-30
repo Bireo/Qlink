@@ -44,6 +44,11 @@ struct IOSFileTransferView: View {
     @State private var searchQuery: String = ""
     @State private var entries: [RemoteDirEntry] = []
     @State private var loading = false
+    @State private var loadingMore = false
+    @State private var nextCursor: UInt32 = 0
+    @State private var hasMorePages = false
+    @State private var skippedCount: UInt32 = 0
+    @State private var errorKind: String = ""
     @State private var loadSeq: Int = 0
     @State private var busyText: String? = nil
     @State private var pausedTransfer: PausedIOSTransfer? = nil
@@ -62,6 +67,7 @@ struct IOSFileTransferView: View {
         let finalLocalURL: URL?
         let doneBytes: UInt64
         let totalBytes: UInt64
+        let deleteLocalOnSuccess: Bool
     }
     @State private var subTab = 0 // 0=远程电脑 1=本地已下载
     @State private var showFileImporter = false
@@ -285,9 +291,7 @@ struct IOSFileTransferView: View {
                         }
                         .buttonStyle(.plain)
                         Button {
-                            if paused.direction == "download" {
-                                try? FileManager.default.removeItem(atPath: paused.localPath)
-                            } else {
+                            if paused.direction == "download" || paused.deleteLocalOnSuccess {
                                 try? FileManager.default.removeItem(atPath: paused.localPath)
                             }
                             pausedTransfer = nil
@@ -658,9 +662,9 @@ struct IOSFileTransferView: View {
                 } else if let err = errorMsg, entries.isEmpty {
                     ScrollView(showsIndicators: false) {
                         VStack(spacing: 12) {
-                            Image(systemName: "exclamationmark.triangle")
+                            Image(systemName: errorKind == "permission_denied" ? "lock.shield" : (errorKind == "timeout" ? "wifi.exclamationmark" : "exclamationmark.triangle"))
                                 .font(.system(size: 30))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(errorKind == "permission_denied" ? .red : .orange)
                             Text(err)
                                 .font(.footnote)
                                 .foregroundStyle(textSecondary)
@@ -706,7 +710,7 @@ struct IOSFileTransferView: View {
                                                 let nextPath = joinRemotePath(base: resolvedPath, name: entry.name, isMobile: isActiveTargetMobile)
                                                 searchQuery = ""
                                                 currentPath = nextPath
-                                                Task { await loadRemoteDir(nextPath) }
+                                                Task { await loadRemoteDir(nextPath, clearExisting: true) }
                                             } else {
                                                 Task { await downloadEntry(entry) }
                                             }
@@ -761,7 +765,7 @@ struct IOSFileTransferView: View {
                                                 let nextPath = joinRemotePath(base: resolvedPath, name: entry.name, isMobile: isActiveTargetMobile)
                                                 searchQuery = ""
                                                 currentPath = nextPath
-                                                Task { await loadRemoteDir(nextPath) }
+                                                Task { await loadRemoteDir(nextPath, clearExisting: true) }
                                             } label: {
                                                 Label("打开", systemImage: "folder")
                                             }
@@ -783,7 +787,31 @@ struct IOSFileTransferView: View {
 
                                     if entry.id != filteredEntries.last?.id {
                                         Divider().padding(.leading, 56)
+                                    } else if hasMorePages && !loadingMore {
+                                        Color.clear
+                                            .frame(height: 1)
+                                            .onAppear {
+                                                Task { await loadNextRemotePage() }
+                                            }
                                     }
+                                }
+                                if loadingMore {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .scaleEffect(0.8)
+                                        Text("加载更多文件...")
+                                            .font(.caption)
+                                            .foregroundStyle(textSecondary)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                }
+                                if skippedCount > 0 {
+                                    Text("已跳过 \(skippedCount) 个受保护系统项")
+                                        .font(.caption2)
+                                        .foregroundStyle(textSecondary)
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.vertical, 10)
                                 }
                             }
                         }
@@ -791,6 +819,7 @@ struct IOSFileTransferView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 100)
                     }
+                    .id("\(activeDeviceId)|\(resolvedPath)")
                 }
             }
         }
@@ -980,53 +1009,134 @@ struct IOSFileTransferView: View {
         let reqSeq = loadSeq
         if clearExisting {
             entries = []
-            resolvedPath = ""
         }
         loading = true
+        loadingMore = false
+        nextCursor = 0
+        hasMorePages = false
+        skippedCount = 0
         errorMsg = nil
+        errorKind = ""
         permissionHint = nil
+        let isMobile = isDeviceMobile(targetId)
+        let reqPath = isMobile ? ((path == "DESKTOP" || path == "DRIVES" || path.isEmpty) ? "/" : path) : path
+        let wsUrl = HubAccountClient.httpToWs(hubHttp)
+        var p2pOk = false
+        var p2pErrKind = "io_error"
+        var p2pErrMsg: String? = nil
         do {
-            if isDeviceMobile(targetId) {
-                guard !authToken.isEmpty else {
-                    throw NSError(domain: "Qlink", code: -1, userInfo: [NSLocalizedDescriptionKey: "未登录，无法访问远程手机文件"])
-                }
-                let mobilePath = (path == "DESKTOP" || path == "DRIVES" || path.isEmpty) ? "/" : path
-                let listing = try await MobileFileAgent.listRemoteMobileDir(
-                    hubHttp: hubHttp,
-                    token: authToken,
-                    targetDeviceId: targetId,
-                    path: mobilePath
-                )
-                guard loadSeq == reqSeq, activeDeviceId == targetId else {
-                    return
-                }
-                resolvedPath = listing.path
-                currentPath = listing.path
-                entries = listing.entries
-                if listing.permissionNeeded {
-                    permissionHint = "对方手机尚未授予存储访问权限，请在对方手机上打开 Qlink 并授权文件访问"
-                }
+            let page = try await bridge.listRemoteDirPage(
+                hubUrl: wsUrl,
+                targetId: targetId,
+                remotePath: reqPath,
+                cursor: 0,
+                limit: 500,
+                query: "",
+                forceRelay: false
+            )
+            guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                return
+            }
+            if let err = page.error, !err.isEmpty, page.entries.isEmpty {
+                p2pErrKind = page.error_kind
+                p2pErrMsg = friendlyErrorMessage(kind: page.error_kind, raw: err)
             } else {
-                let wsUrl = HubAccountClient.httpToWs(hubHttp)
-                let listing = try await bridge.listRemoteDir(
-                    hubUrl: wsUrl,
-                    targetId: targetId,
-                    remotePath: path,
-                    forceRelay: false
-                )
-                guard loadSeq == reqSeq, activeDeviceId == targetId else {
-                    return
+                resolvedPath = page.path.isEmpty ? reqPath : page.path
+                if isMobile {
+                    currentPath = resolvedPath
                 }
-                resolvedPath = listing.path
-                entries = listing.entries
+                entries = page.entries
+                nextCursor = page.next_cursor
+                hasMorePages = page.has_more
+                skippedCount = page.skipped_count
+                errorKind = page.error_kind
+                p2pOk = true
             }
         } catch {
-            if loadSeq == reqSeq, activeDeviceId == targetId {
-                errorMsg = error.localizedDescription
+            guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                return
+            }
+            p2pErrKind = "io_error"
+            p2pErrMsg = error.localizedDescription
+        }
+
+        if !p2pOk {
+            // For legacy mobile peers that have not yet enabled native P2P file_host, fall back
+            // to lightweight metadata-only directory listing (file bodies still stay pure P2P).
+            if isMobile && !authToken.isEmpty {
+                do {
+                    let listing = try await MobileFileAgent.listRemoteMobileDir(
+                        hubHttp: hubHttp,
+                        token: authToken,
+                        targetDeviceId: targetId,
+                        path: reqPath
+                    )
+                    guard loadSeq == reqSeq, activeDeviceId == targetId else { return }
+                    resolvedPath = listing.path
+                    currentPath = listing.path
+                    entries = listing.entries
+                    if listing.permissionNeeded {
+                        permissionHint = "对方手机尚未授予存储访问权限，请在对方手机上打开 Qlink 并授权文件访问"
+                    }
+                    p2pOk = true
+                } catch {}
+            }
+            if !p2pOk, loadSeq == reqSeq, activeDeviceId == targetId {
+                errorKind = p2pErrKind
+                errorMsg = p2pErrMsg
             }
         }
         if loadSeq == reqSeq {
             loading = false
+        }
+    }
+
+    @MainActor
+    private func loadNextRemotePage() async {
+        guard hasMorePages, !loading, !loadingMore, !activeDeviceId.isEmpty else { return }
+        let targetId = activeDeviceId
+        let reqSeq = loadSeq
+        let reqPath = resolvedPath.isEmpty ? currentPath : resolvedPath
+        let cursor = nextCursor
+        loadingMore = true
+        do {
+            let wsUrl = HubAccountClient.httpToWs(hubHttp)
+            let page = try await bridge.listRemoteDirPage(
+                hubUrl: wsUrl,
+                targetId: targetId,
+                remotePath: reqPath,
+                cursor: cursor,
+                limit: 500,
+                query: "",
+                forceRelay: false
+            )
+            guard loadSeq == reqSeq, activeDeviceId == targetId else {
+                loadingMore = false
+                return
+            }
+            var seen = Set(entries.map(\.id))
+            for item in page.entries where seen.insert(item.id).inserted {
+                entries.append(item)
+            }
+            nextCursor = page.next_cursor
+            hasMorePages = page.has_more
+            skippedCount = max(skippedCount, page.skipped_count)
+        } catch {
+            hasMorePages = false
+        }
+        if loadSeq == reqSeq {
+            loadingMore = false
+        }
+    }
+
+    private func friendlyErrorMessage(kind: String, raw: String) -> String {
+        switch kind {
+        case "permission_denied":
+            return "无访问权限（需管理员或系统服务）"
+        case "timeout":
+            return "读取超时，点击重试"
+        default:
+            return raw
         }
     }
 
@@ -1036,33 +1146,9 @@ struct IOSFileTransferView: View {
         let safeName = (entry.name as NSString).lastPathComponent
         let cleanName = safeName.isEmpty ? "download.bin" : safeName
         let finalTarget = downloadsDir.appendingPathComponent(cleanName)
-
-        if isActiveTargetMobile {
-            guard !authToken.isEmpty else {
-                onToast("未登录，无法下载文件")
-                return
-            }
-            let remotePath = joinRemotePath(base: resolvedPath.isEmpty ? "/" : resolvedPath, name: entry.name, isMobile: true)
-            busyText = "正在从手机下载 \(entry.name)..."
-            do {
-                try await MobileFileAgent.downloadRemoteMobileFile(
-                    hubHttp: hubHttp,
-                    token: authToken,
-                    targetDeviceId: activeDeviceId,
-                    remotePath: remotePath,
-                    destinationURL: finalTarget
-                )
-                refreshLocalFiles()
-                onToast("已下载 \(entry.name)")
-                shareURL = finalTarget
-            } catch {
-                onToast("下载失败: \(error.localizedDescription)")
-            }
-            busyText = nil
-            return
-        }
-
-        let remotePath = joinWinPath(base: resolvedPath, name: entry.name)
+        let remotePath = isActiveTargetMobile
+            ? joinRemotePath(base: resolvedPath.isEmpty ? "/" : resolvedPath, name: entry.name, isMobile: true)
+            : joinWinPath(base: resolvedPath, name: entry.name)
         let partTarget = downloadsDir.appendingPathComponent(".\(cleanName).qlinkpart")
         await runDownload(
             targetId: activeDeviceId,
@@ -1116,7 +1202,8 @@ struct IOSFileTransferView: View {
                     localPath: partPath,
                     finalLocalURL: finalURL,
                     doneBytes: doneNow,
-                    totalBytes: totNow
+                    totalBytes: totNow,
+                    deleteLocalOnSuccess: true
                 )
                 onToast("已暂停下载，已保留进度（可随时继续）")
             } else {
@@ -1138,7 +1225,8 @@ struct IOSFileTransferView: View {
                     localPath: partPath,
                     finalLocalURL: finalURL,
                     doneBytes: doneNow,
-                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0),
+                    deleteLocalOnSuccess: true
                 )
             }
             onToast("下载中断（已保留断点）: \(error.localizedDescription)")
@@ -1162,7 +1250,8 @@ struct IOSFileTransferView: View {
                 name: task.name,
                 localPath: task.localPath,
                 remoteTarget: task.remotePath,
-                expectedSize: task.totalBytes
+                expectedSize: task.totalBytes,
+                deleteLocalOnSuccess: task.deleteLocalOnSuccess
             )
         }
     }
@@ -1230,34 +1319,17 @@ struct IOSFileTransferView: View {
 
     @MainActor
     private func runMobileUpload(localFileURL: URL, fileName: String, removeAfter: Bool) async {
-        defer {
-            if removeAfter {
-                try? FileManager.default.removeItem(at: localFileURL)
-            }
-        }
-        guard !authToken.isEmpty else {
-            onToast("未登录，无法上传文件")
-            return
-        }
         let targetDir = resolvedPath.isEmpty ? "/" : resolvedPath
-        busyText = "正在上传至手机 \(fileName)..."
-        do {
-            try await MobileFileAgent.uploadRemoteMobileFile(
-                hubHttp: hubHttp,
-                token: authToken,
-                targetDeviceId: activeDeviceId,
-                remoteDir: targetDir,
-                fileName: fileName,
-                localFileURL: localFileURL
-            )
-            onToast("已上传 \(fileName)")
-            if subTab == 0 {
-                await loadRemoteDir(targetDir)
-            }
-        } catch {
-            onToast("上传失败: \(error.localizedDescription)")
-        }
-        busyText = nil
+        let remoteTarget = joinRemotePath(base: targetDir, name: fileName, isMobile: true)
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: localFileURL.path)[.size] as? UInt64) ?? 0
+        await runUpload(
+            targetId: activeDeviceId,
+            name: fileName,
+            localPath: localFileURL.path,
+            remoteTarget: remoteTarget,
+            expectedSize: fileSize,
+            deleteLocalOnSuccess: removeAfter
+        )
     }
 
     @MainActor
@@ -1320,7 +1392,8 @@ struct IOSFileTransferView: View {
         name: String,
         localPath: String,
         remoteTarget: String,
-        expectedSize: UInt64
+        expectedSize: UInt64,
+        deleteLocalOnSuccess: Bool = true
     ) async {
         pausedTransfer = nil
         busyText = "正在上传 \(name)..."
@@ -1353,11 +1426,14 @@ struct IOSFileTransferView: View {
                     localPath: localPath,
                     finalLocalURL: nil,
                     doneBytes: bridge.activeFileTransfer?.doneBytes ?? 0,
-                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                    totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0),
+                    deleteLocalOnSuccess: deleteLocalOnSuccess
                 )
                 onToast("已暂停上传，点击继续可断点续传")
             } else {
-                try? FileManager.default.removeItem(atPath: localPath)
+                if deleteLocalOnSuccess && rc >= 0 {
+                    try? FileManager.default.removeItem(atPath: localPath)
+                }
                 bridge.activeFileTransfer = nil
                 onToast("已上传 \(name)")
                 await loadRemoteDir(currentPath)
@@ -1371,7 +1447,8 @@ struct IOSFileTransferView: View {
                 localPath: localPath,
                 finalLocalURL: nil,
                 doneBytes: bridge.activeFileTransfer?.doneBytes ?? 0,
-                totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0)
+                totalBytes: max(expectedSize, bridge.activeFileTransfer?.totalBytes ?? 0),
+                deleteLocalOnSuccess: deleteLocalOnSuccess
             )
             onToast("上传中断（可继续续传）: \(error.localizedDescription)")
         }
@@ -1383,33 +1460,33 @@ struct IOSFileTransferView: View {
             let trimmed = resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !trimmed.isEmpty else {
                 currentPath = "/"
-                Task { await loadRemoteDir("/") }
+                Task { await loadRemoteDir("/", clearExisting: true) }
                 return
             }
             if let idx = trimmed.lastIndex(of: "/") {
                 let parent = "/" + String(trimmed[..<idx])
                 currentPath = parent
-                Task { await loadRemoteDir(parent) }
+                Task { await loadRemoteDir(parent, clearExisting: true) }
             } else {
                 currentPath = "/"
-                Task { await loadRemoteDir("/") }
+                Task { await loadRemoteDir("/", clearExisting: true) }
             }
             return
         }
         let p = resolvedPath.trimmingCharacters(in: CharacterSet(charactersIn: "\\/"))
         if p.count <= 2 && p.hasSuffix(":") {
             currentPath = "DRIVES"
-            Task { await loadRemoteDir("DRIVES") }
+            Task { await loadRemoteDir("DRIVES", clearExisting: true) }
             return
         }
         if let idx = p.lastIndex(of: "\\") {
             let parent = String(p[..<idx])
             let next = parent.hasSuffix(":") ? parent + "\\" : parent
             currentPath = next
-            Task { await loadRemoteDir(next) }
+            Task { await loadRemoteDir(next, clearExisting: true) }
         } else {
             currentPath = "DRIVES"
-            Task { await loadRemoteDir("DRIVES") }
+            Task { await loadRemoteDir("DRIVES", clearExisting: true) }
         }
     }
 

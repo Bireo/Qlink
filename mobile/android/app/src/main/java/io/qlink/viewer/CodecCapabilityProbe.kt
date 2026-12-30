@@ -29,7 +29,11 @@ object CodecCapabilityProbe {
     )
 
     fun probe(context: Context): ProbedVideoCaps {
-        val hwHevcName = findHardwareHevcDecoderName()
+        // Query MediaCodecList ONCE to avoid redundant binder IPC during cold start.
+        val codecInfos = runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        }.getOrDefault(emptyArray())
+        val hwHevcName = findHardwareHevcDecoderName(codecInfos)
         val mask = if (hwHevcName != null) {
             CODEC_MASK_H264 or CODEC_MASK_HEVC
         } else {
@@ -42,7 +46,7 @@ object CodecCapabilityProbe {
         val dispShort = minOf(physW, physH).coerceIn(720, 2160)
         // Probe REAL hardware decoder 4K support so UHD / Original / 4K presets are NEVER clamped
         // by a phone's physical short edge (e.g. 1080px / 1179px) on capable SoCs!
-        val hw4kSupported = supportsHardware4kDecode(hwHevcName)
+        val hw4kSupported = supportsHardware4kDecode(hwHevcName, codecInfos)
         val capW = if (hw4kSupported) 3840 else dispLong
         val capH = if (hw4kSupported) 2160 else dispShort
         return ProbedVideoCaps(
@@ -87,9 +91,12 @@ object CodecCapabilityProbe {
         }.getOrDefault(AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0))
     }
 
-    fun supportsHardware4kDecode(hwHevcName: String? = findHardwareHevcDecoderName()): Boolean {
+    fun supportsHardware4kDecode(
+        hwHevcName: String? = findHardwareHevcDecoderName(),
+        cachedInfos: Array<MediaCodecInfo>? = null,
+    ): Boolean {
         return runCatching {
-            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val infos = cachedInfos ?: MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             val targetMime = if (hwHevcName != null) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
             infos.any { info ->
                 if (info.isEncoder) return@any false
@@ -108,9 +115,9 @@ object CodecCapabilityProbe {
         }.getOrDefault(false)
     }
 
-    fun findHardwareHevcDecoderName(): String? {
+    fun findHardwareHevcDecoderName(cachedInfos: Array<MediaCodecInfo>? = null): String? {
         return runCatching {
-            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            val infos = cachedInfos ?: MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             infos.firstOrNull { info ->
                 if (info.isEncoder) return@firstOrNull false
                 val supportsHevc = info.supportedTypes.any {

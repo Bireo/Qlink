@@ -269,10 +269,257 @@ struct ActiveSession {
     tx_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const FILE_CONN_P2P_GRACE: Duration = Duration::from_millis(3000);
+
+fn file_conn_pool_key(norm_target: &str, force_relay: bool) -> String {
+    format!("{norm_target}|{}", if force_relay { 1 } else { 0 })
+}
+
 struct CachedFileSession {
     target_device_id: String,
     bound_path_epoch: u64,
     session: ViewerSession,
+}
+
+struct InFlightSlot<C: Clone> {
+    id: u64,
+    tx: Arc<tokio::sync::watch::Sender<Option<Result<C, String>>>>,
+}
+
+struct FileConnPoolInner<C: Clone, S> {
+    next_flight_id: u64,
+    disconnect_gen: u64,
+    sessions: HashMap<String, S>,
+    in_flight: HashMap<String, InFlightSlot<C>>,
+}
+
+struct FileConnPool<C: Clone, S> {
+    inner: Mutex<FileConnPoolInner<C, S>>,
+}
+
+enum AcquireStep<C: Clone> {
+    Hit(C),
+    Wait(tokio::sync::watch::Receiver<Option<Result<C, String>>>),
+    Leader {
+        id: u64,
+        start_gen: u64,
+        tx: Arc<tokio::sync::watch::Sender<Option<Result<C, String>>>>,
+    },
+}
+
+struct InFlightLeaderGuard<'a, C: Clone, S> {
+    pool: &'a FileConnPool<C, S>,
+    key: String,
+    id: u64,
+    start_gen: u64,
+    tx: Option<Arc<tokio::sync::watch::Sender<Option<Result<C, String>>>>>,
+    finished: bool,
+}
+
+impl<'a, C: Clone, S> InFlightLeaderGuard<'a, C, S> {
+    fn complete(
+        mut self,
+        result: Result<(C, Option<S>), String>,
+    ) -> (Result<C, String>, Option<S>) {
+        self.finished = true;
+        let (ret, replaced) = {
+            let mut g = self.pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.in_flight.get(&self.key).is_some_and(|slot| slot.id == self.id) {
+                g.in_flight.remove(&self.key);
+            }
+            if g.disconnect_gen != self.start_gen {
+                // Client disconnected while dial was in flight: never cache zombie session;
+                // return it in `replaced` so caller closes it immediately outside the lock.
+                let stale = match result {
+                    Ok((_, maybe_session)) => maybe_session,
+                    Err(_) => None,
+                };
+                (Err("client disconnected".to_string()), stale)
+            } else {
+                match result {
+                    Ok((conn, maybe_session)) => {
+                        let old = maybe_session.and_then(|s| g.sessions.insert(self.key.clone(), s));
+                        (Ok(conn), old)
+                    }
+                    Err(err) => (Err(err), None),
+                }
+            }
+        };
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(ret.clone()));
+        }
+        (ret, replaced)
+    }
+}
+
+impl<C: Clone, S> Drop for InFlightLeaderGuard<'_, C, S> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Leader cancelled or panicked: synchronously remove slot and wake waiters.
+        let disconnected = {
+            let mut g = self.pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.in_flight.get(&self.key).is_some_and(|slot| slot.id == self.id) {
+                g.in_flight.remove(&self.key);
+            }
+            g.disconnect_gen != self.start_gen
+        };
+        if let Some(tx) = self.tx.take() {
+            if tx.borrow().is_none() {
+                let reason = if disconnected {
+                    "client disconnected"
+                } else {
+                    "file connection dial cancelled"
+                };
+                let _ = tx.send(Some(Err(reason.to_string())));
+            }
+        }
+    }
+}
+
+async fn wait_in_flight<C: Clone>(
+    mut rx: tokio::sync::watch::Receiver<Option<Result<C, String>>>,
+) -> anyhow::Result<C> {
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return res.map_err(anyhow::Error::msg);
+        }
+        if rx.changed().await.is_err() {
+            anyhow::bail!("file connection dial cancelled");
+        }
+    }
+}
+
+impl<C: Clone, S> FileConnPool<C, S> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FileConnPoolInner {
+                next_flight_id: 0,
+                disconnect_gen: 0,
+                sessions: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+
+    fn begin_acquire<Check>(&self, key: &str, check_cached: Check) -> (AcquireStep<C>, Option<S>)
+    where
+        Check: Fn(&S) -> Option<C>,
+    {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = None;
+        if let Some(cached) = g.sessions.get(key) {
+            if let Some(conn) = check_cached(cached) {
+                return (AcquireStep::Hit(conn), None);
+            }
+            evicted = g.sessions.remove(key);
+        }
+        if let Some(slot) = g.in_flight.get(key) {
+            return (AcquireStep::Wait(slot.tx.subscribe()), evicted);
+        }
+        g.next_flight_id = g.next_flight_id.wrapping_add(1);
+        let id = g.next_flight_id;
+        let start_gen = g.disconnect_gen;
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let tx = Arc::new(tx);
+        g.in_flight
+            .insert(key.to_string(), InFlightSlot { id, tx: tx.clone() });
+        (AcquireStep::Leader { id, start_gen, tx }, evicted)
+    }
+
+    async fn get_or_dial<Check, Evict, Dial, Fut>(
+        &self,
+        key: &str,
+        check_cached: Check,
+        on_evict: Evict,
+        dial: Dial,
+    ) -> anyhow::Result<C>
+    where
+        Check: Fn(&S) -> Option<C>,
+        Evict: Fn(S),
+        Dial: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<(C, Option<S>)>>,
+    {
+        let (step, evicted) = self.begin_acquire(key, check_cached);
+        if let Some(old) = evicted {
+            on_evict(old);
+        }
+        match step {
+            AcquireStep::Hit(conn) => Ok(conn),
+            AcquireStep::Wait(rx) => wait_in_flight(rx).await,
+            AcquireStep::Leader { id, start_gen, tx } => {
+                let guard = InFlightLeaderGuard {
+                    pool: self,
+                    key: key.to_string(),
+                    id,
+                    start_gen,
+                    tx: Some(tx),
+                    finished: false,
+                };
+                let dial_res = dial().await;
+                let (ret, replaced) = match dial_res {
+                    Ok(pair) => guard.complete(Ok(pair)),
+                    Err(e) => guard.complete(Err(e.to_string())),
+                };
+                if let Some(old) = replaced {
+                    on_evict(old);
+                }
+                ret.map_err(anyhow::Error::msg)
+            }
+        }
+    }
+
+    fn invalidate_if<Pred>(&self, pred: Pred) -> Vec<S>
+    where
+        Pred: Fn(&S) -> bool,
+    {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<String> = g
+            .sessions
+            .iter()
+            .filter_map(|(k, v)| pred(v).then(|| k.clone()))
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(v) = g.sessions.remove(&k) {
+                removed.push(v);
+            }
+        }
+        removed
+    }
+
+    fn drain_all_sessions(&self) -> Vec<S> {
+        let (drained_sessions, drained_flights) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.disconnect_gen = g.disconnect_gen.wrapping_add(1);
+            let sessions: Vec<S> = g.sessions.drain().map(|(_, v)| v).collect();
+            let flights: Vec<_> = g.in_flight.drain().map(|(_, slot)| slot.tx).collect();
+            (sessions, flights)
+        };
+        for tx in drained_flights {
+            let _ = tx.send(Some(Err("client disconnected".to_string())));
+        }
+        drained_sessions
+    }
+
+    #[cfg(test)]
+    fn in_flight_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .len()
+    }
+
+    #[cfg(test)]
+    fn sessions_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .len()
+    }
 }
 
 pub const QLINK_CODEC_MASK_H264: u32 = 1 << 0;
@@ -325,6 +572,7 @@ pub struct QlinkClient {
     active: Mutex<Option<ActiveSession>>,
     assist_code: Arc<Mutex<Option<String>>>,
     allow_pure_relay: Arc<std::sync::atomic::AtomicBool>,
+    allow_cf_relay: Arc<std::sync::atomic::AtomicBool>,
     cellular_network: Arc<std::sync::atomic::AtomicBool>,
     force_takeover: Arc<std::sync::atomic::AtomicBool>,
     sender_name: Arc<Mutex<String>>,
@@ -333,8 +581,9 @@ pub struct QlinkClient {
     live_thermal: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU32>>>>,
     /// 0 = SubbandAec3 software DSP, 1 = Native platform hardware DSP passthrough (iOS VoiceProcessingIO / Android AcousticEchoCanceler).
     audio_dsp_mode: Arc<std::sync::atomic::AtomicU32>,
-    file_cache: Arc<tokio::sync::Mutex<Option<CachedFileSession>>>,
+    file_cache: Arc<FileConnPool<quinn::Connection, CachedFileSession>>,
     file_transfer_cancel: Arc<std::sync::atomic::AtomicBool>,
+    file_host: Mutex<Option<mobile_host::PureFileHostHandle>>,
     event_cb: Arc<std::sync::RwLock<Option<EventCallbackSlot>>>,
     active_pty: Mutex<Option<ActivePtySession>>,
     port_forwards: Mutex<HashMap<u16, qlink_tools::port_forward::PortForwardHandle>>,
@@ -497,7 +746,8 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         telemetry_data_dir,
         active: Mutex::new(None),
         assist_code: Arc::new(Mutex::new(None)),
-        allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        allow_pure_relay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        allow_cf_relay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cellular_network: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         force_takeover: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         sender_name: Arc::new(Mutex::new(
@@ -513,8 +763,9 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         thermal_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         live_thermal: Arc::new(Mutex::new(None)),
         audio_dsp_mode: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        file_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        file_cache: Arc::new(FileConnPool::new()),
         file_transfer_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        file_host: Mutex::new(None),
         event_cb: Arc::new(std::sync::RwLock::new(None)),
         active_pty: Mutex::new(None),
         port_forwards: Mutex::new(HashMap::new()),
@@ -537,7 +788,7 @@ pub unsafe extern "C" fn qlink_client_notify_network_changed() {
     );
 }
 
-/// Configures whether pure server relay fallback and force-relay are permitted (default: true).
+/// Configures whether pure server relay fallback and force-relay are permitted (default: false).
 #[no_mangle]
 pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkClient, allow: bool) {
     if client.is_null() {
@@ -546,6 +797,18 @@ pub unsafe extern "C" fn qlink_client_set_allow_pure_relay(client: *mut QlinkCli
     let client = &*client;
     client
         .allow_pure_relay
+        .store(allow, std::sync::atomic::Ordering::Release);
+}
+
+/// Configures whether zero-Aliyun Cloudflare edge relay escalation is permitted (default: false).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_allow_cf_relay(client: *mut QlinkClient, allow: bool) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    client
+        .allow_cf_relay
         .store(allow, std::sync::atomic::Ordering::Release);
 }
 
@@ -828,6 +1091,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
     let allow_pure_relay = client
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
+    let task_allow_cf_relay = client.allow_cf_relay.clone();
     let task_cellular = client.cellular_network.clone();
     let task_force_takeover = client.force_takeover.clone();
     let task_sender_name = client.sender_name.clone();
@@ -896,6 +1160,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     stun_addr,
                     target_device_id: target_device_id.clone(),
                     force_relay,
+                    allow_cf_relay: task_allow_cf_relay
+                        .load(std::sync::atomic::Ordering::Acquire),
                     p2p_grace: Duration::from_millis(4500),
                 },
                 effective_relay_assist,
@@ -1038,9 +1304,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.3.1-macos".into()
+                                "2.3.2-macos".into()
                             } else {
-                                "2.3.1-mobile".into()
+                                "2.3.2-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()
@@ -1343,6 +1609,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut frames = 0u64;
             let mut bytes = 0u64;
             let mut total_rx_bytes = 0u64;
+            let mut video_bytes_rx_total = 0u64;
             let mut fec_rec = 0u32;
             let mut last_capture_mode = "DXGI".to_string();
             let mut last_codec_name = "H264".to_string();
@@ -1355,6 +1622,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let mut prev_lost_pkts = init_qpath.lost_packets;
             let mut prev_sent_pkts = init_qpath.sent_packets;
             let mut auth_rejected = false;
+            let mut last_emitted_cursor_omitted: Option<bool> = None;
             let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
 
             loop {
@@ -1448,6 +1716,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     "vdd_backend": st.vdd_backend,
                                     "vdd_solo_active": st.vdd_solo_active,
                                     "session_locked": st.session_locked,
+                                    "host_app_version": st.host_app_version,
+                                    "host_os_platform": st.host_os_platform,
+                                    "host_running_as_system": st.host_running_as_system,
+                                    "last_update_result": st.last_update_result,
+                                    "capture_blocked_reason": st.capture_blocked_reason,
+                                    "hw_cursor_omitted_active": st.hw_cursor_omitted_active,
                                 }));
                             }
                             Some(ControlPayload::Clipboard(clip)) => {
@@ -1502,6 +1776,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                                 continue;
                             }
+                            let cursor_omitted =
+                                (frame.flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
+                            if last_emitted_cursor_omitted != Some(cursor_omitted) {
+                                last_emitted_cursor_omitted = Some(cursor_omitted);
+                                emit_event_json(&task_event_cb, &serde_json::json!({
+                                    "type": "cursor_omitted_state",
+                                    "cursor_omitted": cursor_omitted,
+                                }));
+                            }
                             last_rx_video_frame_id
                                 .store(frame.frame_id, std::sync::atomic::Ordering::Release);
                             frames += 1;
@@ -1519,6 +1802,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             let flen = frame.data.len() as u64;
                             bytes += flen;
                             total_rx_bytes = total_rx_bytes.saturating_add(flen);
+                            video_bytes_rx_total = video_bytes_rx_total.saturating_add(flen);
                             if frame.recovered_by_fec {
                                 fec_rec = fec_rec.saturating_add(1);
                             }
@@ -1750,6 +2034,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "present_p50_ms": lat.present_p50_ms,
                                 "present_p99_ms": lat.present_p99_ms,
                                 "bytes_rx_total": total_rx_bytes,
+                                "video_bytes_rx_total": video_bytes_rx_total,
                                 "connected_secs": first_frame_at.map_or(0, |t| t.elapsed().as_secs()),
                                 "route_code": route_code(live_route),
                                 "route": session.current_route_label(),
@@ -2667,6 +2952,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
     let video_caps = client.video_caps.clone();
     let identity = client.identity.clone();
     let allow_pure_relay = client.allow_pure_relay.load(Ordering::Acquire);
+    let allow_cf_relay = client.allow_cf_relay.load(Ordering::Acquire);
     let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
     let work_dir = client
         .work_dir
@@ -3037,6 +3323,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     stun_addr: None,
                     target_device_id: target_id.clone(),
                     force_relay,
+                    allow_cf_relay,
                     p2p_grace: Duration::from_millis(4000),
                 },
                 false,
@@ -3878,15 +4165,78 @@ pub unsafe extern "C" fn qlink_client_clear_annotations(client: *mut QlinkClient
     );
 }
 
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut n = max_bytes;
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
 unsafe fn write_c_buf(out_buf: *mut c_char, out_cap: usize, text: &str) -> i32 {
     if out_buf.is_null() || out_cap == 0 {
         return -1;
     }
-    let bytes = text.as_bytes();
-    let n = bytes.len().min(out_cap.saturating_sub(1));
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, n);
+    let n = floor_utf8_boundary(text, out_cap.saturating_sub(1));
+    std::ptr::copy_nonoverlapping(text.as_bytes().as_ptr(), out_buf as *mut u8, n);
     *out_buf.add(n) = 0;
     n as i32
+}
+
+fn alloc_c_string(text: &str) -> *mut c_char {
+    let sanitized = if text.as_bytes().contains(&0) {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    CString::new(sanitized.as_ref())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Frees a heap-allocated UTF-8 C string returned by dynamic-length Qlink FFI functions
+/// (such as `qlink_client_list_dir_page`). Safe to call with NULL.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_string_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+fn classify_file_list_error_kind(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("permission")
+        || lower.contains("access is denied")
+        || lower.contains("denied")
+        || lower.contains("拒绝")
+        || lower.contains("权限")
+    {
+        "permission_denied"
+    } else if lower.contains("not found")
+        || lower.contains("cannot find")
+        || lower.contains("no such file")
+        || lower.contains("找不到")
+        || lower.contains("不存在")
+    {
+        "not_found"
+    } else {
+        "io_error"
+    }
+}
+
+fn friendly_error_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "permission_denied" => "无访问权限（需管理员或系统服务）",
+        "not_found" => "路径不存在或已被移除",
+        "timeout" => "读取超时，点击重试",
+        "io_error" => "读取目录失败，请重试",
+        _ => "",
+    }
 }
 
 async fn resolve_viewer_stun_override(
@@ -4014,160 +4364,181 @@ async fn resolve_file_conn(
         })
         .unwrap_or((None, 0, None));
 
-    // 1. Reuse cached dedicated `qlink-bulk/2` (Cubic) file-transfer QUIC session if still alive
-    //    AND interactive path has NOT migrated (e.g. Relay -> P2P hot promotion rebuilds bulk on P2P!).
-    let mut cache = client.file_cache.lock().await;
-    if let Some(cached) = cache.as_ref() {
-        if cached.target_device_id == norm_target
-            && cached.session.conn.close_reason().is_none()
-            && cached.bound_path_epoch == active_path_epoch
-        {
-            return Ok(cached.session.conn.clone());
-        } else if cached.target_device_id == norm_target
-            && cached.bound_path_epoch != active_path_epoch
-        {
-            tracing::info!(
-                old_epoch = cached.bound_path_epoch,
-                new_epoch = active_path_epoch,
-                "Interactive path migrated; smoothly rebuilding qlink-bulk/2 over promoted path"
-            );
-            if let Some(old) = cache.take() {
-                old.session.conn.close(0u32.into(), b"bulk path migration");
-            }
-        }
-    }
-
-    // 2. Establish a fresh isolated `qlink-bulk/2` (Cubic, tools_only=true) session (zero Host capture!)
-    //    and send Ed25519-signed `BindBulk` AFTER Host auth completes so capability upgrade is deterministic.
-    let allow_pure_relay = client
-        .allow_pure_relay
-        .load(std::sync::atomic::Ordering::Acquire);
-    let mut session = match ViewerSession::connect_with_policy_ex(
-        &client.identity,
-        ViewerConnectOptions {
-            hub_ws_url: hub_ws_url.to_string(),
-            stun_addr: None,
-            target_device_id: target_device_id.to_string(),
-            force_relay,
-            p2p_grace: Duration::from_millis(7500),
-        },
-        true,
-        allow_pure_relay,
-        true,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(bulk_err) => {
-            if let Some(live) = fallback_live_conn {
-                qlink_media::diagnostics::dev_telemetry().emit(
-                    "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
-                    0, "", "", &serde_json::json!({ "reason": bulk_err.to_string() }).to_string(),
-                );
-                tracing::warn!(
-                    error = %bulk_err,
-                    "qlink-bulk/2 dial failed; falling back to active interactive QUIC session"
-                );
-                return Ok(live);
-            }
-            return Err(bulk_err);
-        }
-    };
-
-    // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
-    // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
-    // If a busy/minimal host does not service a second bulk peer within 4.0s and an active live
-    // connection already exists, gracefully fall back to `fallback_live_conn`.
-    let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
-    let ctrl_wait = if fallback_live_conn.is_some() {
-        Duration::from_millis(4000)
-    } else {
-        Duration::from_secs(8)
-    };
-    let first = match tokio::time::timeout(ctrl_wait, session.recv_control()).await {
-        Ok(Some(msg)) => msg,
-        _ => {
-            session.conn.close(0u32.into(), b"bulk handshake fallback");
-            if let Some(live) = fallback_live_conn {
-                tracing::warn!("qlink-bulk/2 control handshake timed out; falling back to active interactive QUIC session");
-                return Ok(live);
-            }
-            anyhow::bail!("等待被控端响应超时，请确认对方在线且已开启被控");
-        }
-    };
-    let (seen_initial_hs, initial_epoch) = match first.payload {
-        Some(ControlPayload::AuthChallenge(ch)) => {
-            let Some(code) = preset_code.filter(|c| !c.trim().is_empty()) else {
-                session.conn.close(0u32.into(), b"assist code required");
-                anyhow::bail!("对方需要远程协助验证码，请先输入验证码后重试");
-            };
-            let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
-            session.send_control(ControlPayload::AuthResponse(resp)).await?;
-            let reply = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
-                .await
-                .map_err(|_| anyhow::anyhow!("验证码校验超时"))?
-                .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
-            if let Some(ControlPayload::HostStatus(st)) = reply.payload {
-                if !st.auth_accepted {
-                    anyhow::bail!("Host rejected assistance code: {}", st.auth_message);
-                }
-                if st.auth_message != "authenticated" {
-                    (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+    // 1. Short-lock cache lookup + per-`(norm_target, force_relay)` singleflight coalescing:
+    //    - Healthy cached `qlink-bulk/2` with matching path epoch returns immediately without blocking.
+    //    - Concurrent callers for the same `(target, force_relay)` coalesce onto the leader's dial
+    //      (protected by RAII Drop Guard against errors, cancellation, disconnect, or panics).
+    //    - Distinct targets or relay modes dial concurrently with zero cross-key lock contention.
+    let pool_key = file_conn_pool_key(&norm_target, force_relay);
+    let norm_target_check = norm_target.clone();
+    let norm_target_store = norm_target.clone();
+    client
+        .file_cache
+        .get_or_dial(
+            &pool_key,
+            |cached| {
+                if cached.target_device_id == norm_target_check
+                    && cached.session.conn.close_reason().is_none()
+                    && cached.bound_path_epoch == active_path_epoch
+                {
+                    Some(cached.session.conn.clone())
                 } else {
-                    (false, None)
+                    if cached.target_device_id == norm_target_check
+                        && cached.bound_path_epoch != active_path_epoch
+                    {
+                        tracing::info!(
+                            old_epoch = cached.bound_path_epoch,
+                            new_epoch = active_path_epoch,
+                            "Interactive path migrated; smoothly rebuilding qlink-bulk/2 over promoted path"
+                        );
+                    }
+                    None
                 }
-            } else {
-                (false, None)
-            }
-        }
-        Some(ControlPayload::HostStatus(st)) => {
-            if !st.auth_accepted {
-                anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
-            }
-            (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
-        }
-        _ => (false, None),
-    };
+            },
+            |old| {
+                old.session.conn.close(0u32.into(), b"bulk path migration");
+            },
+            || async move {
+                // 2. Establish a fresh isolated `qlink-bulk/2` (Cubic, tools_only=true) session (zero Host capture!)
+                //    and send Ed25519-signed `BindBulk` AFTER Host auth completes so capability upgrade is deterministic.
+                let allow_pure_relay = client
+                    .allow_pure_relay
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let allow_cf_relay = client
+                    .allow_cf_relay
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let mut session = match ViewerSession::connect_with_policy_ex(
+                    &client.identity,
+                    ViewerConnectOptions {
+                        hub_ws_url: hub_ws_url.to_string(),
+                        stun_addr: None,
+                        target_device_id: target_device_id.to_string(),
+                        force_relay,
+                        allow_cf_relay,
+                        p2p_grace: FILE_CONN_P2P_GRACE,
+                    },
+                    true,
+                    allow_pure_relay,
+                    true,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(bulk_err) => {
+                        if let Some(live) = fallback_live_conn {
+                            qlink_media::diagnostics::dev_telemetry().emit(
+                                "WARN", "CONNECTED", "feature.file", "bulk_dial_fallback", "warn",
+                                0, "", "", &serde_json::json!({ "reason": bulk_err.to_string() }).to_string(),
+                            );
+                            tracing::warn!(
+                                error = %bulk_err,
+                                "qlink-bulk/2 dial failed; falling back to active interactive QUIC session"
+                            );
+                            return Ok((live, None));
+                        }
+                        return Err(bulk_err);
+                    }
+                };
 
-    // M3: Bind this `qlink-bulk/2` session to the active primary interactive session's capability
-    // epoch via Ed25519 signature and wait for the Host's `HostStatus` acknowledgement barrier.
-    if let Some(ref pid) = active_primary_sid {
-        if session.send_bind_bulk(&client.identity, pid).await.is_ok() {
-            let mut barrier = BindBulkBarrierState::new(seen_initial_hs, initial_epoch);
-            let mut rejected_reason: Option<String> = None;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(rem, session.recv_control()).await {
-                    Ok(Some(msg)) => {
-                        if let Some(ControlPayload::HostStatus(ref st)) = msg.payload {
-                            match barrier.on_host_status(st) {
-                                BindBulkBarrierDecision::Continue => continue,
-                                BindBulkBarrierDecision::Confirmed => break,
-                                BindBulkBarrierDecision::Rejected(reason) => {
-                                    rejected_reason = Some(reason);
-                                    break;
-                                }
+                // The Host's first control message is deterministic: either `AuthChallenge` (code-gated
+                // third-party assist) or the initial `HostStatus` snapshot (same-account / already allowed).
+                // If a busy/minimal host does not service a second bulk peer within 4.0s and an active live
+                // connection already exists, gracefully fall back to `fallback_live_conn`.
+                let preset_code = client.assist_code.lock().ok().and_then(|g| g.clone());
+                let ctrl_wait = if fallback_live_conn.is_some() {
+                    Duration::from_millis(4000)
+                } else {
+                    Duration::from_secs(8)
+                };
+                let first = match tokio::time::timeout(ctrl_wait, session.recv_control()).await {
+                    Ok(Some(msg)) => msg,
+                    _ => {
+                        session.conn.close(0u32.into(), b"bulk handshake fallback");
+                        if let Some(live) = fallback_live_conn {
+                            tracing::warn!("qlink-bulk/2 control handshake timed out; falling back to active interactive QUIC session");
+                            return Ok((live, None));
+                        }
+                        anyhow::bail!("等待被控端响应超时，请确认对方在线且已开启被控");
+                    }
+                };
+                let (seen_initial_hs, initial_epoch) = match first.payload {
+                    Some(ControlPayload::AuthChallenge(ch)) => {
+                        let Some(code) = preset_code.filter(|c| !c.trim().is_empty()) else {
+                            session.conn.close(0u32.into(), b"assist code required");
+                            anyhow::bail!("对方需要远程协助验证码，请先输入验证码后重试");
+                        };
+                        let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
+                        session.send_control(ControlPayload::AuthResponse(resp)).await?;
+                        let reply = tokio::time::timeout(Duration::from_secs(8), session.recv_control())
+                            .await
+                            .map_err(|_| anyhow::anyhow!("验证码校验超时"))?
+                            .ok_or_else(|| anyhow::anyhow!("被控端已断开连接"))?;
+                        if let Some(ControlPayload::HostStatus(st)) = reply.payload {
+                            if !st.auth_accepted {
+                                anyhow::bail!("Host rejected assistance code: {}", st.auth_message);
                             }
+                            if st.auth_message != "authenticated" {
+                                (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
                         }
                     }
-                    _ => break,
-                }
-            }
-            if let Some(reason) = rejected_reason {
-                session.conn.close(0u32.into(), b"bulk bind rejected");
-                anyhow::bail!("被控端拒绝连接: {reason}");
-            }
-        }
-    }
+                    Some(ControlPayload::HostStatus(st)) => {
+                        if !st.auth_accepted {
+                            anyhow::bail!("被控端拒绝连接: {}", st.auth_message);
+                        }
+                        (true, st.capabilities.as_ref().map(|c| c.grant_epoch))
+                    }
+                    _ => (false, None),
+                };
 
-    let conn = session.conn.clone();
-    *cache = Some(CachedFileSession {
-        target_device_id: norm_target,
-        bound_path_epoch: active_path_epoch,
-        session,
-    });
-    Ok(conn)
+                // M3: Bind this `qlink-bulk/2` session to the active primary interactive session's capability
+                // epoch via Ed25519 signature and wait for the Host's `HostStatus` acknowledgement barrier.
+                if let Some(ref pid) = active_primary_sid {
+                    if session.send_bind_bulk(&client.identity, pid).await.is_ok() {
+                        let mut barrier = BindBulkBarrierState::new(seen_initial_hs, initial_epoch);
+                        let mut rejected_reason: Option<String> = None;
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while Instant::now() < deadline {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(rem, session.recv_control()).await {
+                                Ok(Some(msg)) => {
+                                    if let Some(ControlPayload::HostStatus(ref st)) = msg.payload {
+                                        match barrier.on_host_status(st) {
+                                            BindBulkBarrierDecision::Continue => continue,
+                                            BindBulkBarrierDecision::Confirmed => break,
+                                            BindBulkBarrierDecision::Rejected(reason) => {
+                                                rejected_reason = Some(reason);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some(reason) = rejected_reason {
+                            session.conn.close(0u32.into(), b"bulk bind rejected");
+                            anyhow::bail!("被控端拒绝连接: {reason}");
+                        }
+                    }
+                }
+
+                let conn = session.conn.clone();
+                Ok((
+                    conn,
+                    Some(CachedFileSession {
+                        target_device_id: norm_target_store,
+                        bound_path_epoch: active_path_epoch,
+                        session,
+                    }),
+                ))
+            },
+        )
+        .await
 }
 
 fn is_transport_error(err: &anyhow::Error) -> bool {
@@ -4181,13 +4552,15 @@ fn is_transport_error(err: &anyhow::Error) -> bool {
 }
 
 async fn invalidate_file_cache_if_matches(client: &QlinkClient, conn: &quinn::Connection) {
-    let mut cache = client.file_cache.lock().await;
-    if let Some(cached) = cache.as_ref() {
-        if cached.session.conn.stable_id() == conn.stable_id() {
-            if let Some(stale) = cache.take() {
-                stale.session.conn.close(0u32.into(), b"file session reset");
-            }
-        }
+    // Scans both direct (`|0`) and pure-relay (`|1`) pool keys for this connection's stable_id
+    // (and any sibling key sharing the same target whose connection is already closed).
+    let stable_id = conn.stable_id();
+    let evicted = client.file_cache.invalidate_if(|cached| {
+        cached.session.conn.stable_id() == stable_id
+            || cached.session.conn.close_reason().is_some()
+    });
+    for stale in evicted {
+        stale.session.conn.close(0u32.into(), b"file session reset");
     }
 }
 
@@ -4255,6 +4628,12 @@ pub unsafe extern "C" fn qlink_client_file_list(
                 t0.elapsed().as_millis() as u64, "", "",
                 &serde_json::json!({ "path": path, "bytes": json.len() }).to_string(),
             );
+            let required = json.len().saturating_add(1);
+            if required > out_cap {
+                // Never silently truncate JSON mid-string or mid-UTF-8; signal exact required size!
+                *out_buf = 0;
+                return -(required.min(i32::MAX as usize) as i32);
+            }
             write_c_buf(out_buf, out_cap, &json)
         }
         Err(e) => {
@@ -4266,6 +4645,216 @@ pub unsafe extern "C" fn qlink_client_file_list(
             );
             write_c_buf(out_buf, out_cap, &msg);
             -4
+        }
+    }
+}
+
+/// Paginated remote directory listing (`ListDirPage`) returning a heap-allocated UTF-8 JSON C string
+/// with ZERO fixed buffer truncation (caller MUST free the returned pointer via `qlink_string_free`).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_list_dir_page(
+    client: *mut QlinkClient,
+    hub_ws_url: *const c_char,
+    target_device_id: *const c_char,
+    remote_path: *const c_char,
+    cursor: u32,
+    limit: u32,
+    query_utf8: *const c_char,
+    force_relay: bool,
+) -> *mut c_char {
+    let make_err = |path: &str, kind: &str, msg: &str| -> *mut c_char {
+        let payload = serde_json::json!({
+            "path": path,
+            "entries": [],
+            "total_count": 0,
+            "next_cursor": 0,
+            "has_more": false,
+            "skipped_count": 0,
+            "error_kind": kind,
+            "error": msg,
+        });
+        alloc_c_string(&payload.to_string())
+    };
+    if client.is_null() {
+        return make_err("", "io_error", "invalid client handle");
+    }
+    let client = &*client;
+    let Some(hub) = read_c_str(hub_ws_url).filter(|s| !s.trim().is_empty()) else {
+        return make_err("", "io_error", "missing hub url");
+    };
+    let Some(target) = read_c_str(target_device_id).filter(|s| !s.trim().is_empty()) else {
+        return make_err("", "io_error", "missing target device id");
+    };
+    let path = read_c_str(remote_path).unwrap_or_default();
+    let query = read_c_str(query_utf8).unwrap_or_default();
+    let t0 = Instant::now();
+
+    let res = client.rt.block_on(async {
+        let conn = resolve_file_conn(client, &hub, &target, force_relay)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                let kind = classify_file_list_error_kind(&msg);
+                (msg, kind)
+            })?;
+        let listed = tokio::time::timeout(
+            Duration::from_secs(20),
+            qlink_tools::file_transfer::list_remote_dir_page(&conn, &path, cursor, limit, &query),
+        )
+        .await;
+        match listed {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(e)) => {
+                if conn.close_reason().is_some() || is_transport_error(&e) {
+                    invalidate_file_cache_if_matches(client, &conn).await;
+                }
+                Err((e.to_string(), classify_file_list_error_kind(&e.to_string())))
+            }
+            Err(_) => {
+                invalidate_file_cache_if_matches(client, &conn).await;
+                Err(("读取超时，点击重试".to_string(), "timeout"))
+            }
+        }
+    });
+
+    match res {
+        Ok(page) => {
+            let err_text = if page.error_kind.is_empty() {
+                None
+            } else {
+                Some(friendly_error_for_kind(&page.error_kind))
+            };
+            let mut obj = serde_json::json!({
+                "path": page.path,
+                "entries": page.entries,
+                "total_count": page.total_count,
+                "next_cursor": page.next_cursor,
+                "has_more": page.has_more,
+                "skipped_count": page.skipped_count,
+                "error_kind": page.error_kind,
+            });
+            if let Some(msg) = err_text {
+                if !msg.is_empty() {
+                    obj["error"] = serde_json::Value::String(msg.to_string());
+                }
+            }
+            let json = obj.to_string();
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "INFO", "CONNECTED", "feature.file", "list_dir_page", "ok",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({
+                    "path": path,
+                    "cursor": cursor,
+                    "count": page.entries.len(),
+                    "total": page.total_count,
+                    "skipped": page.skipped_count,
+                    "bytes": json.len()
+                }).to_string(),
+            );
+            alloc_c_string(&json)
+        }
+        Err((msg, kind)) => {
+            qlink_media::diagnostics::dev_telemetry().emit(
+                "ERROR", "CONNECTED", "feature.file", "list_dir_page", "err",
+                t0.elapsed().as_millis() as u64, "", "",
+                &serde_json::json!({ "path": path, "error_kind": kind, "error": msg }).to_string(),
+            );
+            make_err(&path, kind, &msg)
+        }
+    }
+}
+
+/// Starts a lightweight pure-file P2P QUIC host sandboxed strictly to `file_root` (C8.1).
+/// Zero video capture, zero screen recording, zero Aliyun HTTP file-body relay.
+/// Returns 0 on success or negative error code (`-1` null client, `-2` missing hub, `-3` missing root, `-4` start error).
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_enable_file_host(
+    client: *mut QlinkClient,
+    hub_url: *const c_char,
+    file_root: *const c_char,
+    stun_addr: *const c_char,
+) -> i32 {
+    if client.is_null() {
+        return -1;
+    }
+    let Some(hub) = read_c_str(hub_url)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return -2;
+    };
+    let Some(root_str) = read_c_str(file_root)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return -3;
+    };
+    let stun = read_c_str(stun_addr)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let root_path = std::path::PathBuf::from(&root_str);
+    let client = &*client;
+
+    if let Ok(g) = client.file_host.lock() {
+        if let Some(existing) = g.as_ref() {
+            if existing.matches(&hub, &root_path) {
+                return 0;
+            }
+        }
+    }
+
+    qlink_client_disable_file_host(client as *const QlinkClient as *mut QlinkClient);
+
+    let device_name = client
+        .sender_name
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Qlink Mobile".to_string());
+    let os_name = if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "windows"
+    }
+    .to_string();
+
+    match mobile_host::start_pure_file_host(
+        client.rt.handle(),
+        client.identity.clone(),
+        hub,
+        root_path,
+        stun,
+        device_name,
+        os_name,
+    ) {
+        Ok(handle) => {
+            if let Ok(mut g) = client.file_host.lock() {
+                *g = Some(handle);
+            }
+            0
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "qlink_client_enable_file_host failed");
+            -4
+        }
+    }
+}
+
+/// Stops the pure-file P2P QUIC host if running.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_disable_file_host(client: *mut QlinkClient) {
+    if client.is_null() {
+        return;
+    }
+    let client = &*client;
+    if let Ok(mut g) = client.file_host.lock() {
+        if let Some(old) = g.take() {
+            old.stop();
         }
     }
 }
@@ -5015,10 +5604,8 @@ pub unsafe extern "C" fn qlink_client_disconnect(client: *mut QlinkClient) {
         let _ = pty.tx.try_send(PtyOutbound::Close);
         pty.task.abort();
     }
-    if let Ok(mut cache) = client.file_cache.try_lock() {
-        if let Some(stale) = cache.take() {
-            stale.session.conn.close(0u32.into(), b"client disconnect");
-        }
+    for stale in client.file_cache.drain_all_sessions() {
+        stale.session.conn.close(0u32.into(), b"client disconnect");
     }
 }
 
@@ -5099,6 +5686,7 @@ pub unsafe extern "C" fn qlink_client_destroy(client: *mut QlinkClient) {
             }
         }
     }
+    qlink_client_disable_file_host(client);
     qlink_client_disconnect(client);
     let boxed = Box::from_raw(client);
     // Non-blocking shutdown: safe from Android/iOS UI threads and nested runtimes alike!
@@ -6621,6 +7209,7 @@ mod tests {
                 stun_addr: resolve_viewer_stun_override(None).await,
                 target_device_id: "QL-TEST".to_string(),
                 force_relay: false,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(4500),
             };
             assert!(
@@ -6628,5 +7217,551 @@ mod tests {
                 "default mobile/macOS connect options must keep stun_addr = None so ViewerSession uses dual-stack derive_hub_stun_addrs"
             );
         });
+    }
+
+    #[test]
+    fn dynamic_string_ffi_handles_over_600kib_json_without_truncation_and_utf8_safe_buf() {
+        // 1. Verify >600 KiB directory JSON survives alloc_c_string -> CStr -> qlink_string_free intact
+        let entries: Vec<serde_json::Value> = (0..6500)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("文档_报告_{i:05}_测试文件名.pdf"),
+                    "is_dir": false,
+                    "size": 1024 * (i as u64 + 1),
+                    "modified_unix_s": 1_735_000_000u64,
+                })
+            })
+            .collect();
+        let big_json = serde_json::json!({
+            "path": r"C:\Users\Alice\Documents",
+            "entries": entries,
+            "total_count": 6500,
+            "next_cursor": 6500,
+            "has_more": false,
+            "skipped_count": 2,
+            "error_kind": "",
+        })
+        .to_string();
+        assert!(
+            big_json.len() > 600 * 1024,
+            "payload must exceed legacy 512 KiB buffer cap, got {} bytes",
+            big_json.len()
+        );
+
+        unsafe {
+            let ptr = alloc_c_string(&big_json);
+            assert!(!ptr.is_null());
+            let roundtrip = CStr::from_ptr(ptr).to_str().expect("valid UTF-8");
+            assert_eq!(roundtrip.len(), big_json.len());
+            let parsed: serde_json::Value = serde_json::from_str(roundtrip).expect("valid JSON");
+            assert_eq!(parsed["entries"].as_array().unwrap().len(), 6500);
+            assert_eq!(parsed["skipped_count"], 2);
+            qlink_string_free(ptr);
+            qlink_string_free(std::ptr::null_mut());
+
+            // 2. Verify write_c_buf never cuts mid-UTF-8 multi-byte character
+            let mut small = [0 as c_char; 8]; // max 7 bytes + NUL; "中文测试" is 12 bytes (3 bytes/char)
+            let written = write_c_buf(small.as_mut_ptr(), small.len(), "中文测试");
+            assert_eq!(written, 6, "must floor to 2 complete 3-byte Chinese chars");
+            assert_eq!(CStr::from_ptr(small.as_ptr()).to_str().unwrap(), "中文");
+        }
+    }
+
+    #[test]
+    fn enable_file_host_validates_inputs_and_toggles_cleanly() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("qlink-file-host-test-{uniq}"));
+        let client = unsafe { qlink_client_create(std::ptr::null()) };
+        assert!(!client.is_null());
+
+        unsafe {
+            let hub = CString::new("ws://127.0.0.1:1/ws").unwrap();
+            let root_c = CString::new(root.to_string_lossy().as_ref()).unwrap();
+            let empty = CString::new("").unwrap();
+
+            assert_eq!(
+                qlink_client_enable_file_host(std::ptr::null_mut(), hub.as_ptr(), root_c.as_ptr(), std::ptr::null()),
+                -1
+            );
+            assert_eq!(
+                qlink_client_enable_file_host(client, empty.as_ptr(), root_c.as_ptr(), std::ptr::null()),
+                -2
+            );
+            assert_eq!(
+                qlink_client_enable_file_host(client, hub.as_ptr(), empty.as_ptr(), std::ptr::null()),
+                -3
+            );
+            assert_eq!(
+                qlink_client_enable_file_host(client, hub.as_ptr(), root_c.as_ptr(), std::ptr::null()),
+                0
+            );
+            assert!(root.is_dir(), "enable_file_host must create sandbox directory");
+            // Calling again with identical parameters is idempotent
+            assert_eq!(
+                qlink_client_enable_file_host(client, hub.as_ptr(), root_c.as_ptr(), std::ptr::null()),
+                0
+            );
+
+            qlink_client_disable_file_host(client);
+            qlink_client_destroy(client);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_conn_p2p_grace_is_3000ms_and_singleflight_coalesces_same_target() {
+        assert_eq!(FILE_CONN_P2P_GRACE, Duration::from_millis(3000));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool: Arc<FileConnPool<Arc<usize>, Arc<usize>>> = Arc::new(FileConnPool::new());
+            let dial_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dial_started = Arc::new(tokio::sync::Notify::new());
+            let release_dial = Arc::new(tokio::sync::Notify::new());
+
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let pool = pool.clone();
+                let dial_calls = dial_calls.clone();
+                let dial_started = dial_started.clone();
+                let release_dial = release_dial.clone();
+                handles.push(tokio::spawn(async move {
+                    pool.get_or_dial(
+                        "QL-SAME-TARGET",
+                        |cached| Some(cached.clone()),
+                        |_| {},
+                        || async move {
+                            let id = dial_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            dial_started.notify_one();
+                            release_dial.notified().await;
+                            let conn = Arc::new(id);
+                            Ok((conn.clone(), Some(conn)))
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+
+            dial_started.notified().await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                dial_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "only one leader dial may run for concurrent same-target callers"
+            );
+            release_dial.notify_one();
+
+            let mut results = Vec::new();
+            for h in handles {
+                results.push(h.await.unwrap());
+            }
+            assert_eq!(dial_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(pool.in_flight_len(), 0);
+            for conn in &results {
+                assert!(Arc::ptr_eq(&results[0], conn));
+                assert_eq!(**conn, 1);
+            }
+
+            // Subsequent call hits cache directly with zero extra dial.
+            let cached = pool
+                .get_or_dial(
+                    "QL-SAME-TARGET",
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async { panic!("cache hit must not dial") },
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&results[0], &cached));
+        });
+    }
+
+    #[test]
+    fn file_conn_pool_cleans_slot_after_error_and_cancellation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool: Arc<FileConnPool<Arc<usize>, Arc<usize>>> = Arc::new(FileConnPool::new());
+            let dial_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            // 1. Leader returns Err -> slot cleaned, next request succeeds.
+            let err = pool
+                .get_or_dial(
+                    "QL-RETRY",
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async {
+                        dial_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        anyhow::bail!("simulated dial failure")
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated dial failure"));
+            assert_eq!(pool.in_flight_len(), 0);
+
+            // 2. Leader future is cancelled while a waiter is attached -> Drop guard removes slot
+            //    and wakes the waiter without hanging; subsequent caller dials cleanly.
+            let leader_entered = Arc::new(tokio::sync::Notify::new());
+            let leader_entered_c = leader_entered.clone();
+            let pool_leader = pool.clone();
+            let dial_calls_c = dial_calls.clone();
+            let leader_task = tokio::spawn(async move {
+                pool_leader
+                    .get_or_dial(
+                        "QL-RETRY",
+                        |c| Some(c.clone()),
+                        |_| {},
+                        || async move {
+                            dial_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            leader_entered_c.notify_one();
+                            std::future::pending::<anyhow::Result<(Arc<usize>, Option<Arc<usize>>)>>().await
+                        },
+                    )
+                    .await
+            });
+            leader_entered.notified().await;
+
+            let pool_waiter = pool.clone();
+            let waiter_task = tokio::spawn(async move {
+                pool_waiter
+                    .get_or_dial(
+                        "QL-RETRY",
+                        |c| Some(c.clone()),
+                        |_| {},
+                        || async { panic!("waiter must not start second dial") },
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(pool.in_flight_len(), 1);
+
+            // Cancel leader!
+            leader_task.abort();
+            let _ = leader_task.await;
+
+            let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter_task)
+                .await
+                .expect("waiter must wake promptly when leader is cancelled")
+                .unwrap();
+            assert!(waiter_res.is_err());
+            assert_eq!(
+                pool.in_flight_len(),
+                0,
+                "RAII Drop guard must clean up in_flight slot after leader cancellation"
+            );
+
+            // Next request cleanly dials and caches.
+            let ok_conn = pool
+                .get_or_dial(
+                    "QL-RETRY",
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async {
+                        let n = dial_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let c = Arc::new(n);
+                        Ok((c.clone(), Some(c)))
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(*ok_conn, 3);
+            assert_eq!(pool.in_flight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn file_conn_pool_dials_distinct_targets_in_parallel() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool: Arc<FileConnPool<Arc<String>, Arc<String>>> = Arc::new(FileConnPool::new());
+            // A 2-party barrier inside the dial closures can ONLY complete if both targets
+            // enter `dial()` concurrently without blocking on a shared mutex.
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let p1 = pool.clone();
+            let b1 = barrier.clone();
+            let t1 = tokio::spawn(async move {
+                p1.get_or_dial(
+                    "QL-TARGET-A",
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async move {
+                        b1.wait().await;
+                        let c = Arc::new("conn-A".to_string());
+                        Ok((c.clone(), Some(c)))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            let p2 = pool.clone();
+            let b2 = barrier.clone();
+            let t2 = tokio::spawn(async move {
+                p2.get_or_dial(
+                    "QL-TARGET-B",
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async move {
+                        b2.wait().await;
+                        let c = Arc::new("conn-B".to_string());
+                        Ok((c.clone(), Some(c)))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            let (r1, r2) = tokio::time::timeout(Duration::from_secs(2), async {
+                (t1.await.unwrap(), t2.await.unwrap())
+            })
+            .await
+            .expect("distinct targets must dial concurrently without lock contention");
+
+            assert_eq!(r1.as_str(), "conn-A");
+            assert_eq!(r2.as_str(), "conn-B");
+            assert_eq!(pool.in_flight_len(), 0);
+        });
+    }
+
+    #[test]
+    fn file_conn_pool_disconnect_during_dial_evicts_stale_session_and_does_not_cache() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool: Arc<FileConnPool<Arc<String>, Arc<String>>> = Arc::new(FileConnPool::new());
+            let dial_entered = Arc::new(tokio::sync::Notify::new());
+            let release_dial = Arc::new(tokio::sync::Notify::new());
+            let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+            let key = file_conn_pool_key("QL-DISC", false);
+
+            // Start leader dial and block it inside network I/O.
+            let p_leader = pool.clone();
+            let k_leader = key.clone();
+            let entered_c = dial_entered.clone();
+            let release_c = release_dial.clone();
+            let evicted_c = evicted.clone();
+            let leader = tokio::spawn(async move {
+                p_leader
+                    .get_or_dial(
+                        &k_leader,
+                        |c| Some(c.clone()),
+                        |stale| {
+                            evicted_c.lock().unwrap().push((*stale).clone());
+                        },
+                        || async move {
+                            entered_c.notify_one();
+                            release_c.notified().await;
+                            let conn = Arc::new("zombie-conn".to_string());
+                            Ok((conn.clone(), Some(conn)))
+                        },
+                    )
+                    .await
+            });
+            dial_entered.notified().await;
+
+            // Attach a concurrent waiter on the same key.
+            let p_waiter = pool.clone();
+            let k_waiter = key.clone();
+            let waiter = tokio::spawn(async move {
+                p_waiter
+                    .get_or_dial(
+                        &k_waiter,
+                        |c| Some(c.clone()),
+                        |_| {},
+                        || async { panic!("waiter must not dial") },
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(pool.in_flight_len(), 1);
+
+            // Disconnect while dial is in flight: bumps disconnect_gen and wakes waiter immediately.
+            let drained = pool.drain_all_sessions();
+            assert!(drained.is_empty());
+            assert_eq!(pool.in_flight_len(), 0);
+
+            let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter must wake immediately on disconnect")
+                .unwrap();
+            assert!(
+                waiter_res
+                    .unwrap_err()
+                    .to_string()
+                    .contains("client disconnected")
+            );
+
+            // Now let the stale leader dial finish: it MUST NOT cache `zombie-conn`,
+            // MUST evict it via `on_evict`, and MUST return Err.
+            release_dial.notify_one();
+            let leader_res = leader.await.unwrap();
+            assert!(
+                leader_res
+                    .unwrap_err()
+                    .to_string()
+                    .contains("client disconnected")
+            );
+            assert_eq!(pool.sessions_len(), 0);
+            assert_eq!(pool.in_flight_len(), 0);
+            assert_eq!(evicted.lock().unwrap().as_slice(), &["zombie-conn"]);
+        });
+    }
+
+    #[test]
+    fn file_conn_pool_isolates_force_relay_modes_for_same_target() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool: Arc<FileConnPool<Arc<String>, Arc<String>>> = Arc::new(FileConnPool::new());
+            let direct_key = file_conn_pool_key("QL-SAME", false);
+            let relay_key = file_conn_pool_key("QL-SAME", true);
+            assert_ne!(direct_key, relay_key);
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let p1 = pool.clone();
+            let k1 = direct_key.clone();
+            let b1 = barrier.clone();
+            let t_direct = tokio::spawn(async move {
+                p1.get_or_dial(
+                    &k1,
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async move {
+                        b1.wait().await;
+                        let c = Arc::new("direct-session".to_string());
+                        Ok((c.clone(), Some(c)))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            let p2 = pool.clone();
+            let k2 = relay_key.clone();
+            let b2 = barrier.clone();
+            let t_relay = tokio::spawn(async move {
+                p2.get_or_dial(
+                    &k2,
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async move {
+                        b2.wait().await;
+                        let c = Arc::new("relay-session".to_string());
+                        Ok((c.clone(), Some(c)))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            let (c_direct, c_relay) = tokio::time::timeout(Duration::from_secs(2), async {
+                (t_direct.await.unwrap(), t_relay.await.unwrap())
+            })
+            .await
+            .expect("direct and force_relay dials for same target must not block each other");
+            assert_eq!(c_direct.as_str(), "direct-session");
+            assert_eq!(c_relay.as_str(), "relay-session");
+            assert_eq!(pool.sessions_len(), 2);
+
+            // Cache hits remain isolated per force_relay flag.
+            let hit_direct = pool
+                .get_or_dial(
+                    &direct_key,
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async { panic!("direct cache hit must not redial") },
+                )
+                .await
+                .unwrap();
+            let hit_relay = pool
+                .get_or_dial(
+                    &relay_key,
+                    |c| Some(c.clone()),
+                    |_| {},
+                    || async { panic!("relay cache hit must not redial") },
+                )
+                .await
+                .unwrap();
+            assert_eq!(hit_direct.as_str(), "direct-session");
+            assert_eq!(hit_relay.as_str(), "relay-session");
+
+            // Invalidating direct session leaves relay session intact; invalidating relay cleans it too.
+            let removed_direct = pool.invalidate_if(|s| s.as_str() == "direct-session");
+            assert_eq!(removed_direct.len(), 1);
+            assert_eq!(pool.sessions_len(), 1);
+            let removed_relay = pool.invalidate_if(|s| s.as_str() == "relay-session");
+            assert_eq!(removed_relay.len(), 1);
+            assert_eq!(pool.sessions_len(), 0);
+        });
+    }
+
+    #[test]
+    fn client_create_defaults_allow_pure_relay_to_fail_closed() {
+        let client = unsafe { qlink_client_create(std::ptr::null()) };
+        assert!(!client.is_null());
+        unsafe {
+            assert!(
+                !(*client)
+                    .allow_pure_relay
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "QlinkClient must start fail-closed (allow_pure_relay = false)"
+            );
+            qlink_client_set_allow_pure_relay(client, true);
+            assert!(
+                (*client)
+                    .allow_pure_relay
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            qlink_client_set_allow_pure_relay(client, false);
+            assert!(
+                !(*client)
+                    .allow_pure_relay
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            assert!(
+                !(*client)
+                    .allow_cf_relay
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "QlinkClient must start fail-closed (allow_cf_relay = false)"
+            );
+            qlink_client_set_allow_cf_relay(std::ptr::null_mut(), true);
+            qlink_client_set_allow_cf_relay(client, true);
+            assert!(
+                (*client)
+                    .allow_cf_relay
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            qlink_client_set_allow_cf_relay(client, false);
+            assert!(
+                !(*client)
+                    .allow_cf_relay
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+            qlink_client_destroy(client);
+        }
     }
 }

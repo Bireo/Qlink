@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
@@ -255,7 +256,8 @@ export default function App() {
   const [assistShowRecent, setAssistShowRecent] = useState(false);
   const [localInstalledApps, setLocalInstalledApps] = useState<InstalledDesktopApp[]>([]);
   const [showProfileModal, setShowProfileModal] = useState(false);
-  const [allowPureRelay, setAllowPureRelay] = useState(true);
+  const [allowPureRelay, setAllowPureRelay] = useState(false);
+  const [allowCfRelay, setAllowCfRelay] = useState(false);
 
   // Assist state
   const [showAssistCode, setShowAssistCode] = useState(false);
@@ -263,6 +265,26 @@ export default function App() {
   const [appChannel, setAppChannel] = useState<"prod" | "dev" | "lab">("prod");
   useEffect(() => {
     void getAppChannelInfo().then((info) => setAppChannel(info.channel));
+  }, []);
+
+  useEffect(() => {
+    let sent = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    const notifyReady = () => {
+      if (sent) return;
+      sent = true;
+      void invoke("frontend_ready").catch(() => {});
+    };
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(notifyReady);
+    });
+    const fallbackTimer = window.setTimeout(notifyReady, document.hidden ? 60 : 180);
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      window.clearTimeout(fallbackTimer);
+    };
   }, []);
 
   const [partnerId, setPartnerId] = useState("");
@@ -405,8 +427,13 @@ export default function App() {
     const syncRelayPolicy = async () => {
       try {
         const h = await hubHealth(prefsRef.current.hubHttp);
-        if (!cancelled && typeof h.allow_pure_relay === "boolean") {
-          setAllowPureRelay(h.allow_pure_relay);
+        if (!cancelled) {
+          if (typeof h.allow_pure_relay === "boolean") {
+            setAllowPureRelay(h.allow_pure_relay);
+          }
+          if (typeof h.allow_cf_relay === "boolean") {
+            setAllowCfRelay(h.allow_cf_relay);
+          }
         }
       } catch {}
     };
@@ -987,6 +1014,9 @@ export default function App() {
         const res = await hubListMyDevices(prefs.hubHttp, token);
         if (typeof res.allow_pure_relay === "boolean") {
           setAllowPureRelay(res.allow_pure_relay);
+        }
+        if (typeof res.allow_cf_relay === "boolean") {
+          setAllowCfRelay(res.allow_cf_relay);
         }
         const sorted = [...res.devices].sort((a, b) => {
           if (a.online !== b.online) return a.online ? -1 : 1;
@@ -3550,7 +3580,9 @@ export default function App() {
                   token={token}
                   localInfo={localInfo}
                   allowPureRelay={allowPureRelay}
+                  allowCfRelay={allowCfRelay}
                   onAllowPureRelayChanged={setAllowPureRelay}
+                  onAllowCfRelayChanged={setAllowCfRelay}
                   initialTab={route.kind === "settings" ? route.tab : "general"}
                   onUpdatePrefs={updatePrefs}
                   onResetDefaults={() => {

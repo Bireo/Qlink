@@ -457,6 +457,52 @@ pub fn tun_bypass_if_index() -> Option<u32> {
     }
 }
 
+/// Decision when refreshing a previously pinned physical NIC bypass index after a route/send error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunBypassRefresh {
+    /// Current binding is still valid (e.g. IPv6 probe failed on an IPv4-only physical NIC).
+    Keep(u32),
+    /// Physical NIC index changed (e.g. Wi-Fi <-> Ethernet switch while TUN remains active).
+    Rebind(u32),
+    /// TUN is gone, routes are ambiguous, or the pinned physical NIC failed IPv4 routing; unpin to default route.
+    Unbind,
+}
+
+/// Pure decision for refreshing or releasing a pinned physical NIC binding after a UDP route error.
+pub fn decide_tun_bypass_refresh(
+    current_if_index: u32,
+    routes: &[(Ipv4Addr, u32, u32)],
+    error_on_ipv4: bool,
+) -> TunBypassRefresh {
+    match decide_tun_bypass_if_index(routes) {
+        Some(new_idx) if new_idx != current_if_index => TunBypassRefresh::Rebind(new_idx),
+        Some(same_idx) => {
+            if error_on_ipv4 {
+                TunBypassRefresh::Unbind
+            } else {
+                TunBypassRefresh::Keep(same_idx)
+            }
+        }
+        None => TunBypassRefresh::Unbind,
+    }
+}
+
+/// Re-evaluates the OS routing table when a pinned socket encounters an unreachable/invalid-interface error.
+pub fn refresh_tun_bypass_if_index(current_if_index: u32, error_on_ipv4: bool) -> TunBypassRefresh {
+    #[cfg(windows)]
+    {
+        if OverlayNicPolicy::from_env().is_enabled() {
+            return TunBypassRefresh::Unbind;
+        }
+        decide_tun_bypass_refresh(current_if_index, &read_default_routes(), error_on_ipv4)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (current_if_index, error_on_ipv4);
+        TunBypassRefresh::Unbind
+    }
+}
+
 /// `true` if the MAC has the IEEE "locally administered" bit set (`xx:xx` first octet `& 0x02`).
 /// Phone hotspots (Android / HyperOS / MIUI) almost always advertise a randomized, locally-administered
 /// BSSID/gateway MAC, whereas retail home routers ship globally-unique OUIs.
@@ -990,6 +1036,27 @@ mod tests {
             decide_tun_bypass_if_index(&[tun, wlan, eth]),
             None,
             "multi-NIC: pinning could break LAN direct on the other NIC"
+        );
+
+        assert_eq!(
+            decide_tun_bypass_refresh(2, &[tun, eth], true),
+            TunBypassRefresh::Rebind(7),
+            "switching active physical NIC while TUN stays active must rebind to new index"
+        );
+        assert_eq!(
+            decide_tun_bypass_refresh(2, &[wlan], true),
+            TunBypassRefresh::Unbind,
+            "stopping TUN must unbind pinned interface back to default route"
+        );
+        assert_eq!(
+            decide_tun_bypass_refresh(2, &[tun, wlan], true),
+            TunBypassRefresh::Unbind,
+            "IPv4 route failure on the same pinned NIC must unbind rather than stay trapped"
+        );
+        assert_eq!(
+            decide_tun_bypass_refresh(2, &[tun, wlan], false),
+            TunBypassRefresh::Keep(2),
+            "IPv6 probe miss on IPv4-only physical NIC must keep valid IPv4 bypass pinned"
         );
     }
 

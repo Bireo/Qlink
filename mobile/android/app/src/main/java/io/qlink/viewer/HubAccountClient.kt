@@ -119,8 +119,14 @@ data class HubHealth(
     val smsOtpEnabled: Boolean,
     val emailOtpEnabled: Boolean,
     val wechatEnabled: Boolean,
-    val allowPureRelay: Boolean = true,
+    val allowPureRelay: Boolean = false,
+    val allowCfRelay: Boolean = false,
     val latencyMs: Long,
+)
+
+data class RelayPolicyResult(
+    val allowPureRelay: Boolean,
+    val allowCfRelay: Boolean,
 )
 
 data class DeviceHardware(
@@ -343,15 +349,26 @@ object HubAccountClient {
             smsOtpEnabled = res.optBoolean("sms_otp_enabled", false),
             emailOtpEnabled = res.optBoolean("email_otp_enabled", false),
             wechatEnabled = res.optBoolean("wechat_enabled", false),
-            allowPureRelay = res.optBoolean("allow_pure_relay", true),
+            allowPureRelay = res.optBoolean("allow_pure_relay", false),
+            allowCfRelay = res.optBoolean("allow_cf_relay", false),
             latencyMs = latency,
         )
     }
 
-    suspend fun setRelayPolicy(hubHttp: String, token: String, allowPureRelay: Boolean): Boolean {
-        val body = JSONObject().put("allow_pure_relay", allowPureRelay)
+    suspend fun setRelayPolicy(
+        hubHttp: String,
+        token: String,
+        allowPureRelay: Boolean? = null,
+        allowCfRelay: Boolean? = null,
+    ): RelayPolicyResult {
+        val body = JSONObject()
+        if (allowPureRelay != null) body.put("allow_pure_relay", allowPureRelay)
+        if (allowCfRelay != null) body.put("allow_cf_relay", allowCfRelay)
         val res = request(hubHttp, "POST", "/api/admin/relay-policy", body, token)
-        return res.optBoolean("allow_pure_relay", allowPureRelay)
+        return RelayPolicyResult(
+            allowPureRelay = res.optBoolean("allow_pure_relay", allowPureRelay ?: false),
+            allowCfRelay = res.optBoolean("allow_cf_relay", allowCfRelay ?: false),
+        )
     }
 
     suspend fun sendCode(

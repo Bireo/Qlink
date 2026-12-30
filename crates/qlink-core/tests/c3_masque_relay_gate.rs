@@ -773,6 +773,7 @@ async fn c3_gate1_e2e_masque_tunnel_e2ee_gso1_and_inner_mtu_clamp() {
     .await;
     let tap_addr_str = tap_proxy.listen_addr.to_string();
     let _env = EnvGuard::new(&[
+        ("QLINK_ALLOW_PURE_RELAY", Some("1")),
         ("QLINK_RELAY_MODE", None),
         ("QLINK_HUB_MASQUE_BIND", None),
         ("QLINK_HUB_PUBLIC_MASQUE", Some(&tap_addr_str)),
@@ -828,6 +829,7 @@ async fn c3_gate1_e2e_masque_tunnel_e2ee_gso1_and_inner_mtu_clamp() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(400),
         },
     )
@@ -1146,6 +1148,7 @@ async fn c3_gate2_masque_outer_loss_zero_tcp_hol_blocking() {
     let lossy_proxy = spawn_udp_relay_proxy(12, Some(45), Duration::from_millis(120), vec![]).await;
     let proxy_addr_str = lossy_proxy.listen_addr.to_string();
     let _env = EnvGuard::new(&[
+        ("QLINK_ALLOW_PURE_RELAY", Some("1")),
         ("QLINK_RELAY_MODE", None),
         ("QLINK_HUB_MASQUE_BIND", None),
         ("QLINK_HUB_PUBLIC_MASQUE", Some(&proxy_addr_str)),
@@ -1179,6 +1182,7 @@ async fn c3_gate2_masque_outer_loss_zero_tcp_hol_blocking() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(300),
         },
     )
@@ -1480,6 +1484,8 @@ async fn c3_gate4_qlink_relay_mode_kill_switch_dynamic_switch_and_no_oncelock_ch
     let mock_cf = spawn_mock_cf_ws_server().await;
     let cf_base = mock_cf.ws_base_url();
     let _base_env = EnvGuard::new(&[
+        ("QLINK_ALLOW_PURE_RELAY", Some("1")),
+        ("QLINK_ALLOW_CF_RELAY", Some("1")),
         ("QLINK_RELAY_MODE", None),
         ("QLINK_HUB_MASQUE_BIND", None),
         ("QLINK_HUB_PUBLIC_MASQUE", None),
@@ -1526,6 +1532,7 @@ async fn c3_gate4_qlink_relay_mode_kill_switch_dynamic_switch_and_no_oncelock_ch
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_id.device_id.clone(),
                 force_relay: true,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(300),
             },
         )
@@ -1614,6 +1621,8 @@ async fn c3_gate5_asymmetric_host_masque_viewer_ws_only_converges() {
     let delayed_cf = spawn_mock_cf_ws_server_with_delay(Duration::from_millis(120)).await;
     let cf_base = delayed_cf.ws_base_url();
     let _env = EnvGuard::new(&[
+        ("QLINK_ALLOW_PURE_RELAY", Some("1")),
+        ("QLINK_ALLOW_CF_RELAY", Some("1")),
         ("QLINK_RELAY_MODE", None),
         ("QLINK_HUB_MASQUE_BIND", None),
         ("QLINK_HUB_PUBLIC_MASQUE", None),
@@ -1661,6 +1670,7 @@ async fn c3_gate5_asymmetric_host_masque_viewer_ws_only_converges() {
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(300),
         },
     )
@@ -1751,6 +1761,7 @@ async fn c3_gate5_asymmetric_host_masque_viewer_ws_only_converges() {
 async fn c3_gate6_host_peer_send_video_frame_over_masque_clamped_zero_toolarge() {
     let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::new(&[
+        ("QLINK_ALLOW_PURE_RELAY", Some("1")),
         ("QLINK_RELAY_MODE", None),
         ("QLINK_HUB_MASQUE_BIND", None),
         ("QLINK_HUB_PUBLIC_MASQUE", None),
@@ -1784,6 +1795,7 @@ async fn c3_gate6_host_peer_send_video_frame_over_masque_clamped_zero_toolarge()
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: true,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(300),
         },
     )

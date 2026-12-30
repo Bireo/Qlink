@@ -59,11 +59,12 @@ struct HubHealth: Codable {
     let sms_otp_enabled: Bool?
     let email_otp_enabled: Bool?
     let wechat_enabled: Bool?
-    let allow_pure_relay: Bool?
+    var allow_pure_relay: Bool?
+    var allow_cf_relay: Bool?
     var latencyMs: Int = 0
 
     enum CodingKeys: String, CodingKey {
-        case status, online_hosts, sms_otp_enabled, email_otp_enabled, wechat_enabled, allow_pure_relay
+        case status, online_hosts, sms_otp_enabled, email_otp_enabled, wechat_enabled, allow_pure_relay, allow_cf_relay
     }
 }
 
@@ -165,6 +166,7 @@ private struct UserPayload: Codable {
 private struct MyDevicesPayload: Codable {
     let user: AccountUser
     let allow_pure_relay: Bool?
+    let allow_cf_relay: Bool?
     let devices: [AccountDevice]
 }
 
@@ -1128,19 +1130,38 @@ enum HubAccountClient {
         return res.message ?? (action == "reboot" ? "已下发重启指令" : "已下发关机指令")
     }
 
-    private struct RelayPolicyResp: Codable {
+    struct RelayPolicyResult: Codable {
         let ok: Bool?
         let allow_pure_relay: Bool
+        let allow_cf_relay: Bool
     }
 
-    static func setRelayPolicy(hubHttp: String, token: String, allowPureRelay: Bool) async throws -> Bool {
+    private struct RelayPolicyResp: Codable {
+        let ok: Bool?
+        let allow_pure_relay: Bool?
+        let allow_cf_relay: Bool?
+    }
+
+    static func setRelayPolicy(
+        hubHttp: String,
+        token: String,
+        allowPureRelay: Bool? = nil,
+        allowCfRelay: Bool? = nil
+    ) async throws -> RelayPolicyResult {
+        var body: [String: Any] = [:]
+        if let allowPureRelay { body["allow_pure_relay"] = allowPureRelay }
+        if let allowCfRelay { body["allow_cf_relay"] = allowCfRelay }
         let res: RelayPolicyResp = try await request(
             hubHttp: hubHttp,
             method: "POST",
             path: "/api/admin/relay-policy",
-            body: ["allow_pure_relay": allowPureRelay],
+            body: body,
             token: token
         )
-        return res.allow_pure_relay
+        return RelayPolicyResult(
+            ok: res.ok,
+            allow_pure_relay: res.allow_pure_relay ?? allowPureRelay ?? false,
+            allow_cf_relay: res.allow_cf_relay ?? allowCfRelay ?? false
+        )
     }
 }

@@ -212,7 +212,8 @@ class RemoteSessionController(
     var qualityPreset by mutableStateOf(QualityPreset.AUTO)
     var customBitrateKbps by mutableIntStateOf(8000)
     var forceRelayBoost by mutableStateOf(false)
-    var allowPureRelay by mutableStateOf(true)
+    var allowPureRelay by mutableStateOf(false)
+    var allowCfRelay by mutableStateOf(false)
 
     // Screen settings
     val displays = mutableStateListOf<RemoteDisplayItem>()
@@ -251,6 +252,10 @@ class RemoteSessionController(
 
     // Security settings (auto-unlock persisted per target device with legacy global fallback)
     var hostSessionLocked by mutableStateOf(false)
+    var captureBlockedReason by mutableStateOf("")
+    var hostRunningAsSystem by mutableStateOf(false)
+    var hostAppVersion by mutableStateOf("")
+    var lastUpdateResult by mutableStateOf("")
     var autoUnlockEnabled by mutableStateOf(prefs.getBoolean("auto_unlock_enabled", false))
     var autoUnlockPassword by mutableStateOf(secureCredStore.loadUnlockPassword(null))
     var lockOnDisconnect by mutableStateOf(prefs.getBoolean("lock_on_disconnect", false))
@@ -293,6 +298,8 @@ class RemoteSessionController(
     var telemetry by mutableStateOf(ExtendedTelemetry())
     var cursorShapeId by mutableIntStateOf(0)
     var remoteCursorVisible by mutableStateOf(true)
+    var lastFrameCursorOmitted by mutableStateOf(false)
+    var supportsCursorOmittedFlag by mutableStateOf(false)
     var ptyOutput by mutableStateOf("")
     var ptyConnected by mutableStateOf(false)
     var ptyError by mutableStateOf<String?>(null)
@@ -362,6 +369,16 @@ class RemoteSessionController(
         touchLongPressRightClick = prefs.getBoolean("touch_long_press_right_click", false)
     }
 
+    fun resetHostSessionMetadata() {
+        hostSessionLocked = false
+        captureBlockedReason = ""
+        lastFrameCursorOmitted = false
+        supportsCursorOmittedFlag = false
+        hostRunningAsSystem = false
+        hostAppVersion = ""
+        lastUpdateResult = ""
+    }
+
     /**
      * Silently loads per-device quality & auto-unlock memory (completely isolated per targetDeviceId;
      * unseen devices cleanly default to AUTO / 60fps / 100%, with legacy global auto-unlock fallback on first load).
@@ -369,7 +386,7 @@ class RemoteSessionController(
     fun loadDeviceQuality(targetDeviceId: String) {
         val cleanId = targetDeviceId.trim()
         activeQualityDeviceId = cleanId.takeIf { it.isNotEmpty() }
-        hostSessionLocked = false
+        resetHostSessionMetadata()
         if (cleanId.isEmpty()) {
             qualityPreset = QualityPreset.AUTO
             targetFps = 60
@@ -989,6 +1006,25 @@ class RemoteSessionController(
                 hostMuted = obj.optBoolean("host_muted", hostMuted)
                 gamepadDriverReady = obj.optBoolean("gamepad_driver_ready", gamepadDriverReady)
                 hostSessionLocked = obj.optBoolean("session_locked", hostSessionLocked)
+                if (obj.has("capture_blocked_reason")) {
+                    captureBlockedReason = obj.optString("capture_blocked_reason", "").trim()
+                }
+                val hasStructuredHostMeta = obj.optString("host_app_version", "").isNotBlank()
+                if (obj.has("host_running_as_system")) {
+                    val asSys = obj.optBoolean("host_running_as_system", false)
+                    if (hasStructuredHostMeta || asSys) {
+                        hostRunningAsSystem = asSys
+                    }
+                }
+                if (obj.has("host_app_version")) {
+                    hostAppVersion = obj.optString("host_app_version", "").trim()
+                }
+                if (obj.has("last_update_result")) {
+                    lastUpdateResult = obj.optString("last_update_result", "").trim()
+                }
+                if (!supportsCursorOmittedFlag && obj.has("hw_cursor_omitted_active")) {
+                    lastFrameCursorOmitted = obj.optBoolean("hw_cursor_omitted_active", false)
+                }
                 activeDisplayIndex = obj.optInt("active_display", activeDisplayIndex)
                 val encName = obj.optString("encoder_name", telemetry.encoderName)
                 val aw = obj.optInt("active_width", telemetry.activeWidth)
@@ -1052,6 +1088,12 @@ class RemoteSessionController(
             "cursor_shape" -> {
                 cursorShapeId = obj.optInt("shape_id", 0)
                 remoteCursorVisible = obj.optBoolean("visible", true)
+            }
+            "cursor_omitted_state" -> {
+                supportsCursorOmittedFlag = true
+                if (obj.has("cursor_omitted")) {
+                    lastFrameCursorOmitted = obj.optBoolean("cursor_omitted", false)
+                }
             }
             "pty_ready" -> {
                 ptyConnected = true

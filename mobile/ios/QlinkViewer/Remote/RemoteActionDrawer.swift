@@ -17,6 +17,7 @@ enum IOSDrawerRoute: Hashable {
     case more
     case moreNetwork
     case moreAutoHide
+    case moreBgKeepAlive
     case systemActions
 
     /// Content-adaptive sheet height capability:
@@ -26,7 +27,7 @@ enum IOSDrawerRoute: Hashable {
         case .main, .quality, .keymapProfiles, .keymapOther, .more, .moreNetwork,
              .security, .securityPrivacy, .screenResolution:
             return true
-        case .screen, .screenScale, .peripherals, .tools, .moreAutoHide, .systemActions:
+        case .screen, .screenScale, .peripherals, .tools, .moreAutoHide, .moreBgKeepAlive, .systemActions:
             return false
         }
     }
@@ -49,6 +50,7 @@ struct IOSRemoteActionDrawerHost: View {
     let onExitPip: () -> Void
     let onExitRemote: () -> Void
     let onCloseDrawer: () -> Void
+    var onTriggerFaceIdUnlock: (() -> Void)? = nil
     var onRequestExpand: (() -> Void)? = nil
     var onRouteCanExpandChanged: ((Bool) -> Void)? = nil
     var embeddedInSheet: Bool = false
@@ -64,6 +66,7 @@ struct IOSRemoteActionDrawerHost: View {
         onExitPip: @escaping () -> Void,
         onExitRemote: @escaping () -> Void,
         onCloseDrawer: @escaping () -> Void,
+        onTriggerFaceIdUnlock: (() -> Void)? = nil,
         onRequestExpand: (() -> Void)? = nil,
         onRouteCanExpandChanged: ((Bool) -> Void)? = nil,
         embeddedInSheet: Bool = false
@@ -79,6 +82,7 @@ struct IOSRemoteActionDrawerHost: View {
         self.onExitPip = onExitPip
         self.onExitRemote = onExitRemote
         self.onCloseDrawer = onCloseDrawer
+        self.onTriggerFaceIdUnlock = onTriggerFaceIdUnlock
         self.onRequestExpand = onRequestExpand
         self.onRouteCanExpandChanged = onRouteCanExpandChanged
         self.embeddedInSheet = embeddedInSheet
@@ -150,6 +154,8 @@ struct IOSRemoteActionDrawerHost: View {
             networkStatusPage
         case .moreAutoHide:
             autoHidePage
+        case .moreBgKeepAlive:
+            bgKeepAlivePage
         case .systemActions:
             systemActionsPage
         }
@@ -277,27 +283,34 @@ struct IOSRemoteActionDrawerHost: View {
                     }
                 }
 
-                // Horizontal Refined Quick Tiles (rounded Apple Control-Center icons)
+                // Horizontal Refined Quick Tiles (compact in landscape so first 5 tiles including "仅观看" fit fully)
+                let tileW: CGFloat = store.isLandscape ? 54 : 60
+                let tileGap: CGFloat = store.isLandscape ? 5 : 7
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        RemoteQuickTileButton(icon: "power", label: "退出远控", action: onExitRemote)
+                    HStack(spacing: tileGap) {
+                        DrawerQuickTileButton(icon: "power", label: "退出远控", width: tileW, action: onExitRemote)
                         if !store.viewOnly {
-                            RemoteQuickTileButton(icon: "eye.slash.circle", label: store.isLandscape ? "隐藏侧栏" : "隐藏底栏") {
+                            DrawerQuickTileButton(icon: "eye.slash.circle", label: store.isLandscape ? "隐藏侧栏" : "隐藏底栏", width: tileW) {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    store.toolbarCollapsed = true
+                                }
                                 onCloseDrawer()
-                                store.toolbarCollapsed = true
                             }
                         }
-                        RemoteQuickTileButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕", action: onRotateScreen)
-                        RemoteQuickTileButton(
+                        DrawerQuickTileButton(icon: "rectangle.portrait.rotate", label: "旋转屏幕", width: tileW, action: onRotateScreen)
+                        DrawerQuickTileButton(
                             icon: store.soundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                             label: "声音",
                             active: store.soundEnabled,
+                            width: tileW,
                             action: onToggleSound
                         )
-                        RemoteQuickTileButton(icon: "eye", label: "仅观看", active: store.viewOnly) {
+                        DrawerQuickTileButton(icon: "eye", label: "仅观看", active: store.viewOnly, width: tileW) {
                             store.viewOnly.toggle()
                         }
-                        RemoteQuickTileButton(icon: "pip", label: "小窗模式", active: store.isPipMode) {
+                        DrawerQuickTileButton(icon: "pip", label: "小窗模式", active: store.isPipMode, width: tileW) {
                             onCloseDrawer()
                             if store.isPipMode {
                                 onExitPip()
@@ -306,13 +319,13 @@ struct IOSRemoteActionDrawerHost: View {
                             }
                         }
                         if !store.viewOnly {
-                            RemoteQuickTileButton(icon: "arrow.up.left.and.arrow.down.right", label: "全屏窗口", active: store.fullscreenWindowGuideActive) {
+                            DrawerQuickTileButton(icon: "arrow.up.left.and.arrow.down.right", label: "全屏窗口", active: store.fullscreenWindowGuideActive, width: tileW) {
                                 store.fullscreenWindowGuideActive.toggle()
                                 onCloseDrawer()
                                 store.showTransientToast(store.fullscreenWindowGuideActive ? "请点击需要全屏的窗口" : "已退出全屏窗口引导")
                             }
                             if store.quickSwitchScreenInTopBar {
-                                RemoteQuickTileButton(icon: "display.2", label: "切换屏幕") {
+                                DrawerQuickTileButton(icon: "display.2", label: "切换屏幕", width: tileW) {
                                     guard bridge.displays.count > 1 else {
                                         store.showTransientToast("当前主机仅有 1 个显示器")
                                         return
@@ -323,23 +336,23 @@ struct IOSRemoteActionDrawerHost: View {
                                 }
                             }
                             if store.micQuickBarVisible {
-                                RemoteQuickTileButton(icon: "mic.fill", label: "麦克风", active: store.micActive) {
+                                DrawerQuickTileButton(icon: "mic.fill", label: "麦克风", active: store.micActive, width: tileW) {
                                     store.micActive.toggle()
                                     bridge.setMicCaptureEnabled(store.micActive && bridge.isConnected && !store.viewOnly)
                                 }
                             }
                         }
                     }
-                    .padding(.horizontal, 2)
-                    .padding(.trailing, 18)
+                    .padding(.horizontal, 1)
+                    .padding(.trailing, 20)
                 }
                 .overlay(alignment: .trailing) {
                     LinearGradient(
-                        colors: [.clear, RemotePalette.drawerBg.opacity(0.92)],
+                        colors: [.clear, RemotePalette.drawerBg.opacity(0.95)],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
-                    .frame(width: 22)
+                    .frame(width: 24)
                     .allowsHitTesting(false)
                 }
 
@@ -600,6 +613,7 @@ struct IOSRemoteActionDrawerHost: View {
             .padding(10)
             .padding(.bottom, Self.bottomSafeScrollPadding())
         }
+        .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
     }
 
     // MARK: - Keymap Profiles & Other Settings
@@ -1031,7 +1045,7 @@ struct IOSRemoteActionDrawerHost: View {
                         RemoteSwitchRowView(
                             title: "自适应防遮挡",
                             icon: "iphone.landscape",
-                            subtitle: "画面避开灵动岛与刘海区域",
+                            subtitle: "默认全屏铺满；开启后仅单侧避开灵动岛",
                             isOn: $store.adaptiveNotchAvoidance
                         ) { _ in store.persist() }
                     }
@@ -1040,6 +1054,7 @@ struct IOSRemoteActionDrawerHost: View {
                 .padding(14)
                 .padding(.bottom, Self.bottomSafeScrollPadding())
             }
+            .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
         }
     }
 
@@ -1358,17 +1373,6 @@ struct IOSRemoteActionDrawerHost: View {
                                 showUnlockPwdAlert = true
                             } else {
                                 store.persist()
-                                if enabled && bridge.isConnected && bridge.hostSessionLocked && !store.viewOnly && !store.autoUnlockPassword.isEmpty {
-                                    authenticateWithDeviceOwner(reason: "验证身份以自动解锁远程电脑") { ok, _ in
-                                        if ok {
-                                            guard bridge.isConnected, !store.viewOnly else { return }
-                                            store.triggerAutoUnlockNow(using: bridge)
-                                            store.showTransientToast("验证通过，正在自动解锁电脑...")
-                                        } else {
-                                            store.showTransientToast("已取消自动解锁")
-                                        }
-                                    }
-                                }
                             }
                         }
 
@@ -1389,15 +1393,15 @@ struct IOSRemoteActionDrawerHost: View {
                                     store.showTransientToast("仅观看模式下无法执行解锁")
                                     return
                                 }
-                                authenticateWithDeviceOwner(reason: "验证身份以立即解锁远程电脑") { ok, _ in
-                                    if ok {
-                                        guard bridge.isConnected, !store.viewOnly else { return }
-                                        store.triggerAutoUnlockNow(using: bridge)
-                                        store.showTransientToast("验证通过，正在自动解锁电脑...")
-                                    } else {
-                                        store.showTransientToast("已取消自动解锁")
-                                    }
+                                guard bridge.hostRunningAsSystem else {
+                                    store.showTransientToast("被控端未以系统服务运行，无法操作 Windows 锁屏界面", duration: 4.5)
+                                    return
                                 }
+                                guard store.faceIdUnlockPhase != .authenticating && store.faceIdUnlockPhase != .unlocking else {
+                                    store.showTransientToast("正在解锁中，请稍候...")
+                                    return
+                                }
+                                onTriggerFaceIdUnlock?()
                             }
                         }
                     }
@@ -1454,6 +1458,7 @@ struct IOSRemoteActionDrawerHost: View {
                 .padding(14)
                 .padding(.bottom, Self.bottomSafeScrollPadding())
             }
+            .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
         }
     }
 
@@ -1592,40 +1597,63 @@ struct IOSRemoteActionDrawerHost: View {
                 .padding(12)
                 .padding(.bottom, Self.bottomSafeScrollPadding())
             }
+            .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
         }
     }
 
-    // MARK: - More + Network Status + Auto Hide + System Actions
+    // MARK: - More + Network Status + Auto Hide + Background Keep-Alive + System Actions
     private var morePage: some View {
         VStack(spacing: 0) {
             RemoteDrawerHeaderView(title: "更多", onBack: pop)
             ScrollView {
-                VStack(spacing: 0) {
-                    RemoteNavRowView(title: "网络状态", icon: "globe", valueText: "\(Int(telemetryStore.telemetry.rttMs)) ms") { push(.moreNetwork) }
-                    RemoteRowDividerView()
-                    RemoteNavRowView(title: "自动隐藏工具栏", icon: "hand.tap", valueText: store.autoHideToolbar.label) { push(.moreAutoHide) }
-                    RemoteRowDividerView()
-                    RemoteSwitchRowView(
-                        title: "智能鼠标",
-                        icon: "computermouse",
-                        subtitle: "开启触控板指针加速曲线，关闭后为 1:1 线性映射",
-                        isOn: $store.smartMouseEnabled
-                    ) { _ in store.persist() }
-                    RemoteRowDividerView()
-                    RemoteNavRowView(title: "操控指南", icon: "book.pages") {
-                        onCloseDrawer()
-                        store.guideStep = 0
-                        store.showGuideOverlay = true
+                VStack(spacing: 10) {
+                    VStack(spacing: 0) {
+                        RemoteNavRowView(title: "网络状态", icon: "globe", valueText: "\(Int(telemetryStore.telemetry.rttMs)) ms") { push(.moreNetwork) }
+                        RemoteRowDividerView()
+                        RemoteNavRowView(title: "自动隐藏工具栏", icon: "hand.tap", valueText: store.autoHideToolbar.label) { push(.moreAutoHide) }
+                        RemoteRowDividerView()
+                        RemoteSwitchRowView(
+                            title: "智能鼠标",
+                            icon: "computermouse",
+                            subtitle: "开启触控板指针加速曲线，关闭后为 1:1 线性映射",
+                            isOn: $store.smartMouseEnabled
+                        ) { _ in store.persist() }
                     }
-                    RemoteRowDividerView()
-                    RemoteNavRowView(title: "一键更新被控端", icon: "arrow.down.circle") {
-                        showHostUpdateConfirm = true
+                    .remoteCard()
+
+                    VStack(spacing: 0) {
+                        RemoteNavRowView(
+                            title: "后台保活宽限",
+                            icon: "timer",
+                            valueText: RemoteSessionStore.formatBgGraceDuration(store.bgGraceDurationSec)
+                        ) { push(.moreBgKeepAlive) }
+                        RemoteRowDividerView()
+                        RemoteSwitchRowView(
+                            title: "退后台自动小窗 PiP",
+                            icon: "pip",
+                            subtitle: "切出应用时自动切入画中画，保持系统最高保活优先级",
+                            isOn: $store.bgAutoPipEnabled
+                        ) { _ in store.persist() }
                     }
+                    .remoteCard()
+
+                    VStack(spacing: 0) {
+                        RemoteNavRowView(title: "操控指南", icon: "book.pages") {
+                            onCloseDrawer()
+                            store.guideStep = 0
+                            store.showGuideOverlay = true
+                        }
+                        RemoteRowDividerView()
+                        RemoteNavRowView(title: "一键更新被控端", icon: "arrow.down.circle") {
+                            showHostUpdateConfirm = true
+                        }
+                    }
+                    .remoteCard()
                 }
-                .remoteCard()
                 .padding(14)
                 .padding(.bottom, Self.bottomSafeScrollPadding())
             }
+            .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
         }
     }
 
@@ -1683,6 +1711,7 @@ struct IOSRemoteActionDrawerHost: View {
                 .padding(14)
                 .padding(.bottom, Self.bottomSafeScrollPadding())
             }
+            .modifier(DrawerScrollEdgeFadeModifier(fadeHeight: 6))
         }
     }
 
@@ -1746,11 +1775,15 @@ struct IOSRemoteActionDrawerHost: View {
                 ForEach(Array(IOSAutoHideToolbarMode.allCases.enumerated()), id: \.offset) { idx, m in
                     let sel = store.autoHideToolbar == m
                     Button {
-                        store.autoHideToolbar = m
-                        if m == .never {
-                            store.toolbarCollapsed = false
-                        } else if m == .always {
-                            store.toolbarCollapsed = true
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            store.autoHideToolbar = m
+                            if m == .never {
+                                store.toolbarCollapsed = false
+                            } else if m == .always {
+                                store.toolbarCollapsed = true
+                            }
                         }
                         store.persist()
                         pop()
@@ -1769,6 +1802,54 @@ struct IOSRemoteActionDrawerHost: View {
                 }
             }
             .remoteCard()
+            .padding(12)
+            Spacer()
+        }
+    }
+
+    private var bgKeepAlivePage: some View {
+        VStack(spacing: 0) {
+            RemoteDrawerHeaderView(title: "后台保活宽限", onBack: pop)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 0) {
+                    ForEach(Array(RemoteSessionStore.allowedBgGraceDurations.enumerated()), id: \.offset) { idx, sec in
+                        let sel = store.bgGraceDurationSec == sec
+                        Button {
+                            store.bgGraceDurationSec = sec
+                            store.persist()
+                            store.triggerHapticSelection()
+                            store.showTransientToast("后台保活宽限已设为 \(RemoteSessionStore.formatBgGraceDuration(sec))")
+                            pop()
+                        } label: {
+                            HStack {
+                                Text(RemoteSessionStore.formatBgGraceDuration(sec))
+                                    .font(.system(size: 13.5, weight: sel ? .semibold : .regular))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                if sel {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 11.5)
+                            .background(sel ? RemotePalette.primaryBlue : Color.clear)
+                        }
+                        .buttonStyle(.plain)
+                        if idx < RemoteSessionStore.allowedBgGraceDurations.count - 1 {
+                            RemoteRowDividerView()
+                        }
+                    }
+                }
+                .remoteCard()
+
+                Text("退后台后立即暂停画面传输（零视频流量），宽限期满自动进入零耗电休眠，切回前台自动无感恢复；文件传输或小窗期间自动顺延。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(RemotePalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+            }
             .padding(12)
             Spacer()
         }
@@ -1844,6 +1925,65 @@ struct IOSRemoteActionDrawerHost: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+    }
+}
+
+private struct DrawerQuickTileButton: View {
+    let icon: String
+    let label: String
+    var active: Bool = false
+    var width: CGFloat = 58
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            if UserDefaults.standard.object(forKey: "qlink.km.haptic") as? Bool ?? true {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.75)
+            }
+            action()
+        } label: {
+            VStack(spacing: 4.5) {
+                ZStack {
+                    Circle()
+                        .fill(active ? Color.white.opacity(0.22) : Color.white.opacity(0.09))
+                        .frame(width: 26, height: 26)
+                    Image(systemName: icon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(active ? .white : Color.white.opacity(0.9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(width: width, height: 54)
+            .background(
+                active ? RemotePalette.primaryBlue : RemotePalette.cardSurfaceAlt,
+                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(active ? Color.white.opacity(0.26) : RemotePalette.border, lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct DrawerScrollEdgeFadeModifier: ViewModifier {
+    var fadeHeight: CGFloat = 6
+
+    func body(content: Content) -> some View {
+        content.mask(
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                    .frame(height: fadeHeight)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: fadeHeight)
+            }
+        )
     }
 }
 

@@ -21,12 +21,13 @@ use qlink_net::birthday::{
     BgBirthdayConfig, BgBirthdayPermit, BirthdayRole, BG_BIRTHDAY_EASY_SPRAY_ROUND1,
     BG_BIRTHDAY_EASY_SPRAY_ROUND2,
 };
-use qlink_net::cf_relay::CfRelayHandle;
+use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
-    gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
-    spawn_trickle_gatherer_with_extras, CfWsBackgroundDial, NatType, RouteKind, TrickleUpdate,
-    WonPath,
+    build_padded_probe, build_probe, gather_instant_candidates, is_mtu_safe_probe,
+    prepare_relay_race, race_free_first_with_trickle, should_escalate_to_cf_edge_relay,
+    spawn_trickle_gatherer_with_extras, verify_probe, CfWsBackgroundDial, NatType, RouteKind,
+    TrickleUpdate, WonPath, TWO_ROUND_DEFAULT_BUDGET,
 };
 use qlink_net::identity::{
     infer_ack_path_profile, local_default_ack_profile, AckPathProfile, DeviceIdentity,
@@ -115,7 +116,39 @@ pub struct ViewerConnectOptions {
     pub stun_addr: Option<SocketAddr>,
     pub target_device_id: String,
     pub force_relay: bool,
+    pub allow_cf_relay: bool,
     pub p2p_grace: Duration,
+}
+
+impl Default for ViewerConnectOptions {
+    fn default() -> Self {
+        Self {
+            hub_ws_url: String::new(),
+            stun_addr: None,
+            target_device_id: String::new(),
+            force_relay: false,
+            allow_cf_relay: false,
+            p2p_grace: TWO_ROUND_DEFAULT_BUDGET,
+        }
+    }
+}
+
+#[inline]
+fn force_relay_precheck_allowed(
+    force_relay: bool,
+    allow_pure_relay: bool,
+    allow_cf_relay: bool,
+) -> bool {
+    !force_relay || allow_pure_relay || allow_cf_relay
+}
+
+#[inline]
+fn should_run_bg_promoter(
+    force_relay: bool,
+    effective_allow_pure_relay: bool,
+    has_edge_free_relay: bool,
+) -> bool {
+    !force_relay || (!effective_allow_pure_relay && has_edge_free_relay)
 }
 
 pub struct AudioDatagram {
@@ -371,7 +404,7 @@ impl ViewerSession {
         cellular: bool,
         lifecycle: &ViewerConnectAttempt,
     ) -> Result<Self> {
-        if opts.force_relay && !allow_pure_relay {
+        if !force_relay_precheck_allowed(opts.force_relay, allow_pure_relay, opts.allow_cf_relay) {
             lifecycle.failure("relay_policy");
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
@@ -503,7 +536,7 @@ impl ViewerSession {
         if canonical_device_id(&opts.target_device_id) == canonical_device_id(&identity.device_id) {
             return Err(anyhow!("不能远程控制本机设备"));
         }
-        if opts.force_relay && !allow_pure_relay {
+        if !force_relay_precheck_allowed(opts.force_relay, allow_pure_relay, opts.allow_cf_relay) {
             return Err(anyhow!("中转服务维护中，暂不可用"));
         }
         let connect_started = Instant::now();
@@ -686,7 +719,11 @@ impl ViewerSession {
             .relay_grant
             .as_ref()
             .is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
-        if !effective_allow_pure_relay && !has_edge_free_relay {
+        if opts.force_relay && !effective_allow_pure_relay && !has_edge_free_relay {
+            *no_retry_on_err = true;
+            return Err(anyhow!("中转服务维护中，暂不可用"));
+        }
+        if !effective_allow_pure_relay || has_edge_free_relay {
             mux_handle.set_ws_relay(None);
         }
 
@@ -838,18 +875,18 @@ impl ViewerSession {
         } else {
             None
         };
-        // Skip blocking 500-900ms MASQUE/CF-WS pre-dial before P2P race ONLY when local & remote
-        // actually share a plausible LAN subnet (never let a home PC's `192.168.x.x` trick a 4G/5G
-        // phone into skipping relay pre-warm!).
-        if (effective_allow_pure_relay || has_edge_free_relay)
-            && (opts.force_relay || !same_lan_possible)
+        // CF Edge Relay Escalation Gate: NEVER prematurely connect or race CF edge relay before
+        // the Two-Round × 5-Attempt (10 total) hole-punch state machine completes! Only pre-dial
+        // upfront when `force_relay` is explicitly requested (or for non-CF paid MASQUE).
+        if (opts.force_relay && (effective_allow_pure_relay || has_edge_free_relay))
+            || (effective_allow_pure_relay && !has_edge_free_relay && !same_lan_possible)
         {
             let prepared = prepare_relay_race(
                 &mux_handle,
                 resp.relay_grant.as_ref(),
                 sid16,
                 'v',
-                effective_allow_pure_relay || has_edge_free_relay,
+                effective_allow_pure_relay,
             )
             .await;
             if let Some(mh) = prepared.masque {
@@ -867,55 +904,45 @@ impl ViewerSession {
             }
         }
 
-        // Dual-mode fast-connect vs Plan-1 conservative downgrade (StabilityGuard):
-        // P4: Treat self-hosted Aliyun UDP Relay (`3479/UDP`) as a first-class fast warm-start
-        // on hard NAT (Symmetric without IPv6 / 4G-5G cellular / phone hotspot) instead of waiting
-        // 4.5s, while keeping clean direct-first (0 bytes through Aliyun) on LAN/IPv6/Cone links!
+        // Dual-mode fast-connect vs Two-Round × 5-Attempt (10 total) P2P hole-punch schedule:
+        // When `has_edge_free_relay` is granted (CF edge relay available), run the full Two-Round
+        // budget (~3.0s = 1.2s Round 1 + 1.8s Round 2) BEFORE escalating to CF Workers WS.
         let safe_mode_plan1 = stability_guard().is_safe_mode(&opts.target_device_id);
         let has_full_udp_relay = effective_allow_pure_relay
             && resp
                 .relay_grant
                 .as_ref()
                 .is_some_and(|g| !g.assist_only && !g.relay_udp_addr.trim().is_empty());
-        let has_assist_udp_bootstrap = !effective_allow_pure_relay
-            && !opts.force_relay
-            && relay_mode_from_env().allows_udp_legacy()
-            && resp
-                .relay_grant
+        let has_assist_udp_bootstrap = should_arm_assist_udp_bootstrap(
+            effective_allow_pure_relay,
+            has_edge_free_relay,
+            opts.force_relay,
+            tools_only,
+            relay_mode_from_env().allows_udp_legacy(),
+            resp.relay_grant
                 .as_ref()
-                .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16);
+                .is_some_and(|g| !g.relay_udp_addr.trim().is_empty() && g.session_token.len() == 16),
+        );
         let cur_nat = NatType::from_hint(local_nat_hint.load(Ordering::Relaxed));
         let no_v6_sym = cur_nat.is_symmetric() && !qlink_net::nic::local_has_public_v6();
         let on_hotspot = qlink_net::nic::local_on_phone_hotspot();
-        let effective_grace = if (cf_relay_connected || masque_relay_connected) && !opts.force_relay {
-            if safe_mode_plan1 {
-                opts.p2p_grace.min(Duration::from_millis(800))
-            } else if no_v6_sym {
-                opts.p2p_grace.min(Duration::from_millis(180))
-            } else {
-                opts.p2p_grace.min(Duration::from_millis(350))
-            }
-        } else if !opts.force_relay && has_full_udp_relay && (no_v6_sym || on_hotspot) {
-            // Silent fast connect warm-start on hard NAT / 4G-5G CGNAT: instant <320ms warm-start
-            // via Aliyun 3479/UDP (strictly <=1 Mbps bootstrap), then background PunchSync + Birthday
-            // hot-promotes to Direct P2P within 1.0-2.5s and exits Aliyun completely!
-            opts.p2p_grace.min(Duration::from_millis(320))
-        } else if !opts.force_relay && has_full_udp_relay {
-            // Happy Eyeballs 850ms 0-byte Direct/LAN/Cone head-start before falling back to <=1 Mbps
-            // bootstrap relay so LAN/Cone uses 0 bytes on Aliyun while symmetric NAT connects in ~1.8s!
-            opts.p2p_grace.min(Duration::from_millis(850))
-        } else if has_assist_udp_bootstrap {
-            // Pure relay is OFF, but minimal-traffic Punch-Assist Bootstrap is available:
-            // try 0-byte direct P2P first for 900ms (LAN/IPv6/Cone win with 0 bytes on Hub),
-            // then escalate swiftly into <40 KiB control-only coordinated Birthday punch!
-            opts.p2p_grace.min(Duration::from_millis(if cellular { 1100 } else { 900 }))
-        } else if !effective_allow_pure_relay && !opts.force_relay {
-            // Pure relay is OFF with no UDP bootstrap grant: give full-speed QAD + 0ms prediction
-            // + 60ms Birthday-Attack generous headroom (6.5s) to converge cleanly on 5G/CGNAT.
-            opts.p2p_grace.max(Duration::from_millis(6500))
-        } else {
-            opts.p2p_grace
-        };
+        let effective_grace = compute_viewer_effective_grace(
+            opts.p2p_grace,
+            opts.force_relay,
+            effective_allow_pure_relay,
+            has_edge_free_relay,
+            cf_relay_connected || masque_relay_connected,
+            safe_mode_plan1,
+            no_v6_sym,
+            on_hotspot,
+            has_full_udp_relay,
+            has_assist_udp_bootstrap,
+            cellular,
+        );
+        // For `tools_only` without pure relay or edge relay, keep 0x05 QAD punching active
+        // (`!effective_allow_pure_relay`) while preventing 0x03 UDP bootstrap from arming.
+        let race_punch_assist =
+            punch_assist && !(tools_only && !effective_allow_pure_relay && !has_edge_free_relay);
         let signaling_ms = connect_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let race_started = Instant::now();
         emit_stage(if opts.force_relay {
@@ -923,7 +950,7 @@ impl ViewerSession {
         } else {
             "P2P 直连打洞中..."
         });
-        let mut won = race_free_first_with_trickle(
+        let race_res = race_free_first_with_trickle(
             &mux_handle,
             &mut channels.probe_rx,
             probe_key,
@@ -934,12 +961,118 @@ impl ViewerSession {
             // once P2P wins, relay registration is released immediately unless `persistent_bgp_assist` is ON.
             resp.relay_grant.as_ref(),
             opts.force_relay,
-            punch_assist,
+            race_punch_assist,
             effective_allow_pure_relay,
             effective_grace,
             local_nat_hint.clone(),
         )
-        .await?;
+        .await;
+        let mut won = match race_res {
+            Ok(w) => w,
+            Err(race_err)
+                if should_escalate_to_cf_edge_relay(true, has_edge_free_relay, opts.force_relay) =>
+            {
+                emit_stage("建立边缘加速中转...");
+                tracing::info!(
+                    error = %race_err,
+                    "All 10 direct/assist hole-punch attempts failed; escalating to CF Workers E2EE WS edge relay"
+                );
+                let cf_dial_res = if let (Some(grant), Some(s16)) =
+                    (resp.relay_grant.as_ref(), sid16)
+                {
+                    match connect_cf_ws_relay(
+                        &grant.relay_tls_addr,
+                        'v',
+                        Duration::from_millis(2500),
+                        mux_handle.ws_inbound_sender(),
+                        Some(mux_handle.clone()),
+                    )
+                    .await
+                    {
+                        Ok(cf_handle) => {
+                            mux_handle.set_relay_route(None);
+                            mux_handle.set_ws_relay(Some(WsRelayRoute {
+                                sig_tx: cf_handle.sender.clone(),
+                                session_id_16: s16,
+                                virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                            }));
+                            *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(cf_handle);
+                            cf_relay_connected = true;
+                            Ok(WonPath {
+                                route: RouteKind::RelayBackup,
+                                peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                rtt_ms: 0.0,
+                                hotspot_link: on_hotspot,
+                            })
+                        }
+                        Err(cf_err) => {
+                            tracing::warn!(
+                                error = %cf_err,
+                                allow_pure_relay = effective_allow_pure_relay,
+                                "CF Workers edge WS relay escalation dial failed"
+                            );
+                            if effective_allow_pure_relay && !grant.assist_only {
+                                let relay_mode_fb = relay_mode_from_env();
+                                let mut armed_udp = false;
+                                if relay_mode_fb.allows_udp_legacy() {
+                                    if let (Some(server_addr), Ok(token)) = (
+                                        qlink_net::connector::resolve_relay_addr(
+                                            &grant.relay_udp_addr,
+                                        )
+                                        .await,
+                                        <[u8; 16]>::try_from(grant.session_token.as_slice()),
+                                    ) {
+                                        mux_handle.set_ws_relay(signal_ws_backup.clone());
+                                        mux_handle.set_relay_route(Some(RelayRoute {
+                                            server_addr,
+                                            session_token: token,
+                                            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                        }));
+                                        for _ in 0..3 {
+                                            let _ = mux_handle
+                                                .register_with_relay(server_addr, token)
+                                                .await;
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                        }
+                                        armed_udp = true;
+                                        tracing::warn!(
+                                            relay = %server_addr,
+                                            "CF edge WS dial failed with allow_pure_relay=true; downgrading to Aliyun UDP relay"
+                                        );
+                                    }
+                                }
+                                if armed_udp {
+                                    Ok(WonPath {
+                                        route: RouteKind::RelayBackup,
+                                        peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                        rtt_ms: 0.0,
+                                        hotspot_link: on_hotspot,
+                                    })
+                                } else if let Some(ws_bk) = signal_ws_backup.clone() {
+                                    mux_handle.set_relay_route(None);
+                                    mux_handle.set_ws_relay(Some(ws_bk));
+                                    Ok(WonPath {
+                                        route: RouteKind::RelayBackup,
+                                        peer_addr: RELAY_VIRTUAL_PEER_V4,
+                                        rtt_ms: 0.0,
+                                        hotspot_link: on_hotspot,
+                                    })
+                                } else {
+                                    Err(race_err)
+                                }
+                            } else {
+                                Err(race_err)
+                            }
+                        }
+                    }
+                } else {
+                    Err(race_err)
+                };
+                cf_dial_res?
+            }
+            Err(e) => return Err(e),
+        };
         let race_ms = race_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if won.route == RouteKind::LanDirect {
             if let Some(ref h) = local_trickle_abort {
@@ -970,9 +1103,14 @@ impl ViewerSession {
                     _ = &mut stop_ping_rx => break,
                     pkt = probe_rx_bg.recv() => {
                         let Some(pkt) = pkt else { break };
-                        if let Some((0x01, nonce)) = qlink_net::connector::verify_probe(&pkt.data, &probe_key) {
-                            let pong = qlink_net::connector::build_probe(0x02, nonce, &probe_key);
-                            let _ = mux_bg.send_raw(&pong, pkt.from).await;
+                        if let Some((0x01, nonce)) = verify_probe(&pkt.data, &probe_key) {
+                            if is_mtu_safe_probe(&pkt.data) {
+                                let pong = build_padded_probe(0x02, nonce, &probe_key);
+                                let _ = mux_bg.send_raw(&pong, pkt.from).await;
+                            } else {
+                                let pong = build_probe(0x02, nonce, &probe_key);
+                                let _ = mux_bg.send_raw(&pong, pkt.from).await;
+                            }
                         }
                     }
                 }
@@ -1022,10 +1160,14 @@ impl ViewerSession {
                 || cf_ws_bg_pending
                 || mux_handle.has_ws_relay()
                 || signal_ws_backup.is_some());
-        let first_timeout = if won.route != RouteKind::RelayBackup && has_relay_backup {
-            // Fast 2.0s direct handshake timeout: if firewall or asymmetric NAT drops QUIC
-            // after probe PONG, try 1 alternate direct path then hot-fallback to Relay!
-            Duration::from_millis(2000)
+        let first_timeout = if won.route != RouteKind::RelayBackup {
+            // Bounded direct QUIC budget (never 8.0s single-path stall!): RFC 8305 Happy Eyeballs
+            // launches the best cross-family / cross-NIC backup in parallel at t=350ms.
+            if has_relay_backup || has_edge_free_relay {
+                Duration::from_millis(2000)
+            } else {
+                Duration::from_millis(2500)
+            }
         } else if masque_active_now && masque_has_fallback {
             // Fast 2.5s MASQUE inner QUIC handshake timeout so 0x03 UDP / WS fallback engages cleanly!
             Duration::from_millis(2500)
@@ -1035,7 +1177,7 @@ impl ViewerSession {
         } else if udp_relay_has_ws_backup {
             Duration::from_millis(3200)
         } else {
-            Duration::from_secs(8)
+            Duration::from_secs(6)
         };
 
         emit_stage("建立加密通道...");
@@ -1066,21 +1208,35 @@ impl ViewerSession {
             )?
         };
         let connect_addr = normalize_target(mux_handle.local_addr(), won.peer_addr);
-        let first_try = async {
-            let connecting = endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
-            tokio::time::timeout(first_timeout, connecting)
-                .await
-                .map_err(|_| anyhow!("QUIC handshake timed out"))?
-                .map_err(|e| anyhow!("QUIC handshake failed: {e}"))
-        }
-        .await;
+        let first_try = if won.route != RouteKind::RelayBackup && !opts.force_relay {
+            // RFC 8305 Happy Eyeballs parallel QUIC handshake: launch winning candidate at t=0ms;
+            // if not connected within 350ms, launch the best cross-family / cross-NIC backup in
+            // parallel so LAN connects complete in <1.2s even when `allow_pure_relay == false`.
+            const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(350);
+            let deadline = tokio::time::Instant::now() + first_timeout;
+            let primary_connecting =
+                endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
+            tokio::pin!(primary_connecting);
+            let mut primary_done = false;
+            let mut primary_err: Option<anyhow::Error> = None;
 
-        // Before giving up on Direct/P2P when `first_try` stalls (e.g. partial IPv6/virtual-NIC mismatch),
-        // try up to 2 alternate direct candidates (preferring opposite IP family first).
-        let first_try = match first_try {
-            Ok(c) => Ok(c),
-            Err(first_err) if won.route != RouteKind::RelayBackup && !opts.force_relay => {
-                // The QUIC handshake can outlive address discovery, especially on cellular.
+            let early_win = tokio::select! {
+                res = &mut primary_connecting => {
+                    primary_done = true;
+                    match res {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            primary_err = Some(anyhow!("QUIC handshake failed: {e}"));
+                            None
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => None,
+            };
+
+            if let Some(c) = early_win {
+                Ok(c)
+            } else {
                 merge_trickled(&mut remote_direct_candidates, &seen_remote_direct);
                 let local = local_addrs_for_punch
                     .lock()
@@ -1088,50 +1244,90 @@ impl ViewerSession {
                     .unwrap_or_default();
                 let allow_lan = same_lan_possible
                     || same_lan_addrs_possible(&local, &remote_direct_candidates);
-                let mut alt_direct = order_and_filter_direct_candidates(
+                let filtered = order_and_filter_direct_candidates(
                     &remote_direct_candidates,
                     allow_lan,
                     is_loopback_hub,
                 );
-                alt_direct.retain(|a| *a != won.peer_addr);
-                alt_direct.sort_by_key(|a| a.is_ipv6() == won.peer_addr.is_ipv6());
-                let mut rescued_conn = None;
-                for alt in alt_direct.into_iter().take(1) {
+                let backup_peer = select_happy_eyeballs_backup(won.peer_addr, &filtered);
+                if let Some(alt) = backup_peer {
                     tracing::info!(
-                        failed_peer = %won.peer_addr,
-                        alt_peer = %alt,
-                        error = %first_err,
-                        "Primary direct QUIC stalled; probing alternate direct candidate before Relay"
+                        primary_peer = %won.peer_addr,
+                        backup_peer = %alt,
+                        primary_done,
+                        "Happy Eyeballs: launching parallel cross-family/cross-NIC QUIC backup at 350ms"
                     );
                     let alt_target = normalize_target(mux_handle.local_addr(), alt);
-                    if let Ok(connecting) =
-                        endpoint.connect_with(client_cfg.clone(), alt_target, "qlink.local")
-                    {
-                        if let Ok(Ok(c)) =
-                            tokio::time::timeout(Duration::from_millis(900), connecting).await
-                        {
-                            won.peer_addr = alt;
-                            won.route = match alt {
-                                SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => {
-                                    RouteKind::LanDirect
+                    match endpoint.connect_with(client_cfg.clone(), alt_target, "qlink.local") {
+                        Ok(backup_connecting) => {
+                            tokio::pin!(backup_connecting);
+                            let mut backup_done = false;
+                            let mut backup_err: Option<anyhow::Error> = None;
+                            loop {
+                                if primary_done && backup_done {
+                                    break Err(primary_err
+                                        .or(backup_err)
+                                        .unwrap_or_else(|| anyhow!("QUIC handshake failed")));
                                 }
-                                SocketAddr::V6(v6) if qlink_net::nic::is_public_v6(*v6.ip()) => {
-                                    RouteKind::Ipv6Direct
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        break Err(primary_err
+                                            .or(backup_err)
+                                            .unwrap_or_else(|| anyhow!("QUIC handshake timed out")));
+                                    }
+                                    res = &mut primary_connecting, if !primary_done => {
+                                        primary_done = true;
+                                        match res {
+                                            Ok(c) => break Ok(c),
+                                            Err(e) => primary_err = Some(anyhow!("QUIC handshake failed: {e}")),
+                                        }
+                                    }
+                                    res = &mut backup_connecting, if !backup_done => {
+                                        backup_done = true;
+                                        match res {
+                                            Ok(c) => {
+                                                won.peer_addr = alt;
+                                                won.route = route_for_direct_addr(alt);
+                                                tracing::info!(
+                                                    peer = %alt,
+                                                    route = won.route.label(),
+                                                    "Happy Eyeballs parallel QUIC backup won!"
+                                                );
+                                                break Ok(c);
+                                            }
+                                            Err(e) => backup_err = Some(anyhow!("Backup QUIC handshake failed: {e}")),
+                                        }
+                                    }
                                 }
-                                SocketAddr::V6(_) => RouteKind::LanDirect,
-                                SocketAddr::V4(_) => RouteKind::Ipv4P2p,
-                            };
-                            rescued_conn = Some(c);
-                            break;
+                            }
+                        }
+                        Err(e) if primary_done => {
+                            Err(primary_err.unwrap_or_else(|| anyhow!("Backup QUIC connect error: {e}")))
+                        }
+                        Err(_) => {
+                            match tokio::time::timeout_at(deadline, &mut primary_connecting).await {
+                                Ok(Ok(c)) => Ok(c),
+                                Ok(Err(e)) => Err(anyhow!("QUIC handshake failed: {e}")),
+                                Err(_) => Err(anyhow!("QUIC handshake timed out")),
+                            }
                         }
                     }
-                }
-                match rescued_conn {
-                    Some(c) => Ok(c),
-                    None => Err(first_err),
+                } else if primary_done {
+                    Err(primary_err.unwrap_or_else(|| anyhow!("QUIC handshake failed")))
+                } else {
+                    match tokio::time::timeout_at(deadline, &mut primary_connecting).await {
+                        Ok(Ok(c)) => Ok(c),
+                        Ok(Err(e)) => Err(anyhow!("QUIC handshake failed: {e}")),
+                        Err(_) => Err(anyhow!("QUIC handshake timed out")),
+                    }
                 }
             }
-            Err(e) => Err(e),
+        } else {
+            let connecting = endpoint.connect_with(client_cfg.clone(), connect_addr, "qlink.local")?;
+            tokio::time::timeout(first_timeout, connecting)
+                .await
+                .map_err(|_| anyhow!("QUIC handshake timed out"))?
+                .map_err(|e| anyhow!("QUIC handshake failed: {e}"))
         };
 
         let mut cf_fallback_to_aliyun = false;
@@ -1532,6 +1728,60 @@ impl ViewerSession {
                 }
             }
             Err(direct_err) if won.route != RouteKind::RelayBackup && !effective_allow_pure_relay => {
+                // If Hub granted zero-Aliyun CF Workers edge relay (`has_edge_free_relay`),
+                // escalate cleanly to CF WS when direct QUIC fails after Happy Eyeballs!
+                let mut edge_rescued = None;
+                if has_edge_free_relay && !opts.force_relay {
+                    if let (Some(grant), Some(s16)) = (resp.relay_grant.as_ref(), sid16) {
+                        tracing::warn!(
+                            route = won.route.label(),
+                            peer = %won.peer_addr,
+                            error = %direct_err,
+                            "Direct QUIC failed after Happy Eyeballs; escalating to CF Workers E2EE WS edge relay"
+                        );
+                        if !mux_handle.has_ws_relay() {
+                            if let Ok(cf_handle) = connect_cf_ws_relay(
+                                &grant.relay_tls_addr,
+                                'v',
+                                Duration::from_millis(2500),
+                                mux_handle.ws_inbound_sender(),
+                                Some(mux_handle.clone()),
+                            )
+                            .await
+                            {
+                                mux_handle.set_relay_route(None);
+                                mux_handle.set_ws_relay(Some(WsRelayRoute {
+                                    sig_tx: cf_handle.sender.clone(),
+                                    session_id_16: s16,
+                                    virtual_peer: RELAY_VIRTUAL_PEER_V4,
+                                }));
+                                *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(cf_handle);
+                                cf_relay_connected = true;
+                            }
+                        }
+                        if mux_handle.has_ws_relay() {
+                            let relay_addr =
+                                normalize_target(mux_handle.local_addr(), RELAY_VIRTUAL_PEER_V4);
+                            if let Ok(connecting) = endpoint.connect_with(
+                                client_cfg.clone(),
+                                relay_addr,
+                                "qlink.local",
+                            ) {
+                                if let Ok(Ok(c)) =
+                                    tokio::time::timeout(Duration::from_secs(5), connecting).await
+                                {
+                                    won.route = RouteKind::RelayBackup;
+                                    won.peer_addr = RELAY_VIRTUAL_PEER_V4;
+                                    edge_rescued = Some(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = edge_rescued {
+                    c
+                } else {
                 let bootstrap_enabled = std::env::var("QLINK_ASSIST_BOOTSTRAP_SECS")
                     .ok()
                     .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1539,7 +1789,9 @@ impl ViewerSession {
                     .unwrap_or(true);
                 let mut bootstrapped = None;
                 if bootstrap_enabled
+                    && !has_edge_free_relay
                     && !opts.force_relay
+                    && !tools_only
                     && relay_mode_live.allows_udp_legacy()
                 {
                     if let Some(ref grant) = resp.relay_grant {
@@ -1594,6 +1846,7 @@ impl ViewerSession {
                         "Direct QUIC handshake failed while pure relay is in maintenance"
                     );
                     return Err(anyhow!("直连建立失败，请检查双方网络后重试"));
+                }
                 }
             }
             Err(e) => {
@@ -2850,8 +3103,11 @@ impl ViewerSession {
         let path_epoch_prom = path_epoch.clone();
         // Keep the worker available for a later direct -> relay handover.
         let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(0u64);
-        let bg_promoter_handle = if !opts.force_relay
-        {
+        let bg_promoter_handle = if should_run_bg_promoter(
+            opts.force_relay,
+            effective_allow_pure_relay,
+            has_edge_free_relay,
+        ) {
             let prom_mux = mux_handle.clone();
             let prom_rx_slot = probe_rx_slot.clone();
             let prom_ctrl_tx = out_tx.clone();
@@ -2886,13 +3142,20 @@ impl ViewerSession {
                     loop {
                         let direct = prom_mux.alias_snapshot()
                             .is_some_and(|s| matches!(s.active, PhysicalTarget::Direct(_)));
-                        let wait = if direct {
-                            Duration::from_secs(1)
-                        } else if round_id == 0 && !safe_mode_plan1 {
-                            Duration::from_millis(300)
-                        } else {
-                            ctrl.next_probe_interval()
-                        };
+                        let on_cf_edge_relay = prom_mux
+                            .alias_snapshot()
+                            .is_some_and(|s| matches!(s.active, PhysicalTarget::WsRelay))
+                            && prom_cf_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some();
+                        let wait = bg_promotion_wait_interval(
+                            direct,
+                            on_cf_edge_relay,
+                            round_id,
+                            safe_mode_plan1,
+                            &mut ctrl,
+                        );
                         tokio::select! {
                             _ = tokio::time::sleep(wait) => {}
                             changed = ready_rx.changed() => if changed.is_err() { break; },
@@ -2990,7 +3253,7 @@ impl ViewerSession {
                         };
                         let my_role =
                             negotiate_birthday_role(local_nat, remote_inferred_nat, true);
-                        let allow_bg_birthday = round_id <= 2
+                        let allow_bg_birthday = (round_id <= 2 || on_cf_edge_relay)
                             && my_role != BirthdayRole::None
                             && !is_peer_in_birthday_cooldown(&prom_target_id);
                         let round_seed = rand::random::<u64>().max(1);
@@ -3025,7 +3288,7 @@ impl ViewerSession {
                             &prom_cands,
                             &mut ctrl,
                             direct_reply_window(cellular || active_generation != 0, prom_conn.rtt(), 250),
-                            round_id <= 2,
+                            round_id <= 2 || on_cf_edge_relay,
                         )
                         .await;
 
@@ -4662,9 +4925,114 @@ async fn direct_candidate_snapshot(
     }
 }
 
+#[inline]
+fn should_arm_assist_udp_bootstrap(
+    effective_allow_pure_relay: bool,
+    has_edge_free_relay: bool,
+    force_relay: bool,
+    tools_only: bool,
+    udp_legacy_allowed: bool,
+    has_valid_udp_grant: bool,
+) -> bool {
+    !effective_allow_pure_relay
+        && !has_edge_free_relay
+        && !force_relay
+        && !tools_only
+        && udp_legacy_allowed
+        && has_valid_udp_grant
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_viewer_effective_grace(
+    p2p_grace: Duration,
+    force_relay: bool,
+    effective_allow_pure_relay: bool,
+    has_edge_free_relay: bool,
+    edge_or_masque_connected: bool,
+    safe_mode_plan1: bool,
+    no_v6_sym: bool,
+    on_hotspot: bool,
+    has_full_udp_relay: bool,
+    has_assist_udp_bootstrap: bool,
+    cellular: bool,
+) -> Duration {
+    if p2p_grace.is_zero() {
+        Duration::ZERO
+    } else if !force_relay && has_edge_free_relay {
+        // Full Two-Round × 5-Attempt (1.2s Round 1 + 1.8s Round 2 = 3.0s) before CF escalation.
+        p2p_grace.min(TWO_ROUND_DEFAULT_BUDGET)
+    } else if edge_or_masque_connected && !force_relay {
+        if safe_mode_plan1 {
+            p2p_grace.min(Duration::from_millis(800))
+        } else if no_v6_sym {
+            p2p_grace.min(Duration::from_millis(180))
+        } else {
+            p2p_grace.min(Duration::from_millis(350))
+        }
+    } else if !force_relay && has_full_udp_relay && (no_v6_sym || on_hotspot) {
+        p2p_grace.min(Duration::from_millis(320))
+    } else if !force_relay && has_full_udp_relay {
+        p2p_grace.min(Duration::from_millis(850))
+    } else if has_assist_udp_bootstrap {
+        p2p_grace.min(Duration::from_millis(if cellular { 1100 } else { 900 }))
+    } else if !effective_allow_pure_relay && !force_relay {
+        p2p_grace.max(Duration::from_millis(6500))
+    } else {
+        p2p_grace
+    }
+}
+
 #[cfg(test)]
 mod late_candidate_tests {
     use super::*;
+
+    #[test]
+    fn tools_only_never_arms_aliyun_assist_udp_bootstrap_or_clamps_p2p_grace() {
+        // File/tools channel with pure relay OFF and no CF edge relay:
+        // must NEVER arm 0x03 UDP bootstrap and must keep full >=6500ms P2P grace (not 900ms).
+        let tools_bootstrap = should_arm_assist_udp_bootstrap(false, false, false, true, true, true);
+        assert!(
+            !tools_bootstrap,
+            "tools_only must disable 0x03 Aliyun assist UDP bootstrap"
+        );
+        let tools_grace = compute_viewer_effective_grace(
+            Duration::from_millis(3000),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            tools_bootstrap,
+            false,
+        );
+        assert_eq!(
+            tools_grace,
+            Duration::from_millis(6500),
+            "tools_only without bootstrap must not clamp effective_grace to 900ms"
+        );
+
+        // Normal remote-desktop session under the same conditions still uses 0x03 bootstrap + 900ms grace.
+        let normal_bootstrap =
+            should_arm_assist_udp_bootstrap(false, false, false, false, true, true);
+        assert!(normal_bootstrap);
+        let normal_grace = compute_viewer_effective_grace(
+            Duration::from_millis(3000),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            normal_bootstrap,
+            false,
+        );
+        assert_eq!(normal_grace, Duration::from_millis(900));
+    }
 
     #[tokio::test]
     async fn final_attempt_waits_for_a_usable_address_and_obeys_deadline() {
@@ -4989,11 +5357,114 @@ fn direct_reply_window(mobile: bool, rtt: Duration, base_ms: u64) -> Duration {
     Duration::from_millis((rtt.as_millis() * 2 + 40).clamp(base_ms as u128, 500) as u64)
 }
 
+fn route_for_direct_addr(addr: SocketAddr) -> RouteKind {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => RouteKind::LanDirect,
+        SocketAddr::V6(v6) if qlink_net::nic::is_public_v6(*v6.ip()) => RouteKind::Ipv6Direct,
+        SocketAddr::V6(_) => RouteKind::LanDirect,
+        SocketAddr::V4(_) => RouteKind::Ipv4P2p,
+    }
+}
+
+/// Selects the best RFC 8305 Happy Eyeballs backup candidate to race in parallel at `t=350ms`:
+/// strictly excludes `primary`, prefers cross-family (IPv6 <-> IPv4) first, then cross-NIC /
+/// distinct IP address (e.g. Ethernet vs Wi-Fi) over same-IP alternate ports.
+fn select_happy_eyeballs_backup(primary: SocketAddr, candidates: &[SocketAddr]) -> Option<SocketAddr> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|a| *a != primary)
+        .min_by_key(|a| {
+            let same_family = a.is_ipv6() == primary.is_ipv6();
+            let same_ip = a.ip() == primary.ip();
+            let is_lan = matches!(route_for_direct_addr(*a), RouteKind::LanDirect);
+            (same_family, same_ip, !is_lan)
+        })
+}
+
+/// Background P2P hot-escape cadence: while running on Cloudflare Workers edge WS relay,
+/// keep probing direct P2P / IPv6 every 15s (never backing off to 60s) so sessions escape CF
+/// via `SwitchPath` and close the CF WebSocket as soon as direct succeeds.
+fn bg_promotion_wait_interval(
+    direct: bool,
+    on_cf_edge_relay: bool,
+    round_id: u64,
+    safe_mode_plan1: bool,
+    ctrl: &mut PathMigrationController,
+) -> Duration {
+    if direct {
+        Duration::from_secs(1)
+    } else if on_cf_edge_relay {
+        Duration::from_secs(15)
+    } else if round_id == 0 && !safe_mode_plan1 {
+        Duration::from_millis(300)
+    } else {
+        ctrl.next_probe_interval()
+    }
+}
+
 #[test]
 fn cellular_reply_window_tracks_rtt_with_bounded_tail() {
     assert_eq!(direct_reply_window(false, Duration::from_secs(1), 180).as_millis(), 180);
     assert_eq!(direct_reply_window(true, Duration::from_millis(160), 180).as_millis(), 360);
     assert_eq!(direct_reply_window(true, Duration::from_secs(1), 250).as_millis(), 500);
+}
+
+#[test]
+fn happy_eyeballs_backup_prefers_cross_family_then_cross_nic_and_cf_hot_escape_is_15s() {
+    let primary_v4: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+    let same_ip_alt_port: SocketAddr = "192.168.1.10:50001".parse().unwrap();
+    let other_nic_v4: SocketAddr = "10.0.0.10:50000".parse().unwrap();
+    let pub_v6: SocketAddr = "[2408:4000::1]:50000".parse().unwrap();
+
+    // Cross-family IPv6 wins over IPv4 backups when primary is IPv4.
+    assert_eq!(
+        select_happy_eyeballs_backup(primary_v4, &[primary_v4, same_ip_alt_port, other_nic_v4, pub_v6]),
+        Some(pub_v6)
+    );
+    // Cross-NIC IPv4 wins over same-IP alternate port when no IPv6 candidate exists.
+    assert_eq!(
+        select_happy_eyeballs_backup(primary_v4, &[primary_v4, same_ip_alt_port, other_nic_v4]),
+        Some(other_nic_v4)
+    );
+    assert_eq!(select_happy_eyeballs_backup(primary_v4, &[primary_v4]), None);
+
+    // CF edge relay hot-escape stays fixed at 15s across rounds.
+    let mut ctrl = PathMigrationController::new(PathMigrationConfig::default());
+    assert_eq!(
+        bg_promotion_wait_interval(false, true, 0, false, &mut ctrl),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        bg_promotion_wait_interval(false, true, 5, false, &mut ctrl),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        bg_promotion_wait_interval(false, false, 0, false, &mut ctrl),
+        Duration::from_millis(300)
+    );
+}
+
+#[test]
+fn allow_cf_relay_default_precheck_and_bg_promoter_gate() {
+    let def = ViewerConnectOptions::default();
+    assert!(!def.allow_cf_relay, "ViewerConnectOptions::default().allow_cf_relay must be fail-closed false");
+    assert!(!def.force_relay);
+
+    // Force-relay pre-check matrix: (allow_pure_relay=false, allow_cf_relay=true) allowed; (false, false) blocked.
+    assert!(!force_relay_precheck_allowed(true, false, false));
+    assert!(force_relay_precheck_allowed(true, false, true));
+    assert!(force_relay_precheck_allowed(true, true, false));
+    assert!(force_relay_precheck_allowed(true, true, true));
+    assert!(force_relay_precheck_allowed(false, false, false));
+
+    // SEC-6 15s P2P hot-escape promoter runs for non-forced sessions AND forced CF-edge-only sessions.
+    assert!(should_run_bg_promoter(false, false, false));
+    assert!(should_run_bg_promoter(false, true, true));
+    assert!(should_run_bg_promoter(true, false, true));
+    assert!(!should_run_bg_promoter(true, false, false));
+    assert!(!should_run_bg_promoter(true, true, false));
+    assert!(!should_run_bg_promoter(true, true, true));
 }
 
 #[cfg(test)]

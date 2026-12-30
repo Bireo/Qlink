@@ -210,6 +210,7 @@ async fn fetch_health_json(ws_addr: SocketAddr) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c4_gate_high_pps_batch_forwarding_zero_loss_and_throughput() {
     let _env_lock = ENV_TEST_LOCK.lock().await;
+    let _g_pure = EnvGuard::set("QLINK_ALLOW_PURE_RELAY", Some("1"));
     let _g_legacy = EnvGuard::set("QLINK_HUB_RELAY_LEGACY_LOOP", None);
     let _g_workers = EnvGuard::set("QLINK_RELAY_WORKERS", Some("4"));
     assert!(!is_hub_relay_legacy_loop());
@@ -351,6 +352,7 @@ async fn c4_gate_high_pps_batch_forwarding_zero_loss_and_throughput() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c4_gate_concurrent_roaming_rebind_and_bidirectional_forwarding() {
     let _env_lock = ENV_TEST_LOCK.lock().await;
+    let _g_pure = EnvGuard::set("QLINK_ALLOW_PURE_RELAY", Some("1"));
     let _g_legacy = EnvGuard::set("QLINK_HUB_RELAY_LEGACY_LOOP", None);
 
     let (bound, hub_task) = start_isolated_hub().await;
@@ -422,6 +424,7 @@ async fn c4_gate_legacy_loop_kill_switch_dynamic_toggle_and_static_no_cache() {
     );
 
     let _env_lock = ENV_TEST_LOCK.lock().await;
+    let _g_pure = EnvGuard::set("QLINK_ALLOW_PURE_RELAY", Some("1"));
     let _g = EnvGuard::set("QLINK_HUB_RELAY_LEGACY_LOOP", None);
 
     assert!(!is_hub_relay_legacy_loop());
@@ -650,19 +653,26 @@ async fn c4_gate_assist_only_bootstrap_cap_preserves_counter_on_reject_and_allow
     register_udp_peer_and_expect_qad(&sock_a, bound.relay_addr, &tok).await;
     register_udp_peer_and_expect_qad(&sock_b, bound.relay_addr, &tok).await;
 
-    // 3. Send 130 * (17 + 983) = 130,000 bytes (< 131,072 cap, leaving 1,072 bytes headroom)
+    // 3. Send 130 * (17 + 983) = 130,000 bytes (< 131,072 cap, leaving 1,072 bytes headroom),
+    //    paced within the 800 Kbps (20,000 B / 200ms) assist-data global safety bucket.
     let mut pkt = vec![0u8; RELAY_HEADER_LEN + 983];
     pkt[0] = MAGIC_RELAY;
     pkt[1..RELAY_HEADER_LEN].copy_from_slice(&tok);
+    let mut rbuf = [0u8; 2048];
+    let mut got_initial = 0usize;
     for seq in 0..130u32 {
         pkt[RELAY_HEADER_LEN..RELAY_HEADER_LEN + 4].copy_from_slice(&seq.to_be_bytes());
         sock_a.send_to(&pkt, bound.relay_addr).await.unwrap();
-        if seq % 16 == 15 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        // Pace <= 15 packets (15,000 B) per 215ms window (< 20,000 B / 200ms @ 800 Kbps).
+        if seq % 15 == 14 {
+            while let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(5), sock_b.recv_from(&mut rbuf)).await
+            {
+                got_initial += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(215)).await;
         }
     }
-    let mut rbuf = [0u8; 2048];
-    let mut got_initial = 0usize;
     let dl = Instant::now() + Duration::from_secs(2);
     while got_initial < 130 && Instant::now() < dl {
         if tokio::time::timeout(Duration::from_millis(300), sock_b.recv_from(&mut rbuf))
@@ -673,6 +683,8 @@ async fn c4_gate_assist_only_bootstrap_cap_preserves_counter_on_reject_and_allow
         }
     }
     assert_eq!(got_initial, 130);
+    // Allow a fresh 200ms 1 Mbps bucket window before testing exact byte-cap rejection.
+    tokio::time::sleep(Duration::from_millis(215)).await;
 
     // 4. Send a 1,400-byte payload packet (1,417B wire -> 130,000 + 1,417 = 131,417 > 131,072).
     //    It MUST be rejected WITHOUT mutating bootstrap_bytes!

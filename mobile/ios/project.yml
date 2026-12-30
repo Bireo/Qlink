@@ -20,9 +20,9 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink 远程"
-        CFBundleShortVersionString: "2.3.1"
-        CFBundleVersion: "23100"
-        QlinkFullVersion: "2.3.1"
+        CFBundleShortVersionString: "2.3.2"
+        CFBundleVersion: "23200"
+        QlinkFullVersion: "2.3.2"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -40,7 +40,11 @@ targets:
           - audio
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        UILaunchScreen: {}
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: "Default Configuration"
+                UISceneDelegateClassName: "QlinkSceneDelegate"
+        UILaunchStoryboardName: LaunchScreen
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -61,8 +65,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios
         PRODUCT_NAME: Qlink
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "2.3.1"
-        CURRENT_PROJECT_VERSION: "23100"
+        MARKETING_VERSION: "2.3.2"
+        CURRENT_PROJECT_VERSION: "23200"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
@@ -82,9 +86,9 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Qlink Dev"
-        CFBundleShortVersionString: "2.3.1"
-        CFBundleVersion: "23100"
-        QlinkFullVersion: "2.3.1-dev"
+        CFBundleShortVersionString: "2.3.2"
+        CFBundleVersion: "23200"
+        QlinkFullVersion: "2.3.2-dev"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -102,7 +106,11 @@ targets:
           - audio
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        UILaunchScreen: {}
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: "Default Configuration"
+                UISceneDelegateClassName: "QlinkSceneDelegate"
+        UILaunchStoryboardName: LaunchScreen
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -123,8 +131,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.ios.dev
         PRODUCT_NAME: QlinkDev
         TARGETED_DEVICE_FAMILY: "1,2"
-        MARKETING_VERSION: "2.3.1"
-        CURRENT_PROJECT_VERSION: "23100"
+        MARKETING_VERSION: "2.3.2"
+        CURRENT_PROJECT_VERSION: "23200"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
@@ -149,8 +157,8 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleName: "Qlink"
         CFBundleDisplayName: "Qlink"
-        CFBundleShortVersionString: "2.3.1"
-        CFBundleVersion: "23100"
+        CFBundleShortVersionString: "2.3.2"
+        CFBundleVersion: "23200"
         LSApplicationCategoryType: "public.app-category.utilities"
         NSHighResolutionCapable: true
         NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立超低延迟局域网直连远程控制。"
@@ -181,8 +189,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.qlink.macos
         PRODUCT_NAME: Qlink
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.3.1"
-        CURRENT_PROJECT_VERSION: "23100"
+        MARKETING_VERSION: "2.3.2"
+        CURRENT_PROJECT_VERSION: "23200"
         SWIFT_VERSION: "5.9"
         OTHER_LDFLAGS: "-lresolv"
         ENABLE_HARDENED_RUNTIME: NO

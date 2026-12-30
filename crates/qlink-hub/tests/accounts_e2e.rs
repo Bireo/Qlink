@@ -185,6 +185,7 @@ async fn e2e_account_login_device_binding_and_same_account_zero_friction_control
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_id.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )
@@ -335,6 +336,7 @@ async fn red_team_email_only_otp_anti_self_control_and_strict_one_to_one_zero_ba
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_a.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(600),
         },
     )
@@ -348,6 +350,7 @@ async fn red_team_email_only_otp_anti_self_control_and_strict_one_to_one_zero_ba
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_a_short.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(600),
         },
     )
@@ -407,6 +410,7 @@ async fn red_team_email_only_otp_anti_self_control_and_strict_one_to_one_zero_ba
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_a.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(600),
         },
     )

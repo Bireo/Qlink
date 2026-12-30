@@ -278,6 +278,7 @@ pub struct MuxHandle {
     direct_inbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     socket_swap_tx: mpsc::Sender<()>,
     bypass_if_index: Arc<RwLock<Option<u32>>>,
+    last_bypass_refresh_ms: Arc<AtomicU64>,
     /// Most recent public address echoed by our UDP Relay via QAD (`0x05`).
     relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
     /// P4: Inbound receiver for decoupled E2EE BGP Assist packets (`0x06`), taken once by session.
@@ -457,10 +458,23 @@ impl MuxHandle {
     /// No-op when `QLINK_ALLOW_OVERLAY_NICS` is enabled (so EasyTier/Tailscale routes still work)
     /// or when no TUN hijack / multi-NIC ambiguity is detected.
     pub fn enable_tun_bypass(&self) -> Option<u32> {
-        if nic::OverlayNicPolicy::from_env().is_enabled() {
+        let desired = if nic::OverlayNicPolicy::from_env().is_enabled() {
+            None
+        } else {
+            nic::tun_bypass_if_index()
+        };
+        let Some(if_idx) = desired else {
+            if self.bypass_if_index.read().unwrap().is_some() {
+                let relay_sock = self.relay_slot.read().unwrap().sock.clone();
+                let _ = unpin_udp_interface(&relay_sock);
+                if let Some(ref d) = *self.direct_slot.read().unwrap() {
+                    let _ = unpin_udp_interface(&d.sock);
+                }
+                *self.bypass_if_index.write().unwrap() = None;
+                tracing::info!("Cleared stale physical NIC UDP bypass; restored default route");
+            }
             return None;
-        }
-        let if_idx = nic::tun_bypass_if_index()?;
+        };
         let relay_sock = self.relay_slot.read().unwrap().sock.clone();
         let res = pin_udp_to_interface(&relay_sock, if_idx);
         if let Some(ref d) = *self.direct_slot.read().unwrap() {
@@ -482,6 +496,21 @@ impl MuxHandle {
         }
     }
 
+    /// Re-evaluates and refreshes (or unbinds) a pinned physical NIC binding when UDP `send_to`
+    /// hits a network/host-unreachable or invalid-interface error. Returns `true` if the binding
+    /// changed and the caller should retry the send once.
+    pub fn refresh_tun_bypass_on_error(&self, target: SocketAddr, err: &io::Error) -> bool {
+        refresh_bypass_binding_on_error(
+            &self.relay_slot,
+            &self.direct_slot,
+            &self.bypass_if_index,
+            &self.last_bypass_refresh_ms,
+            self.mux_origin,
+            target,
+            err,
+        )
+    }
+
     fn active_direct_slot(&self) -> SocketSlot {
         if let Some(ref direct) = *self.direct_slot.read().unwrap() {
             return direct.clone();
@@ -497,21 +526,39 @@ impl MuxHandle {
     pub async fn send_raw(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.active_direct_slot();
         let target = normalize_target(slot.local_addr, to);
-        slot.sock.send_to(data, target).await
+        match slot.sock.send_to(data, target).await {
+            Ok(n) => Ok(n),
+            Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(to, &e) => {
+                slot.sock.send_to(data, target).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `bytes::Bytes` zero-copy-friendly extension of `send_raw`.
     pub async fn send_raw_bytes(&self, data: Bytes, to: SocketAddr) -> io::Result<usize> {
         let slot = self.active_direct_slot();
         let target = normalize_target(slot.local_addr, to);
-        slot.sock.send_to(&data, target).await
+        match slot.sock.send_to(&data, target).await {
+            Ok(n) => Ok(n),
+            Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(to, &e) => {
+                slot.sock.send_to(&data, target).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Sends a raw datagram explicitly over the relay-anchored primary socket.
     pub async fn send_raw_on_relay_socket(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.relay_socket_slot();
         let target = normalize_target(slot.local_addr, to);
-        slot.sock.send_to(data, target).await
+        match slot.sock.send_to(data, target).await {
+            Ok(n) => Ok(n),
+            Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(to, &e) => {
+                slot.sock.send_to(data, target).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Re-injects an early QUIC datagram (e.g. Viewer's QUIC Initial received on a winning
@@ -566,6 +613,7 @@ impl MuxHandle {
         let sock_ref = socket2::SockRef::from(&*new_sock);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
         self.direct_confirmed.store(false, Ordering::Release);
+        *self.bypass_if_index.write().unwrap() = None;
         *self.relay_qad_addr.write().unwrap() = None;
         *self.direct_slot.write().unwrap() = None;
         *self.relay_slot.write().unwrap() = SocketSlot::new(new_sock, new_addr);
@@ -1082,6 +1130,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let masque_was_armed = Arc::new(AtomicBool::new(false));
 
     let bypass_if_index = Arc::new(RwLock::new(None));
+    let last_bypass_refresh_ms = Arc::new(AtomicU64::new(0));
 
     let handle = MuxHandle {
         relay_slot: relay_slot.clone(),
@@ -1101,6 +1150,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         direct_inbound_tx,
         socket_swap_tx,
         bypass_if_index: bypass_if_index.clone(),
+        last_bypass_refresh_ms: last_bypass_refresh_ms.clone(),
         relay_qad_addr: relay_qad_addr.clone(),
         assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
         assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
@@ -1135,6 +1185,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         ws_was_armed,
         masque_was_armed,
         bypass_if_index,
+        last_bypass_refresh_ms,
     };
     Ok((mux, handle, MuxChannels { stun_rx, probe_rx }))
 }
@@ -1208,6 +1259,113 @@ pub fn pin_udp_to_interface(sock: &UdpSocket, if_index: u32) -> io::Result<()> {
 #[cfg(not(windows))]
 pub fn pin_udp_to_interface(_sock: &UdpSocket, _if_index: u32) -> io::Result<()> {
     Ok(())
+}
+
+/// Resets `IP_UNICAST_IF` / `IPV6_UNICAST_IF` to interface index `0` so the OS default routing
+/// table resumes handling outbound datagrams (prevents sockets staying trapped on a dead NIC).
+pub fn unpin_udp_interface(sock: &UdpSocket) -> io::Result<()> {
+    pin_udp_to_interface(sock, 0)
+}
+
+/// Returns `true` if a UDP send error indicates a stale/unreachable/invalid pinned interface.
+pub fn is_interface_route_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    match err.raw_os_error() {
+        // Windows Winsock: WSAEINVAL (10022), WSAEADDRNOTAVAIL (10049), WSAENETDOWN (10050),
+        // WSAENETUNREACH (10051), WSAEHOSTDOWN (10064), WSAEHOSTUNREACH (10065),
+        // ERROR_NETWORK_UNREACHABLE (1231)
+        #[cfg(windows)]
+        Some(10022 | 10049 | 10050 | 10051 | 10064 | 10065 | 1231) => true,
+        // Linux / macOS / BSD: ENETUNREACH, EHOSTUNREACH, ENETDOWN, EADDRNOTAVAIL
+        #[cfg(unix)]
+        Some(49 | 50 | 51 | 65 | 99 | 100 | 101 | 113) => true,
+        _ => false,
+    }
+}
+
+fn refresh_bypass_binding_on_error(
+    relay_slot: &RwLock<SocketSlot>,
+    direct_slot: &RwLock<Option<SocketSlot>>,
+    bypass_if_index: &RwLock<Option<u32>>,
+    last_bypass_refresh_ms: &AtomicU64,
+    mux_origin: Instant,
+    target: SocketAddr,
+    err: &io::Error,
+) -> bool {
+    if !is_interface_route_error(err) {
+        return false;
+    }
+    let Some(current_if) = *bypass_if_index.read().unwrap() else {
+        return false;
+    };
+    // Rate-limit routing table re-reads to at most once per 500ms during probe bursts.
+    let now_ms = (mux_origin.elapsed().as_millis() as u64).saturating_add(1);
+    let prev_ms = last_bypass_refresh_ms.load(Ordering::Relaxed);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 500 {
+        return false;
+    }
+    if last_bypass_refresh_ms
+        .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    let target_unwrapped = unwrap_v4_mapped(target);
+    let error_on_ipv4 = target_unwrapped.is_ipv4();
+    match nic::refresh_tun_bypass_if_index(current_if, error_on_ipv4) {
+        nic::TunBypassRefresh::Keep(_) => false,
+        nic::TunBypassRefresh::Rebind(new_idx) => {
+            let relay_sock = relay_slot.read().unwrap().sock.clone();
+            let res = pin_udp_to_interface(&relay_sock, new_idx);
+            if let Some(ref d) = *direct_slot.read().unwrap() {
+                let _ = pin_udp_to_interface(&d.sock, new_idx);
+            }
+            if res.is_ok() {
+                *bypass_if_index.write().unwrap() = Some(new_idx);
+                tracing::info!(
+                    old_if = current_if,
+                    new_if = new_idx,
+                    error = %err,
+                    "Auto-refreshed stale UDP physical NIC bypass binding"
+                );
+                true
+            } else {
+                let _ = unpin_udp_interface(&relay_sock);
+                if let Some(ref d) = *direct_slot.read().unwrap() {
+                    let _ = unpin_udp_interface(&d.sock);
+                }
+                *bypass_if_index.write().unwrap() = None;
+                tracing::warn!(
+                    old_if = current_if,
+                    new_if = new_idx,
+                    "Re-pinning UDP bypass failed; unbound to default route"
+                );
+                true
+            }
+        }
+        nic::TunBypassRefresh::Unbind => {
+            let relay_sock = relay_slot.read().unwrap().sock.clone();
+            let _ = unpin_udp_interface(&relay_sock);
+            if let Some(ref d) = *direct_slot.read().unwrap() {
+                let _ = unpin_udp_interface(&d.sock);
+            }
+            *bypass_if_index.write().unwrap() = None;
+            tracing::info!(
+                old_if = current_if,
+                %target_unwrapped,
+                error = %err,
+                "Unbound stale/unreachable UDP physical NIC bypass back to default route"
+            );
+            true
+        }
+    }
 }
 
 fn apply_low_latency_dscp(sock: &socket2::Socket, is_v6: bool) {
@@ -1546,6 +1704,7 @@ pub struct MuxUdpSocket {
     ws_was_armed: Arc<AtomicBool>,
     masque_was_armed: Arc<AtomicBool>,
     bypass_if_index: Arc<RwLock<Option<u32>>>,
+    last_bypass_refresh_ms: Arc<AtomicU64>,
 }
 
 fn sanitize_direct_src_ip(
@@ -1596,10 +1755,32 @@ fn is_gso_unsupported_error(err: &io::Error) -> bool {
 }
 
 impl MuxUdpSocket {
-    fn try_send_datagram(sock: &UdpSocket, payload: &[u8], target: SocketAddr) -> io::Result<()> {
+    fn refresh_bypass_on_error(&self, target: SocketAddr, err: &io::Error) -> bool {
+        refresh_bypass_binding_on_error(
+            &self.relay_slot,
+            &self.direct_slot,
+            &self.bypass_if_index,
+            &self.last_bypass_refresh_ms,
+            self.mux_origin,
+            target,
+            err,
+        )
+    }
+
+    fn try_send_datagram(&self, sock: &UdpSocket, payload: &[u8], target: SocketAddr) -> io::Result<()> {
         match sock.try_send_to(payload, target) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) if is_interface_route_error(&e) && self.refresh_bypass_on_error(target, &e) => {
+                match sock.try_send_to(payload, target) {
+                    Ok(_) => Ok(()),
+                    Err(e2) if e2.kind() == io::ErrorKind::WouldBlock => Err(e2),
+                    Err(e2) => {
+                        tracing::debug!(error = %e2, %target, "Absorbing UDP send error after bypass refresh");
+                        Ok(())
+                    }
+                }
+            }
             Err(e) => {
                 // UDP is best-effort: a single unreachable IPv6/TUN/VPN address must NOT
                 // abort `quinn::Connecting` in 0ms and force premature fallback to Relay!
@@ -1610,6 +1791,7 @@ impl MuxUdpSocket {
     }
 
     fn send_direct_transmit(
+        &self,
         slot: &SocketSlot,
         raw_peer: SocketAddr,
         transmit: &Transmit<'_>,
@@ -1644,6 +1826,9 @@ impl MuxUdpSocket {
                             );
                         }
                         Err(e) => {
+                            if is_interface_route_error(&e) {
+                                let _ = self.refresh_bypass_on_error(raw_peer, &e);
+                            }
                             // Never silently swallow a failed GSO batch (e.g. WSAENOBUFS 10055):
                             // fall through to single-segment sends so Quinn doesn't count all
                             // segments as sent while 0 actually left the NIC!
@@ -1658,7 +1843,7 @@ impl MuxUdpSocket {
                 }
             }
             for chunk in transmit.contents.chunks(seg_size) {
-                Self::try_send_datagram(&slot.sock, chunk, dst)?;
+                self.try_send_datagram(&slot.sock, chunk, dst)?;
             }
             return Ok(());
         }
@@ -1675,16 +1860,20 @@ impl MuxUdpSocket {
             }) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                Err(e) if is_interface_route_error(&e) && self.refresh_bypass_on_error(raw_peer, &e) => {
+                    return self.try_send_datagram(&slot.sock, transmit.contents, dst);
+                }
                 Err(e) => {
                     tracing::debug!(error = %e, %dst, "Absorbing transient UDP send error");
                     return Ok(());
                 }
             }
         }
-        Self::try_send_datagram(&slot.sock, transmit.contents, dst)
+        self.try_send_datagram(&slot.sock, transmit.contents, dst)
     }
 
     fn send_udp_relay_chunk(
+        &self,
         relay_slot: &SocketSlot,
         route: &RelayRoute,
         payload: &[u8],
@@ -1696,14 +1885,14 @@ impl MuxUdpSocket {
             stack_buf[0] = MAGIC_RELAY;
             stack_buf[1..RELAY_HEADER_LEN].copy_from_slice(&route.session_token);
             stack_buf[RELAY_HEADER_LEN..total].copy_from_slice(payload);
-            Self::try_send_datagram(&relay_slot.sock, &stack_buf[..total], dst)
+            self.try_send_datagram(&relay_slot.sock, &stack_buf[..total], dst)
         } else {
             let mut buf = BytesMut::with_capacity(total);
             buf.put_u8(MAGIC_RELAY);
             buf.extend_from_slice(&route.session_token);
             buf.extend_from_slice(payload);
             let frame = buf.freeze();
-            Self::try_send_datagram(&relay_slot.sock, &frame, dst)
+            self.try_send_datagram(&relay_slot.sock, &frame, dst)
         }
     }
 
@@ -1722,16 +1911,16 @@ impl MuxUdpSocket {
         match target {
             PhysicalTarget::Direct(peer) => {
                 let slot = direct_slot.unwrap_or(relay_slot);
-                Self::send_direct_transmit(slot, *peer, transmit, allow_gso)
+                self.send_direct_transmit(slot, *peer, transmit, allow_gso)
             }
             PhysicalTarget::UdpRelay(route) => {
                 if let Some(seg_size) = transmit.segment_size.filter(|&s| s > 0) {
                     for chunk in transmit.contents.chunks(seg_size) {
-                        Self::send_udp_relay_chunk(relay_slot, route, chunk)?;
+                        self.send_udp_relay_chunk(relay_slot, route, chunk)?;
                     }
                     Ok(())
                 } else {
-                    Self::send_udp_relay_chunk(relay_slot, route, transmit.contents)
+                    self.send_udp_relay_chunk(relay_slot, route, transmit.contents)
                 }
             }
             PhysicalTarget::WsRelay => {
@@ -1806,8 +1995,8 @@ impl MuxUdpSocket {
             return false;
         }
 
-        // 2) Qlink P2P / Disco Probe packet (strictly 26B PING/PONG) -> demux to Probe channel
-        if first == MAGIC_PROBE && len == 26 && matches!(filled[1], 0x01 | 0x02) {
+        // 2) Qlink P2P / Disco Probe packet (26B compact or 1200B RFC 9000 MTU-safe PING/PONG)
+        if first == MAGIC_PROBE && (len == 26 || len == 1200) && matches!(filled[1], 0x01 | 0x02) {
             if filled[1] == 0x02 && is_active_direct_socket {
                 if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
                     if matches!(alias.active, PhysicalTarget::Direct(p) if p == from) {
@@ -2335,7 +2524,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
         let pre_alias_gso_allowed = self.relay.read().unwrap().is_none()
             && self.ws_relay.read().unwrap().is_none()
             && self.masque_relay.read().unwrap().is_none();
-        Self::send_direct_transmit(slot, dest, transmit, pre_alias_gso_allowed)
+        self.send_direct_transmit(slot, dest, transmit, pre_alias_gso_allowed)
     }
 
     fn poll_recv(
@@ -3651,5 +3840,74 @@ mod tests {
         assert_eq!(mapped, "[::ffff:192.168.1.50]:44330".parse::<SocketAddr>().unwrap());
         assert_eq!(normalize_target(v4_local, mapped), v4_peer);
         assert_eq!(unwrap_v4_mapped(mapped), v4_peer);
+    }
+
+    #[test]
+    fn interface_route_error_classifier_matches_unreachable_and_ignores_would_block() {
+        assert!(is_interface_route_error(&io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "net unreach"
+        )));
+        assert!(is_interface_route_error(&io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            "host unreach"
+        )));
+        assert!(is_interface_route_error(&io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "addr not avail"
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_interface_route_error(&io::Error::from_raw_os_error(10051)));
+            assert!(is_interface_route_error(&io::Error::from_raw_os_error(10065)));
+            assert!(is_interface_route_error(&io::Error::from_raw_os_error(10022)));
+            assert!(!is_interface_route_error(&io::Error::from_raw_os_error(10035)));
+        }
+        assert!(!is_interface_route_error(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+    }
+
+    #[tokio::test]
+    async fn mux_demuxes_both_26b_and_1200b_mtu_probes_and_unpins_stale_bypass() {
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let local = mux_handle.local_addr();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            mux_endpoint_config(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local.port());
+
+        let mut probe_1200 = vec![0u8; 1200];
+        probe_1200[0] = MAGIC_PROBE;
+        probe_1200[1] = 0x01;
+        probe_1200[2..10].copy_from_slice(&[0x42; 8]);
+        sender.send_to(&probe_1200, dst).await.unwrap();
+
+        let pkt = tokio::time::timeout(Duration::from_secs(2), channels.probe_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt.data.len(), 1200);
+        assert_eq!(pkt.data[0], MAGIC_PROBE);
+
+        // Simulate a stale pinned interface index and verify error-driven refresh unbinds cleanly.
+        *mux_handle.bypass_if_index.write().unwrap() = Some(999_999);
+        let refreshed = mux_handle.refresh_tun_bypass_on_error(
+            "8.8.8.8:3478".parse().unwrap(),
+            &io::Error::new(io::ErrorKind::NetworkUnreachable, "stale nic"),
+        );
+        assert!(refreshed, "stale bypass index must be refreshed/unbound on route error");
+        assert_ne!(
+            mux_handle.tun_bypass_if_index(),
+            Some(999_999),
+            "dead interface index must not remain pinned"
+        );
     }
 }

@@ -1384,6 +1384,7 @@ mod tests {
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_id.device_id.clone(),
                 force_relay: false,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(500),
             },
         )

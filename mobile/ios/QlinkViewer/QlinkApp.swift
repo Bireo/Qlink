@@ -166,6 +166,21 @@ final class QlinkOrientationManager {
     }
 }
 
+@MainActor
+enum QlinkSceneWindowFactory {
+    static func bootstrapWindow(for windowScene: UIWindowScene) -> UIWindow {
+        let rootVC = QlinkRootHostingController(rootView: RemoteDesktopView())
+        let win = UIWindow(windowScene: windowScene)
+        // Match LaunchScreen background color to avoid any visible flash on first frame.
+        win.backgroundColor = UIColor(named: "LaunchBackground") ?? .white
+        win.rootViewController = rootVC
+        win.makeKeyAndVisible()
+        QlinkPointerLockManager.shared.attachRootController(rootVC, scene: windowScene)
+        return win
+    }
+}
+
+@objc(QlinkSceneDelegate)
 final class QlinkSceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
@@ -174,13 +189,21 @@ final class QlinkSceneDelegate: UIResponder, UIWindowSceneDelegate {
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
-        guard let windowScene = scene as? UIWindowScene else { return }
-        let rootVC = QlinkRootHostingController(rootView: RemoteDesktopView())
-        let win = UIWindow(windowScene: windowScene)
-        win.rootViewController = rootVC
-        win.makeKeyAndVisible()
-        self.window = win
-        QlinkPointerLockManager.shared.attachRootController(rootVC, scene: windowScene)
+        guard let windowScene = scene as? UIWindowScene,
+              windowScene.session.role == .windowApplication else { return }
+        if let existing = self.window, existing.rootViewController != nil {
+            existing.makeKeyAndVisible()
+            return
+        }
+        if let existing = windowScene.windows.first(where: { $0.rootViewController is QlinkRootHostingController<RemoteDesktopView> }) {
+            self.window = existing
+            existing.makeKeyAndVisible()
+            if let rootVC = existing.rootViewController {
+                QlinkPointerLockManager.shared.attachRootController(rootVC, scene: windowScene)
+            }
+            return
+        }
+        self.window = QlinkSceneWindowFactory.bootstrapWindow(for: windowScene)
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
@@ -190,11 +213,75 @@ final class QlinkSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 @main
 final class QlinkAppDelegate: UIResponder, UIApplicationDelegate {
+    private var fallbackWindows: [ObjectIdentifier: UIWindow] = [:]
+    nonisolated(unsafe) private var sceneObservers: [NSObjectProtocol] = []
+
+    deinit {
+        let nc = NotificationCenter.default
+        for observer in sceneObservers {
+            nc.removeObserver(observer)
+        }
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        true
+        let nc = NotificationCenter.default
+        sceneObservers.append(
+            nc.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.ensureFallbackWindows(for: UIApplication.shared, allowQlinkDelegateFallback: true)
+                }
+            }
+        )
+        sceneObservers.append(
+            nc.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.ensureFallbackWindows(for: UIApplication.shared, allowQlinkDelegateFallback: true)
+                }
+            }
+        )
+        sceneObservers.append(
+            nc.addObserver(forName: UIScene.didDisconnectNotification, object: nil, queue: .main) { [weak self] note in
+                let sceneKey = (note.object as? UIWindowScene).map(ObjectIdentifier.init)
+                Task { @MainActor [weak self] in
+                    if let sceneKey {
+                        self?.fallbackWindows.removeValue(forKey: sceneKey)
+                    }
+                }
+            }
+        )
+
+        ensureFallbackWindows(for: application, allowQlinkDelegateFallback: false)
+        DispatchQueue.main.async { [weak self] in
+            self?.ensureFallbackWindows(for: application, allowQlinkDelegateFallback: true)
+        }
+        return true
+    }
+
+    @MainActor
+    private func ensureFallbackWindows(for application: UIApplication, allowQlinkDelegateFallback: Bool) {
+        for scene in application.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene,
+                  windowScene.session.role == .windowApplication else { continue }
+            let key = ObjectIdentifier(windowScene)
+            let hasRootWindow = windowScene.windows.contains { $0.rootViewController != nil }
+            let hasQlinkDelegate = windowScene.delegate is QlinkSceneDelegate
+            if hasQlinkDelegate && hasRootWindow {
+                fallbackWindows.removeValue(forKey: key)
+                continue
+            }
+            if hasQlinkDelegate && !allowQlinkDelegateFallback {
+                continue
+            }
+            if let existingFallback = fallbackWindows[key], existingFallback.rootViewController != nil {
+                continue
+            }
+            // Recover stale persisted scene sessions after upgrade when UIKit skips QlinkSceneDelegate
+            // or leaves every window without a rootViewController.
+            fallbackWindows[key] = QlinkSceneWindowFactory.bootstrapWindow(for: windowScene)
+        }
     }
 
     func application(

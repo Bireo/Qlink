@@ -32,6 +32,123 @@ const SLOW_SPEED_MIN_BYTES_PER_SEC: u64 = 150 * 1024; // 150 KiB/s
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Canonical machine-level path storing the transactional result of the last headless self-update:
+/// `%ProgramData%\Qlink\last-update-result.json`.
+pub fn last_update_result_path() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("Qlink").join("last-update-result.json")
+}
+
+/// Reads and compacts a `last-update-result.json` file (returns `""` if missing, oversized, or invalid JSON).
+pub fn read_last_update_result_from(path: &std::path::Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 8192 {
+        return String::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return String::new();
+    };
+    if !val.is_object() {
+        return String::new();
+    }
+    serde_json::to_string(&val).unwrap_or_default()
+}
+
+/// Reads the compact JSON summary from `C:\ProgramData\Qlink\last-update-result.json` (if present).
+pub fn read_last_update_result() -> String {
+    read_last_update_result_from(&last_update_result_path())
+}
+
+/// Builds headless transactional update CLI arguments for the downloaded setup executable.
+fn build_headless_update_args(
+    install_dir: Option<&std::path::Path>,
+    expected_version: &str,
+    expected_sha256: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--headless-update".to_string(),
+        "--relaunch".to_string(),
+    ];
+    if let Some(dir) = install_dir {
+        args.push("--install-dir".to_string());
+        args.push(dir.to_string_lossy().to_string());
+    }
+    if !expected_version.trim().is_empty() {
+        args.push("--expected-version".to_string());
+        args.push(expected_version.trim().to_string());
+    }
+    if let Some(sha) = expected_sha256.map(str::trim).filter(|s| s.len() == 64) {
+        args.push("--sha256".to_string());
+        args.push(sha.to_string());
+    }
+    args
+}
+
+#[cfg(windows)]
+fn is_current_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+/// Verifies that the current Host process has permission to update `install_dir` without hitting
+/// a headless UAC dead-end (either `LOCAL SYSTEM`, elevated Admin, or user-writable portable dir).
+#[cfg(windows)]
+fn check_update_write_permission(install_dir: Option<&std::path::Path>) -> Result<(), String> {
+    if crate::service_win::is_running_as_system() || is_current_process_elevated() {
+        return Ok(());
+    }
+    let Some(dir) = install_dir else {
+        return Err(
+            "当前被控端未以系统服务(LOCAL SYSTEM)或管理员权限运行，无法静默更新；请先在被控端设置页安装并启用系统服务".into(),
+        );
+    };
+    let probe = dir.join(format!(".qlink-update-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(_) => Err(format!(
+            "当前被控端未以系统服务(LOCAL SYSTEM)或管理员权限运行，无权写入安装目录 ({})；请先在被控端设置页安装并启用系统服务后再远端更新",
+            dir.display()
+        )),
+    }
+}
+
 /// Reads the real Qlink desktop app version embedded from `apps/desktop/package.json`
 /// so Host update comparisons never use the workspace crate placeholder `0.1.0`.
 pub fn current_app_version() -> &'static str {
@@ -52,7 +169,7 @@ pub fn current_app_version() -> &'static str {
                 }
             }
         }
-        "2.3.1".to_string()
+        "2.3.2".to_string()
     })
     .as_str()
 }
@@ -562,14 +679,66 @@ fn download_asset_with_smart_mirrors(
 }
 
 #[cfg(windows)]
+fn updater_spawn_flag_attempts() -> [u32; 3] {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    [
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        CREATE_NEW_PROCESS_GROUP,
+    ]
+}
+
+#[cfg(windows)]
+fn spawn_detached_updater(
+    target: &std::path::Path,
+    launch_args: &[String],
+) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const ERROR_ELEVATION_REQUIRED: i32 = 740;
+
+    let mut last_err = None;
+    for flags in updater_spawn_flag_attempts() {
+        let mut cmd = Command::new(target);
+        cmd.args(launch_args)
+            .creation_flags(flags)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => {
+                if e.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED) {
+                    return Err(e);
+                }
+                tracing::debug!(
+                    flags = format_args!("0x{flags:08x}"),
+                    error = %e,
+                    "Detached updater spawn attempt failed; trying fallback creation flags"
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("spawn detached updater failed")))
+}
+
+#[cfg(windows)]
 fn run_remote_update_sync(
     status_tx: &mpsc::UnboundedSender<String>,
     force: bool,
 ) -> Result<(), String> {
-    use std::process::{Command, Stdio};
 
     let cur_ver = current_app_version();
     send_phase(status_tx, "checking", 2, cur_ver);
+
+    // Upfront permission guard: fail fast with a clear message instead of downloading or emitting
+    // `restarting` when running non-elevated against a protected Program Files installation.
+    let install_dir = resolve_qlink_install_dir();
+    check_update_write_permission(install_dir.as_deref())?;
 
     let asset = fetch_manifest_with_mirrors()?;
     tracing::info!(
@@ -610,31 +779,50 @@ fn run_remote_update_sync(
     send_phase(status_tx, "installing", 96, &asset.version);
     // `qlink-host-win.exe` is typically located in `<install_dir>\bin\qlink-host-win.exe`.
     // Resolve the actual directory containing `Qlink.exe` so we never install into `...\bin\`.
-    let install_dir = resolve_qlink_install_dir();
-    let mut launch_args: Vec<String> = vec![
-        "--update".to_string(),
-        "--relaunch".to_string(),
-    ];
-    if let Some(dir) = install_dir {
-        launch_args.push("--install-dir".to_string());
-        launch_args.push(dir.to_string_lossy().to_string());
+    let launch_args = build_headless_update_args(
+        install_dir.as_deref(),
+        &asset.version,
+        asset.sha256.as_deref().or(Some(actual_sha.as_str())),
+    );
+
+    // Spawn the headless transactional updater FIRST, detached from qlink-host-win's process
+    // tree/job so stopping the host service never kills the updater, and verify it stays alive
+    // (or exits 0) for 300ms BEFORE emitting `host_update:restarting:98`.
+    match spawn_detached_updater(&target, &launch_args) {
+        Ok(mut child) => {
+            std::thread::sleep(Duration::from_millis(300));
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    return Err(format!(
+                        "更新安装程序启动后立即异常退出 (exit={:?})",
+                        status.code()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to poll updater child status after spawn");
+                }
+            }
+        }
+        Err(e) => {
+            if e.raw_os_error() == Some(740) && !crate::service_win::is_running_as_system() {
+                shell_execute_runas(&target, &launch_args)?;
+            } else {
+                return Err(format!("启动更新安装程序失败: {e}"));
+            }
+        }
     }
 
     send_phase(status_tx, "restarting", 98, &asset.version);
     // Give QUIC control stream a moment to flush `restarting` before setup stops Qlink processes.
-    std::thread::sleep(Duration::from_millis(550));
-
-    let mut cmd = Command::new(&target);
-    cmd.args(&launch_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Err(e) = cmd.spawn() {
-        if e.raw_os_error() == Some(740) {
-            shell_execute_runas(&target, &launch_args)?;
-        } else {
-            return Err(format!("启动更新安装程序失败: {e}"));
-        }
+    std::thread::sleep(Duration::from_millis(350));
+    if !crate::service_win::is_running_as_system() {
+        // Non-service elevated/portable host is not stopped by `sc stop QlinkHostService`;
+        // exit promptly after returning so the detached updater can replace `bin\qlink-host-win.exe`.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(800));
+            std::process::exit(0);
+        });
     }
     Ok(())
 }
@@ -1436,5 +1624,61 @@ mod tests {
         assert!(looks_like_html(b"  \r\n<html><head><title>Blocked</title></head>"));
         assert!(!looks_like_html(b"MZ\x90\x00\x03\x00\x00\x00"));
         assert!(!looks_like_html(b"{\"version\":\"2.3.0\"}"));
+    }
+
+    #[test]
+    fn c2_last_update_result_read_compacts_valid_json_and_ignores_invalid() {
+        let dir = std::env::temp_dir().join(format!("qlink-upd-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert_eq!(read_last_update_result_from(&missing), "");
+
+        let valid = dir.join("last-update-result.json");
+        std::fs::write(&valid, "{\n  \"ok\": true,\n  \"version\": \"2.3.2\",\n  \"ts\": 1735523952\n}").unwrap();
+        let compact = read_last_update_result_from(&valid);
+        assert!(compact.contains("\"ok\":true"));
+        assert!(compact.contains("\"version\":\"2.3.2\""));
+        assert!(!compact.contains('\n'));
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "not-json").unwrap();
+        assert_eq!(read_last_update_result_from(&bad), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c2_build_headless_update_args_includes_required_flags() {
+        let sha = "a".repeat(64);
+        let dir = std::path::PathBuf::from(r"C:\Program Files\Qlink");
+        let args = build_headless_update_args(Some(&dir), "2.3.2", Some(&sha));
+        assert!(args.contains(&"--headless-update".to_string()));
+        assert!(args.contains(&"--relaunch".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--install-dir", r"C:\Program Files\Qlink"]));
+        assert!(args.windows(2).any(|w| w == ["--expected-version", "2.3.2"]));
+        assert!(args.windows(2).any(|w| w == ["--sha256", sha.as_str()]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_updater_spawn_flags_order_and_exclusivity() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let attempts = updater_spawn_flag_attempts();
+        assert_eq!(
+            attempts[0],
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(attempts[1], DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        assert_eq!(attempts[2], CREATE_NEW_PROCESS_GROUP);
+        // DETACHED_PROCESS must never be combined with CREATE_NO_WINDOW on Win32.
+        for f in attempts {
+            assert_eq!(f & CREATE_NO_WINDOW, 0);
+        }
     }
 }

@@ -2073,6 +2073,331 @@ pub unsafe extern "C" fn qlink_host_set_policy_flags(
     }
 }
 
+const PURE_FILE_HOST_P2P_GRACE_MS: u64 = 3000;
+
+fn pure_file_host_app_version() -> String {
+    option_env!("QLINK_APP_VERSION")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("2.3.2")
+        .to_string()
+}
+
+struct ActivePureFilePeer {
+    id: u64,
+    conn: quinn::Connection,
+    task: tokio::task::AbortHandle,
+}
+
+#[derive(Default)]
+struct PureFilePeerRegistry {
+    stopped: bool,
+    next_id: u64,
+    peers: Vec<ActivePureFilePeer>,
+}
+
+impl PureFilePeerRegistry {
+    fn shutdown_all(&mut self) -> Vec<ActivePureFilePeer> {
+        self.stopped = true;
+        std::mem::take(&mut self.peers)
+    }
+}
+
+/// Lightweight pure-file P2P QUIC host handle for Phone ↔ Phone direct file transfer (C8.1).
+/// Strictly sandboxed to `file_root`, zero screen capture, zero audio/input, zero Aliyun file-body relay.
+pub(crate) struct PureFileHostHandle {
+    hub_ws_url: String,
+    file_root: std::path::PathBuf,
+    agent_task: tokio::task::JoinHandle<()>,
+    accept_task: tokio::task::JoinHandle<()>,
+    active_peers: Arc<Mutex<PureFilePeerRegistry>>,
+}
+
+impl PureFileHostHandle {
+    pub(crate) fn matches(&self, hub_ws_url: &str, file_root: &std::path::Path) -> bool {
+        self.hub_ws_url == hub_ws_url
+            && self.file_root == file_root
+            && !self.agent_task.is_finished()
+            && !self.accept_task.is_finished()
+    }
+
+    fn shutdown(&self) {
+        self.accept_task.abort();
+        self.agent_task.abort();
+        let active = {
+            let mut reg = self.active_peers.lock().unwrap_or_else(|e| e.into_inner());
+            reg.shutdown_all()
+        };
+        for entry in active {
+            entry.conn.close(0u32.into(), b"file_host_disabled");
+            entry.task.abort();
+        }
+    }
+
+    pub(crate) fn stop(self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for PureFileHostHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn handle_pure_file_peer(
+    mut peer: HostPeer,
+    file_root: std::path::PathBuf,
+    os_name: String,
+) {
+    let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut got_hello = false;
+    while !got_hello {
+        let rem = hello_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            peer.close();
+            return;
+        }
+        match tokio::time::timeout(rem, peer.recv_control()).await {
+            Ok(Some(msg)) => {
+                if matches!(msg.payload, Some(ControlPayload::Hello(_))) {
+                    got_hello = true;
+                }
+            }
+            _ => {
+                peer.close();
+                return;
+            }
+        }
+    }
+
+    let app_version = pure_file_host_app_version();
+
+    // Strictly reject non-tools_only (remote desktop/screen-control) connections so viewers
+    // receive an immediate error instead of `auth_accepted: true` followed by a black screen.
+    if !qlink_net::identity::is_file_tools_connection(&peer.conn) {
+        let _ = peer
+            .send_control(ControlMessage {
+                seq: 1,
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::HostStatus(HostStatus {
+                    auth_accepted: false,
+                    auth_message: "对方设备当前仅开启纯文件传输，不支持远程控制画面".into(),
+                    host_app_version: app_version,
+                    host_os_platform: os_name,
+                    ..Default::default()
+                })),
+            })
+            .await;
+        peer.close();
+        return;
+    }
+
+    // Strictly require same-account identity for unattended phone-to-phone file sharing.
+    if !peer.same_account {
+        let _ = peer
+            .send_control(ControlMessage {
+                seq: 1,
+                ts_ms: now_ms(),
+                payload: Some(ControlPayload::HostStatus(HostStatus {
+                    auth_accepted: false,
+                    auth_message: "仅支持同账号设备纯 P2P 文件直连".into(),
+                    host_app_version: app_version,
+                    host_os_platform: os_name,
+                    ..Default::default()
+                })),
+            })
+            .await;
+        peer.close();
+        return;
+    }
+
+    let file_caps = qlink_proto::capability::PRESET_FILE_ONLY;
+    let perms = qlink_tools::SessionToolPermissions::new_with_caps(
+        file_caps,
+        false,
+        peer.viewer_device_id.clone(),
+    );
+    perms.attach_external_mask(peer.capability_mask());
+
+    let mut ctrl_seq: u64 = 1;
+    let initial_status = HostStatus {
+        auth_accepted: true,
+        auth_message: "ok".into(),
+        protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
+        assigned_role: SessionRole::Viewer as i32,
+        host_app_version: app_version.clone(),
+        host_os_platform: os_name.clone(),
+        capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+            granted_caps_mask: file_caps,
+            grant_epoch: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if peer
+        .send_control(ControlMessage {
+            seq: ctrl_seq,
+            ts_ms: now_ms(),
+            payload: Some(ControlPayload::HostStatus(initial_status)),
+        })
+        .await
+        .is_err()
+    {
+        peer.close();
+        return;
+    }
+    ctrl_seq += 1;
+
+    // Pure file-only dispatcher: strictly sandboxed to `file_root`, zero video/audio/input!
+    let tool_ctx = qlink_tools::ToolHostContext::default()
+        .with_session_permissions(perms)
+        .with_file_root(file_root);
+    let _aux_guard = AbortOnDrop(qlink_tools::spawn_host_tool_dispatcher_with_media(
+        peer.conn.clone(),
+        Arc::new(tool_ctx),
+        None,
+        None,
+    ));
+
+    let mut epoch: u64 = 1;
+    while let Some(msg) = peer.recv_control().await {
+        if matches!(msg.payload, Some(ControlPayload::BindBulk(_))) {
+            epoch += 1;
+            let _ = peer
+                .send_control(ControlMessage {
+                    seq: ctrl_seq,
+                    ts_ms: now_ms(),
+                    payload: Some(ControlPayload::HostStatus(HostStatus {
+                        auth_accepted: true,
+                        auth_message: "bind_bulk_ok".into(),
+                        protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
+                        assigned_role: SessionRole::Viewer as i32,
+                        host_app_version: app_version.clone(),
+                        host_os_platform: os_name.clone(),
+                        capabilities: Some(qlink_proto::control::NegotiatedCapabilities {
+                            granted_caps_mask: file_caps,
+                            grant_epoch: epoch,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                })
+                .await;
+            ctrl_seq += 1;
+        }
+    }
+    peer.close();
+}
+
+pub(crate) fn start_pure_file_host(
+    rt: &tokio::runtime::Handle,
+    identity: DeviceIdentity,
+    hub_ws_url: String,
+    file_root: std::path::PathBuf,
+    stun_addr: Option<String>,
+    device_name: String,
+    os_name: String,
+) -> anyhow::Result<PureFileHostHandle> {
+    if hub_ws_url.trim().is_empty() {
+        anyhow::bail!("missing hub_ws_url");
+    }
+    if file_root.as_os_str().is_empty() || file_root.to_string_lossy().contains('\0') {
+        anyhow::bail!("invalid file_root");
+    }
+    std::fs::create_dir_all(&file_root)?;
+    if !file_root.is_dir() {
+        anyhow::bail!("file_root is not a directory");
+    }
+    if let Some(ref stun) = stun_addr {
+        tracing::debug!(stun = %stun, "pure_file_host custom stun hint noted");
+    }
+
+    let (peer_tx, mut peer_rx) = mpsc::channel::<HostPeer>(16);
+    let cfg = HostAgentConfig {
+        hub_ws_url: hub_ws_url.clone(),
+        hostname: device_name,
+        os_name: os_name.clone(),
+        p2p_grace: Duration::from_millis(PURE_FILE_HOST_P2P_GRACE_MS),
+    };
+    let agent_task = rt.spawn(async move {
+        if let Err(e) = qlink_core::host::run_host_agent(identity, cfg, peer_tx).await {
+            tracing::warn!(error = %e, "pure_file_host agent exited");
+        }
+    });
+
+    let active_peers = Arc::new(Mutex::new(PureFilePeerRegistry::default()));
+    let peers_for_accept = Arc::clone(&active_peers);
+    let root_for_accept = file_root.clone();
+    let os_for_accept = os_name;
+    let rt_accept = rt.clone();
+    let accept_task = rt.spawn(async move {
+        while let Some(peer) = peer_rx.recv().await {
+            let conn = peer.conn.clone();
+            let peer_id = {
+                let mut reg = peers_for_accept.lock().unwrap_or_else(|e| e.into_inner());
+                if reg.stopped {
+                    drop(reg);
+                    conn.close(0u32.into(), b"file_host_disabled");
+                    peer.close();
+                    break;
+                }
+                reg.next_id = reg.next_id.wrapping_add(1);
+                reg.next_id
+            };
+            let root = root_for_accept.clone();
+            let os = os_for_accept.clone();
+            let peers_cleanup = Arc::clone(&peers_for_accept);
+            let handle = rt_accept.spawn(async move {
+                struct PeerUnregisterGuard {
+                    registry: Arc<Mutex<PureFilePeerRegistry>>,
+                    id: u64,
+                }
+                impl Drop for PeerUnregisterGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut reg) = self.registry.lock() {
+                            reg.peers.retain(|p| p.id != self.id);
+                        }
+                    }
+                }
+                let _unregister = PeerUnregisterGuard {
+                    registry: peers_cleanup,
+                    id: peer_id,
+                };
+                handle_pure_file_peer(peer, root, os).await;
+            });
+
+            let mut reg = peers_for_accept.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.stopped {
+                drop(reg);
+                handle.abort();
+                conn.close(0u32.into(), b"file_host_disabled");
+                break;
+            }
+            reg.peers.retain(|p| !p.task.is_finished());
+            reg.peers.push(ActivePureFilePeer {
+                id: peer_id,
+                conn,
+                task: handle.abort_handle(),
+            });
+        }
+    });
+
+    Ok(PureFileHostHandle {
+        hub_ws_url,
+        file_root,
+        agent_task,
+        accept_task,
+        active_peers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2418,5 +2743,90 @@ mod tests {
         );
         assert_eq!(evt_off["route"], "RelayBackup");
         assert_eq!(evt_off["sliding_rlnc_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn pure_file_host_stop_closes_active_quic_connections_and_aborts_tasks() {
+        assert_eq!(PURE_FILE_HOST_P2P_GRACE_MS, 3000);
+        let ver = pure_file_host_app_version();
+        assert!(!ver.is_empty() && ver != "0.1.0");
+
+        let server_id = qlink_net::identity::DeviceIdentity::generate();
+        let client_id = qlink_net::identity::DeviceIdentity::generate();
+        let server_cfg = server_id
+            .quic_bulk_server_config_with_mtu_and_profile_and_cc(
+                Some(client_id.public_key_bytes()),
+                1200,
+                None,
+            )
+            .unwrap();
+        let client_cfg = client_id
+            .quic_bulk_client_config_with_mtu(Some(server_id.public_key_bytes()), 1200)
+            .unwrap();
+        let server_ep = quinn::Endpoint::server(
+            server_cfg,
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        )
+        .unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let client_ep =
+            quinn::Endpoint::client("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                .unwrap();
+
+        let (server_conn, client_conn) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect_with(client_cfg, server_addr, "qlink-peer")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+        assert!(qlink_net::identity::is_file_tools_connection(&server_conn));
+
+        let peer_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let agent_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let accept_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let active_peers = Arc::new(Mutex::new(PureFilePeerRegistry::default()));
+        {
+            let mut reg = active_peers.lock().unwrap();
+            reg.peers.push(ActivePureFilePeer {
+                id: 1,
+                conn: server_conn.clone(),
+                task: peer_task.abort_handle(),
+            });
+        }
+
+        let handle = PureFileHostHandle {
+            hub_ws_url: "ws://127.0.0.1:0".into(),
+            file_root: std::env::temp_dir(),
+            agent_task,
+            accept_task,
+            active_peers: Arc::clone(&active_peers),
+        };
+        handle.stop();
+
+        // Peer handler task must be aborted and remote client connection closed with `file_host_disabled`.
+        let join_err = peer_task.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+        let close_reason = tokio::time::timeout(Duration::from_secs(3), client_conn.closed())
+            .await
+            .expect("client must observe QUIC close promptly after PureFileHostHandle::stop");
+        match close_reason {
+            quinn::ConnectionError::ApplicationClosed(app) => {
+                assert_eq!(app.reason.as_ref(), b"file_host_disabled");
+            }
+            other => panic!("expected ApplicationClosed(file_host_disabled), got {other:?}"),
+        }
+        assert!(active_peers.lock().unwrap().stopped);
+        assert!(active_peers.lock().unwrap().peers.is_empty());
     }
 }

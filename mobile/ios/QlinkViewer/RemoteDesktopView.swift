@@ -108,30 +108,30 @@ private enum IOSDeviceHardwareCollector {
     }
 
     @MainActor
-    static let cachedHardware: DeviceHardware = {
+    private static let cachedStaticMeta: (model: String, chip: String, ramGb: Int, osVer: String) = {
         let machine = machineIdentifier()
         let (model, chip) = modelAndChip(for: machine)
         let ramGb = max(1, Int(round(Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0)))
+        let osVer = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        return (model, chip, ramGb, osVer)
+    }()
+
+    @MainActor
+    static func collectHardware() -> DeviceHardware {
+        let meta = cachedStaticMeta
         let nb = UIScreen.main.nativeBounds
         let w = Int(round(nb.width))
         let h = Int(round(nb.height))
         let hz = max(60, UIScreen.main.maximumFramesPerSecond)
         let screen = "\(w)×\(h) · \(hz)Hz"
-        let osVer = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
-        let lanIp = lanIpAddress()
         return DeviceHardware(
-            cpu: chip,
-            gpu: model,
-            ram_gb: ramGb,
-            os_version: osVer,
+            cpu: meta.chip,
+            gpu: meta.model,
+            ram_gb: meta.ramGb,
+            os_version: meta.osVer,
             screen: screen,
-            lan_ip: lanIp
+            lan_ip: lanIpAddress()
         )
-    }()
-
-    @MainActor
-    static func collectHardware() -> DeviceHardware {
-        cachedHardware
     }
 
     @MainActor
@@ -185,13 +185,17 @@ struct RemoteDesktopView: View {
     @AppStorage("qlink_v2_auto_check_update") private var autoCheckUpdate = true
 
     @State private var currentUser: AccountUser?
-    @State private var devices: [AccountDevice] = []
-    @State private var hasLoadedOnce = false
+    @State private var devices: [AccountDevice] = RemoteDesktopView.loadCachedDevicesIfAuthenticated()
+    @State private var hasLoadedOnce = !RemoteDesktopView.loadCachedDevicesIfAuthenticated().isEmpty
     @State private var refreshing = false
+    @State private var showLaunchSplash = true
+    @State private var launchSplashOpacity: Double = 1.0
     private let refreshFlight = RefreshFlightFlag()
     @State private var toastMsg: String?
 
     @State private var activeTab = 0 // 0=设备 1=协助 2=文件 3=我的
+    @State private var profileSubPageActive = false
+    @State private var coldStartResumeSession: IOSLastActiveSession? = RemoteSessionStore.loadLastActiveSession(maxAgeSec: 15 * 60)
     @State private var selectedDevice: AccountDevice?
     @State private var showQrScanner = false
     @State private var pendingQrAuth: QrScanInfo?
@@ -199,9 +203,11 @@ struct RemoteDesktopView: View {
     // Active remote desktop session state
     @State private var activeTargetId: String?
     @State private var activeTargetName = ""
+    @State private var activeTargetOsName = ""
     @State private var activeViewOnly = false
     @State private var audioMuted = false
-    @State private var allowPureRelay = true
+    @State private var allowPureRelay = false
+    @State private var allowCfRelay = false
     /// Per-session only relay optimization (always defaults to false = Direct/P2P, auto-resets on exit!)
     @State private var sessionRelayBoost = false
     @State private var controlLeaseTask: Task<Void, Never>? = nil
@@ -225,6 +231,7 @@ struct RemoteDesktopView: View {
                     hubWsUrl: HubAccountClient.httpToWs(hubHttp),
                     targetId: targetId,
                     targetName: activeTargetName,
+                    targetOsName: activeTargetOsName,
                     store: remoteStore,
                     onToggleAudioOutput: { enabled in
                         audioMuted = !enabled
@@ -236,9 +243,22 @@ struct RemoteDesktopView: View {
                             title: activeTargetName,
                             viewOnly: remoteStore.viewOnly,
                             muteOverride: !remoteStore.soundEnabled,
-                            forceRelayOverride: false,
+                            forceRelayOverride: nil,
                             relayAssistOverride: useRelayAssist,
-                            preserveAssistCode: true
+                            preserveAssistCode: true,
+                            isAssist: remoteStore.isAssistSession
+                        )
+                    },
+                    onForceRelayReconnect: {
+                        startRemoteSession(
+                            targetId: targetId,
+                            title: activeTargetName,
+                            viewOnly: remoteStore.viewOnly,
+                            muteOverride: !remoteStore.soundEnabled,
+                            forceRelayOverride: true,
+                            relayAssistOverride: false,
+                            preserveAssistCode: true,
+                            isAssist: remoteStore.isAssistSession
                         )
                     },
                     onExit: { exitRemoteSession() }
@@ -315,7 +335,8 @@ struct RemoteDesktopView: View {
                                     viewOnly: viewOnly,
                                     muteOverride: muteOverride,
                                     forceRelayOverride: relayOverride,
-                                    launchAppTarget: launchAppTarget
+                                    launchAppTarget: launchAppTarget,
+                                    isAssist: false
                                 )
                             },
                             onToggleFavorite: {
@@ -377,7 +398,8 @@ struct RemoteDesktopView: View {
                                     targetId: tDev.device_id,
                                     title: tDev.displayLabel,
                                     viewOnly: false,
-                                    forceTakeover: true
+                                    forceTakeover: true,
+                                    isAssist: false
                                 )
                             }
                         } message: { tDev in
@@ -456,7 +478,7 @@ struct RemoteDesktopView: View {
                                 case "files":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailFileTarget = mDev }
                                 case "viewOnly":
-                                    if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true) }
+                                    if mDev.online { startRemoteSession(targetId: mDev.device_id, title: mDev.displayLabel, viewOnly: true, isAssist: false) }
                                     else { showToast("设备当前离线") }
                                 case "terminal":
                                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) { detailTerminalTarget = mDev }
@@ -602,6 +624,15 @@ struct RemoteDesktopView: View {
                 .allowsHitTesting(false)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            // Pixel-matched native launch handoff overlay: zero artificial sleep,
+            // dismisses as soon as QlinkBridge core init finishes (with a 450ms hard ceiling).
+            if showLaunchSplash {
+                QlinkLaunchSplashOverlay()
+                    .opacity(launchSplashOpacity)
+                    .allowsHitTesting(launchSplashOpacity > 0.5)
+                    .zIndex(999)
+            }
         }
         .applyRoundedFont()
         .preferredColorScheme((activeTargetId != nil && !remoteStore.showFileTransferModal) ? .dark : .light)
@@ -617,6 +648,11 @@ struct RemoteDesktopView: View {
         }
         .onAppear {
             Self.applyWindowInterfaceStyle(dark: activeTargetId != nil && !remoteStore.showFileTransferModal)
+            coldStartResumeSession = RemoteSessionStore.loadLastActiveSession(maxAgeSec: 15 * 60)
+            remoteStore.allowPureRelay = allowPureRelay
+            remoteStore.allowCfRelay = allowCfRelay
+            bridge.setAllowPureRelay(allowPureRelay)
+            bridge.setAllowCfRelay(allowCfRelay)
             let trimmed = hubHttp.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.contains("workers.dev") || trimmed.contains("typeflow.l.cd/api/qlink") || trimmed.contains("hub.qlinkapp.top:8443") {
                 hubHttp = HubAccountClient.defaultHubHttp
@@ -626,30 +662,65 @@ struct RemoteDesktopView: View {
             remoteStore.micActive = false
             bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
         }
+        .task {
+            guard showLaunchSplash else { return }
+            let startNs = DispatchTime.now().uptimeNanoseconds
+            let maxWaitNs: UInt64 = 450_000_000
+            while !bridge.isCoreReady {
+                if DispatchTime.now().uptimeNanoseconds &- startNs >= maxWaitNs {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+            // Yield one frame so SwiftUI commits the real Home layout underneath before crossfading.
+            await Task.yield()
+            withAnimation(.easeOut(duration: 0.18)) {
+                launchSplashOpacity = 0
+            }
+            try? await Task.sleep(nanoseconds: 190_000_000)
+            showLaunchSplash = false
+        }
         .task(id: "\(hubHttp)|\(authToken)|\(activeTargetId ?? "")") {
             guard !authToken.isEmpty, activeTargetId == nil else { return }
-            do {
-                let fresh = try await HubAccountClient.me(hubHttp: hubHttp, token: authToken)
+            // Parallel bootstrap: run /me, /health, and /devices concurrently at t=0ms
+            // instead of a 3-RTT serial waterfall.
+            let currentHub = hubHttp
+            let currentToken = authToken
+            let meTask = Task { try await HubAccountClient.me(hubHttp: currentHub, token: currentToken) }
+            let healthTask = Task { try? await HubAccountClient.health(hubHttp: currentHub) }
+            let initialDevicesTask = Task { await refreshDevices(silent: !devices.isEmpty) }
+            defer {
+                meTask.cancel()
+                healthTask.cancel()
+                initialDevicesTask.cancel()
+            }
+
+            if let h = await healthTask.value {
+                let allow = h.allow_pure_relay ?? false
+                let allowCf = h.allow_cf_relay ?? false
+                allowPureRelay = allow
+                allowCfRelay = allowCf
+                remoteStore.allowPureRelay = allow
+                remoteStore.allowCfRelay = allowCf
+                bridge.setAllowPureRelay(allow)
+                bridge.setAllowCfRelay(allowCf)
+                if !allow && forceRelay { forceRelay = false }
+            }
+            switch await meTask.result {
+            case .success(let fresh):
                 currentUser = fresh
                 savedDisplayName = fresh.display_name
                 savedUsername = fresh.username
                 savedBio = fresh.bio ?? ""
                 savedAvatar = fresh.avatar ?? ""
-            } catch let nsErr as NSError where nsErr.code == 401 {
-                logout()
-                showToast("服务器已更新，请重新登录")
-                return
-            } catch {
-                // Keep retrying silently on transient network hiccup
+            case .failure(let err):
+                if (err as NSError).code == 401 {
+                    logout()
+                    showToast("服务器已更新，请重新登录")
+                    return
+                }
             }
-            if let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
-                let allow = h.allow_pure_relay ?? true
-                allowPureRelay = allow
-                remoteStore.allowPureRelay = allow
-                bridge.setAllowPureRelay(allow)
-                if !allow && forceRelay { forceRelay = false }
-            }
-            await refreshDevices(silent: false)
+            _ = await initialDevicesTask.value
             var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
@@ -657,10 +728,14 @@ struct RemoteDesktopView: View {
                 tick += 1
                 await refreshDevices(silent: true)
                 if tick % 6 == 0, let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
-                    let allow = h.allow_pure_relay ?? true
+                    let allow = h.allow_pure_relay ?? false
+                    let allowCf = h.allow_cf_relay ?? false
                     allowPureRelay = allow
+                    allowCfRelay = allowCf
                     remoteStore.allowPureRelay = allow
+                    remoteStore.allowCfRelay = allowCf
                     bridge.setAllowPureRelay(allow)
+                    bridge.setAllowCfRelay(allowCf)
                     if !allow && forceRelay { forceRelay = false }
                 }
             }
@@ -710,11 +785,17 @@ struct RemoteDesktopView: View {
             await MobileFileAgent.runLoop(
                 hubHttp: hubHttp,
                 token: authToken,
-                deviceId: bridge.localDeviceId
+                deviceId: bridge.localDeviceId,
+                bridge: bridge
             )
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") {
+            if phase == .active, activeTargetId == nil {
+                coldStartResumeSession = RemoteSessionStore.loadLastActiveSession(maxAgeSec: 15 * 60)
+                if !authToken.isEmpty {
+                    Task { await refreshDevices(silent: true) }
+                }
+            } else if phase == .background, !authToken.isEmpty, bridge.localDeviceId.hasPrefix("QL-") {
                 let hub = hubHttp
                 let tok = authToken
                 let devId = bridge.localDeviceId
@@ -813,7 +894,8 @@ struct RemoteDesktopView: View {
             refreshFlight.inFlight = false
             if !silent && refreshing { refreshing = false }
         }
-        _ = await ensureDeviceBound()
+        // Run bind asynchronously so listing devices never stalls behind a serial bind RTT.
+        Task { _ = await ensureDeviceBound() }
         do {
             let now = Date()
             recentlyRemovedDeviceIds = recentlyRemovedDeviceIds.filter { $0.value > now }
@@ -837,6 +919,7 @@ struct RemoteDesktopView: View {
             if devices != list {
                 devices = list
             }
+            Self.saveCachedDevices(list)
             hasLoadedOnce = true
             if let cur = selectedDevice {
                 if let updated = list.first(where: { $0.device_id == cur.device_id }) {
@@ -960,7 +1043,8 @@ struct RemoteDesktopView: View {
         assistCode: String? = nil,
         preserveAssistCode: Bool = false,
         launchAppTarget: String? = nil,
-        forceTakeover: Bool = false
+        forceTakeover: Bool = false,
+        isAssist: Bool = false
     ) {
         let hub = hubHttp
         let tok = authToken
@@ -996,13 +1080,19 @@ struct RemoteDesktopView: View {
                 }
             }
 
-            if forceRelayOverride == true && !allowPureRelay {
+            let canUseRelay = allowPureRelay || allowCfRelay
+            if forceRelayOverride == true && !canUseRelay {
                 showToast("中转服务维护中，暂不可用")
                 return
             }
             // Strictly separate Forced Relay (Settings `forceRelay` / explicit override) from
             // Relay-Assisted P2P ("优化连接" in-session drawer toggle).
-            let effectiveForceRelay = allowPureRelay ? (forceRelayOverride ?? forceRelay) : false
+            let effectiveForceRelay: Bool
+            if let override = forceRelayOverride {
+                effectiveForceRelay = override && canUseRelay
+            } else {
+                effectiveForceRelay = allowPureRelay && forceRelay
+            }
             let effectiveRelayAssist = (relayAssistOverride ?? false) && !effectiveForceRelay
             if !effectiveForceRelay {
                 permissionsManager.probeLocalNetworkIfNeeded()
@@ -1011,6 +1101,10 @@ struct RemoteDesktopView: View {
             remoteStore.isExiting = false
             remoteStore.micActive = false
             bridge.setMicCaptureEnabled(false)
+            let resolvedTargetOs = devices.first(where: { $0.device_id == targetId })?.os_name ?? ""
+            if !resolvedTargetOs.isEmpty || activeTargetId != targetId {
+                activeTargetOsName = resolvedTargetOs
+            }
             activeTargetId = targetId
             activeTargetName = title
             activeViewOnly = viewOnly
@@ -1023,8 +1117,13 @@ struct RemoteDesktopView: View {
             if !preserveAssistCode {
                 bridge.setAssistCode(assistCode ?? "")
             }
+            let effectiveAssistSession = preserveAssistCode
+                ? (remoteStore.isAssistSession || isAssist)
+                : (isAssist || !(assistCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
             remoteStore.loadQualityMemory(for: targetId)
+            remoteStore.isAssistSession = effectiveAssistSession
             remoteStore.allowPureRelay = allowPureRelay
+            remoteStore.allowCfRelay = allowCfRelay
             remoteStore.viewOnly = viewOnly
             remoteStore.soundEnabled = !muted
             remoteStore.forceRelayBoost = effectiveRelayAssist
@@ -1038,9 +1137,13 @@ struct RemoteDesktopView: View {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             let wsUrl = HubAccountClient.httpToWs(hub)
             IOSRecentConnectionStore.record(deviceId: targetId, alias: title, assistCode: assistCode)
+            if !effectiveAssistSession {
+                RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: title)
+            }
+            coldStartResumeSession = nil
             bridge.setSenderName(ctrlName)
             bridge.setForceTakeover(forceTakeover)
-            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist, allowPureRelay: allowPureRelay)
+            bridge.connect(hubUrl: wsUrl, targetId: targetId, forceRelay: effectiveForceRelay, relayAssist: effectiveRelayAssist, allowPureRelay: allowPureRelay, allowCfRelay: allowCfRelay)
 
             // Maintain exclusive control lease & listen for incoming nudge capsules ("C 想控制此设备")
             // Keep heartbeating while session view is open (never permanently abort on transient reconnect!).
@@ -1090,6 +1193,8 @@ struct RemoteDesktopView: View {
     }
 
     private func exitRemoteSession() {
+        RemoteSessionStore.clearLastActiveSession()
+        coldStartResumeSession = nil
         controlLeaseTask?.cancel()
         controlLeaseTask = nil
         if let prevTarget = activeTargetId, !authToken.isEmpty, !bridge.localDeviceId.isEmpty {
@@ -1185,14 +1290,22 @@ struct RemoteDesktopView: View {
                         refreshing: refreshing,
                         nudgingDeviceId: nudgingDeviceId,
                         permissionsManager: permissionsManager,
-                        onRefresh: { Task { await refreshDevices(silent: false) } },
+                        resumeSession: coldStartResumeSession,
+                        onDismissResume: {
+                            RemoteSessionStore.clearLastActiveSession()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                coldStartResumeSession = nil
+                            }
+                        },
+                        onRefresh: { await refreshDevices(silent: false) },
                         onSelect: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                                 selectedDevice = dev
                             }
+                            Task { await refreshDevices(silent: true) }
                         },
                         onQuickConnect: { dev in
-                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
+                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false, isAssist: false)
                         },
                         onNudge: { dev in nudgeDevice(dev) },
                         onDelete: { dev in
@@ -1215,7 +1328,7 @@ struct RemoteDesktopView: View {
                         localDeviceId: bridge.localDeviceId,
                         permissionsManager: permissionsManager,
                         onConnectPartner: { pid, code in
-                            startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
+                            startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code, isAssist: true)
                         },
                         onOpenDevice: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -1254,6 +1367,7 @@ struct RemoteDesktopView: View {
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
                         allowPureRelay: allowPureRelay,
+                        allowCfRelay: allowCfRelay,
                         defaultMuted: $defaultMuted,
                         keepScreenAwake: $keepScreenAwake,
                         showHud: $showHud,
@@ -1263,6 +1377,11 @@ struct RemoteDesktopView: View {
                             remoteStore.allowPureRelay = allow
                             bridge.setAllowPureRelay(allow)
                             if !allow && forceRelay { forceRelay = false }
+                        },
+                        onAllowCfRelayChanged: { allow in
+                            allowCfRelay = allow
+                            remoteStore.allowCfRelay = allow
+                            bridge.setAllowCfRelay(allow)
                         },
                         onUserUpdated: { updated, newTok in
                             currentUser = updated
@@ -1284,14 +1403,18 @@ struct RemoteDesktopView: View {
                         updateManager: updateManager,
                         permissionsManager: permissionsManager,
                         autoCheckUpdate: $autoCheckUpdate,
+                        onSubPageActiveChanged: { active in
+                            profileSubPageActive = active
+                        },
                         onToast: showToast,
                         onLogout: logout
                     )
                 }
+                .toolbar(profileSubPageActive ? .hidden : .visible, for: .tabBar)
             }
         }
         .tint(qBrandBlue)
-        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabBarMinimizeBehavior(.never)
     }
     #endif
 
@@ -1307,14 +1430,22 @@ struct RemoteDesktopView: View {
                         refreshing: refreshing,
                         nudgingDeviceId: nudgingDeviceId,
                         permissionsManager: permissionsManager,
-                        onRefresh: { Task { await refreshDevices(silent: false) } },
+                        resumeSession: coldStartResumeSession,
+                        onDismissResume: {
+                            RemoteSessionStore.clearLastActiveSession()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                coldStartResumeSession = nil
+                            }
+                        },
+                        onRefresh: { await refreshDevices(silent: false) },
                         onSelect: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                                 selectedDevice = dev
                             }
+                            Task { await refreshDevices(silent: true) }
                         },
                         onQuickConnect: { dev in
-                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false)
+                            startRemoteSession(targetId: dev.device_id, title: dev.displayLabel, viewOnly: false, isAssist: false)
                         },
                         onNudge: { dev in nudgeDevice(dev) },
                         onDelete: { dev in
@@ -1332,7 +1463,7 @@ struct RemoteDesktopView: View {
                         localDeviceId: bridge.localDeviceId,
                         permissionsManager: permissionsManager,
                         onConnectPartner: { pid, code in
-                            startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code)
+                            startRemoteSession(targetId: pid, title: pid, viewOnly: false, assistCode: code, isAssist: true)
                         },
                         onOpenDevice: { dev in
                             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -1361,6 +1492,7 @@ struct RemoteDesktopView: View {
                         hubHttp: $hubHttp,
                         forceRelay: $forceRelay,
                         allowPureRelay: allowPureRelay,
+                        allowCfRelay: allowCfRelay,
                         defaultMuted: $defaultMuted,
                         keepScreenAwake: $keepScreenAwake,
                         showHud: $showHud,
@@ -1370,6 +1502,11 @@ struct RemoteDesktopView: View {
                             remoteStore.allowPureRelay = allow
                             bridge.setAllowPureRelay(allow)
                             if !allow && forceRelay { forceRelay = false }
+                        },
+                        onAllowCfRelayChanged: { allow in
+                            allowCfRelay = allow
+                            remoteStore.allowCfRelay = allow
+                            bridge.setAllowCfRelay(allow)
                         },
                         onUserUpdated: { updated, newTok in
                             currentUser = updated
@@ -1387,23 +1524,53 @@ struct RemoteDesktopView: View {
                         updateManager: updateManager,
                         permissionsManager: permissionsManager,
                         autoCheckUpdate: $autoCheckUpdate,
+                        onSubPageActiveChanged: { active in
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                profileSubPageActive = active
+                            }
+                        },
                         onToast: showToast,
                         onLogout: logout
                     )
                 }
             }
-            .padding(.bottom, 82)
+            .padding(.bottom, (activeTab == 3 && profileSubPageActive) ? 0 : 82)
             // No crossfade animation on tab content Group: eliminates overlapping text ghosting
             // ("远程协文件传输" / "可控设备 协助") while keeping the Dock glass lens spring buttery smooth!
 
-            IOSLiquidGlassTabBar(activeTab: activeTab) { idx in
-                activeTab = idx
+            if !(activeTab == 3 && profileSubPageActive) {
+                IOSLiquidGlassTabBar(activeTab: activeTab) { idx in
+                    activeTab = idx
+                }
+                .frame(maxWidth: QlinkOrientationManager.isPad ? 440 : .infinity)
+                .padding(.horizontal, 18)
+                .padding(.bottom, QlinkOrientationManager.isPad ? 14 : 12)
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .frame(maxWidth: QlinkOrientationManager.isPad ? 440 : .infinity)
-            .padding(.horizontal, 18)
-            .padding(.bottom, QlinkOrientationManager.isPad ? 14 : 12)
-            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
+    }
+
+    private static let cachedDevicesDefaultsKey = "qlink_v2_cached_devices_v1"
+
+    private static func loadCachedDevicesIfAuthenticated() -> [AccountDevice] {
+        let token = UserDefaults.standard.string(forKey: "qlink_v2_auth_token") ?? ""
+        guard !token.isEmpty,
+              let data = UserDefaults.standard.data(forKey: cachedDevicesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([AccountDevice].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveCachedDevices(_ list: [AccountDevice]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: cachedDevicesDefaultsKey)
+        }
+    }
+
+    private static func clearCachedDevices() {
+        UserDefaults.standard.removeObject(forKey: cachedDevicesDefaultsKey)
     }
 
     private static func applyWindowInterfaceStyle(dark: Bool) {
@@ -1425,7 +1592,9 @@ struct RemoteDesktopView: View {
             }
         }
         exitRemoteSession()
+        Self.clearCachedDevices()
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            profileSubPageActive = false
             selectedDevice = nil
             pendingQrAuth = nil
             showQrScanner = false
@@ -2368,7 +2537,9 @@ private struct IOSControllableDevicesTab: View {
     let refreshing: Bool
     var nudgingDeviceId: String? = nil
     @ObservedObject var permissionsManager: SystemPermissionsManager
-    let onRefresh: () -> Void
+    var resumeSession: IOSLastActiveSession? = nil
+    var onDismissResume: (() -> Void)? = nil
+    let onRefresh: () async -> Void
     let onSelect: (AccountDevice) -> Void
     var onQuickConnect: ((AccountDevice) -> Void)? = nil
     var onNudge: ((AccountDevice) -> Void)? = nil
@@ -2438,10 +2609,61 @@ private struct IOSControllableDevicesTab: View {
                 .padding(.top, 8)
                 .padding(.bottom, 10)
                 .frame(maxWidth: .infinity)
+                .background(qBgCanvas)
+                .zIndex(2)
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 14) {
                     IOSLocalNetworkDeniedBanner(permissionsManager: permissionsManager)
+
+                    // Cold-start 15-minute instant resume capsule (Phase 3 C7)
+                    if let resume = resumeSession,
+                       let resumeTarget = devices.first(where: { $0.device_id == resume.deviceId }) {
+                        let resumeName = resume.deviceName.isEmpty ? resumeTarget.displayLabel : resume.deviceName
+                        HStack(spacing: 10) {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                if let onQuickConnect {
+                                    onQuickConnect(resumeTarget)
+                                } else {
+                                    onSelect(resumeTarget)
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    OnlinePulseDot(online: isEffectivelyOnline(resumeTarget), size: 7)
+                                    Text("继续连接 \(resumeName)")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Image(systemName: "arrow.right")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundStyle(Color.white.opacity(0.82))
+                                }
+                                .padding(.vertical, 9)
+                                .padding(.leading, 14)
+                                .padding(.trailing, 6)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            if let onDismissResume {
+                                Button(action: onDismissResume) {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(Color.white.opacity(0.75))
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.white.opacity(0.14), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.trailing, 8)
+                                .accessibilityLabel("关闭继续连接提示")
+                            }
+                        }
+                        .darkLiquidGlass(in: Capsule(), interactive: true)
+                        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
 
                     if !hasLoadedOnce && visibleDevices.isEmpty {
                         if colCount > 1 {
@@ -2691,10 +2913,12 @@ private struct IOSControllableDevicesTab: View {
                 }
                 .frame(maxWidth: maxContentW, alignment: .leading)
                 .padding(.horizontal, hPad)
+                .padding(.top, 6)
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
             }
-            .refreshable { onRefresh() }
+            .clipped()
+            .refreshable { await onRefresh() }
             }
         }
         .alert(
@@ -2750,6 +2974,38 @@ private struct IOSControllableDevicesTab: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+private extension AccountDevice {
+    var isMacDevice: Bool {
+        let os = os_name.lowercased()
+        let name = displayLabel.lowercased()
+        let host = hostname.lowercased()
+        return os.contains("mac") || os.contains("darwin") || os.contains("osx")
+            || name.contains("macbook") || name.contains("imac") || name.contains("mac mini")
+            || name.contains("mac studio") || name.contains("mac pro")
+            || host.contains("macbook") || host.contains("imac")
+    }
+
+    var isLinuxDevice: Bool {
+        let os = os_name.lowercased()
+        return os.contains("linux") || os.contains("ubuntu") || os.contains("debian") || os.contains("arch")
+    }
+
+    var isIPadDevice: Bool {
+        let os = os_name.lowercased()
+        let name = displayLabel.lowercased()
+        let host = hostname.lowercased()
+        return os.contains("ipad") || name.contains("ipad") || host.contains("ipad")
+    }
+
+    var platformIconName: String {
+        if isMacDevice { return "laptopcomputer" }
+        if isLinuxDevice { return "terminal.fill" }
+        if isDesktop { return "square.grid.2x2.fill" }
+        if isIPadDevice { return "ipad" }
+        return "iphone"
     }
 }
 
@@ -2840,16 +3096,30 @@ private struct IOSDeviceCard: View {
                                 .foregroundStyle(Color.orange)
                                 .lineLimit(1)
                         } else {
-                            HStack(spacing: 6) {
-                                Image(systemName: device.isDesktop ? "square.grid.2x2.fill" : "iphone")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 22, height: 22)
-                                    .background(effectiveOnline ? qBrandBlue : Color(red: 0.72, green: 0.75, blue: 0.80), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                if let sid = device.short_id, !sid.isEmpty {
-                                    Text(device.formattedShortId)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .foregroundStyle(qTextSecondary)
+                            let liveDisplaySpec = device.hardware?.screen?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: device.platformIconName)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 22, height: 22)
+                                        .background(
+                                            effectiveOnline
+                                                ? (device.isMacDevice ? Color(red: 0.18, green: 0.20, blue: 0.24) : qBrandBlue)
+                                                : Color(red: 0.72, green: 0.75, blue: 0.80),
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                    if let sid = device.short_id, !sid.isEmpty {
+                                        Text(device.formattedShortId)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                }
+                                if effectiveOnline && !liveDisplaySpec.isEmpty {
+                                    Text(liveDisplaySpec)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(qTextSecondary.opacity(0.88))
+                                        .lineLimit(1)
                                 }
                             }
                         }
@@ -4403,17 +4673,20 @@ private struct IOSProfileTab: View {
     @Binding var hubHttp: String
     @Binding var forceRelay: Bool
     let allowPureRelay: Bool
+    let allowCfRelay: Bool
     @Binding var defaultMuted: Bool
     @Binding var keepScreenAwake: Bool
     @Binding var showHud: Bool
     @Binding var showMouseButtons: Bool
     let onAllowPureRelayChanged: (Bool) -> Void
+    let onAllowCfRelayChanged: (Bool) -> Void
     let onUserUpdated: (AccountUser, String?) -> Void
     let onSavedHub: () -> Void
     let onScanQr: () -> Void
     @ObservedObject var updateManager: AppUpdateManager
     @ObservedObject var permissionsManager: SystemPermissionsManager
     @Binding var autoCheckUpdate: Bool
+    var onSubPageActiveChanged: ((Bool) -> Void)? = nil
     let onToast: (String) -> Void
     let onLogout: () -> Void
 
@@ -4447,6 +4720,8 @@ private struct IOSProfileTab: View {
     @State private var serverOpen = false
     @State private var health: HubHealth?
     @State private var busy = false
+    @State private var pureRelayBusy = false
+    @State private var cfRelayBusy = false
     @State private var showPersonalInfoSheet = false
     @State private var editingPersonalInfo = false
     @State private var bioDraft = ""
@@ -4465,7 +4740,9 @@ private struct IOSProfileTab: View {
     @State private var recoveryCodesToShow: [String] = []
     @State private var showRecoveryCodesSheet = false
 
-    @AppStorage("qlink.sec.clip") private var prefClipboardSync = true
+    @AppStorage("qlink.sec.clip") private var prefClipboardSync = false
+    @AppStorage("qlink.bg.graceSec") private var bgGraceSec = 180
+    @AppStorage("qlink.bg.autoPip") private var bgAutoPip = false
     private let avatarPresets = ["", "🚀", "💻", "🎮", "⚡", "🌟", "🦊", "🐱", "🎨"]
 
     private var effectiveBio: String { user?.bio ?? savedBio }
@@ -4550,6 +4827,7 @@ private struct IOSProfileTab: View {
             if let page = activeSubPage {
                 profileSubPageView(page)
                     .background(qBgCanvas.ignoresSafeArea())
+                    .toolbar(.hidden, for: .tabBar)
                     .edgeSwipeBack(onProgress: { p in
                         subPageDragOffset = p * 320.0
                     }) {
@@ -4559,10 +4837,19 @@ private struct IOSProfileTab: View {
                     .transition(.move(edge: .trailing))
             }
         }
+        .toolbar(activeSubPage == nil ? .visible : .hidden, for: .tabBar)
         .animation(.spring(response: 0.30, dampingFraction: 0.88), value: activeSubPage)
+        .onChange(of: activeSubPage) { nextPage in
+            onSubPageActiveChanged?(nextPage != nil)
+        }
         .onAppear {
             serverDraft = hubHttp
+            bgGraceSec = RemoteSessionStore.sanitizeBgGraceDuration(bgGraceSec)
+            onSubPageActiveChanged?(activeSubPage != nil)
             computeCacheSize()
+        }
+        .onDisappear {
+            onSubPageActiveChanged?(false)
         }
         .confirmationDialog("确认退出当前账号？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
             Button("退出登录", role: .destructive, action: onLogout)
@@ -4947,32 +5234,6 @@ private struct IOSProfileTab: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
-                    // Top-right Apple-style floating "编辑" capsule button
-                    HStack {
-                        Spacer()
-                        Button {
-                            displayDraft = displayName
-                            bioDraft = effectiveBio
-                            avatarDraft = effectiveAvatar
-                            profileSheetError = nil
-                            editingPersonalInfo = true
-                            showPersonalInfoSheet = true
-                        } label: {
-                            Text("编辑")
-                                .font(.system(size: 14.5, weight: .medium))
-                                .foregroundStyle(qTextPrimary)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 8)
-                                .background(
-                                    Capsule()
-                                        .fill(Color.white)
-                                        .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
-                                )
-                        }
-                        .buttonStyle(AppleSpringButtonStyle())
-                    }
-                    .padding(.top, 6)
-
                     // Centered Hero Avatar + Name + Bio/Username + Role Badge
                     VStack(spacing: 10) {
                         Button {
@@ -5048,8 +5309,46 @@ private struct IOSProfileTab: View {
                 }
                 .frame(maxWidth: maxContentW)
                 .padding(.horizontal, hPad)
+                .padding(.top, 8)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button {
+                        displayDraft = displayName
+                        bioDraft = effectiveBio
+                        avatarDraft = effectiveAvatar
+                        profileSheetError = nil
+                        editingPersonalInfo = true
+                        showPersonalInfoSheet = true
+                    } label: {
+                        Text("编辑")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(qTextPrimary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white)
+                                    .shadow(color: Color.black.opacity(0.05), radius: 8, y: 2)
+                            )
+                    }
+                    .buttonStyle(AppleSpringButtonStyle())
+                }
+                .frame(maxWidth: maxContentW)
+                .padding(.horizontal, hPad)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity)
+                .background(.ultraThinMaterial)
+                .background(qBgCanvas.opacity(0.68))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.045))
+                        .frame(height: 0.5)
+                }
             }
         }
     }
@@ -5097,6 +5396,15 @@ private struct IOSProfileTab: View {
             .padding(.horizontal, 18)
             .padding(.top, 8)
             .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
+            .background(.ultraThinMaterial)
+            .background(qBgCanvas.opacity(0.75))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.black.opacity(0.05))
+                    .frame(height: 0.5)
+            }
+            .zIndex(2)
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
@@ -5560,6 +5868,42 @@ private struct IOSProfileTab: View {
                             }
                         }
 
+                        subPageCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("后台保活时长")
+                                            .font(.subheadline)
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("到期后自动零耗电休眠，切回即自动续连")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                    Spacer()
+                                    Picker("后台保活时长", selection: $bgGraceSec) {
+                                        Text("30 秒").tag(30)
+                                        Text("1 分钟").tag(60)
+                                        Text("3 分钟").tag(180)
+                                        Text("5 分钟").tag(300)
+                                    }
+                                    .pickerStyle(.menu)
+                                    .tint(qBrandBlue)
+                                }
+                                Divider()
+                                Toggle(isOn: $bgAutoPip) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("退后台自动切小窗")
+                                            .font(.subheadline)
+                                            .foregroundStyle(qTextPrimary)
+                                        Text("系统原生画中画保活，可边切应用边看画面")
+                                            .font(.caption)
+                                            .foregroundStyle(qTextSecondary)
+                                    }
+                                }
+                                .tint(qBrandBlue)
+                            }
+                        }
+
                     case .permissions:
                         subPageCard {
                             VStack(alignment: .leading, spacing: 14) {
@@ -5706,6 +6050,8 @@ private struct IOSProfileTab: View {
                                             do {
                                                 let h = try await HubAccountClient.health(hubHttp: hubHttp)
                                                 health = h
+                                                if let allow = h.allow_pure_relay { onAllowPureRelayChanged(allow) }
+                                                if let allowCf = h.allow_cf_relay { onAllowCfRelayChanged(allowCf) }
                                                 onToast("节点在线，延迟 \(h.latencyMs) ms")
                                             } catch { onToast("节点连接失败") }
                                         }
@@ -5776,48 +6122,6 @@ private struct IOSProfileTab: View {
                                     .tint(qBrandBlue)
                                 }
 
-                                if user?.isAdminAccount == true {
-                                    Divider()
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("全局纯服务器中转（管理员）").font(.subheadline).foregroundStyle(qTextPrimary)
-                                            Text("关闭后全网禁用纯中转，仅保留 P2P 辅助")
-                                                .font(.caption2)
-                                                .foregroundStyle(qTextSecondary)
-                                        }
-                                        Spacer()
-                                        Toggle(
-                                            "",
-                                            isOn: Binding(
-                                                get: { health?.allow_pure_relay ?? allowPureRelay },
-                                                set: { target in
-                                                    guard !busy, !token.isEmpty else { return }
-                                                    busy = true
-                                                    Task { @MainActor in
-                                                        defer { busy = false }
-                                                        do {
-                                                            let nextAllow = try await HubAccountClient.setRelayPolicy(
-                                                                hubHttp: hubHttp,
-                                                                token: token,
-                                                                allowPureRelay: target
-                                                            )
-                                                            onAllowPureRelayChanged(nextAllow)
-                                                            if let h = try? await HubAccountClient.health(hubHttp: hubHttp) {
-                                                                health = h
-                                                            }
-                                                            onToast(nextAllow ? "已开启全网纯服务器中转" : "已关闭纯服务器中转（客户端将提示中转服务维护中）")
-                                                        } catch {
-                                                            onToast(error.localizedDescription)
-                                                        }
-                                                    }
-                                                }
-                                            )
-                                        )
-                                        .labelsHidden()
-                                        .tint(qBrandBlue)
-                                    }
-                                }
-
                                 Divider()
                                 row("本机名称", UIDevice.current.name)
                                 Divider()
@@ -5833,6 +6137,98 @@ private struct IOSProfileTab: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                            }
+                        }
+
+                        if user?.isAdminAccount == true {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("管理员")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(qTextSecondary)
+                                    .padding(.horizontal, 6)
+                                subPageCard {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("阿里中转").font(.subheadline).foregroundStyle(qTextPrimary)
+                                                Text("关闭后仅保留打洞")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(qTextSecondary)
+                                            }
+                                            Spacer()
+                                            Toggle(
+                                                "",
+                                                isOn: Binding(
+                                                    get: { health?.allow_pure_relay ?? allowPureRelay },
+                                                    set: { target in
+                                                        guard !pureRelayBusy, !token.isEmpty else { return }
+                                                        pureRelayBusy = true
+                                                        Task { @MainActor in
+                                                            defer { pureRelayBusy = false }
+                                                            do {
+                                                                let res = try await HubAccountClient.setRelayPolicy(
+                                                                    hubHttp: hubHttp,
+                                                                    token: token,
+                                                                    allowPureRelay: target
+                                                                )
+                                                                let nextAllow = res.allow_pure_relay
+                                                                onAllowPureRelayChanged(nextAllow)
+                                                                health?.allow_pure_relay = nextAllow
+                                                                onToast(nextAllow ? "已开启阿里中转" : "已关闭阿里中转")
+                                                            } catch {
+                                                                onToast(error.localizedDescription)
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            )
+                                            .labelsHidden()
+                                            .tint(qBrandBlue)
+                                            .disabled(pureRelayBusy)
+                                        }
+
+                                        Divider()
+
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("边缘中转").font(.subheadline).foregroundStyle(qTextPrimary)
+                                                Text("直连失败自动协助")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(qTextSecondary)
+                                            }
+                                            Spacer()
+                                            Toggle(
+                                                "",
+                                                isOn: Binding(
+                                                    get: { health?.allow_cf_relay ?? allowCfRelay },
+                                                    set: { target in
+                                                        guard !cfRelayBusy, !token.isEmpty else { return }
+                                                        cfRelayBusy = true
+                                                        Task { @MainActor in
+                                                            defer { cfRelayBusy = false }
+                                                            do {
+                                                                let res = try await HubAccountClient.setRelayPolicy(
+                                                                    hubHttp: hubHttp,
+                                                                    token: token,
+                                                                    allowCfRelay: target
+                                                                )
+                                                                let nextAllow = res.allow_cf_relay
+                                                                onAllowCfRelayChanged(nextAllow)
+                                                                health?.allow_cf_relay = nextAllow
+                                                                onToast(nextAllow ? "已开启边缘中转" : "已关闭边缘中转")
+                                                            } catch {
+                                                                onToast(error.localizedDescription)
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            )
+                                            .labelsHidden()
+                                            .tint(qBrandBlue)
+                                            .disabled(cfRelayBusy)
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -6043,9 +6439,11 @@ private struct IOSProfileTab: View {
                 }
                 .frame(maxWidth: QlinkOrientationManager.isPad ? 760 : .infinity)
                 .padding(.horizontal, 18)
+                .padding(.top, 10)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
             }
+            .clipped()
         }
     }
 

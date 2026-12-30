@@ -212,6 +212,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )
@@ -286,6 +287,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
                 stun_addr: Some(bound.stun_addr),
                 target_device_id: host_identity.device_id.clone(),
                 force_relay: false,
+                allow_cf_relay: false,
                 p2p_grace: Duration::from_millis(1200),
             },
         )
@@ -345,6 +347,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
     )
@@ -482,6 +485,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         true,
@@ -556,6 +560,7 @@ async fn stress_e2e_real_host_1_controller_4_viewers_physical_overlays_privacy_a
             stun_addr: Some(bound.stun_addr),
             target_device_id: host_identity.device_id.clone(),
             force_relay: false,
+            allow_cf_relay: false,
             p2p_grace: Duration::from_millis(1200),
         },
         true,

@@ -165,6 +165,12 @@ fun AndroidFileTransferScreen(
     var entries by remember { mutableStateOf<List<RemoteFileEntry>>(emptyList()) }
     var remotePermissionNeeded by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var loadMoreError by remember { mutableStateOf<String?>(null) }
+    var nextCursor by remember { mutableIntStateOf(0) }
+    var hasMorePages by remember { mutableStateOf(false) }
+    var skippedCount by remember { mutableIntStateOf(0) }
+    var errorKind by remember { mutableStateOf("") }
     var loadSeq by remember { mutableIntStateOf(0) }
     var busyText by remember { mutableStateOf<String?>(null) }
     var pausedTransfer by remember { mutableStateOf<PausedAndroidTransfer?>(null) }
@@ -321,10 +327,35 @@ fun AndroidFileTransferScreen(
     fun joinRemotePath(base: String, name: String, mobile: Boolean): String =
         if (mobile) joinMobilePath(base, name) else joinWinPath(base, name)
 
+    fun friendlyDirError(kind: String, raw: String): String = when (kind) {
+        "permission_denied" -> "无访问权限（需管理员或系统服务）"
+        "timeout" -> "读取超时，点击重试"
+        else -> raw
+    }
+
+    fun parseDirEntries(arr: org.json.JSONArray?): List<RemoteFileEntry> {
+        val list = mutableListOf<RemoteFileEntry>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val it = arr.getJSONObject(i)
+                list.add(
+                    RemoteFileEntry(
+                        name = it.optString("name"),
+                        isDir = it.optBoolean("is_dir"),
+                        size = it.optLong("size"),
+                        modifiedUnixS = it.optLong("modified_unix_s"),
+                    )
+                )
+            }
+        }
+        return list
+    }
+
     fun loadDir(path: String, clearExisting: Boolean = false, overrideTargetId: String? = null) {
         val targetId = overrideTargetId ?: activeDeviceId
         if (targetId.isBlank()) return
         val mobile = isMobileTarget(targetId)
+        val reqPath = if (mobile && (path == "DESKTOP" || path == "DRIVES" || path.isEmpty())) "/" else path
         val reqSeq = ++loadSeq
         if (clearExisting) {
             entries = emptyList()
@@ -333,22 +364,52 @@ fun AndroidFileTransferScreen(
         }
         scope.launch {
             loading = true
+            loadingMore = false
+            loadMoreError = null
+            nextCursor = 0
+            hasMorePages = false
+            skippedCount = 0
             errorMsg = null
-            if (mobile) {
-                if (authToken.isBlank()) {
-                    if (loadSeq == reqSeq && activeDeviceId == targetId) {
-                        errorMsg = "请先登录后再访问移动设备文件"
-                        loading = false
-                    }
-                    return@launch
+            errorKind = ""
+            val wsUrl = HubAccountClient.httpToWs(hubHttp)
+            val raw = withContext(Dispatchers.IO) {
+                nativeClient.listDirPage(wsUrl, targetId, reqPath, 0, 500, "", false)
+            }
+            if (loadSeq != reqSeq || activeDeviceId != targetId) {
+                return@launch
+            }
+            var p2pOk = false
+            runCatching {
+                val obj = JSONObject(raw)
+                val kind = obj.optString("error_kind", "")
+                val parsedEntries = parseDirEntries(obj.optJSONArray("entries"))
+                if (obj.has("error") && obj.optString("error").isNotBlank() && parsedEntries.isEmpty()) {
+                    errorKind = kind
+                    errorMsg = friendlyDirError(kind, obj.optString("error", "读取目录失败"))
+                } else {
+                    resolvedPath = obj.optString("path", reqPath).ifBlank { reqPath }
+                    remotePermissionNeeded = false
+                    entries = parsedEntries
+                    nextCursor = obj.optInt("next_cursor", 0)
+                    hasMorePages = obj.optBoolean("has_more", false)
+                    skippedCount = obj.optInt("skipped_count", 0)
+                    errorKind = kind
+                    p2pOk = true
                 }
+            }.onFailure {
+                errorKind = "io_error"
+                errorMsg = it.message ?: "解析目录失败"
+            }
+            // Fallback to lightweight metadata-only mobile listing only for legacy mobile peers
+            // that have not yet enabled native pure-P2P file_host (file bodies stay 100% P2P).
+            if (!p2pOk && mobile && authToken.isNotBlank()) {
                 val res = runCatching {
-                    MobileFileAgent.listRemoteMobileDir(hubHttp, authToken, targetId, path)
+                    MobileFileAgent.listRemoteMobileDir(hubHttp, authToken, targetId, reqPath)
                 }
-                if (loadSeq != reqSeq || activeDeviceId != targetId) {
-                    return@launch
-                }
+                if (loadSeq != reqSeq || activeDeviceId != targetId) return@launch
                 res.onSuccess { listRes ->
+                    errorMsg = null
+                    errorKind = ""
                     resolvedPath = listRes.path
                     remotePermissionNeeded = listRes.permissionNeeded
                     entries = listRes.entries.map {
@@ -359,47 +420,62 @@ fun AndroidFileTransferScreen(
                             modifiedUnixS = it.modifiedUnixS,
                         )
                     }
-                }.onFailure { err ->
-                    errorMsg = err.message ?: "读取移动设备目录失败"
                 }
-                loading = false
-                return@launch
             }
+            loading = false
+        }
+    }
+
+    fun loadNextPage() {
+        if (!hasMorePages || loading || loadingMore || activeDeviceId.isBlank()) return
+        val targetId = activeDeviceId
+        val reqSeq = loadSeq
+        val reqPath = resolvedPath.ifBlank { currentPath }
+        val cursor = nextCursor
+        scope.launch {
+            loadingMore = true
+            loadMoreError = null
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val raw = withContext(Dispatchers.IO) {
-                nativeClient.fileList(wsUrl, targetId, path, false)
+                nativeClient.listDirPage(wsUrl, targetId, reqPath, cursor, 500, "", false)
             }
             if (loadSeq != reqSeq || activeDeviceId != targetId) {
+                loadingMore = false
                 return@launch
             }
             runCatching {
                 val obj = JSONObject(raw)
-                if (obj.has("error")) {
-                    errorMsg = obj.optString("error", "读取目录失败")
+                val kind = obj.optString("error_kind", "")
+                val errStr = obj.optString("error", "")
+                val parsedEntries = parseDirEntries(obj.optJSONArray("entries"))
+                if (errStr.isNotBlank() && parsedEntries.isEmpty()) {
+                    val friendly = friendlyDirError(kind, errStr)
+                    loadMoreError = friendly
+                    onToast(friendly)
                 } else {
-                    resolvedPath = obj.optString("path", path)
-                    remotePermissionNeeded = false
-                    val arr = obj.optJSONArray("entries")
-                    val list = mutableListOf<RemoteFileEntry>()
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val it = arr.getJSONObject(i)
-                            list.add(
-                                RemoteFileEntry(
-                                    name = it.optString("name"),
-                                    isDir = it.optBoolean("is_dir"),
-                                    size = it.optLong("size"),
-                                    modifiedUnixS = it.optLong("modified_unix_s"),
-                                )
-                            )
+                    val seen = entries.map { "${it.isDir}:${it.name}" }.toHashSet()
+                    val merged = entries.toMutableList()
+                    for (item in parsedEntries) {
+                        if (seen.add("${item.isDir}:${item.name}")) {
+                            merged.add(item)
                         }
                     }
-                    entries = list
+                    entries = merged
+                    nextCursor = obj.optInt("next_cursor", cursor)
+                    hasMorePages = obj.optBoolean("has_more", false)
+                    skippedCount = maxOf(skippedCount, obj.optInt("skipped_count", 0))
+                    if (errStr.isNotBlank()) {
+                        val friendly = friendlyDirError(kind, errStr)
+                        loadMoreError = friendly
+                        onToast(friendly)
+                    }
                 }
-            }.onFailure {
-                errorMsg = it.message ?: "解析目录失败"
+            }.onFailure { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "加载更多文件失败"
+                loadMoreError = msg
+                onToast(msg)
             }
-            loading = false
+            loadingMore = false
         }
     }
 
@@ -503,36 +579,10 @@ fun AndroidFileTransferScreen(
         expectedSize: Long,
     ) {
         if (targetId.isBlank()) return
-        val mobile = isMobileTarget(targetId)
         scope.launch {
             pausedTransfer = null
             lastCompletedDownload = null
             busyText = "正在下载 $name..."
-            if (mobile) {
-                val res = runCatching {
-                    MobileFileAgent.downloadRemoteMobileFile(
-                        hubHttp = hubHttp,
-                        token = authToken,
-                        targetDeviceId = targetId,
-                        remotePath = remote,
-                        destFile = partFile,
-                    )
-                }
-                res.onSuccess {
-                    val publishedUri = withContext(Dispatchers.IO) {
-                        publishFileToPublicDownloads(ctx, partFile, name, legacyDownloadsDir)
-                    }
-                    onClearActiveTransfer()
-                    refreshLocalFiles()
-                    lastCompletedDownload = name to publishedUri
-                    onToast("已保存到 Download/Qlink/$name")
-                }.onFailure { err ->
-                    withContext(Dispatchers.IO) { runCatching { partFile.delete() } }
-                    onToast("下载失败: ${err.message ?: "未知错误"}")
-                }
-                busyText = null
-                return@launch
-            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
                 nativeClient.fileDownload(wsUrl, targetId, remote, partFile.absolutePath, false)
@@ -598,36 +648,13 @@ fun AndroidFileTransferScreen(
     ) {
         if (targetId.isBlank()) return
         val mobile = isMobileTarget(targetId)
+        val effectiveRemote = if (mobile) joinMobilePath(mobileRemoteDir, name) else remoteTarget
         scope.launch {
             pausedTransfer = null
             busyText = "正在上传 $name..."
-            if (mobile) {
-                val res = runCatching {
-                    MobileFileAgent.uploadRemoteMobileFile(
-                        hubHttp = hubHttp,
-                        token = authToken,
-                        targetDeviceId = targetId,
-                        remoteDir = mobileRemoteDir,
-                        fileName = name,
-                        localFile = localFile,
-                    )
-                }
-                res.onSuccess {
-                    if (deleteLocalAfterUpload) {
-                        withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
-                    }
-                    onClearActiveTransfer()
-                    onToast("已上传 $name")
-                    loadDir(currentPath)
-                }.onFailure { err ->
-                    onToast("上传失败: ${err.message ?: "未知错误"}")
-                }
-                busyText = null
-                return@launch
-            }
             val wsUrl = HubAccountClient.httpToWs(hubHttp)
             val res = withContext(Dispatchers.IO) {
-                nativeClient.fileUpload(wsUrl, targetId, localFile.absolutePath, remoteTarget, false)
+                nativeClient.fileUpload(wsUrl, targetId, localFile.absolutePath, effectiveRemote, false)
             }
             res.onSuccess { bytes ->
                 if (bytes == -2L) {
@@ -1921,6 +1948,55 @@ fun AndroidFileTransferScreen(
                                             )
                                         }
                                         HorizontalDivider(color = Color(0x10000000), modifier = Modifier.padding(start = 48.dp))
+                                    }
+                                    if (hasMorePages) {
+                                        item(key = "__load_more__") {
+                                            LaunchedEffect(nextCursor, loadMoreError) {
+                                                if (loadMoreError == null) {
+                                                    loadNextPage()
+                                                }
+                                            }
+                                            Box(
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (loadingMore) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(16.dp),
+                                                            strokeWidth = 2.dp,
+                                                            color = FtBrandBlue,
+                                                        )
+                                                        Text("加载更多文件...", color = FtTextSecondary, fontSize = 12.sp)
+                                                    }
+                                                } else if (loadMoreError != null) {
+                                                    Text(
+                                                        text = "${loadMoreError} · 点击重试",
+                                                        color = Color(0xFFFF3B30),
+                                                        fontSize = 12.sp,
+                                                        modifier = Modifier
+                                                            .clickable {
+                                                                loadMoreError = null
+                                                                loadNextPage()
+                                                            }
+                                                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (skippedCount > 0) {
+                                        item(key = "__skipped_footnote__") {
+                                            Text(
+                                                text = "已跳过 $skippedCount 个受保护系统项",
+                                                color = FtTextSecondary,
+                                                fontSize = 11.5.sp,
+                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -27,10 +27,21 @@ const PROBE_PING: u8 = 0x01;
 const PROBE_PONG: u8 = 0x02;
 /// `[0x02 | kind(1) | nonce(8) | mac(16)]` = 26 bytes
 const PROBE_LEN: usize = 26;
+/// RFC 9000 minimum QUIC Initial datagram size (1200 bytes) for MTU-safe probe validation.
+pub const PROBE_MTU_LEN: usize = 1200;
+/// Bounded legacy-peer fallback window when a candidate only echoes 26B probes (older v2.2 peers).
+const MTU_LEGACY_FALLBACK_SETTLE: Duration = Duration::from_millis(180);
 
-/// Number of lightweight auxiliary UDP sockets opened during initial Birthday-Attack Symmetric NAT punching.
-/// (Background live-session asymmetric birthday uses 256 sockets in `crate::birthday`.)
-const BIRTHDAY_SOCKET_COUNT: usize = 128;
+/// Two-Round × 5-Attempt (10 total) Direct + Aliyun Dual-Stack Hole-Punch budget constants.
+pub const ROUND1_ATTEMPTS: u8 = 5;
+pub const ROUND2_ATTEMPTS: u8 = 5;
+pub const TWO_ROUND_TOTAL_ATTEMPTS: u8 = ROUND1_ATTEMPTS + ROUND2_ATTEMPTS;
+pub const ROUND1_DEFAULT_BUDGET: Duration = Duration::from_millis(1200);
+pub const ROUND2_DEFAULT_BUDGET: Duration = Duration::from_millis(1800);
+pub const TWO_ROUND_DEFAULT_BUDGET: Duration = Duration::from_millis(3000);
+
+/// Max auxiliary UDP sockets opened progressively during Round 2 Birthday-Attack punching (`64 -> 128 -> 256`).
+const MAX_BIRTHDAY_AUX_SOCKETS: usize = 256;
 /// Max predicted ports sent per tick (65ms) to stay polite on carrier/home routers.
 const PRED_BATCH_SIZE: usize = 20;
 /// Max random ephemeral ports sprayed per tick (65ms) toward a Symmetric NAT peer.
@@ -361,6 +372,108 @@ pub struct WonPath {
     pub hotspot_link: bool,
 }
 
+/// Explicit Two-Round × 5-Attempt (10 Total) Direct + Aliyun Dual-Stack Hole-Punch phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PunchPhase {
+    /// Round 1 (Attempts 1..=5, ~1.2s total): LAN IPv4/IPv6, Public IPv6, STUN/QAD + port prediction.
+    Round1Direct { attempt: u8 },
+    /// Round 2 (Attempts 6..=10, ~1.8s total): Progressive Birthday (64->128->256) + IPv6 pinhole + QAD assist.
+    Round2Progressive { attempt: u8 },
+    /// Both rounds (all 10 direct/assist attempts) exhausted.
+    Exhausted,
+}
+
+/// Deterministic timing schedule for the Two-Round × 5-Attempt (10 total) hole-punch state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwoRoundPunchSchedule {
+    pub round1_budget: Duration,
+    pub round2_budget: Duration,
+    pub total_budget: Duration,
+}
+
+impl TwoRoundPunchSchedule {
+    pub fn phase_at(&self, elapsed: Duration) -> PunchPhase {
+        if self.total_budget.is_zero() || elapsed >= self.total_budget {
+            return PunchPhase::Exhausted;
+        }
+        if elapsed < self.round1_budget {
+            let r1_ms = self.round1_budget.as_millis().max(1);
+            let idx = ((elapsed.as_millis() * u128::from(ROUND1_ATTEMPTS)) / r1_ms)
+                .min(u128::from(ROUND1_ATTEMPTS - 1)) as u8;
+            PunchPhase::Round1Direct { attempt: idx + 1 }
+        } else {
+            let r2_elapsed = elapsed.saturating_sub(self.round1_budget);
+            let r2_ms = self.round2_budget.as_millis().max(1);
+            let idx = ((r2_elapsed.as_millis() * u128::from(ROUND2_ATTEMPTS)) / r2_ms)
+                .min(u128::from(ROUND2_ATTEMPTS - 1)) as u8;
+            PunchPhase::Round2Progressive {
+                attempt: ROUND1_ATTEMPTS + idx + 1,
+            }
+        }
+    }
+}
+
+/// Computes the Two-Round × 5-Attempt schedule for a given `p2p_grace` budget:
+/// - Standard production budget (`>= 2.5s`): Round 1 = `1.2s` (5 attempts), Round 2 = remaining (default `1.8s`, 5 attempts).
+/// - Shorter test budgets (`< 2.5s`): 40% Round 1 / 60% Round 2.
+pub fn compute_two_round_schedule(p2p_grace: Duration) -> TwoRoundPunchSchedule {
+    if p2p_grace.is_zero() {
+        return TwoRoundPunchSchedule {
+            round1_budget: Duration::ZERO,
+            round2_budget: Duration::ZERO,
+            total_budget: Duration::ZERO,
+        };
+    }
+    let round1_budget = if p2p_grace >= Duration::from_millis(2500) {
+        ROUND1_DEFAULT_BUDGET
+    } else {
+        Duration::from_millis(((p2p_grace.as_millis() as u64) * 40 / 100).max(1))
+    };
+    let round2_budget = p2p_grace.saturating_sub(round1_budget);
+    TwoRoundPunchSchedule {
+        round1_budget,
+        round2_budget,
+        total_budget: p2p_grace,
+    }
+}
+
+/// Progressive Round 2 (Attempts 6..=10) coordinated Birthday port wave target (`64 -> 128 -> 256`).
+pub fn round2_target_ports(attempt: u8) -> usize {
+    match attempt {
+        6 => 64,
+        7 => 128,
+        8..=10 => 256,
+        _ => 0,
+    }
+}
+
+/// Computes the effective Round 2 start timestamp while guaranteeing Attempt 6 (64-port wave +
+/// first QAD assist refresh) is NEVER skipped on short `p2p_grace` budgets under `trickle_settling`.
+pub fn effective_round2_start(
+    schedule: TwoRoundPunchSchedule,
+    trickle_settling: bool,
+) -> Duration {
+    if !trickle_settling || schedule.round2_budget.is_zero() {
+        return schedule.round1_budget;
+    }
+    let attempt6_len_ms = (schedule.round2_budget.as_millis() as u64) / u64::from(ROUND2_ATTEMPTS);
+    let max_settle_ms = attempt6_len_ms / 2;
+    let desired = schedule.round1_budget.max(Duration::from_millis(550));
+    let ceiling = schedule.round1_budget + Duration::from_millis(max_settle_ms);
+    desired.min(ceiling)
+}
+
+/// Escalation gate for Cloudflare Workers E2EE WebSocket edge relay (`cf_relay.rs`):
+/// ONLY escalates when Hub granted `relay_tls_addr` (`has_edge_free_relay`) AND either BOTH
+/// hole-punch rounds (all 10 direct/assist attempts) have failed or `force_relay` was requested.
+pub fn should_escalate_to_cf_edge_relay(
+    direct_rounds_exhausted: bool,
+    has_edge_free_relay: bool,
+    force_relay: bool,
+) -> bool {
+    has_edge_free_relay && (direct_rounds_exhausted || force_relay)
+}
+
 /// Builds an authenticated 26-byte P2P Probe packet (`PING` or `PONG`).
 pub fn build_probe(kind: u8, nonce: [u8; 8], probe_key: &[u8; 32]) -> [u8; PROBE_LEN] {
     let mut pkt = [0u8; PROBE_LEN];
@@ -372,9 +485,25 @@ pub fn build_probe(kind: u8, nonce: [u8; 8], probe_key: &[u8; 32]) -> [u8; PROBE
     pkt
 }
 
-/// Verifies an incoming 26-byte P2P Probe packet and returns `(kind, nonce)`.
+/// Builds an authenticated 1200-byte RFC 9000 MTU-safe padded P2P Probe packet (`PING` or `PONG`).
+/// Uses the exact same 26-byte authenticated header followed by zero padding to 1200 bytes so paths
+/// that blackhole RFC 9000 QUIC Initial packets (e.g. broken virtual NICs / Mihomo TUN) cannot win.
+pub fn build_padded_probe(kind: u8, nonce: [u8; 8], probe_key: &[u8; 32]) -> [u8; PROBE_MTU_LEN] {
+    let mut pkt = [0u8; PROBE_MTU_LEN];
+    let hdr = build_probe(kind, nonce, probe_key);
+    pkt[..PROBE_LEN].copy_from_slice(&hdr);
+    pkt
+}
+
+/// Returns `true` when `data` is a `>=1200`-byte RFC 9000 MTU-safe probe packet.
+#[inline]
+pub fn is_mtu_safe_probe(data: &[u8]) -> bool {
+    data.len() >= PROBE_MTU_LEN
+}
+
+/// Verifies an incoming P2P Probe packet (26B compact or 1200B MTU-safe) and returns `(kind, nonce)`.
 pub fn verify_probe(data: &[u8], probe_key: &[u8; 32]) -> Option<(u8, [u8; 8])> {
-    if data.len() != PROBE_LEN || data[0] != MAGIC_PROBE {
+    if (data.len() != PROBE_LEN && data.len() != PROBE_MTU_LEN) || data[0] != MAGIC_PROBE {
         return None;
     }
     let expected = blake3::keyed_hash(probe_key, &data[0..10]);
@@ -1420,6 +1549,7 @@ struct AuxPacket {
     from: SocketAddr,
     kind: u8,
     nonce: [u8; 8],
+    is_padded: bool,
     /// Raw QUIC datagram (only when `kind == AUX_KIND_QUIC`), captured from the peer's public IP.
     data: Option<Vec<u8>>,
 }
@@ -1559,8 +1689,14 @@ pub async fn prepare_relay_race(
         mux.set_relay_route(None);
         let cf_ws = if want_ws {
             let sid16 = session_id_16.unwrap();
-            match connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, mux.ws_inbound_sender())
-                .await
+            match connect_cf_ws_relay(
+                &cf_url,
+                role,
+                CF_WS_RACE_TIMEOUT,
+                mux.ws_inbound_sender(),
+                Some(mux.clone()),
+            )
+            .await
             {
                 Ok(cf_handle) => {
                     mux.set_ws_relay(Some(WsRelayRoute {
@@ -1591,8 +1727,14 @@ pub async fn prepare_relay_race(
         mux.set_masque_relay(None);
         let cf_ws = if want_ws {
             let sid16 = session_id_16.unwrap();
-            match connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, mux.ws_inbound_sender())
-                .await
+            match connect_cf_ws_relay(
+                &cf_url,
+                role,
+                CF_WS_RACE_TIMEOUT,
+                mux.ws_inbound_sender(),
+                Some(mux.clone()),
+            )
+            .await
             {
                 Ok(cf_handle) => {
                     mux.set_ws_relay(Some(WsRelayRoute {
@@ -1619,9 +1761,12 @@ pub async fn prepare_relay_race(
     }
 
     // RelayMode::Auto: parallel race between MASQUE (500ms budget) and CF WS (900ms budget).
+    // Strictly gate MASQUE (Aliyun paid relay) on `allow_pure_relay && !grant.assist_only` so
+    // zero-Aliyun CF-only sessions never dial Aliyun MASQUE while still dialing CF WS.
     let masque_spec = grant.relay_masque_addr.trim().to_string();
     let token_opt = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok();
-    let want_masque = !masque_spec.is_empty() && token_opt.is_some();
+    let want_masque =
+        allow_pure_relay && !grant.assist_only && !masque_spec.is_empty() && token_opt.is_some();
 
     let masque_in_tx = mux.masque_inbound_sender();
     let masque_fut = async move {
@@ -1659,8 +1804,16 @@ pub async fn prepare_relay_race(
         (true, true) => {
             let sid16 = session_id_16.unwrap();
             let ws_in_tx = mux.ws_inbound_sender();
+            let mux_ws_close = mux.clone();
             let mut ws_task = tokio::spawn(async move {
-                connect_cf_ws_relay(&cf_url, role, CF_WS_RACE_TIMEOUT, ws_in_tx).await
+                connect_cf_ws_relay(
+                    &cf_url,
+                    role,
+                    CF_WS_RACE_TIMEOUT,
+                    ws_in_tx,
+                    Some(mux_ws_close),
+                )
+                .await
             });
             let mut pinned_masque = std::pin::pin!(masque_fut);
             let mut ws_finished: Option<Option<CfRelayHandle>> = None;
@@ -1794,6 +1947,7 @@ pub async fn prepare_relay_race(
                 role,
                 CF_WS_RACE_TIMEOUT,
                 mux.ws_inbound_sender(),
+                Some(mux.clone()),
             )
             .await
             {
@@ -1940,26 +2094,31 @@ pub async fn race_free_first_with_trickle(
     };
 
     if !force_relay {
-        // Pre-warm Hub UDP relay registration (QAD `0x05` + `0x06` BGP Assist readiness) even if
-        // `assist_only = true` or `!allow_pure_relay`, because 17-byte registration is free and
-        // wakes observed-address QAD for Symmetric NAT / 5G CGNAT fast punching.
+        // Pre-warm Hub dual-stack UDP QAD registration (`0x05` IPv4 + IPv6) even when
+        // `assist_only = true` or `!allow_pure_relay`: single 17-byte QAD ping per endpoint
+        // (1 IPv4 + at most 1 IPv6) at t = 0 with rhythmic >=550ms wave spacing (zero bursts).
+        const QAD_MIN_WAVE_SPACING: Duration = Duration::from_millis(550);
         let relay_mode_pre = relay_mode_from_env();
+        let mut dual_stack_qad_endpoints: Vec<(SocketAddr, [u8; 16])> = Vec::new();
+        let mut last_qad_sent_at: Option<Instant> = None;
+        let mut round1_mid_qad_sent = false;
         if (relay_assist || !allow_pure_relay) && !(allow_pure_relay && relay_mode_pre.is_ws_only())
         {
             if let Some(grant) = relay_grant {
-                if let (Some(server_addr), Ok(token)) = (
-                    resolve_relay_addr(&grant.relay_udp_addr).await,
-                    <[u8; 16]>::try_from(grant.session_token.as_slice()),
-                ) {
-                    for _ in 0..2 {
+                if let Ok(token) = <[u8; 16]>::try_from(grant.session_token.as_slice()) {
+                    let addrs = resolve_relay_addrs(&grant.relay_udp_addr).await;
+                    for server_addr in addrs {
+                        dual_stack_qad_endpoints.push((server_addr, token));
                         let _ = mux.register_with_relay(server_addr, token).await;
-                        tokio::time::sleep(Duration::from_millis(12)).await;
                     }
-                    tracing::info!(
-                        relay = %server_addr,
-                        assist_only = grant.assist_only,
-                        "Relay-Assisted P2P enabled: pre-warmed single-family relay/QAD channel and accelerating P2P hole-punching"
-                    );
+                    if !dual_stack_qad_endpoints.is_empty() {
+                        last_qad_sent_at = Some(Instant::now());
+                        tracing::info!(
+                            qad_endpoints = dual_stack_qad_endpoints.len(),
+                            assist_only = grant.assist_only,
+                            "Round 1 dual-stack Aliyun 0x05 QAD assist pre-warmed (single rhythmic 17B ping, zero pure-relay data)"
+                        );
+                    }
                 }
             }
         }
@@ -2055,11 +2214,16 @@ pub async fn race_free_first_with_trickle(
         }
 
         let mut pending: HashMap<[u8; 8], (CandidateKind, SocketAddr, Instant)> = HashMap::new();
+        let mut mtu_pending: HashMap<[u8; 8], (CandidateKind, SocketAddr, Instant)> =
+            HashMap::new();
+        let mut mtu_verified_addrs: HashSet<SocketAddr> = HashSet::new();
+        let mut mtu_retry_queue: VecDeque<(tokio::time::Instant, CandidateKind, SocketAddr)> =
+            VecDeque::new();
         let mut trickle_bursts: VecDeque<(tokio::time::Instant, CandidateKind, SocketAddr)> =
             VecDeque::new();
         let mut last_trickle_candidate_at: Option<Instant> = None;
 
-        // Lazy Birthday-Attack auxiliary socket pool (spawned only if direct/sequential hasn't won yet)
+        // Lazy Birthday-Attack auxiliary socket pool (spawned progressively in Round 2: 64 -> 128 -> 256)
         let mut aux_sockets: Vec<Arc<UdpSocket>> = Vec::new();
         let mut aux_guard = AuxTaskGuard {
             handles: Vec::new(),
@@ -2071,16 +2235,20 @@ pub async fn race_free_first_with_trickle(
         let mut early_quic = EarlyQuicBuffer::default();
         let mut birthday_permit: Option<BirthdayPermit> = None;
 
+        let schedule = compute_two_round_schedule(p2p_grace);
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + p2p_grace;
         let mut tick = tokio::time::interval(if relay_assist {
-            Duration::from_millis(45)
+            Duration::from_millis(80)
         } else {
-            Duration::from_millis(65)
+            Duration::from_millis(100)
         });
         let mut round: u32 = 0;
+        let mut last_round2_attempt: u8 = 0;
         let mut best_won: Option<WonPath> = None;
         let mut rtt_settle_deadline: Option<tokio::time::Instant> = None;
+        let mut unverified_won: Option<WonPath> = None;
+        let mut unverified_fallback_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             let local_nat = read_local_nat();
@@ -2094,24 +2262,10 @@ pub async fn race_free_first_with_trickle(
             } else {
                 Duration::from_millis(360)
             };
-            // Hold off Stage 2 Birthday slightly (>=380ms, and allow an active CandidateTrickle
-            // burst up to 550ms to finish) so native IPv6 / LAN / Cone STUN fast-win cleanly
-            // without flooding SOHO NAT conntrack tables.
-            let base_birthday_start = if relay_assist || aggressive_cgnat {
-                Duration::from_millis(380)
-            } else if local_nat.is_symmetric() || sym_hint.is_symmetric {
-                Duration::from_millis(450)
-            } else {
-                Duration::from_millis(800)
-            };
             let trickle_settling = !trickle_bursts.is_empty()
                 || last_trickle_candidate_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
-            let birthday_start = if trickle_settling {
-                base_birthday_start.max(Duration::from_millis(550))
-            } else {
-                base_birthday_start
-            };
+            let round2_start = effective_round2_start(schedule, trickle_settling);
             let can_birthday = !sym_hint.public_v4_targets.is_empty()
                 && (relay_assist || p2p_grace >= Duration::from_millis(900));
 
@@ -2139,6 +2293,29 @@ pub async fn race_free_first_with_trickle(
                     }
                 }
                 _ = async {
+                    match mtu_retry_queue.front() {
+                        Some((at, _, _)) => tokio::time::sleep_until(*at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let now_tokio = tokio::time::Instant::now();
+                    while let Some(&(at, _, _)) = mtu_retry_queue.front() {
+                        if at > now_tokio {
+                            break;
+                        }
+                        if let Some((_, kind, addr)) = mtu_retry_queue.pop_front() {
+                            if !mtu_verified_addrs.contains(&addr) {
+                                let mut mtu_nonce = [0u8; 8];
+                                rand::thread_rng().fill_bytes(&mut mtu_nonce);
+                                let padded = build_padded_probe(PROBE_PING, mtu_nonce, &probe_key);
+                                if mux.send_raw(&padded, addr).await.is_ok() {
+                                    mtu_pending.insert(mtu_nonce, (kind, addr, Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = async {
                     match rtt_settle_deadline {
                         Some(dl) => tokio::time::sleep_until(dl).await,
                         None => std::future::pending().await,
@@ -2151,11 +2328,32 @@ pub async fn race_free_first_with_trickle(
                             route = won.route.label(),
                             peer = %won.peer_addr,
                             rtt_ms = format!("{:.2}", won.rtt_ms),
-                            "RTT-aware Happy Eyeballs selected lowest-RTT P2P path!"
+                            "RTT-aware Happy Eyeballs selected lowest-RTT MTU-verified P2P path!"
                         );
                         return Ok(won);
                     }
                     rtt_settle_deadline = None;
+                }
+                _ = async {
+                    match unverified_fallback_deadline {
+                        Some(dl) if best_won.is_none() => tokio::time::sleep_until(dl).await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    unverified_fallback_deadline = None;
+                    if best_won.is_none() {
+                        if let Some(won) = unverified_won.take() {
+                            aux_guard.abort_all();
+                            mux.set_relay_route(None);
+                            tracing::info!(
+                                route = won.route.label(),
+                                peer = %won.peer_addr,
+                                rtt_ms = format!("{:.2}", won.rtt_ms),
+                                "Selected compact-probe P2P path after legacy MTU settle fallback"
+                            );
+                            return Ok(won);
+                        }
+                    }
                 }
                 // Live Trickle candidate/NAT injection (RFC 8838): probe immediately on arrival
                 // with a 3-probe spaced burst to open cellular/SOHO IPv6/IPv4 pinholes right away!
@@ -2303,132 +2501,219 @@ pub async fn race_free_first_with_trickle(
                         }
                     }
 
-                    // Stage 2: Birthday-Attack Multi-Socket Punching + Random Ephemeral Spray
-                    // (process-wide concurrency-capped; skipped silently when slots are exhausted)
-                    if can_birthday && elapsed >= birthday_start && birthday_permit.is_none() && !aux_spawned {
-                        birthday_permit = BirthdayPermit::try_acquire();
+                    // Round 1 mid-point rhythmic QAD refresh (Attempt 3, ~600ms, ONLY if QAD has not
+                    // echoed an observed address yet) + Round 2 Waves 1 & 3 (Attempts 6 & 8) with
+                    // strict >=550ms spacing (max 3-4 x 17B = <=68B to Aliyun per attempt).
+                    let phase = schedule.phase_at(elapsed);
+                    if !round1_mid_qad_sent
+                        && !dual_stack_qad_endpoints.is_empty()
+                        && matches!(phase, PunchPhase::Round1Direct { attempt } if attempt >= 3)
+                        && mux.relay_observed_addr().is_none()
+                        && last_qad_sent_at.is_none_or(|t| t.elapsed() >= QAD_MIN_WAVE_SPACING)
+                    {
+                        round1_mid_qad_sent = true;
+                        last_qad_sent_at = Some(Instant::now());
+                        for &(server_addr, token) in &dual_stack_qad_endpoints {
+                            let _ = mux.register_with_relay(server_addr, token).await;
+                        }
                     }
-                    if can_birthday && elapsed >= birthday_start && birthday_permit.is_some() {
-                        // 2A: Spawn auxiliary UDP sockets to open M NAT pinholes on our side
-                        if !aux_spawned {
-                            aux_spawned = true;
-                            let target_pool = sym_hint.public_v4_targets.clone();
-                            let peer_public_ips: Arc<Vec<Ipv4Addr>> = Arc::new(sym_hint.public_v4_ips.clone());
-                            let mut opened = 0usize;
-                            let bypass_if = mux.tun_bypass_if_index();
-                            for idx in 0..BIRTHDAY_SOCKET_COUNT {
-                                let Ok(sock) = bind_aux_udp_socket_on(bypass_if) else {
-                                    break;
-                                };
-                                let sock = Arc::new(sock);
-                                aux_sockets.push(sock.clone());
-                                opened += 1;
 
-                                // Spawn lightweight verified-probe reader for this aux socket
-                                // (also captures early QUIC datagrams from the peer's public IP only)
-                                let r_sock = sock.clone();
-                                let r_tx = aux_tx.clone();
-                                let r_peer_ips = peer_public_ips.clone();
-                                let handle = tokio::spawn(async move {
-                                    let mut buf = [0u8; 2048];
-                                    loop {
-                                        match r_sock.recv_from(&mut buf).await {
-                                            Ok((n, from_raw)) => {
-                                                let from = unwrap_v4_mapped(from_raw);
-                                                if let Some((kind, nonce)) = verify_probe(&buf[..n], &probe_key) {
-                                                    let _ = r_tx.try_send(AuxPacket {
-                                                        aux_idx: idx,
-                                                        from,
-                                                        kind,
-                                                        nonce,
-                                                        data: None,
-                                                    });
-                                                } else if n > 0
-                                                    && (buf[0] & 0x40) != 0
-                                                    && !stun::is_stun_packet(&buf[..n])
-                                                    && matches!(from.ip(), IpAddr::V4(v4) if r_peer_ips.contains(&v4))
-                                                {
-                                                    let _ = r_tx.try_send(AuxPacket {
-                                                        aux_idx: idx,
-                                                        from,
-                                                        kind: AUX_KIND_QUIC,
-                                                        nonce: [0u8; 8],
-                                                        data: Some(buf[..n].to_vec()),
-                                                    });
-                                                }
-                                            }
-                                            Err(_e) => {
-                                                #[cfg(windows)]
-                                                if _e.raw_os_error() == Some(10054) {
-                                                    continue;
-                                                }
-                                                break;
-                                            }
-                                        }
-                                    }
-                                });
-                                aux_guard.handles.push(handle);
-
-                                // Immediately punch peer's public IPv4 candidate(s) from this aux socket
-                                let aux_local = sock.local_addr().unwrap_or_else(|_| mux.local_addr());
-                                for &peer_sa in target_pool.iter().take(2) {
+                    // Round 2 (Attempts 6..=10, triggered ONLY after Round 1's 5 attempts fail):
+                    // 5 progressive coordinated birthday/dual-stack hole-punch waves (64 -> 128 -> 256
+                    // ports + IPv6 pinhole + Aliyun IPv4/IPv6 0x05 QAD assist; strictly NO pure relay).
+                    if let PunchPhase::Round2Progressive { attempt } = phase {
+                        // Never skip Attempt 6 (64-port wave + first QAD refresh) even on coarse ticks
+                        // with a short `p2p_grace`: the first Round 2 wave always starts at Attempt 6.
+                        let effective_attempt = if last_round2_attempt == 0 {
+                            ROUND1_ATTEMPTS + 1
+                        } else {
+                            attempt
+                        };
+                        let new_wave = effective_attempt > last_round2_attempt;
+                        let target_ports =
+                            round2_target_ports(effective_attempt).min(MAX_BIRTHDAY_AUX_SOCKETS);
+                        if new_wave && elapsed >= round2_start {
+                            let prev_attempt = last_round2_attempt;
+                            last_round2_attempt = effective_attempt;
+                            tracing::info!(
+                                round = 2,
+                                attempt = effective_attempt,
+                                target_ports,
+                                local_nat = %local_nat.label(),
+                                remote_symmetric = sym_hint.is_symmetric,
+                                "Entering Round 2 progressive hole-punch wave"
+                            );
+                            // IPv6 pinhole burst on every Round 2 wave
+                            for &(kind, addr, _) in &targets {
+                                if matches!(kind, CandidateKind::PublicV6 | CandidateKind::LanV6) {
                                     let mut nonce = [0u8; 8];
                                     rand::thread_rng().fill_bytes(&mut nonce);
                                     let ping = build_probe(PROBE_PING, nonce, &probe_key);
-                                    let norm = normalize_target(aux_local, peer_sa);
-                                    if sock.send_to(&ping, norm).await.is_ok() {
-                                        aux_pending.insert(nonce, (idx, peer_sa, Instant::now()));
+                                    if mux.send_raw(&ping, addr).await.is_ok() {
+                                        pending.insert(nonce, (kind, addr, Instant::now()));
                                     }
                                 }
                             }
-                            aux_last_blast = Instant::now();
-                            tracing::info!(
-                                aux_sockets = opened,
-                                local_nat = %local_nat.label(),
-                                remote_symmetric = sym_hint.is_symmetric,
-                                "Activated Birthday-Attack Symmetric NAT multi-socket punching"
-                            );
-                        } else if aux_last_blast.elapsed() >= Duration::from_millis(750)
-                            && !aux_sockets.is_empty()
-                        {
-                            // Keep auxiliary NAT pinholes warm during longer grace periods
-                            aux_last_blast = Instant::now();
-                            if let Some(&primary_v4) = sym_hint.public_v4_targets.first() {
-                                for (idx, sock) in aux_sockets.iter().enumerate() {
-                                    let aux_local = sock.local_addr().unwrap_or_else(|_| mux.local_addr());
-                                    let mut nonce = [0u8; 8];
-                                    rand::thread_rng().fill_bytes(&mut nonce);
-                                    let ping = build_probe(PROBE_PING, nonce, &probe_key);
-                                    let norm = normalize_target(aux_local, primary_v4);
-                                    if sock.send_to(&ping, norm).await.is_ok() {
-                                        aux_pending.insert(nonce, (idx, primary_v4, Instant::now()));
-                                    }
+                            // Dual-stack Aliyun IPv4/IPv6 0x05 QAD assist refresh on Waves 1 & 3 (Attempts 6 & 8)
+                            let hit_qad_wave = (prev_attempt < 6 && effective_attempt >= 6)
+                                || (prev_attempt < 8 && effective_attempt >= 8);
+                            if hit_qad_wave
+                                && !dual_stack_qad_endpoints.is_empty()
+                                && last_qad_sent_at
+                                    .is_none_or(|t| t.elapsed() >= QAD_MIN_WAVE_SPACING)
+                            {
+                                last_qad_sent_at = Some(Instant::now());
+                                for &(server_addr, token) in &dual_stack_qad_endpoints {
+                                    let _ = mux.register_with_relay(server_addr, token).await;
                                 }
                             }
                         }
 
-                        // 2B: Random ephemeral port spray from main mux socket toward peer public IPv4
-                        if sprayed_random_ports.len() < MAX_RANDOM_SPRAY_PORTS
-                            && !sym_hint.public_v4_ips.is_empty()
-                        {
-                            let mut batch: Vec<(SocketAddr, [u8; 8])> = Vec::with_capacity(RANDOM_BATCH_SIZE);
-                            {
-                                let mut rng = rand::thread_rng();
-                                for i in 0..RANDOM_BATCH_SIZE {
-                                    let ip = sym_hint.public_v4_ips[i % sym_hint.public_v4_ips.len()];
-                                    let port: u16 = rng.gen_range(1024..=65535);
-                                    if !sprayed_random_ports.insert((ip, port)) {
-                                        continue;
+                        if can_birthday && elapsed >= round2_start && birthday_permit.is_none() && !aux_spawned {
+                            birthday_permit = BirthdayPermit::try_acquire();
+                        }
+                        if can_birthday && elapsed >= round2_start && birthday_permit.is_some() {
+                            // 2A: Progressively expand auxiliary UDP sockets: 64 -> 128 -> 256
+                            if aux_sockets.len() < target_ports {
+                                aux_spawned = true;
+                                let start_idx = aux_sockets.len();
+                                let target_pool = sym_hint.public_v4_targets.clone();
+                                let peer_public_ips: Arc<Vec<Ipv4Addr>> =
+                                    Arc::new(sym_hint.public_v4_ips.clone());
+                                let bypass_if = mux.tun_bypass_if_index();
+                                for idx in start_idx..target_ports {
+                                    let Ok(sock) = bind_aux_udp_socket_on(bypass_if) else {
+                                        break;
+                                    };
+                                    let sock = Arc::new(sock);
+                                    aux_sockets.push(sock.clone());
+
+                                    let r_sock = sock.clone();
+                                    let r_tx = aux_tx.clone();
+                                    let r_peer_ips = peer_public_ips.clone();
+                                    let handle = tokio::spawn(async move {
+                                        let mut buf = [0u8; 2048];
+                                        loop {
+                                            match r_sock.recv_from(&mut buf).await {
+                                                Ok((n, from_raw)) => {
+                                                    let from = unwrap_v4_mapped(from_raw);
+                                                    if let Some((kind, nonce)) =
+                                                        verify_probe(&buf[..n], &probe_key)
+                                                    {
+                                                        let _ = r_tx.try_send(AuxPacket {
+                                                            aux_idx: idx,
+                                                            from,
+                                                            kind,
+                                                            nonce,
+                                                            is_padded: is_mtu_safe_probe(&buf[..n]),
+                                                            data: None,
+                                                        });
+                                                    } else if n > 0
+                                                        && (buf[0] & 0x40) != 0
+                                                        && !stun::is_stun_packet(&buf[..n])
+                                                        && matches!(from.ip(), IpAddr::V4(v4) if r_peer_ips.contains(&v4))
+                                                    {
+                                                        let _ = r_tx.try_send(AuxPacket {
+                                                            aux_idx: idx,
+                                                            from,
+                                                            kind: AUX_KIND_QUIC,
+                                                            nonce: [0u8; 8],
+                                                            is_padded: false,
+                                                            data: Some(buf[..n].to_vec()),
+                                                        });
+                                                    }
+                                                }
+                                                Err(_e) => {
+                                                    #[cfg(windows)]
+                                                    if _e.raw_os_error() == Some(10054) {
+                                                        continue;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    });
+                                    aux_guard.handles.push(handle);
+
+                                    let aux_local =
+                                        sock.local_addr().unwrap_or_else(|_| mux.local_addr());
+                                    for &peer_sa in target_pool.iter().take(2) {
+                                        let mut nonce = [0u8; 8];
+                                        rand::thread_rng().fill_bytes(&mut nonce);
+                                        let ping = build_probe(PROBE_PING, nonce, &probe_key);
+                                        let norm = normalize_target(aux_local, peer_sa);
+                                        if sock.send_to(&ping, norm).await.is_ok() {
+                                            aux_pending.insert(nonce, (idx, peer_sa, Instant::now()));
+                                        }
                                     }
-                                    let mut nonce = [0u8; 8];
-                                    rng.fill_bytes(&mut nonce);
-                                    batch.push((SocketAddr::new(IpAddr::V4(ip), port), nonce));
+                                    if (idx - start_idx + 1) % 32 == 0 && idx + 1 < target_ports {
+                                        tokio::time::sleep(Duration::from_millis(2)).await;
+                                    }
+                                }
+                                aux_last_blast = Instant::now();
+                                tracing::info!(
+                                    aux_sockets = aux_sockets.len(),
+                                    attempt,
+                                    local_nat = %local_nat.label(),
+                                    remote_symmetric = sym_hint.is_symmetric,
+                                    "Expanded Round 2 Birthday-Attack multi-socket pool"
+                                );
+                            } else if (new_wave || aux_last_blast.elapsed() >= Duration::from_millis(450))
+                                && !aux_sockets.is_empty()
+                            {
+                                aux_last_blast = Instant::now();
+                                if let Some(&primary_v4) = sym_hint.public_v4_targets.first() {
+                                    for (idx, sock) in aux_sockets.iter().enumerate() {
+                                        let aux_local =
+                                            sock.local_addr().unwrap_or_else(|_| mux.local_addr());
+                                        let mut nonce = [0u8; 8];
+                                        rand::thread_rng().fill_bytes(&mut nonce);
+                                        let ping = build_probe(PROBE_PING, nonce, &probe_key);
+                                        let norm = normalize_target(aux_local, primary_v4);
+                                        if sock.send_to(&ping, norm).await.is_ok() {
+                                            aux_pending
+                                                .insert(nonce, (idx, primary_v4, Instant::now()));
+                                        }
+                                        if (idx + 1) % 32 == 0 && idx + 1 < aux_sockets.len() {
+                                            tokio::time::sleep(Duration::from_millis(2)).await;
+                                        }
+                                    }
                                 }
                             }
-                            for (addr, nonce) in batch {
-                                let ping = build_probe(PROBE_PING, nonce, &probe_key);
-                                if mux.send_raw(&ping, addr).await.is_ok() {
-                                    pending.insert(nonce, (CandidateKind::SrflxV4, addr, Instant::now()));
+
+                            // 2B: Progressive random ephemeral port spray from main mux socket
+                            let spray_batch = match attempt {
+                                6 => RANDOM_BATCH_SIZE,
+                                7 => RANDOM_BATCH_SIZE * 2,
+                                _ => RANDOM_BATCH_SIZE * 3,
+                            };
+                            if sprayed_random_ports.len() < MAX_RANDOM_SPRAY_PORTS
+                                && !sym_hint.public_v4_ips.is_empty()
+                            {
+                                let mut batch: Vec<(SocketAddr, [u8; 8])> =
+                                    Vec::with_capacity(spray_batch);
+                                {
+                                    let mut rng = rand::thread_rng();
+                                    for i in 0..spray_batch {
+                                        let ip = sym_hint.public_v4_ips
+                                            [i % sym_hint.public_v4_ips.len()];
+                                        let port: u16 = rng.gen_range(1024..=65535);
+                                        if !sprayed_random_ports.insert((ip, port)) {
+                                            continue;
+                                        }
+                                        let mut nonce = [0u8; 8];
+                                        rng.fill_bytes(&mut nonce);
+                                        batch.push((SocketAddr::new(IpAddr::V4(ip), port), nonce));
+                                    }
+                                }
+                                for (addr, nonce) in batch {
+                                    let ping = build_probe(PROBE_PING, nonce, &probe_key);
+                                    if mux.send_raw(&ping, addr).await.is_ok() {
+                                        pending.insert(
+                                            nonce,
+                                            (CandidateKind::SrflxV4, addr, Instant::now()),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2444,9 +2729,15 @@ pub async fn race_free_first_with_trickle(
                         continue;
                     };
                     if kind == PROBE_PING {
-                        // 1) Immediately echo PONG back so peer finishes hole-punching!
-                        let pong = build_probe(PROBE_PONG, nonce, &probe_key);
-                        let _ = mux.send_raw(&pong, pkt.from).await;
+                        // 1) Immediately echo PONG matching incoming size (1200B padded for MTU probes,
+                        //    26B compact for standard probes -> zero amplification).
+                        if is_mtu_safe_probe(&pkt.data) {
+                            let pong = build_padded_probe(PROBE_PONG, nonce, &probe_key);
+                            let _ = mux.send_raw(&pong, pkt.from).await;
+                        } else {
+                            let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                            let _ = mux.send_raw(&pong, pkt.from).await;
+                        }
                         // 2) RFC 8445 Peer-Reflexive (PRFLX) discovery: punch back to `pkt.from` immediately!
                         let prflx_kind = match pkt.from {
                             SocketAddr::V4(v4) if v4.ip().is_private() || v4.ip().is_loopback() => CandidateKind::LanV4,
@@ -2464,7 +2755,16 @@ pub async fn race_free_first_with_trickle(
                             pending.insert(rev_nonce, (prflx_kind, pkt.from, Instant::now()));
                         }
                     } else if kind == PROBE_PONG {
-                        if let Some((cand_kind, _sent_to, sent_at)) = pending.remove(&nonce) {
+                        let verified_hit = mtu_pending.remove(&nonce).or_else(|| {
+                            if mtu_verified_addrs.contains(&pkt.from) || is_mtu_safe_probe(&pkt.data) {
+                                pending.remove(&nonce)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((cand_kind, _sent_to, sent_at)) = verified_hit {
+                            mtu_verified_addrs.insert(pkt.from);
+                            unverified_fallback_deadline = None;
                             let route = classify_route(cand_kind, pkt.from);
                             let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                             let candidate = WonPath {
@@ -2473,9 +2773,7 @@ pub async fn race_free_first_with_trickle(
                                 rtt_ms,
                                 hotspot_link: path_hotspot(route, pkt.from),
                             };
-                            // Immediate win ONLY for direct LAN, or <=12ms P2P when NO LAN candidates exist!
-                            // On same-network Wi-Fi / hotspot with dual-stack IPv6 (e.g. 11.2ms IPv6 vs 10ms LAN),
-                            // NEVER let IPv6 short-circuit before pending LAN candidates have a chance to reply!
+                            // Immediate win ONLY for MTU-verified direct LAN, or <=12ms P2P when NO LAN candidates exist!
                             let has_lan_candidates = targets
                                 .iter()
                                 .any(|(k, _, _)| matches!(k, CandidateKind::LanV4 | CandidateKind::LanV6));
@@ -2486,7 +2784,8 @@ pub async fn race_free_first_with_trickle(
                                     route = route.label(),
                                     peer = %pkt.from,
                                     rtt_ms = format!("{rtt_ms:.2}"),
-                                    "P2P/Direct path won!"
+                                    mtu_bytes = PROBE_MTU_LEN,
+                                    "MTU-verified P2P/Direct path won!"
                                 );
                                 return Ok(candidate);
                             }
@@ -2515,6 +2814,65 @@ pub async fn race_free_first_with_trickle(
                             rtt_settle_deadline.get_or_insert_with(|| {
                                 (tokio::time::Instant::now() + Duration::from_millis(settle_ms)).min(deadline)
                             });
+                        } else if let Some((cand_kind, _sent_to, sent_at)) = pending.remove(&nonce) {
+                            // Received compact 26B PONG on an unverified path: immediately verify
+                            // RFC 9000 1200-byte MTU capability so MTU-blackholed virtual NICs / TUNs
+                            // cannot falsely beat real MTU-capable direct paths!
+                            let route = classify_route(cand_kind, pkt.from);
+                            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                            let candidate = WonPath {
+                                route,
+                                peer_addr: pkt.from,
+                                rtt_ms,
+                                hotspot_link: path_hotspot(route, pkt.from),
+                            };
+                            let mut mtu_nonce = [0u8; 8];
+                            rand::thread_rng().fill_bytes(&mut mtu_nonce);
+                            let padded = build_padded_probe(PROBE_PING, mtu_nonce, &probe_key);
+                            if mux.send_raw(&padded, pkt.from).await.is_ok() {
+                                mtu_pending.insert(mtu_nonce, (cand_kind, pkt.from, Instant::now()));
+                            }
+                            let now_tokio = tokio::time::Instant::now();
+                            mtu_retry_queue.push_back((
+                                now_tokio + Duration::from_millis(55),
+                                cand_kind,
+                                pkt.from,
+                            ));
+
+                            let prev_unverified_peer = unverified_won.as_ref().map(|w| w.peer_addr);
+                            let is_better_unverified = match &unverified_won {
+                                None => true,
+                                Some(prev) => {
+                                    if route == RouteKind::LanDirect && prev.route != RouteKind::LanDirect {
+                                        true
+                                    } else if prev.route == RouteKind::LanDirect && route != RouteKind::LanDirect {
+                                        false
+                                    } else {
+                                        rtt_ms + 3.0 < prev.rtt_ms
+                                    }
+                                }
+                            };
+                            if is_better_unverified {
+                                unverified_won = Some(candidate);
+                            }
+                            if best_won.is_none() {
+                                let base_dl = (now_tokio + MTU_LEGACY_FALLBACK_SETTLE).min(deadline);
+                                match unverified_fallback_deadline {
+                                    None => {
+                                        unverified_fallback_deadline = Some(base_dl);
+                                    }
+                                    Some(existing) if prev_unverified_peer != Some(pkt.from) => {
+                                        // A second distinct candidate just launched a 1200B check;
+                                        // give it up to 120ms to beat a potentially blackholed first candidate.
+                                        let extended =
+                                            (now_tokio + Duration::from_millis(120)).min(deadline);
+                                        if extended > existing {
+                                            unverified_fallback_deadline = Some(extended);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -2533,9 +2891,14 @@ pub async fn race_free_first_with_trickle(
                     let aux_local = sock.local_addr().unwrap_or_else(|_| mux.local_addr());
                     if aux_pkt.kind == PROBE_PING {
                         // Peer's spray HIT our auxiliary NAT pinhole! Reply PONG + reverse PING on this exact socket!
-                        let pong = build_probe(PROBE_PONG, aux_pkt.nonce, &probe_key);
                         let norm = normalize_target(aux_local, aux_pkt.from);
-                        let _ = sock.send_to(&pong, norm).await;
+                        if aux_pkt.is_padded {
+                            let pong = build_padded_probe(PROBE_PONG, aux_pkt.nonce, &probe_key);
+                            let _ = sock.send_to(&pong, norm).await;
+                        } else {
+                            let pong = build_probe(PROBE_PONG, aux_pkt.nonce, &probe_key);
+                            let _ = sock.send_to(&pong, norm).await;
+                        }
 
                         let mut rev_nonce = [0u8; 8];
                         rand::thread_rng().fill_bytes(&mut rev_nonce);
@@ -2589,7 +2952,7 @@ pub async fn race_free_first_with_trickle(
             }
         }
         aux_guard.abort_all();
-        if let Some(won) = best_won.take() {
+        if let Some(won) = best_won.take().or_else(|| unverified_won.take()) {
             mux.set_relay_route(None);
             tracing::info!(
                 route = won.route.label(),
@@ -2604,8 +2967,9 @@ pub async fn race_free_first_with_trickle(
 
     if !allow_pure_relay || relay_grant.is_some_and(|g| g.assist_only) {
         // Zero-Aliyun Edge Free Relay rescue: when Hub signed a Cloudflare Worker WS or MASQUE
-        // edge endpoint (`has_edge_free_relay`), activate it on double-Symmetric-NAT failure with
-        // ZERO bytes routed through Aliyun UDP/Signal WS!
+        // edge endpoint (`has_edge_free_relay`), ONLY activate an already-armed edge transport
+        // here; if not yet dialed (normal post-10-attempt escalation), return cleanly so the
+        // caller's CF Edge Relay Escalation Gate dials CF WS with zero Aliyun UDP/WS fallback!
         if has_edge_free_relay {
             let relay_mode_edge = relay_mode_from_env();
             if relay_mode_edge.allows_masque() && mux.has_masque_relay() {
@@ -2632,6 +2996,7 @@ pub async fn race_free_first_with_trickle(
                     hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
                 });
             }
+            return Err(anyhow!("直连建立失败，等待边缘中转升级"));
         }
         // Minimal-traffic Punch-Assist Bootstrap: when pure relay is disabled (`assist_only`),
         // allow a tiny hard-capped UDP control-plane bootstrap ONLY when a valid `relay_grant`
@@ -2726,6 +3091,21 @@ pub async fn race_free_first_with_trickle(
             rtt_ms: 0.0,
             hotspot_link: path_hotspot(RouteKind::RelayBackup, RELAY_VIRTUAL_PEER_V4),
         });
+    }
+
+    // Tier 3A-deferred (CF-First when BOTH allow_pure_relay && allow_cf_relay are ON):
+    // When all 10 direct/assist hole-punch attempts failed and Hub granted a zero-Aliyun CF
+    // Workers WS edge endpoint (`has_edge_free_relay`) that has not been dialed yet, yield to
+    // the caller so CF WS is dialed FIRST before any Aliyun UDP fallback!
+    if !force_relay
+        && !matches!(relay_mode, RelayMode::UdpLegacy)
+        && has_edge_free_relay
+        && !mux.has_ws_relay()
+    {
+        tracing::info!(
+            "All 10 direct/assist hole-punch attempts exhausted with CF edge relay granted; yielding to caller CF Workers WS escalation before Aliyun UDP fallback"
+        );
+        return Err(anyhow!("直连建立失败，等待边缘中转升级"));
     }
 
     // Tier 3B: Dedicated UDP Backup Relay (self-hosted Aliyun qlink-hub)
@@ -3871,5 +4251,288 @@ mod tests {
         assert!(pings_rx.recv().await.is_some());
         assert!(pings_rx.recv().await.is_some());
         let _ = responder.await;
+    }
+
+    #[test]
+    fn padded_1200b_probe_roundtrips_and_rejects_bad_lengths_and_tampering() {
+        let key = [0x42u8; 32];
+        let nonce = [1, 2, 3, 4, 5, 6, 7, 8];
+        let padded = build_padded_probe(PROBE_PING, nonce, &key);
+        assert_eq!(padded.len(), PROBE_MTU_LEN);
+        assert!(is_mtu_safe_probe(&padded));
+        assert_eq!(verify_probe(&padded, &key), Some((PROBE_PING, nonce)));
+
+        let compact = build_probe(PROBE_PONG, nonce, &key);
+        assert!(!is_mtu_safe_probe(&compact));
+        assert_eq!(verify_probe(&compact, &key), Some((PROBE_PONG, nonce)));
+
+        // Intermediate unpadded sizes (e.g. 45B or 512B) must be rejected.
+        assert_eq!(verify_probe(&padded[..45], &key), None);
+        assert_eq!(verify_probe(&padded[..512], &key), None);
+
+        // MAC tampering must fail verification.
+        let mut tampered = padded;
+        tampered[15] ^= 0xFF;
+        assert_eq!(verify_probe(&tampered, &key), None);
+    }
+
+    #[tokio::test]
+    async fn mtu_blackholed_fast_candidate_loses_to_1200b_verified_candidate() {
+        use crate::mux::bind_mux_socket;
+        let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let _endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(mux_sock),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+
+        let probe_key = [0x7Du8; 32];
+
+        // Candidate A: simulates Mihomo TUN / broken virtual NIC — replies immediately to 26B probes
+        // but silently drops every >=1200B RFC 9000 packet!
+        let blackhole_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole_peer.local_addr().unwrap();
+        let blackhole_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = blackhole_peer.recv_from(&mut buf).await {
+                if n >= PROBE_MTU_LEN {
+                    continue; // MTU blackhole drops 1200B packet!
+                }
+                if let Some((PROBE_PING, nonce)) = verify_probe(&buf[..n], &probe_key) {
+                    let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                    let _ = blackhole_peer.send_to(&pong, from).await;
+                }
+            }
+        });
+
+        // Candidate B: real physical NIC — slightly slower (25ms), supports full 1200B RFC 9000 round-trip!
+        let healthy_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_peer.local_addr().unwrap();
+        let healthy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = healthy_peer.recv_from(&mut buf).await {
+                if let Some((PROBE_PING, nonce)) = verify_probe(&buf[..n], &probe_key) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if is_mtu_safe_probe(&buf[..n]) {
+                        let pong = build_padded_probe(PROBE_PONG, nonce, &probe_key);
+                        let _ = healthy_peer.send_to(&pong, from).await;
+                    } else {
+                        let pong = build_probe(PROBE_PONG, nonce, &probe_key);
+                        let _ = healthy_peer.send_to(&pong, from).await;
+                    }
+                }
+            }
+        });
+
+        let cands = vec![
+            Candidate {
+                kind: CandidateKind::LanV4 as i32,
+                addr: blackhole_addr.to_string(),
+                priority: 1200,
+            },
+            Candidate {
+                kind: CandidateKind::LanV4 as i32,
+                addr: healthy_addr.to_string(),
+                priority: 1000,
+            },
+        ];
+
+        let won = race_free_first_with_policy(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &cands,
+            None,
+            false,
+            false,
+            false,
+            Duration::from_secs(2),
+            NatType::Cone,
+        )
+        .await
+        .expect("MTU-verified candidate must win over MTU-blackholed candidate");
+
+        assert_eq!(
+            won.peer_addr, healthy_addr,
+            "1200B MTU-verified path must beat faster 26B-only MTU-blackholed path"
+        );
+        blackhole_task.abort();
+        healthy_task.abort();
+    }
+
+    #[test]
+    fn two_round_ten_attempt_schedule_and_cf_escalation_gate() {
+        let sched = compute_two_round_schedule(TWO_ROUND_DEFAULT_BUDGET);
+        assert_eq!(sched.round1_budget, Duration::from_millis(1200));
+        assert_eq!(sched.round2_budget, Duration::from_millis(1800));
+        assert_eq!(sched.phase_at(Duration::from_millis(0)), PunchPhase::Round1Direct { attempt: 1 });
+        assert_eq!(sched.phase_at(Duration::from_millis(240)), PunchPhase::Round1Direct { attempt: 2 });
+        assert_eq!(sched.phase_at(Duration::from_millis(1199)), PunchPhase::Round1Direct { attempt: 5 });
+        assert_eq!(sched.phase_at(Duration::from_millis(1200)), PunchPhase::Round2Progressive { attempt: 6 });
+        assert_eq!(sched.phase_at(Duration::from_millis(1560)), PunchPhase::Round2Progressive { attempt: 7 });
+        assert_eq!(sched.phase_at(Duration::from_millis(1920)), PunchPhase::Round2Progressive { attempt: 8 });
+        assert_eq!(sched.phase_at(Duration::from_millis(2280)), PunchPhase::Round2Progressive { attempt: 9 });
+        assert_eq!(sched.phase_at(Duration::from_millis(2999)), PunchPhase::Round2Progressive { attempt: 10 });
+        assert_eq!(sched.phase_at(Duration::from_millis(3000)), PunchPhase::Exhausted);
+
+        assert_eq!(round2_target_ports(5), 0);
+        assert_eq!(round2_target_ports(6), 64);
+        assert_eq!(round2_target_ports(7), 128);
+        assert_eq!(round2_target_ports(8), 256);
+        assert_eq!(round2_target_ports(9), 256);
+        assert_eq!(round2_target_ports(10), 256);
+
+        // CF edge relay escalation gate: NEVER escalate prematurely before both rounds fail.
+        assert!(!should_escalate_to_cf_edge_relay(false, true, false));
+        assert!(should_escalate_to_cf_edge_relay(true, true, false));
+        assert!(!should_escalate_to_cf_edge_relay(true, false, false));
+        assert!(should_escalate_to_cf_edge_relay(false, true, true));
+    }
+
+    #[test]
+    fn effective_round2_start_never_skips_attempt_6_under_trickle_settling() {
+        for grace_ms in [100u64, 320, 500, 850, 900, 1100, 1500, 3000] {
+            let sched = compute_two_round_schedule(Duration::from_millis(grace_ms));
+            for settling in [false, true] {
+                let r2_start = effective_round2_start(sched, settling);
+                assert!(
+                    r2_start >= sched.round1_budget,
+                    "grace={grace_ms}ms settling={settling}: r2_start {r2_start:?} < round1_budget {:?}",
+                    sched.round1_budget
+                );
+                assert_eq!(
+                    sched.phase_at(r2_start),
+                    PunchPhase::Round2Progressive { attempt: 6 },
+                    "grace={grace_ms}ms settling={settling}: r2_start {r2_start:?} skipped Attempt 6!"
+                );
+                assert_eq!(round2_target_ports(6), 64);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_switch_allow_pure_and_cf_yields_to_cf_escalation_before_aliyun_udp() {
+        let (_sock, mux_handle, mut channels) = bind_mux_socket(0).unwrap();
+        let probe_key = [0x42u8; 32];
+        let grant = RelayGrant {
+            relay_udp_addr: "127.0.0.1:3479".into(),
+            relay_tls_addr: "wss://relay.example.com/ws-relay?sid=0123456789abcdef&role=v&exp=1999999999&cap=10240&sig=00".into(),
+            relay_masque_addr: String::new(),
+            session_token: vec![0xAB; 16],
+            expires_at_unix: 1_999_999_999,
+            assist_only: false,
+            ..Default::default()
+        };
+        let unreachable_cand = vec![Candidate {
+            kind: CandidateKind::LanV4 as i32,
+            addr: "127.0.0.1:1".into(),
+            priority: 1000,
+        }];
+
+        // Dual switches ON (`allow_pure_relay = true` + `relay_tls_addr` present, `force_relay = false`):
+        // After both rounds fail with `!mux.has_ws_relay()`, MUST yield Err for CF escalation
+        // instead of silently bypassing CF onto Aliyun UDP relay!
+        let err = race_free_first_with_policy(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &unreachable_cand,
+            Some(&grant),
+            false,
+            false,
+            true,
+            Duration::from_millis(120),
+            NatType::Cone,
+        )
+        .await
+        .expect_err("dual-switch non-forced race must yield to CF escalation before Aliyun UDP");
+        assert!(
+            err.to_string().contains("等待边缘中转升级"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            mux_handle.relay_route().is_none(),
+            "Aliyun UDP relay route must NOT be armed before CF edge escalation is attempted"
+        );
+
+        // `force_relay = true` preserves direct UDP fallback when CF WS wasn't pre-dialed.
+        let forced = race_free_first_with_policy(
+            &mux_handle,
+            &mut channels.probe_rx,
+            probe_key,
+            &unreachable_cand,
+            Some(&grant),
+            true,
+            false,
+            true,
+            Duration::from_millis(120),
+            NatType::Cone,
+        )
+        .await
+        .expect("force_relay=true must still allow Aliyun UDP fallback when WS is not armed");
+        assert_eq!(forced.route, RouteKind::RelayBackup);
+        assert!(mux_handle.relay_route().is_some());
+    }
+
+    #[tokio::test]
+    async fn prepare_relay_race_skips_masque_when_pure_relay_disabled_or_assist_only_while_dialing_cf_ws() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConnectorEnvGuard::set("QLINK_RELAY_MODE", None);
+
+        use crate::mux::bind_mux_socket;
+
+        let masque_sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let masque_addr = masque_sink.local_addr().unwrap();
+        let (ws_url, ws_srv) = spawn_loopback_ws_server().await;
+        let sid16 = [0x77u8; 16];
+
+        // Case 1: allow_pure_relay == false (even if grant.assist_only == false) -> 0 MASQUE packets, CF WS dialed
+        {
+            let (_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: "127.0.0.1:3479".into(),
+                relay_tls_addr: ws_url.clone(),
+                relay_masque_addr: masque_addr.to_string(),
+                session_token: vec![0x11; 16],
+                assist_only: false,
+                ..Default::default()
+            };
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', false).await;
+            assert!(prep.masque.is_none(), "MASQUE must not dial when allow_pure_relay == false");
+            assert!(prep.cf_ws.is_some(), "CF WS must still dial when relay_tls_addr is granted");
+            assert!(!mux.has_masque_relay());
+            assert!(mux.has_ws_relay());
+        }
+
+        // Case 2: grant.assist_only == true (even if allow_pure_relay == true) -> 0 MASQUE packets, CF WS dialed
+        {
+            let (_sock, mux, _ch) = bind_mux_socket(0).unwrap();
+            let grant = RelayGrant {
+                relay_udp_addr: "127.0.0.1:3479".into(),
+                relay_tls_addr: ws_url.clone(),
+                relay_masque_addr: masque_addr.to_string(),
+                session_token: vec![0x22; 16],
+                assist_only: true,
+                ..Default::default()
+            };
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'h', true).await;
+            assert!(prep.masque.is_none(), "MASQUE must not dial when grant.assist_only == true");
+            assert!(prep.cf_ws.is_some(), "CF WS must still dial when relay_tls_addr is granted");
+            assert!(!mux.has_masque_relay());
+            assert!(mux.has_ws_relay());
+        }
+
+        let mut buf = [0u8; 64];
+        let got_masque_pkt =
+            tokio::time::timeout(Duration::from_millis(80), masque_sink.recv_from(&mut buf))
+                .await
+                .is_ok();
+        assert!(
+            !got_masque_pkt,
+            "zero UDP packets may be sent to Aliyun MASQUE when allow_pure_relay == false or assist_only == true"
+        );
+        ws_srv.abort();
     }
 }

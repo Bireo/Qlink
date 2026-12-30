@@ -36,6 +36,8 @@ export interface Env extends GatewayEnv {
   QLINK_HUB: DurableObjectNamespace<QlinkHubDO>;
   QLINK_RELAY?: DurableObjectNamespace<QlinkRelayDO>;
   QLINK_CF_RELAY_HMAC_SECRET?: string;
+  QLINK_CF_RELAY_HMAC_SECRET_PREV?: string;
+  QLINK_ALLOW_CF_RELAY?: string;
   PUBLIC_STUN_ADDR?: string;
   WECHAT_APP_ID?: string;
   WECHAT_APP_SECRET?: string;
@@ -256,37 +258,97 @@ function replaceTargetDeviceId(rawReqBytes: Uint8Array, resolvedDeviceId: string
   return concatBytes(...parts);
 }
 
-async function verifyCfRelayToken(
-  secret: string,
+const RELAY_MAX_CAP_KBPS = 10_240;
+const RELAY_MIN_CAP_KBPS = 64;
+const RELAY_MAX_EXP_WINDOW_SEC = 240;
+const RELAY_MAX_FRAME_BYTES = 2048;
+const RELAY_MAX_MSGS_PER_SEC = 1800;
+const RELAY_RECONNECT_WINDOW_MS = 60_000;
+const RELAY_MAX_CONNECTS_PER_MIN = 6;
+const RELAY_IDLE_TIMEOUT_MS = 60_000;
+const RELAY_MAX_LIFETIME_MS = 14_400_000;
+
+async function verifyCfRelayTokenV2(
+  secrets: string[],
   sid: string,
+  role: string,
   expStr: string,
+  capStr: string,
   sigHex: string
-): Promise<boolean> {
-  if (!secret || !/^[a-zA-Z0-9_-]{8,64}$/.test(sid) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
-    return false;
+): Promise<number | null> {
+  const validSecrets = secrets.map((s) => s.trim()).filter((s) => s.length > 0);
+  if (
+    validSecrets.length === 0 ||
+    !/^[a-zA-Z0-9_-]{16,64}$/.test(sid) ||
+    (role !== "h" && role !== "v") ||
+    !/^[0-9]{9,12}$/.test(expStr) ||
+    !/^[0-9]{1,5}$/.test(capStr) ||
+    !/^[0-9a-f]{64}$/i.test(sigHex)
+  ) {
+    return null;
   }
   const exp = Number(expStr);
+  const capKbps = Number(capStr);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(exp) || exp < nowSec || exp > nowSec + 3600) {
-    return false;
+  if (
+    !Number.isSafeInteger(exp) ||
+    exp < nowSec ||
+    exp > nowSec + RELAY_MAX_EXP_WINDOW_SEC ||
+    !Number.isInteger(capKbps) ||
+    capKbps < RELAY_MIN_CAP_KBPS ||
+    capKbps > RELAY_MAX_CAP_KBPS
+  ) {
+    return null;
   }
-  const mac = await hmacSha256(te.encode(secret), te.encode(`${sid}:${exp}`));
-  const expectedHex = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
-  const given = sigHex.toLowerCase();
-  if (expectedHex.length !== given.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expectedHex.length; i++) {
-    diff |= expectedHex.charCodeAt(i) ^ given.charCodeAt(i);
+  const given = fromHex(sigHex.toLowerCase());
+  if (given.length !== 32) return null;
+  const payload = te.encode(`QLINK-CF-RELAY-V2:${sid}:${role}:${exp}:${capKbps}`);
+  for (const secret of validSecrets) {
+    const mac = await hmacSha256(te.encode(secret), payload);
+    if (ctEqual(mac, given)) {
+      return capKbps;
+    }
   }
-  return diff === 0;
+  return null;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    // SEC-5: Handle /ws-relay BEFORE CORS/OPTIONS so Access-Control-Allow-Origin is NEVER emitted
+    // on relay endpoints and `sig` query parameters are NEVER logged.
+    if (url.pathname === "/ws-relay" || url.pathname === "/api/qlink/ws-relay") {
+      const relaySecHeaders = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("Upgrade required", { status: 426, headers: relaySecHeaders });
+      }
+      const signedParamKeys = ["sid", "role", "exp", "cap", "sig"] as const;
+      const paramsUnique = signedParamKeys.every((k) => url.searchParams.getAll(k).length === 1);
+      const sid = url.searchParams.get("sid") || "";
+      const role = url.searchParams.get("role") || "";
+      const exp = url.searchParams.get("exp") || "";
+      const cap = url.searchParams.get("cap") || "";
+      const sig = url.searchParams.get("sig") || "";
+      const secrets = [
+        env.QLINK_CF_RELAY_HMAC_SECRET || "",
+        env.QLINK_CF_RELAY_HMAC_SECRET_PREV || "",
+      ];
+      const verifiedCap =
+        env.QLINK_RELAY && paramsUnique
+          ? await verifyCfRelayTokenV2(secrets, sid, role, exp, cap, sig)
+          : null;
+      if (verifiedCap === null) {
+        return new Response("Forbidden", { status: 403, headers: relaySecHeaders });
+      }
+      const stub = env.QLINK_RELAY!.get(env.QLINK_RELAY!.idFromName(`relay:${sid}`));
+      return stub.fetch(request);
+    }
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });
     }
-    const url = new URL(request.url);
     // Lightweight edge offload for OTA manifest & GitHub Releases binary streaming (zero DO compute, zero Aliyun egress)
     if (
       (url.pathname === "/api/qlink/update/latest" || url.pathname === "/api/update/latest") &&
@@ -352,25 +414,6 @@ export default {
         headers: respHeaders,
       });
     }
-    if (url.pathname === "/ws-relay" || url.pathname === "/api/qlink/ws-relay") {
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return new Response("Upgrade required", { status: 426 });
-      }
-      const sid = url.searchParams.get("sid") || "";
-      const exp = url.searchParams.get("exp") || "";
-      const sig = url.searchParams.get("sig") || "";
-      const role = url.searchParams.get("role") || "";
-      if (
-        !env.QLINK_RELAY ||
-        !env.QLINK_CF_RELAY_HMAC_SECRET ||
-        (role !== "v" && role !== "h") ||
-        !(await verifyCfRelayToken(env.QLINK_CF_RELAY_HMAC_SECRET, sid, exp, sig))
-      ) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      const stub = env.QLINK_RELAY.get(env.QLINK_RELAY.idFromName(`relay:${sid}`));
-      return stub.fetch(request);
-    }
     const stub = env.QLINK_HUB.get(env.QLINK_HUB.idFromName("global-hub-v2"));
     const resp = await stub.fetch(request);
     if (resp.status === 101) return resp;
@@ -394,13 +437,32 @@ export class QlinkHubDO extends DurableObject<Env> {
     const row = this.sql
       .exec(`SELECT v FROM meta WHERE k = 'allow_pure_relay'`)
       .toArray()[0] as { v: string } | undefined;
-    if (!row) return true;
-    return row.v !== "false" && row.v !== "0";
+    if (!row) return false;
+    return row.v === "true" || row.v === "1";
   }
 
   private setAllowPureRelay(allow: boolean): boolean {
     this.sql.exec(
       `INSERT OR REPLACE INTO meta (k, v) VALUES ('allow_pure_relay', ?)`,
+      allow ? "true" : "false"
+    );
+    return allow;
+  }
+
+  private getAllowCfRelay(): boolean {
+    const row = this.sql
+      .exec(`SELECT v FROM meta WHERE k = 'allow_cf_relay'`)
+      .toArray()[0] as { v: string } | undefined;
+    if (!row) {
+      const envVal = (this.env.QLINK_ALLOW_CF_RELAY || "").trim().toLowerCase();
+      return envVal === "1" || envVal === "true" || envVal === "on" || envVal === "yes";
+    }
+    return row.v === "true" || row.v === "1";
+  }
+
+  private setAllowCfRelay(allow: boolean): boolean {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO meta (k, v) VALUES ('allow_cf_relay', ?)`,
       allow ? "true" : "false"
     );
     return allow;
@@ -1126,19 +1188,33 @@ export class QlinkHubDO extends DurableObject<Env> {
       const user = await this.requireAccount(request);
       if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
       if (!user.is_admin) return jsonResp({ error: "仅管理员可访问此接口", code: "admin_required" }, 403);
-      return jsonResp({ ok: true, allow_pure_relay: this.getAllowPureRelay() });
+      return jsonResp({
+        ok: true,
+        allow_pure_relay: this.getAllowPureRelay(),
+        allow_cf_relay: this.getAllowCfRelay(),
+      });
     }
 
     if (path === "/api/admin/relay-policy" && request.method === "POST") {
       const user = await this.requireAccount(request);
       if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
       if (!user.is_admin) return jsonResp({ error: "仅管理员可访问此接口", code: "admin_required" }, 403);
-      const body = (await request.json().catch(() => ({}))) as { allow_pure_relay?: boolean };
-      if (typeof body.allow_pure_relay !== "boolean") {
-        return jsonResp({ error: "缺少 allow_pure_relay 参数" }, 400);
+      const body = (await request.json().catch(() => ({}))) as {
+        allow_pure_relay?: boolean;
+        allow_cf_relay?: boolean;
+      };
+      if (typeof body.allow_pure_relay !== "boolean" && typeof body.allow_cf_relay !== "boolean") {
+        return jsonResp({ error: "至少需要提供 allow_pure_relay 或 allow_cf_relay 参数" }, 400);
       }
-      const allow = this.setAllowPureRelay(body.allow_pure_relay);
-      return jsonResp({ ok: true, allow_pure_relay: allow });
+      const allowPure =
+        typeof body.allow_pure_relay === "boolean"
+          ? this.setAllowPureRelay(body.allow_pure_relay)
+          : this.getAllowPureRelay();
+      const allowCf =
+        typeof body.allow_cf_relay === "boolean"
+          ? this.setAllowCfRelay(body.allow_cf_relay)
+          : this.getAllowCfRelay();
+      return jsonResp({ ok: true, allow_pure_relay: allowPure, allow_cf_relay: allowCf });
     }
 
     if (path === "/health" && request.method === "GET") {
@@ -1151,6 +1227,7 @@ export class QlinkHubDO extends DurableObject<Env> {
         latest_client_version: LATEST_CLIENT_VERSION,
         online_hosts: this.getOnlineHosts().size,
         allow_pure_relay: this.getAllowPureRelay(),
+        allow_cf_relay: this.getAllowCfRelay(),
         stun: this.env.PUBLIC_STUN_ADDR || "stun.cloudflare.com:3478",
         wechat_enabled: Boolean(this.env.WECHAT_APP_ID && this.env.WECHAT_APP_SECRET),
         email_otp_enabled: Boolean(emailProvider),
@@ -1757,7 +1834,11 @@ export class QlinkHubDO extends DurableObject<Env> {
     if (path === "/api/auth/me" && request.method === "GET") {
       const user = await this.requireAccount(request);
       if (!user) return jsonResp({ error: "未登录或登录已过期" }, 401);
-      return jsonResp({ user, allow_pure_relay: this.getAllowPureRelay() });
+      return jsonResp({
+        user,
+        allow_pure_relay: this.getAllowPureRelay(),
+        allow_cf_relay: this.getAllowCfRelay(),
+      });
     }
 
     if (path === "/api/auth/logout-all" && request.method === "POST") {
@@ -2633,7 +2714,7 @@ export class QlinkHubDO extends DurableObject<Env> {
             return;
           }
 
-          if (!this.getAllowPureRelay() && isConnectRequestForceRelay(f)) {
+          if (!this.getAllowPureRelay() && !this.getAllowCfRelay() && isConnectRequestForceRelay(f)) {
             ws.send(encodeConnectReject(sessionId, "中转服务维护中，暂不可用"));
             return;
           }
@@ -2729,38 +2810,362 @@ export class QlinkHubDO extends DurableObject<Env> {
 
 /**
  * Stateless per-session sharded WebSocket binary relay for E2EE QUIC datagrams.
- * Authenticated at the edge via Aliyun-signed HMAC-SHA256 short-lived tokens;
- * zero SQLite storage, zero account DB coupling.
+ * Authenticated at the edge via Aliyun-signed V2 role+cap-bound HMAC-SHA256 short-lived tokens;
+ * enforces 1h+1v room cap, reconnect-storm rate limit, <=cap_kbps & <=1800 msg/s token bucket,
+ * 2048B frame limit, 60s idle timeout, and 4h absolute room lifetime.
  */
+interface RelayWsAttachment {
+  role: "h" | "v";
+  createdAtMs: number;
+  capKbps: number;
+}
+
+interface RelayPersistedState {
+  createdAtMs: number;
+  lastActivityMs: number;
+  capKbps: number;
+  connectTimestamps: Record<"h" | "v", number[]>;
+}
+
+const RELAY_STORAGE_STATE_KEY = "relay_lifecycle_v1";
+const RELAY_ACTIVITY_PERSIST_INTERVAL_MS = 10_000;
+
 export class QlinkRelayDO extends DurableObject<Env> {
-  async fetch(request: Request): Promise<Response> {
-    const role = new URL(request.url).searchParams.get("role");
-    if (role !== "v" && role !== "h") {
-      return new Response("Bad role", { status: 400 });
+  private hydrated = false;
+  private hydratePromise: Promise<void> | null = null;
+  private createdAtMs = 0;
+  private lastActivityMs = 0;
+  private lastPersistedActivityMs = 0;
+  private firstMessagePersisted = false;
+  private persistInFlight = false;
+  private capKbps = RELAY_MAX_CAP_KBPS;
+  private capBytesPerSec = (RELAY_MAX_CAP_KBPS * 1000) / 8;
+  private bucketTokensBytes = Math.floor((RELAY_MAX_CAP_KBPS * 1000) / 8 / 4);
+  private bucketLastRefillMs = 0;
+  private msgWindowSec = 0;
+  private msgWindowCount = 0;
+  private connectTimestamps: Record<"h" | "v", number[]> = { h: [], v: [] };
+
+  private hydrateState(now: number): Promise<void> {
+    if (this.hydrated) return Promise.resolve();
+    if (!this.hydratePromise) {
+      this.hydratePromise = this.doHydrateState(now).finally(() => {
+        this.hydratePromise = null;
+      });
     }
+    return this.hydratePromise;
+  }
+
+  private async doHydrateState(now: number): Promise<void> {
+    let stored: RelayPersistedState | undefined;
+    try {
+      stored = await this.ctx.storage.get<RelayPersistedState>(RELAY_STORAGE_STATE_KEY);
+    } catch {}
+
+    let earliestCreated =
+      stored && typeof stored.createdAtMs === "number" && stored.createdAtMs > 0
+        ? stored.createdAtMs
+        : 0;
+    const storedLastActivity =
+      stored && typeof stored.lastActivityMs === "number" && stored.lastActivityMs > 0
+        ? stored.lastActivityMs
+        : 0;
+    let minCapKbps =
+      stored && typeof stored.capKbps === "number" && stored.capKbps >= RELAY_MIN_CAP_KBPS
+        ? Math.min(stored.capKbps, RELAY_MAX_CAP_KBPS)
+        : RELAY_MAX_CAP_KBPS;
+
+    if (stored && stored.connectTimestamps) {
+      for (const r of ["h", "v"] as const) {
+        const list = stored.connectTimestamps[r];
+        if (Array.isArray(list)) {
+          this.connectTimestamps[r] = list.filter(
+            (ts): ts is number => typeof ts === "number" && now - ts < RELAY_RECONNECT_WINDOW_MS
+          );
+        }
+      }
+    }
+
+    for (const sock of this.ctx.getWebSockets()) {
+      try {
+        const att = sock.deserializeAttachment() as RelayWsAttachment | null;
+        if (att && typeof att.createdAtMs === "number" && att.createdAtMs > 0) {
+          earliestCreated =
+            earliestCreated === 0 ? att.createdAtMs : Math.min(earliestCreated, att.createdAtMs);
+        }
+        if (att && typeof att.capKbps === "number" && att.capKbps >= RELAY_MIN_CAP_KBPS) {
+          minCapKbps = Math.min(minCapKbps, Math.min(att.capKbps, RELAY_MAX_CAP_KBPS));
+        }
+      } catch {}
+    }
+
+    if (earliestCreated > 0) {
+      this.createdAtMs = earliestCreated;
+    }
+    this.capKbps = minCapKbps;
+    this.capBytesPerSec = (minCapKbps * 1000) / 8;
+    this.bucketTokensBytes = Math.max(8192, Math.floor(this.capBytesPerSec / 4));
+    this.bucketLastRefillMs = now;
+
+    // [P0-3] NEVER fabricate `lastActivityMs = now` when waking from DO Hibernation!
+    // Restore the persisted timestamp (or fall back to `earliestCreated`) so real idle >=60s
+    // is always enforced on alarm() wakeups.
+    if (storedLastActivity > 0) {
+      this.lastActivityMs = storedLastActivity;
+      this.lastPersistedActivityMs = storedLastActivity;
+    } else if (earliestCreated > 0) {
+      this.lastActivityMs = earliestCreated;
+    }
+    this.hydrated = true;
+  }
+
+  private async persistState(now: number): Promise<void> {
+    if (this.persistInFlight) return;
+    this.persistInFlight = true;
+    this.lastPersistedActivityMs = now;
+    this.connectTimestamps.h = this.connectTimestamps.h.filter(
+      (ts) => now - ts < RELAY_RECONNECT_WINDOW_MS
+    );
+    this.connectTimestamps.v = this.connectTimestamps.v.filter(
+      (ts) => now - ts < RELAY_RECONNECT_WINDOW_MS
+    );
+    const state: RelayPersistedState = {
+      createdAtMs: this.createdAtMs,
+      lastActivityMs: this.lastActivityMs,
+      capKbps: this.capKbps,
+      connectTimestamps: {
+        h: this.connectTimestamps.h,
+        v: this.connectTimestamps.v,
+      },
+    };
+    try {
+      await this.ctx.storage.put(RELAY_STORAGE_STATE_KEY, state);
+    } catch {
+    } finally {
+      this.persistInFlight = false;
+    }
+  }
+
+  private closeAll(code: number, reason: string): void {
+    for (const sock of this.ctx.getWebSockets()) {
+      try {
+        sock.close(code, reason);
+      } catch {}
+    }
+  }
+
+  private async scheduleLifecycleAlarm(now: number): Promise<void> {
+    if (this.createdAtMs === 0) return;
+    const idleAt = (this.lastActivityMs || this.createdAtMs) + RELAY_IDLE_TIMEOUT_MS;
+    const maxAt = this.createdAtMs + RELAY_MAX_LIFETIME_MS;
+    const nextAt = Math.max(now + 1000, Math.min(idleAt, maxAt));
+    try {
+      await this.ctx.storage.setAlarm(nextAt);
+    } catch {}
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const relaySecHeaders = {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    };
+    const url = new URL(request.url);
+    const roles = url.searchParams.getAll("role");
+    const role = roles[0];
+    if (roles.length !== 1 || (role !== "v" && role !== "h")) {
+      return new Response("Bad role", { status: 400, headers: relaySecHeaders });
+    }
+    const now = Date.now();
+    await this.hydrateState(now);
+
+    if (this.createdAtMs > 0 && now - this.createdAtMs >= RELAY_MAX_LIFETIME_MS) {
+      this.closeAll(1000, "max_lifetime");
+      return new Response("Session expired", { status: 410, headers: relaySecHeaders });
+    }
+
+    // SEC-3: Reject reconnect storms (>6 connects / 60s per role), persisted across hibernation.
+    const recent = this.connectTimestamps[role].filter(
+      (ts) => now - ts < RELAY_RECONNECT_WINDOW_MS
+    );
+    if (recent.length >= RELAY_MAX_CONNECTS_PER_MIN) {
+      this.connectTimestamps[role] = recent;
+      return new Response("Too Many Requests", {
+        status: 429,
+        headers: { ...relaySecHeaders, "Retry-After": "60" },
+      });
+    }
+    recent.push(now);
+    this.connectTimestamps[role] = recent;
+
+    const rawCap = Number(url.searchParams.get("cap") || String(RELAY_MAX_CAP_KBPS));
+    const capKbps =
+      Number.isInteger(rawCap) && rawCap >= RELAY_MIN_CAP_KBPS
+        ? Math.min(rawCap, RELAY_MAX_CAP_KBPS)
+        : RELAY_MAX_CAP_KBPS;
+    const capBps = (capKbps * 1000) / 8;
+
+    if (this.createdAtMs === 0) {
+      this.createdAtMs = now;
+      this.capKbps = capKbps;
+      this.capBytesPerSec = capBps;
+      this.bucketTokensBytes = Math.max(8192, Math.floor(capBps / 4));
+      this.bucketLastRefillMs = now;
+    } else {
+      this.capKbps = Math.min(this.capKbps, capKbps);
+      this.capBytesPerSec = (this.capKbps * 1000) / 8;
+    }
+    this.lastActivityMs = now;
+    this.firstMessagePersisted = false;
+
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
+    // Hard cap 1 `h` + 1 `v` per room: replace any existing socket holding this role.
     for (const existing of this.ctx.getWebSockets(role)) {
       try {
         existing.close(1000, "replaced");
       } catch {}
     }
+    server.serializeAttachment({
+      role,
+      createdAtMs: this.createdAtMs,
+      capKbps: this.capKbps,
+    } satisfies RelayWsAttachment);
     this.ctx.acceptWebSocket(server, [role]);
+    await this.persistState(now);
+    await this.scheduleLifecycleAlarm(now);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
-    if (!(message instanceof ArrayBuffer) || message.byteLength === 0 || message.byteLength > 2048) {
+    const now = Date.now();
+    await this.hydrateState(now);
+    if (this.createdAtMs > 0 && now - this.createdAtMs >= RELAY_MAX_LIFETIME_MS) {
+      this.closeAll(1000, "max_lifetime");
       return;
     }
+    if (this.lastActivityMs > 0 && now - this.lastActivityMs >= RELAY_IDLE_TIMEOUT_MS) {
+      this.closeAll(1000, "idle_timeout");
+      return;
+    }
+    if (!(message instanceof ArrayBuffer) || message.byteLength === 0) {
+      return;
+    }
+    if (message.byteLength > RELAY_MAX_FRAME_BYTES) {
+      try {
+        ws.close(1009, "frame_too_large");
+      } catch {}
+      return;
+    }
+
+    // Per-session <= 1800 msg/s cap.
+    const sec = Math.floor(now / 1000);
+    if (sec !== this.msgWindowSec) {
+      this.msgWindowSec = sec;
+      this.msgWindowCount = 0;
+    }
+    this.msgWindowCount += 1;
+    if (this.msgWindowCount > RELAY_MAX_MSGS_PER_SEC) {
+      return;
+    }
+
+    // Per-session <= cap_kbps (capped <= 10,240 kbps = 10 Mbps) token bucket.
+    const burstCap = Math.max(8192, Math.floor(this.capBytesPerSec / 4));
+    if (this.bucketLastRefillMs === 0) {
+      this.bucketLastRefillMs = now;
+      this.bucketTokensBytes = burstCap;
+    } else if (now > this.bucketLastRefillMs) {
+      const elapsedMs = now - this.bucketLastRefillMs;
+      this.bucketTokensBytes = Math.min(
+        burstCap,
+        this.bucketTokensBytes + (elapsedMs * this.capBytesPerSec) / 1000
+      );
+      this.bucketLastRefillMs = now;
+    }
+    if (this.bucketTokensBytes < message.byteLength) {
+      return;
+    }
+    this.bucketTokensBytes -= message.byteLength;
+    this.lastActivityMs = now;
+
     const tags = this.ctx.getTags(ws);
     const peerRole = tags.includes("v") ? "h" : tags.includes("h") ? "v" : null;
-    if (!peerRole) return;
-    for (const peer of this.ctx.getWebSockets(peerRole)) {
-      try {
-        peer.send(message);
-      } catch {}
+    if (peerRole) {
+      const peers = this.ctx.getWebSockets(peerRole);
+      for (let i = peers.length - 1; i >= 0; i--) {
+        if (peers[i].readyState === WebSocket.OPEN) {
+          try {
+            peers[i].send(message);
+          } catch {}
+          break;
+        }
+      }
     }
+
+    // Persist immediately on first message after connect, then throttle to >=10s intervals.
+    if (
+      !this.persistInFlight &&
+      (!this.firstMessagePersisted ||
+        now - this.lastPersistedActivityMs >= RELAY_ACTIVITY_PERSIST_INTERVAL_MS)
+    ) {
+      this.firstMessagePersisted = true;
+      this.lastPersistedActivityMs = now;
+      await this.persistState(now);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    await this.hydrateState(now);
+    this.connectTimestamps.h = this.connectTimestamps.h.filter(
+      (ts) => now - ts < RELAY_RECONNECT_WINDOW_MS
+    );
+    this.connectTimestamps.v = this.connectTimestamps.v.filter(
+      (ts) => now - ts < RELAY_RECONNECT_WINDOW_MS
+    );
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) {
+      const hasRecentReconnects =
+        this.connectTimestamps.h.length > 0 || this.connectTimestamps.v.length > 0;
+      const idleElapsed =
+        this.lastActivityMs === 0 || now - this.lastActivityMs >= RELAY_RECONNECT_WINDOW_MS;
+      if (!hasRecentReconnects && idleElapsed) {
+        try {
+          await this.ctx.storage.deleteAll();
+        } catch {}
+        this.hydrated = false;
+        this.createdAtMs = 0;
+        this.lastActivityMs = 0;
+        this.lastPersistedActivityMs = 0;
+        this.firstMessagePersisted = false;
+        this.connectTimestamps = { h: [], v: [] };
+      } else {
+        const latestTs = Math.max(
+          this.lastActivityMs,
+          ...this.connectTimestamps.h,
+          ...this.connectTimestamps.v
+        );
+        const cleanupAt = Math.max(now + 1000, latestTs + RELAY_RECONNECT_WINDOW_MS);
+        try {
+          await this.ctx.storage.setAlarm(cleanupAt);
+        } catch {}
+      }
+      return;
+    }
+    if (this.createdAtMs > 0 && now - this.createdAtMs >= RELAY_MAX_LIFETIME_MS) {
+      this.closeAll(1000, "max_lifetime");
+      try {
+        await this.ctx.storage.setAlarm(now + RELAY_RECONNECT_WINDOW_MS);
+      } catch {}
+      return;
+    }
+    if (this.lastActivityMs > 0 && now - this.lastActivityMs >= RELAY_IDLE_TIMEOUT_MS) {
+      this.closeAll(1000, "idle_timeout");
+      try {
+        await this.ctx.storage.setAlarm(now + RELAY_RECONNECT_WINDOW_MS);
+      } catch {}
+      return;
+    }
+    await this.scheduleLifecycleAlarm(now);
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {

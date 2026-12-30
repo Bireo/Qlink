@@ -210,6 +210,7 @@ final class SystemPermissionsManager: ObservableObject {
     @Published private(set) var biometricsStatus: QlinkPermissionStatus = .unknown
     @Published private(set) var biometricsTitle: String = "面容 ID"
     @Published private(set) var biometricsIcon: String = "faceid"
+    @Published private(set) var biometricsVerifiedOnce: Bool = UserDefaults.standard.bool(forKey: "qlink.ios.biometricsVerifiedOnce")
 
     let clipboardNote: String = "远控键盘使用原生粘贴按钮（免弹窗）；电脑→手机同步始终可用；如需自动双向同步可在系统设置将「从其他 App 粘贴」设为允许。"
 
@@ -391,15 +392,12 @@ final class SystemPermissionsManager: ObservableObject {
             Task { @MainActor in
                 if ok {
                     UserDefaults.standard.set(true, forKey: "qlink.ios.biometricsVerifiedOnce")
+                    self?.biometricsVerifiedOnce = true
                 }
                 self?.refreshNonIntrusiveStatuses()
                 completion?(ok)
             }
         }
-    }
-
-    var biometricsVerifiedOnce: Bool {
-        UserDefaults.standard.bool(forKey: "qlink.ios.biometricsVerifiedOnce")
     }
 
     static func openAppSettings() {

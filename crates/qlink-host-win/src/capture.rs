@@ -77,31 +77,59 @@ impl WinCapturer {
         Ok(Self::Gdi(g))
     }
 
+    /// Resolves the physical primary display index (preferring `is_primary && !is_virtual`,
+    /// then first `!is_virtual`, then `is_primary`, then first display, fallback `0`) so
+    /// Winlogon lock-screen and first-frame self-heal capture never target an invalid index.
+    pub fn primary_physical_display_index() -> u32 {
+        let displays = crate::system_ops::enumerate_displays();
+        displays
+            .iter()
+            .find(|d| d.is_primary && !d.is_virtual)
+            .or_else(|| displays.iter().find(|d| !d.is_virtual))
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first())
+            .map(|d| d.index)
+            .unwrap_or(0)
+    }
+
     pub fn open(display_index: u32) -> Result<Self> {
         let locked = crate::system_ops::is_workstation_locked();
-        if !locked && Self::prefers_wgc_for_display(display_index) {
-            match WgcCapturer::open(display_index) {
+        let effective_display = if locked {
+            let phys = Self::primary_physical_display_index();
+            if phys != display_index {
+                tracing::info!(
+                    requested = display_index,
+                    effective = phys,
+                    "Workstation locked (Winlogon); redirecting capture to physical primary display"
+                );
+            }
+            phys
+        } else {
+            display_index
+        };
+        if !locked && Self::prefers_wgc_for_display(effective_display) {
+            match WgcCapturer::open(effective_display) {
                 Ok(wgc) => {
                     tracing::info!(
                         adapter = %wgc.adapter_name,
                         origin = format!("({}, {})", wgc.origin_x, wgc.origin_y),
                         width = wgc.width,
                         height = wgc.height,
-                        display_index,
+                        display_index = effective_display,
                         "Virtual/VDD display detected; opened zero-copy WGC VRAM capture first!"
                     );
                     return Ok(Self::Wgc(wgc));
                 }
                 Err(wgc_err) => {
                     tracing::warn!(
-                        display_index,
+                        display_index = effective_display,
                         wgc_err = %wgc_err,
                         "WGC-first failed on virtual display; falling back to DXGI/GDI"
                     );
                 }
             }
         }
-        match DxgiCapturer::open(display_index) {
+        match DxgiCapturer::open(effective_display) {
             Ok(d) => {
                 tracing::info!(
                     adapter = %d.adapter_name,
@@ -115,7 +143,7 @@ impl WinCapturer {
             }
             Err(dxgi_err) => {
                 if !locked {
-                    match WgcCapturer::open(display_index) {
+                    match WgcCapturer::open(effective_display) {
                         Ok(wgc) => {
                             tracing::info!(
                                 adapter = %wgc.adapter_name,
@@ -138,14 +166,16 @@ impl WinCapturer {
                 } else {
                     tracing::info!(
                         dxgi_err = %dxgi_err,
-                        "Workstation locked (Winlogon); skipping WGC and falling back directly to GDI BitBlt"
+                        effective_display,
+                        "Workstation locked (Winlogon); skipping WGC and falling back directly to GDI BitBlt on physical primary display"
                     );
                 }
-                let g = GdiCapturer::open_display(display_index)?;
+                let g = GdiCapturer::open_display(effective_display)?;
                 tracing::info!(
                     origin = format!("({}, {})", g.origin_x, g.origin_y),
                     width = g.width,
                     height = g.height,
+                    effective_display,
                     "Opened persistent DIBSection GDI BitBlt capture"
                 );
                 Ok(Self::Gdi(g))
@@ -1402,6 +1432,31 @@ impl GdiCapturer {
             i += step;
         }
         h ^ (bytes.len() as u64)
+    }
+
+    /// Resets the last-frame change hash so the next `capture_slice_if_changed()` always yields a frame.
+    pub fn reset_frame_hash(&mut self) {
+        self.last_frame_hash = None;
+    }
+
+    /// Fast strided check returning `true` if sampled BGRA pixels are completely black (R=G=B=0).
+    /// Used by the all-path black-frame watchdog to detect dead GDI BitBlt / Winlogon access loss.
+    pub fn is_bgra_all_black(bytes: &[u8]) -> bool {
+        if bytes.len() < 4 {
+            return false;
+        }
+        // Sample ~512 evenly spaced pixels across the buffer (<0.05ms on 4K BGRA).
+        let pixel_count = bytes.len() / 4;
+        let stride_px = (pixel_count / 512).max(1);
+        let mut px = 0usize;
+        while px < pixel_count {
+            let off = px * 4;
+            if (bytes[off] | bytes[off + 1] | bytes[off + 2]) != 0 {
+                return false;
+            }
+            px += stride_px;
+        }
+        true
     }
 
     /// Captures into the persistent DIBSection and returns `Ok(Some(slice))` ONLY if pixels
