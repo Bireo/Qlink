@@ -2264,6 +2264,7 @@ struct IOSRemoteWorkspaceShell: View {
                     accel = 1.0
                 }
                 let gain = baseGain * accel
+                let aspect = max(0.3, min(4.0, liveAspect))
                 // Geometric-mean reference span balances landscape horizontal reach with portrait vertical precision
                 let refSpan = max(160.0, sqrt(vidW * vidH) * max(1.0, zoomScale))
                 let horizontalGain = QlinkOrientationManager.isPad ? gain : gain * 1.12
