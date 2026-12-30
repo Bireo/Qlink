@@ -1434,8 +1434,6 @@ private fun QlinkAndroidRoot(
             runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
                 allowPureRelay = h.allowPureRelay
                 allowCfRelay = h.allowCfRelay
-                remoteController.allowPureRelay = h.allowPureRelay
-                remoteController.allowCfRelay = h.allowCfRelay
                 nativeClient.setAllowPureRelay(h.allowPureRelay)
                 nativeClient.setAllowCfRelay(h.allowCfRelay)
                 if (!h.allowPureRelay && forceRelay) {
@@ -1452,8 +1450,6 @@ private fun QlinkAndroidRoot(
                     runCatching { HubAccountClient.health(hubHttp) }.onSuccess { h ->
                         allowPureRelay = h.allowPureRelay
                         allowCfRelay = h.allowCfRelay
-                        remoteController.allowPureRelay = h.allowPureRelay
-                        remoteController.allowCfRelay = h.allowCfRelay
                         nativeClient.setAllowPureRelay(h.allowPureRelay)
                         nativeClient.setAllowCfRelay(h.allowCfRelay)
                         if (!h.allowPureRelay && forceRelay) {

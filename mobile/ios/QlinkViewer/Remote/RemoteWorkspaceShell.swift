@@ -4314,45 +4314,7 @@ struct IOSRemoteWorkspaceShell: View {
             }
         }
         .onDisappear {
-            bridge.setVideoPaused(false)
-            videoController.allowBackgroundDecode = false
-            textFieldPillTask?.cancel()
-            longPressHaloShowTask?.cancel()
-            faceIdUnlockWatchdogTask?.cancel()
-            faceIdUnlockWatchdogTask = nil
-            hudTelemetryFallbackTask?.cancel()
-            hudTelemetryFallbackTask = nil
-            bridge.onMicCaptureStateChanged = nil
-            bridge.onMicPermissionDenied = nil
-            bgEpoch &+= 1
-            bgTimeoutTask?.cancel()
-            bgTimeoutTask = nil
-            resumeWatchdogTask?.cancel()
-            resumeWatchdogTask = nil
-            bgKeepAlive.stop(deactivateSession: true)
-            if bgTaskId != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskId)
-                bgTaskId = .invalid
-            }
-            store.backgroundSuspendState = .active
-            store.sessionFirstFrameAt = nil
-            firstFrameStallReason = nil
-            firstFrameAutoFallbackTried = false
-            store.faceIdUnlockPhase = .hidden
-            store.faceIdUnlockErrorHint = nil
-            store.precisionPointerMode = false
-            QlinkPointerLockManager.setLocked(false)
-            teardownHardwarePeripherals()
-            interruptRemoteInput()
-            edgePanDriver.stop(reset: true)
-            store.canvasExtraTouchActive = false
-            pipManager.teardown()
-            store.micActive = false
-            bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
-            if !QlinkOrientationManager.isPad {
-                store.isLandscape = false
-                QlinkOrientationManager.resetToHomeDefault()
-            }
+            handleShellDisappear()
         }
         .onChange(of: store.isLandscape) { _ in
             drawerExpanded = false
@@ -5325,7 +5287,7 @@ struct IOSRemoteWorkspaceShell: View {
     private var faceIdSavePasswordModal: some View {
         let canSave = !unlockPasswordDraft.isEmpty
         let dismissModalKeyboard = {
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         ZStack {
             Color.black.opacity(0.56)
@@ -5574,6 +5536,48 @@ struct IOSRemoteWorkspaceShell: View {
                     )
             )
             .shadow(color: .black.opacity(0.38), radius: 16, y: 6)
+        }
+    }
+
+    private func handleShellDisappear() {
+        bridge.setVideoPaused(false)
+        videoController.allowBackgroundDecode = false
+        textFieldPillTask?.cancel()
+        longPressHaloShowTask?.cancel()
+        faceIdUnlockWatchdogTask?.cancel()
+        faceIdUnlockWatchdogTask = nil
+        hudTelemetryFallbackTask?.cancel()
+        hudTelemetryFallbackTask = nil
+        bridge.onMicCaptureStateChanged = nil
+        bridge.onMicPermissionDenied = nil
+        bgEpoch &+= 1
+        bgTimeoutTask?.cancel()
+        bgTimeoutTask = nil
+        resumeWatchdogTask?.cancel()
+        resumeWatchdogTask = nil
+        bgKeepAlive.stop(deactivateSession: true)
+        if bgTaskId != UIBackgroundTaskIdentifier.invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = UIBackgroundTaskIdentifier.invalid
+        }
+        store.backgroundSuspendState = .active
+        store.sessionFirstFrameAt = nil
+        firstFrameStallReason = nil
+        firstFrameAutoFallbackTried = false
+        store.faceIdUnlockPhase = .hidden
+        store.faceIdUnlockErrorHint = nil
+        store.precisionPointerMode = false
+        QlinkPointerLockManager.setLocked(false)
+        teardownHardwarePeripherals()
+        interruptRemoteInput()
+        edgePanDriver.stop(reset: true)
+        store.canvasExtraTouchActive = false
+        pipManager.teardown()
+        store.micActive = false
+        bridge.setMicCaptureEnabled(false, deactivateOnStop: true)
+        if !QlinkOrientationManager.isPad {
+            store.isLandscape = false
+            QlinkOrientationManager.resetToHomeDefault()
         }
     }
 }
