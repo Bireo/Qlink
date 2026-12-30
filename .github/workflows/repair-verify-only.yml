@@ -352,7 +352,11 @@ jobs:
           # Do not sign, create a Payload archive/IPA, install or distribute.
 
   apple-macos-compile-test:
-    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    # Serialize the two macos-26 jobs to avoid competing for runner capacity.
+    # A failed iOS verification must not prevent independent Mac validation;
+    # an explicitly cancelled workflow or a non-verification ref still stops it.
+    needs: apple-ios-compile-test
+    if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') }}
     runs-on: macos-26
     timeout-minutes: 75
     steps:
