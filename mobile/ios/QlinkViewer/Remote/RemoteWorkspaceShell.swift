@@ -2443,6 +2443,14 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     var body: some View {
+        applyInputAndLifecycleModifiers(
+            applyHostAndSessionModifiers(
+                applyHardwareAndConnectionModifiers(shellCoreContent)
+            )
+        )
+    }
+
+    private var shellCoreContent: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
@@ -3609,723 +3617,752 @@ struct IOSRemoteWorkspaceShell: View {
             Text("需要麦克风权限才能将您的语音实时传至被控电脑。请前往系统设置开启 Qlink 的麦克风访问权限。")
         }
         .onAppear {
-            // Never carry stale `micActive = true` across remote sessions!
-            store.micActive = false
-            bridge.setMicCaptureEnabled(false)
-            store.backgroundSuspendState = .active
-            store.faceIdUnlockPhase = .hidden
-            store.faceIdUnlockErrorHint = nil
-            hudTelemetryReady = (bridge.lastTelemetryAt != .distantPast)
-            if !store.hostUpdateActive {
-                store.hostUpdateCheckDoneForSession = false
-                store.hostUpdatePromptInfo = nil
-            }
-            let actualLand = QlinkOrientationManager.isCurrentWindowLandscape()
-            if store.isLandscape != actualLand {
-                store.isLandscape = actualLand
-            }
-            interfaceOrientation = Self.currentInterfaceOrientation()
-            // Restore persisted user landscape preference when entering a remote session on iPhone.
-            if !QlinkOrientationManager.isPad && store.preferredSessionLandscape && !actualLand {
-                QlinkOrientationManager.setLandscape(true) { settledLand in
-                    if store.isLandscape != settledLand {
-                        store.isLandscape = settledLand
-                    }
-                }
-            }
-            liveAspect = videoController.videoAspect
-            videoController.onVideoAspectChanged = { aspect in
-                liveAspect = aspect
-            }
-            setupHardwarePeripherals()
-            syncHostSettingsIfConnected()
-            if bridge.isConnected && !store.isAssistSession {
-                RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
-            }
-            if bridge.hasFirstVideoFrame {
-                if store.sessionFirstFrameAt == nil {
-                    store.sessionFirstFrameAt = Date()
-                }
-                if store.bgAutoPipEnabled {
-                    ensurePipCallbacks()
-                    videoController.allowBackgroundDecode = true
-                    pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
-                }
-            }
-            lastPasteboardChangeCount = UIPasteboard.general.changeCount
-            bridge.onRemoteClipboard = { text in
-                // Host -> iOS clipboard writes ALWAYS remain enabled (writing never triggers iOS privacy banners!).
-                let normalized = IOSClipboardHistoryStore.normalize(text)
-                guard !normalized.isEmpty else { return }
-                lastLocalClipboard = normalized
-                UIPasteboard.general.string = normalized
-                lastPasteboardChangeCount = UIPasteboard.general.changeCount
-                store.clipboardHistory.record(normalized)
-            }
-            bridge.onMicCaptureStateChanged = { active, errMsg in
-                if !active && store.micActive {
-                    store.micActive = false
-                }
-                if let errMsg, !errMsg.isEmpty, !showMicPermissionAlert {
-                    store.showTransientToast(errMsg)
-                }
-            }
-            bridge.onMicPermissionDenied = {
-                store.micActive = false
-                showMicPermissionAlert = true
-            }
-            bridge.onGamepadRumble = { _, large, small in
-                if store.gamepadRumbleHaptic && (large > 20 || small > 20) {
-                    UIImpactFeedbackGenerator(style: large > 140 ? .heavy : .medium).impactOccurred()
-                }
-            }
+            handleShellAppear()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in setupHardwarePeripherals() }
-        .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in setupHardwarePeripherals() }
-        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in setupHardwarePeripherals() }
-        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in
-            releasePhysicalInputs()
-            teardownKeyboardHandlers()
-            setupHardwarePeripherals()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in
-            setupHardwarePeripherals()
-            syncHostCursorVisibility()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidBecomeCurrent)) { _ in
-            setupHardwarePeripherals()
-            syncHostCursorVisibility()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidStopBeingCurrent)) { _ in
-            releasePhysicalInputs()
-            teardownMouseHandlers()
-            setupHardwarePeripherals()
-            syncHostCursorVisibility()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidDisconnect)) { _ in
-            releasePhysicalInputs()
-            teardownMouseHandlers()
-            setupHardwarePeripherals()
-            syncHostCursorVisibility()
-        }
-        .onChange(of: bridge.isConnected) { connected in
-            if connected {
-                if store.backgroundSuspendState == .autoResuming {
-                    autoResumeSawConnecting = true
-                }
-                syncHostSettingsIfConnected()
-                if !store.isAssistSession {
-                    RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
-                }
-                if bridge.lastTelemetryAt != .distantPast {
-                    hudTelemetryReady = true
-                }
-            } else {
-                firstFrameStallReason = nil
-                connectHapticPlayed = false
-                hudTelemetryReady = false
-                hudTelemetryFallbackTask?.cancel()
-                hudTelemetryFallbackTask = nil
-                store.sessionFirstFrameAt = nil
-                faceIdUnlockWatchdogTask?.cancel()
-                faceIdUnlockWatchdogTask = nil
-                store.faceIdUnlockPhase = .hidden
-                store.faceIdUnlockErrorHint = nil
-                hostUpdateVerifyTask?.cancel()
-                hostUpdateVerifyTask = nil
-                store.hostUpdatePromptInfo = nil
-                store.micActive = false
-                bridge.setMicCaptureEnabled(false)
-                store.showKeyboard = false
-                store.showFloatingHandwriting = false
-                interruptRemoteInput()
-                store.precisionPointerMode = false
-                if store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
-                    store.hostUpdateSawDisconnect = true
-                    store.hostUpdateStageIndex = 4
-                    store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
-                }
-                if store.backgroundSuspendState == .autoResuming && autoResumeSawConnecting {
+    }
+
+    private func applyHardwareAndConnectionModifiers<Content: View>(_ content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in setupHardwarePeripherals() }
+            .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in setupHardwarePeripherals() }
+            .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in setupHardwarePeripherals() }
+            .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in
+                releasePhysicalInputs()
+                teardownKeyboardHandlers()
+                setupHardwarePeripherals()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in
+                setupHardwarePeripherals()
+                syncHostCursorVisibility()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidBecomeCurrent)) { _ in
+                setupHardwarePeripherals()
+                syncHostCursorVisibility()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidStopBeingCurrent)) { _ in
+                releasePhysicalInputs()
+                teardownMouseHandlers()
+                setupHardwarePeripherals()
+                syncHostCursorVisibility()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidDisconnect)) { _ in
+                releasePhysicalInputs()
+                teardownMouseHandlers()
+                setupHardwarePeripherals()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: bridge.isConnected) { connected in
+                handleBridgeConnectedChange(connected)
+            }
+            .onChange(of: bridge.statusText) { status in
+                handleBridgeStatusTextChange(status)
+            }
+            .onChange(of: firstFrameStallReason) { reason in
+                if reason != nil && store.backgroundSuspendState == .autoResuming {
                     resumeWatchdogTask?.cancel()
                     resumeWatchdogTask = nil
                     autoResumeSawConnecting = false
                     store.backgroundSuspendState = .active
                 }
             }
-        }
-        .onChange(of: bridge.statusText) { status in
-            guard store.backgroundSuspendState == .autoResuming else { return }
-            if bridge.isConnected
-                || status.contains("连接信令")
-                || status.contains("初始化")
-                || status.contains("优化")
-                || status.contains("加密")
-                || status.contains("同步") {
-                autoResumeSawConnecting = true
-            } else if autoResumeSawConnecting
-                        && !bridge.isConnected
-                        && (status.contains("断开") || status.contains("失败") || status.contains("超时") || status.contains("不在线")) {
-                resumeWatchdogTask?.cancel()
-                resumeWatchdogTask = nil
-                autoResumeSawConnecting = false
-                store.backgroundSuspendState = .active
-            }
-        }
-        .onChange(of: firstFrameStallReason) { reason in
-            if reason != nil && store.backgroundSuspendState == .autoResuming {
-                resumeWatchdogTask?.cancel()
-                resumeWatchdogTask = nil
-                autoResumeSawConnecting = false
-                store.backgroundSuspendState = .active
-            }
-        }
-        .onChange(of: bridge.cursorShapeId) { shape in
-            if shape == 1 {
-                if !usesTrackpad && Date().timeIntervalSince(touchScratch.lastTapAtDate) <= 1.2 {
-                    maybeShowTextFieldPill()
-                }
-            } else if showTextFieldInputPill {
-                textFieldPillTask?.cancel()
-                withAnimation(.easeOut(duration: 0.18)) {
-                    showTextFieldInputPill = false
+            .onChange(of: bridge.cursorShapeId) { shape in
+                if shape == 1 {
+                    if !usesTrackpad && Date().timeIntervalSince(touchScratch.lastTapAtDate) <= 1.2 {
+                        maybeShowTextFieldPill()
+                    }
+                } else if showTextFieldInputPill {
+                    textFieldPillTask?.cancel()
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showTextFieldInputPill = false
+                    }
                 }
             }
-        }
-        .onChange(of: bridge.hostSessionLocked) { locked in
-            if !locked {
-                let wasUnlocking = (store.faceIdUnlockPhase == .unlocking || store.faceIdUnlockPhase == .authenticating)
-                faceIdUnlockWatchdogTask?.cancel()
-                faceIdUnlockWatchdogTask = nil
-                if wasUnlocking {
-                    store.triggerHapticSuccess()
-                }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    store.faceIdUnlockPhase = .hidden
-                    store.faceIdUnlockErrorHint = nil
-                }
-            } else {
-                if store.showKeyboard || imeKeyboardHeight > 16 {
-                    updateKeyboardViewportPan()
+            .onChange(of: bridge.hostSessionLocked) { locked in
+                handleHostSessionLockedChange(locked)
+            }
+            .onChange(of: bridge.lastAutoUnlockFeedback?.id) { _ in
+                handleAutoUnlockFeedback(bridge.lastAutoUnlockFeedback)
+            }
+            .onChange(of: bridge.authChallengeRequired) { needed in
+                if needed && store.backgroundSuspendState == .autoResuming {
+                    resumeWatchdogTask?.cancel()
+                    resumeWatchdogTask = nil
+                    store.backgroundSuspendState = .active
+                } else if !needed && bridge.isConnected {
+                    syncHostSettingsIfConnected()
                 }
             }
-        }
-        .onChange(of: bridge.lastAutoUnlockFeedback?.id) { _ in
-            handleAutoUnlockFeedback(bridge.lastAutoUnlockFeedback)
-        }
-        .onChange(of: bridge.authChallengeRequired) { needed in
-            if needed && store.backgroundSuspendState == .autoResuming {
-                resumeWatchdogTask?.cancel()
-                resumeWatchdogTask = nil
-                store.backgroundSuspendState = .active
-            } else if !needed && bridge.isConnected {
-                syncHostSettingsIfConnected()
+            .onReceive(bridge.telemetryStore.$telemetry) { _ in
+                if !hudTelemetryReady && bridge.lastTelemetryAt != .distantPast {
+                    hudTelemetryReady = true
+                    hudTelemetryFallbackTask?.cancel()
+                    hudTelemetryFallbackTask = nil
+                }
+                store.reconcileSuperResConfirmation(bridge: bridge)
             }
-        }
-        .onReceive(bridge.telemetryStore.$telemetry) { _ in
-            if !hudTelemetryReady && bridge.lastTelemetryAt != .distantPast {
-                hudTelemetryReady = true
-                hudTelemetryFallbackTask?.cancel()
-                hudTelemetryFallbackTask = nil
+    }
+
+    private func applyHostAndSessionModifiers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: bridge.hostStatusMessageSeq) { _ in
+                store.handleHostStatusMessage(bridge.lastHostStatusMessage, bridge: bridge)
             }
-            store.reconcileSuperResConfirmation(bridge: bridge)
-        }
-        .onChange(of: bridge.hostStatusMessageSeq) { _ in
-            store.handleHostStatusMessage(bridge.lastHostStatusMessage, bridge: bridge)
-        }
-        .onChange(of: store.hostUpdateActive) { active in
-            if active {
-                store.showDrawer = false
-                drawerExpanded = false
-                store.showKeyboard = false
-                store.showFloatingHandwriting = false
-                store.hostUpdatePromptInfo = nil
-                interruptRemoteInput()
-            } else {
-                hostUpdateVerifyTask?.cancel()
-                hostUpdateVerifyTask = nil
+            .onChange(of: store.hostUpdateActive) { active in
+                if active {
+                    store.showDrawer = false
+                    drawerExpanded = false
+                    store.showKeyboard = false
+                    store.showFloatingHandwriting = false
+                    store.hostUpdatePromptInfo = nil
+                    interruptRemoteInput()
+                } else {
+                    hostUpdateVerifyTask?.cancel()
+                    hostUpdateVerifyTask = nil
+                }
             }
-        }
-        .onChange(of: targetId) { _ in
-            firstFrameStallReason = nil
-            firstFrameAutoFallbackTried = false
-        }
-        .onChange(of: bridge.hasFirstVideoFrame) { ready in
-            if ready {
+            .onChange(of: targetId) { _ in
                 firstFrameStallReason = nil
                 firstFrameAutoFallbackTried = false
             }
-            if ready && !connectHapticPlayed {
-                connectHapticPlayed = true
-                store.triggerHapticSuccess()
+            .onChange(of: bridge.hasFirstVideoFrame) { ready in
+                handleFirstVideoFrameChange(ready)
             }
-            if ready {
-                if store.sessionFirstFrameAt == nil {
-                    store.sessionFirstFrameAt = Date()
-                }
-                if !store.isAssistSession {
-                    RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
-                }
-                if bridge.lastTelemetryAt != .distantPast {
-                    hudTelemetryReady = true
-                } else {
-                    hudTelemetryFallbackTask?.cancel()
-                    hudTelemetryFallbackTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_600_000_000)
-                        guard !Task.isCancelled, bridge.hasFirstVideoFrame else { return }
-                        hudTelemetryReady = true
+            .onChange(of: store.bgAutoPipEnabled) { enabled in
+                if bridge.hasFirstVideoFrame {
+                    if enabled {
+                        ensurePipCallbacks()
+                        videoController.allowBackgroundDecode = true
                     }
+                    pipManager.setAutoStartOnBackground(enabled, displayLayer: videoController.displayLayer)
                 }
-                if store.bgAutoPipEnabled {
-                    ensurePipCallbacks()
-                    videoController.allowBackgroundDecode = true
-                    pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
-                }
-                if store.backgroundSuspendState == .autoResuming {
+            }
+            .onChange(of: bridge.hostAppVersion) { _ in
+                triggerPostReconnectHostUpdateVerificationIfReady()
+            }
+            .onChange(of: bridge.lastUpdateResult) { _ in
+                triggerPostReconnectHostUpdateVerificationIfReady()
+            }
+            .onChange(of: bridge.captureBlockedReason) { _ in
+                if isCaptureBlockedByWinlogonService && store.backgroundSuspendState == .autoResuming {
                     resumeWatchdogTask?.cancel()
                     resumeWatchdogTask = nil
-                    if let snap = store.sessionSnapshot {
-                        store.inputMode = snap.inputMode
-                        if !QlinkOrientationManager.isPad && snap.isLandscape != QlinkOrientationManager.isCurrentWindowLandscape() {
-                            QlinkOrientationManager.setLandscape(snap.isLandscape) { settledLand in
-                                if store.isLandscape != settledLand {
-                                    store.isLandscape = settledLand
-                                }
-                            }
-                        }
-                        if snap.zoomScale > 1.01 {
-                            zoomScale = min(5.0, snap.zoomScale)
-                        }
-                    }
-                    store.sessionSnapshot = nil
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        store.backgroundSuspendState = .active
-                    }
+                    store.backgroundSuspendState = .active
                 }
                 triggerPostReconnectHostUpdateVerificationIfReady()
-            } else {
-                store.sessionFirstFrameAt = nil
             }
-        }
-        .onChange(of: store.bgAutoPipEnabled) { enabled in
-            if bridge.hasFirstVideoFrame {
-                if enabled {
-                    ensurePipCallbacks()
-                    videoController.allowBackgroundDecode = true
+            .task(id: "\(targetId)|\(bridge.isConnected ? 1 : 0)|\(bridge.hasFirstVideoFrame ? 1 : 0)") {
+                await runProactiveHostUpdateCheck()
+            }
+            .task(id: store.hostUpdateAwaitingReconnect) {
+                await runHostUpdateReconnectLoop()
+            }
+            .onChange(of: zoomScale) { z in
+                edgePanDriver.syncExternalPan(panOffset, zoom: z)
+                if store.showKeyboard || imeKeyboardHeight > 16 {
+                    updateKeyboardViewportPan()
+                } else {
+                    clampKeyboardShift()
                 }
-                pipManager.setAutoStartOnBackground(enabled, displayLayer: videoController.displayLayer)
+                if z > 1.03 {
+                    zoomPillDimmed = false
+                    zoomPillIdleTick &+= 1
+                } else {
+                    zoomPillDimmed = false
+                }
+            }
+            .onChange(of: liveAspect) { _ in
+                if store.showKeyboard || imeKeyboardHeight > 16 { updateKeyboardViewportPan() }
+            }
+            .onChange(of: panOffset) { p in
+                if !edgePanDriver.isDriving {
+                    edgePanDriver.syncExternalPan(p, zoom: zoomScale)
+                }
+                clampKeyboardShift()
+                if zoomScale > 1.03 {
+                    zoomPillDimmed = false
+                    zoomPillIdleTick &+= 1
+                }
+            }
+            .task(id: "\(zoomScale > 1.03 ? 1 : 0)|\(zoomPillIdleTick)") {
+                guard zoomScale > 1.03 else { return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, zoomScale > 1.03 else { return }
+                withAnimation(.easeOut(duration: 0.35)) {
+                    zoomPillDimmed = true
+                }
+            }
+            .onChange(of: pipManager.isActive) { active in
+                if active {
+                    bgKeepAlive.stop(deactivateSession: false)
+                    bridge.setVideoPaused(false)
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                handleScenePhaseChange(phase)
+            }
+    }
+
+    private func applyInputAndLifecycleModifiers<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: store.showTerminalModal || store.showFileTransferModal || store.showPortForwardModal ||
+                      store.showGuideOverlay || bridge.authChallengeRequired || store.hostUpdatePromptInfo != nil || store.hostUpdateActive) { blocked in
+                if blocked { interruptRemoteInput() }
+            }
+            .onChange(of: store.annotateMode) { _ in interruptRemoteInput() }
+            .onChange(of: store.showKeymapEditor) { _ in interruptRemoteInput() }
+            .onChange(of: store.viewOnly) { vo in
+                if vo {
+                    interruptRemoteInput()
+                    store.precisionPointerMode = false
+                    store.showKeyboard = false
+                    store.showFloatingHandwriting = false
+                    store.micActive = false
+                    bridge.setMicCaptureEnabled(false)
+                } else if store.micActive && bridge.isConnected {
+                    bridge.setMicCaptureEnabled(true)
+                }
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.inputMode) { mode in
+                interruptRemoteInput()
+                if mode != .touch {
+                    store.precisionPointerMode = false
+                    store.tabletTouchMode = false
+                }
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.tabletTouchMode) { tablet in
+                interruptRemoteInput()
+                if tablet {
+                    store.precisionPointerMode = false
+                    if store.inputMode != .touch {
+                        store.inputMode = .touch
+                    }
+                }
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.virtualMouseInTouch) { _ in
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.precisionPointerMode) { enabled in
+                interruptRemoteInput()
+                if enabled {
+                    store.tabletTouchMode = false
+                    if store.inputMode != .touch {
+                        store.inputMode = .touch
+                    }
+                }
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.keymapEnabled) { _ in
+                interruptRemoteInput()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: keymapStore.activeProfileId) { _ in
+                interruptRemoteInput()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: keymapStore.activeProfile.camera3D.enabled) { _ in
+                interruptRemoteInput()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: store.connectedMouseName) { _ in
+                interruptRemoteInput()
+                updateExternalMouseRuntimeDetail()
+                syncHostCursorVisibility()
+            }
+            .onChange(of: bridge.activeDisplayIndex) { _ in
+                interruptRemoteInput()
+                store.precisionPointerMode = false
+            }
+            .onChange(of: store.showDrawer) { shown in
+                if shown { interruptRemoteInput() }
+            }
+            .onChange(of: store.showKeyboard) { shown in
+                if shown { interruptRemoteInput() }
+            }
+            .onChange(of: imeKeyboardHeight > 24) { active in
+                if active { interruptRemoteInput() }
+            }
+            .onChange(of: store.isPipMode) { active in
+                if active { interruptRemoteInput() }
+            }
+            .onChange(of: store.isExiting) { exiting in
+                if exiting { store.precisionPointerMode = false }
+            }
+            .task(id: "\(store.autoHideToolbar.rawValue)|\(store.isLandscape)|\(store.toolbarCollapsed)|\(store.showDrawer)|\(store.showKeyboard)|\(lastUiInteractionTick)") {
+                await runToolbarAutoHideTask()
+            }
+            .task(id: "\(bridge.isConnected)|\(bridge.hasFirstVideoFrame)") {
+                await runFirstFrameWatchdogTask()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+                if store.clipboardSyncEnabled && scenePhase == .active {
+                    syncLocalClipboardToHostIfNeeded(forceFromForeground: false)
+                }
+            }
+            .onDisappear {
+                handleShellDisappear()
+            }
+            .onChange(of: store.isLandscape) { _ in
+                drawerExpanded = false
+                drawerDragOffset = 0
+            }
+            .background(Color.black.ignoresSafeArea())
+            .preferredColorScheme(store.showFileTransferModal ? .light : .dark)
+            .statusBarHidden(!store.showFileTransferModal)
+            // Keep the stage and orientation fixed while the IME is appearing. Only the
+            // input dock moves with the measured keyboard overlap.
+            .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
+    }
+
+    private func handleShellAppear() {
+        // Never carry stale `micActive = true` across remote sessions!
+        store.micActive = false
+        bridge.setMicCaptureEnabled(false)
+        store.backgroundSuspendState = .active
+        store.faceIdUnlockPhase = .hidden
+        store.faceIdUnlockErrorHint = nil
+        hudTelemetryReady = (bridge.lastTelemetryAt != .distantPast)
+        if !store.hostUpdateActive {
+            store.hostUpdateCheckDoneForSession = false
+            store.hostUpdatePromptInfo = nil
+        }
+        let actualLand = QlinkOrientationManager.isCurrentWindowLandscape()
+        if store.isLandscape != actualLand {
+            store.isLandscape = actualLand
+        }
+        interfaceOrientation = Self.currentInterfaceOrientation()
+        // Restore persisted user landscape preference when entering a remote session on iPhone.
+        if !QlinkOrientationManager.isPad && store.preferredSessionLandscape && !actualLand {
+            QlinkOrientationManager.setLandscape(true) { settledLand in
+                if store.isLandscape != settledLand {
+                    store.isLandscape = settledLand
+                }
             }
         }
-        .onChange(of: bridge.hostAppVersion) { _ in
-            triggerPostReconnectHostUpdateVerificationIfReady()
+        liveAspect = videoController.videoAspect
+        videoController.onVideoAspectChanged = { aspect in
+            liveAspect = aspect
         }
-        .onChange(of: bridge.lastUpdateResult) { _ in
-            triggerPostReconnectHostUpdateVerificationIfReady()
+        setupHardwarePeripherals()
+        syncHostSettingsIfConnected()
+        if bridge.isConnected && !store.isAssistSession {
+            RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
         }
-        .onChange(of: bridge.captureBlockedReason) { _ in
-            if isCaptureBlockedByWinlogonService && store.backgroundSuspendState == .autoResuming {
+        if bridge.hasFirstVideoFrame {
+            if store.sessionFirstFrameAt == nil {
+                store.sessionFirstFrameAt = Date()
+            }
+            if store.bgAutoPipEnabled {
+                ensurePipCallbacks()
+                videoController.allowBackgroundDecode = true
+                pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
+            }
+        }
+        lastPasteboardChangeCount = UIPasteboard.general.changeCount
+        bridge.onRemoteClipboard = { text in
+            // Host -> iOS clipboard writes ALWAYS remain enabled (writing never triggers iOS privacy banners!).
+            let normalized = IOSClipboardHistoryStore.normalize(text)
+            guard !normalized.isEmpty else { return }
+            lastLocalClipboard = normalized
+            UIPasteboard.general.string = normalized
+            lastPasteboardChangeCount = UIPasteboard.general.changeCount
+            store.clipboardHistory.record(normalized)
+        }
+        bridge.onMicCaptureStateChanged = { active, errMsg in
+            if !active && store.micActive {
+                store.micActive = false
+            }
+            if let errMsg, !errMsg.isEmpty, !showMicPermissionAlert {
+                store.showTransientToast(errMsg)
+            }
+        }
+        bridge.onMicPermissionDenied = {
+            store.micActive = false
+            showMicPermissionAlert = true
+        }
+        bridge.onGamepadRumble = { _, large, small in
+            if store.gamepadRumbleHaptic && (large > 20 || small > 20) {
+                UIImpactFeedbackGenerator(style: large > 140 ? .heavy : .medium).impactOccurred()
+            }
+        }
+    }
+
+    private func handleBridgeConnectedChange(_ connected: Bool) {
+        if connected {
+            if store.backgroundSuspendState == .autoResuming {
+                autoResumeSawConnecting = true
+            }
+            syncHostSettingsIfConnected()
+            if !store.isAssistSession {
+                RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+            }
+            if bridge.lastTelemetryAt != .distantPast {
+                hudTelemetryReady = true
+            }
+        } else {
+            firstFrameStallReason = nil
+            connectHapticPlayed = false
+            hudTelemetryReady = false
+            hudTelemetryFallbackTask?.cancel()
+            hudTelemetryFallbackTask = nil
+            store.sessionFirstFrameAt = nil
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = nil
+            store.faceIdUnlockPhase = .hidden
+            store.faceIdUnlockErrorHint = nil
+            hostUpdateVerifyTask?.cancel()
+            hostUpdateVerifyTask = nil
+            store.hostUpdatePromptInfo = nil
+            store.micActive = false
+            bridge.setMicCaptureEnabled(false)
+            store.showKeyboard = false
+            store.showFloatingHandwriting = false
+            interruptRemoteInput()
+            store.precisionPointerMode = false
+            if store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
+                store.hostUpdateSawDisconnect = true
+                store.hostUpdateStageIndex = 4
+                store.hostUpdateStatusText = "被控端安装重启中，正在自动重连..."
+            }
+            if store.backgroundSuspendState == .autoResuming && autoResumeSawConnecting {
                 resumeWatchdogTask?.cancel()
                 resumeWatchdogTask = nil
+                autoResumeSawConnecting = false
                 store.backgroundSuspendState = .active
             }
-            triggerPostReconnectHostUpdateVerificationIfReady()
         }
-        .task(id: "\(targetId)|\(bridge.isConnected ? 1 : 0)|\(bridge.hasFirstVideoFrame ? 1 : 0)") {
-            guard bridge.isConnected,
-                  bridge.hasFirstVideoFrame,
-                  !store.isExiting,
-                  !store.hostUpdateActive,
-                  !store.hostUpdateCheckDoneForSession,
-                  !bridge.authChallengeRequired,
-                  !store.viewOnly,
-                  !isCaptureBlockedByWinlogonService else { return }
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled,
-                  bridge.isConnected,
-                  bridge.hasFirstVideoFrame,
-                  !store.isExiting,
-                  !store.hostUpdateActive,
-                  !store.hostUpdateCheckDoneForSession,
-                  !isCaptureBlockedByWinlogonService else { return }
-            store.hostUpdateCheckDoneForSession = true
-            guard let latest = await AppUpdater.fetchLatestWindowsHostUpdate() else { return }
-            guard !Task.isCancelled,
-                  bridge.isConnected,
-                  !store.isExiting,
-                  !store.hostUpdateActive else { return }
-            let rawPlatform = bridge.hostOsPlatform.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveOs = (rawPlatform.isEmpty ? targetOsName : rawPlatform)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            let isWindowsHost = effectiveOs.isEmpty || effectiveOs.contains("win")
-            guard isWindowsHost else { return }
-            let remoteVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveRemoteVer = remoteVer.isEmpty ? "2.3.0" : remoteVer
-            guard AppUpdater.compareVersions(effectiveRemoteVer, latest.version) == .orderedAscending,
-                  !store.isHostUpdateDismissed(deviceId: targetId, version: latest.version) else {
-                return
-            }
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                store.showDrawer = false
-                drawerExpanded = false
-                store.hostUpdatePromptInfo = latest
-            }
+    }
+
+    private func handleBridgeStatusTextChange(_ status: String) {
+        guard store.backgroundSuspendState == .autoResuming else { return }
+        if bridge.isConnected
+            || status.contains("连接信令")
+            || status.contains("初始化")
+            || status.contains("优化")
+            || status.contains("加密")
+            || status.contains("同步") {
+            autoResumeSawConnecting = true
+        } else if autoResumeSawConnecting
+                    && !bridge.isConnected
+                    && (status.contains("断开") || status.contains("失败") || status.contains("超时") || status.contains("不在线")) {
+            resumeWatchdogTask?.cancel()
+            resumeWatchdogTask = nil
+            autoResumeSawConnecting = false
+            store.backgroundSuspendState = .active
         }
-        .task(id: store.hostUpdateAwaitingReconnect) {
-            guard store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
-            let startedAt = Date()
-            while !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
-                guard !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { break }
-                if Date().timeIntervalSince(startedAt) > 120 {
-                    store.hostUpdateFailed = true
-                    store.hostUpdateAwaitingReconnect = false
-                    store.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
-                    break
-                }
-                if !bridge.isConnected {
-                    store.hostUpdateSawDisconnect = true
-                    store.hostUpdateStageIndex = 4
-                    store.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
-                    onToggleRelayReconnect(store.forceRelayBoost)
-                }
+    }
+
+    private func handleHostSessionLockedChange(_ locked: Bool) {
+        if !locked {
+            let wasUnlocking = (store.faceIdUnlockPhase == .unlocking || store.faceIdUnlockPhase == .authenticating)
+            faceIdUnlockWatchdogTask?.cancel()
+            faceIdUnlockWatchdogTask = nil
+            if wasUnlocking {
+                store.triggerHapticSuccess()
             }
-        }
-        .onChange(of: zoomScale) { z in
-            edgePanDriver.syncExternalPan(panOffset, zoom: z)
+            withAnimation(.easeOut(duration: 0.2)) {
+                store.faceIdUnlockPhase = .hidden
+                store.faceIdUnlockErrorHint = nil
+            }
+        } else {
             if store.showKeyboard || imeKeyboardHeight > 16 {
                 updateKeyboardViewportPan()
-            } else {
-                clampKeyboardShift()
-            }
-            if z > 1.03 {
-                zoomPillDimmed = false
-                zoomPillIdleTick &+= 1
-            } else {
-                zoomPillDimmed = false
             }
         }
-        .onChange(of: liveAspect) { _ in
-            if store.showKeyboard || imeKeyboardHeight > 16 { updateKeyboardViewportPan() }
-        }
-        .onChange(of: panOffset) { p in
-            if !edgePanDriver.isDriving {
-                edgePanDriver.syncExternalPan(p, zoom: zoomScale)
-            }
-            clampKeyboardShift()
-            if zoomScale > 1.03 {
-                zoomPillDimmed = false
-                zoomPillIdleTick &+= 1
-            }
-        }
-        .task(id: "\(zoomScale > 1.03 ? 1 : 0)|\(zoomPillIdleTick)") {
-            guard zoomScale > 1.03 else { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, zoomScale > 1.03 else { return }
-            withAnimation(.easeOut(duration: 0.35)) {
-                zoomPillDimmed = true
-            }
-        }
-        .onChange(of: pipManager.isActive) { active in
-            if active {
-                bgKeepAlive.stop(deactivateSession: false)
-                bridge.setVideoPaused(false)
-            }
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase != .active {
-                interruptRemoteInput()
-            }
-            // Three-Stage Balanced iOS Background Lifecycle (Module 7 / C7):
-            // - Stage 1 (WarmKeepAlive): pause video immediately (0 video traffic), hold a strictly
-            //   grace-bounded silent `.playback + .mixWithOthers` channel & UIBackgroundTask for
-            //   `store.bgGraceDurationSec` (default 180s; auto-paused during file transfer / PiP).
-            // - Stage 2 (ZeroPowerSuspended): when grace hits 0, unconditionally stop audio/task,
-            //   gracefully disconnect to free Host occupancy (0 battery), stay in session container.
-            // - Stage 3 (AutoResume): return within grace -> 0ms instant IDR resume; return from
-            //   sleep -> seamless in-place `.autoResuming` reconnect restoring orientation & mode.
-            if phase == .background {
-                guard !store.isExiting else { return }
-                if store.backgroundSuspendState == .zeroPowerSuspended {
-                    bgKeepAlive.stop(deactivateSession: true)
-                    return
-                }
-                let willStartWarmKeepAlive = bridge.isConnected && !store.isPipMode && !pipManager.isActive
-                // Release microphone capture immediately on non-PiP backgrounding so iOS clears
-                // the orange mic indicator right away; skip async session deactivation when
-                // transitioning straight into Stage 1 warm keep-alive so it cannot kill the silent session.
-                if !store.isPipMode && !pipManager.isActive && (store.micActive || bridge.isMicCaptureActive) {
-                    store.micActive = false
-                    bridge.setMicCaptureEnabled(false, deactivateOnStop: !willStartWarmKeepAlive)
-                }
-                if willStartWarmKeepAlive {
-                    startBackgroundWarmKeepAlive()
-                }
-            } else if phase == .inactive {
-                if bridge.isConnected
-                    && !store.isExiting
-                    && store.backgroundSuspendState != .zeroPowerSuspended
-                    && store.faceIdUnlockPhase != .authenticating
-                    && !store.isPipMode
-                    && !pipManager.isActive
-                    && !store.bgAutoPipEnabled
-                    && !store.micActive
-                    && !bridge.isMicCaptureActive {
-                    _ = bgKeepAlive.start(preserveMovieMode: false)
-                }
-            } else if phase == .active {
-                // Immediately invalidate any pending Stage 1 countdown & stop silent keep-alive!
-                bgEpoch &+= 1
-                bgTimeoutTask?.cancel()
-                bgTimeoutTask = nil
-                let hadBgKeepAlive = bgKeepAlive.isActive
-                let shouldDeactivate = (wasBackgrounded || hadBgKeepAlive)
-                    && (!bridge.isConnected || (!store.soundEnabled && !store.isPipMode && !pipManager.isActive && !store.micActive))
-                bgKeepAlive.stop(deactivateSession: shouldDeactivate)
-                if bridge.isConnected && store.soundEnabled {
-                    bridge.audioEngine.restorePlaybackCategoryIfNeeded(
-                        reactivate: true,
-                        preserveMovieMode: store.isPipMode || pipManager.isActive || store.bgAutoPipEnabled
-                    )
-                }
-                if bgTaskId != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskId)
-                    bgTaskId = .invalid
-                }
+    }
 
-                if store.backgroundSuspendState == .zeroPowerSuspended {
-                    // Stage 3B: Slept cleanly -> seamlessly auto-resume in-place without kicking user home.
-                    resumeFromBackgroundSuspension()
-                } else if wasBackgrounded && !store.isPipMode {
-                    // Stage 3A: Returned within Stage 1 warm grace window -> 0ms instant resume!
-                    wasBackgrounded = false
-                    bgEnteredAt = nil
-                    videoController.recreateDisplayLayer()
-                    bridge.setVideoPaused(false)
-                    if !bridge.isConnected {
-                        resumeFromBackgroundSuspension()
-                    } else {
-                        store.backgroundSuspendState = .active
-                        let prevSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
-                        bridge.requestIdr()
-                        resumeWatchdogTask?.cancel()
-                        resumeWatchdogTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 1_500_000_000)
-                            guard !Task.isCancelled else { return }
-                            let curSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
-                            // Confirm that the recreated layer is accepting new video samples.
-                            if !bridge.isConnected || curSubmittedAt <= prevSubmittedAt {
-                                resumeFromBackgroundSuspension()
+    private func handleFirstVideoFrameChange(_ ready: Bool) {
+        if ready {
+            firstFrameStallReason = nil
+            firstFrameAutoFallbackTried = false
+            syncHostCursorVisibility()
+        }
+        if ready && !connectHapticPlayed {
+            connectHapticPlayed = true
+            store.triggerHapticSuccess()
+        }
+        if ready {
+            if store.sessionFirstFrameAt == nil {
+                store.sessionFirstFrameAt = Date()
+            }
+            if !store.isAssistSession {
+                RemoteSessionStore.saveLastActiveSession(deviceId: targetId, name: targetName)
+            }
+            if bridge.lastTelemetryAt != .distantPast {
+                hudTelemetryReady = true
+            } else {
+                hudTelemetryFallbackTask?.cancel()
+                hudTelemetryFallbackTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    guard !Task.isCancelled, bridge.hasFirstVideoFrame else { return }
+                    hudTelemetryReady = true
+                }
+            }
+            if store.bgAutoPipEnabled {
+                ensurePipCallbacks()
+                videoController.allowBackgroundDecode = true
+                pipManager.setAutoStartOnBackground(true, displayLayer: videoController.displayLayer)
+            }
+            if store.backgroundSuspendState == .autoResuming {
+                resumeWatchdogTask?.cancel()
+                resumeWatchdogTask = nil
+                if let snap = store.sessionSnapshot {
+                    store.inputMode = snap.inputMode
+                    if !QlinkOrientationManager.isPad && snap.isLandscape != QlinkOrientationManager.isCurrentWindowLandscape() {
+                        QlinkOrientationManager.setLandscape(snap.isLandscape) { settledLand in
+                            if store.isLandscape != settledLand {
+                                store.isLandscape = settledLand
                             }
                         }
                     }
-                } else if bridge.isConnected {
-                    bridge.setVideoPaused(false)
-                    if store.backgroundSuspendState != .active {
-                        store.backgroundSuspendState = .active
+                    if snap.zoomScale > 1.01 {
+                        zoomScale = min(5.0, snap.zoomScale)
                     }
                 }
-                // Update changeCount silently without reading UIPasteboard.general.string (zero privacy banner!).
-                lastPasteboardChangeCount = UIPasteboard.general.changeCount
-            }
-        }
-        .onChange(of: store.showTerminalModal || store.showFileTransferModal || store.showPortForwardModal ||
-                  store.showGuideOverlay || bridge.authChallengeRequired || store.hostUpdatePromptInfo != nil || store.hostUpdateActive) { blocked in
-            if blocked { interruptRemoteInput() }
-        }
-        .onChange(of: store.annotateMode) { _ in interruptRemoteInput() }
-        .onChange(of: store.showKeymapEditor) { _ in interruptRemoteInput() }
-        .onChange(of: store.viewOnly) { vo in
-            if vo {
-                interruptRemoteInput()
-                store.precisionPointerMode = false
-                store.showKeyboard = false
-                store.showFloatingHandwriting = false
-                store.micActive = false
-                bridge.setMicCaptureEnabled(false)
-            } else if store.micActive && bridge.isConnected {
-                bridge.setMicCaptureEnabled(true)
-            }
-            syncHostCursorVisibility()
-        }
-        .onChange(of: store.inputMode) { mode in
-            interruptRemoteInput()
-            if mode != .touch {
-                store.precisionPointerMode = false
-                store.tabletTouchMode = false
-            }
-            syncHostCursorVisibility()
-        }
-        .onChange(of: store.tabletTouchMode) { tablet in
-            interruptRemoteInput()
-            if tablet {
-                store.precisionPointerMode = false
-                if store.inputMode != .touch {
-                    store.inputMode = .touch
+                store.sessionSnapshot = nil
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.backgroundSuspendState = .active
                 }
             }
-            syncHostCursorVisibility()
+            triggerPostReconnectHostUpdateVerificationIfReady()
+        } else {
+            store.sessionFirstFrameAt = nil
         }
-        .onChange(of: store.virtualMouseInTouch) { _ in
-            syncHostCursorVisibility()
+    }
+
+    @MainActor
+    private func runProactiveHostUpdateCheck() async {
+        guard bridge.isConnected,
+              bridge.hasFirstVideoFrame,
+              !store.isExiting,
+              !store.hostUpdateActive,
+              !store.hostUpdateCheckDoneForSession,
+              !bridge.authChallengeRequired,
+              !store.viewOnly,
+              !isCaptureBlockedByWinlogonService else { return }
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        guard !Task.isCancelled,
+              bridge.isConnected,
+              bridge.hasFirstVideoFrame,
+              !store.isExiting,
+              !store.hostUpdateActive,
+              !store.hostUpdateCheckDoneForSession,
+              !isCaptureBlockedByWinlogonService else { return }
+        store.hostUpdateCheckDoneForSession = true
+        guard let latest = await AppUpdater.fetchLatestWindowsHostUpdate() else { return }
+        guard !Task.isCancelled,
+              bridge.isConnected,
+              !store.isExiting,
+              !store.hostUpdateActive else { return }
+        let rawPlatform = bridge.hostOsPlatform.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveOs = (rawPlatform.isEmpty ? targetOsName : rawPlatform)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let isWindowsHost = effectiveOs.isEmpty || effectiveOs.contains("win")
+        guard isWindowsHost else { return }
+        let remoteVer = bridge.hostAppVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveRemoteVer = remoteVer.isEmpty ? "2.3.0" : remoteVer
+        guard AppUpdater.compareVersions(effectiveRemoteVer, latest.version) == .orderedAscending,
+              !store.isHostUpdateDismissed(deviceId: targetId, version: latest.version) else {
+            return
         }
-        .onChange(of: store.precisionPointerMode) { enabled in
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+            store.showDrawer = false
+            drawerExpanded = false
+            store.hostUpdatePromptInfo = latest
+        }
+    }
+
+    @MainActor
+    private func runHostUpdateReconnectLoop() async {
+        guard store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { return }
+        let startedAt = Date()
+        while !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled && store.hostUpdateActive && store.hostUpdateAwaitingReconnect else { break }
+            let elapsedSec: TimeInterval = Date().timeIntervalSince(startedAt)
+            if elapsedSec > 120.0 {
+                store.hostUpdateFailed = true
+                store.hostUpdateAwaitingReconnect = false
+                store.hostUpdateStatusText = "等待被控端重启超时，请检查被控电脑状态"
+                break
+            }
+            if !bridge.isConnected {
+                store.hostUpdateSawDisconnect = true
+                store.hostUpdateStageIndex = 4
+                store.hostUpdateStatusText = "等待被控端重启完成，正在自动重连..."
+                onToggleRelayReconnect(store.forceRelayBoost)
+            }
+        }
+    }
+
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase != .active {
             interruptRemoteInput()
-            if enabled {
-                store.tabletTouchMode = false
-                if store.inputMode != .touch {
-                    store.inputMode = .touch
-                }
-            }
-            syncHostCursorVisibility()
         }
-        .onChange(of: store.keymapEnabled) { _ in
-            interruptRemoteInput()
-            syncHostCursorVisibility()
-        }
-        .onChange(of: keymapStore.activeProfileId) { _ in
-            interruptRemoteInput()
-            syncHostCursorVisibility()
-        }
-        .onChange(of: keymapStore.activeProfile.camera3D.enabled) { _ in
-            interruptRemoteInput()
-            syncHostCursorVisibility()
-        }
-        .onChange(of: store.connectedMouseName) { _ in
-            interruptRemoteInput()
-            updateExternalMouseRuntimeDetail()
-            syncHostCursorVisibility()
-        }
-        .onChange(of: bridge.activeDisplayIndex) { _ in
-            interruptRemoteInput()
-            store.precisionPointerMode = false
-        }
-        .onChange(of: store.showDrawer) { shown in
-            if shown {
-                interruptRemoteInput()
-            }
-        }
-        .onChange(of: store.showKeyboard) { shown in
-            if shown {
-                interruptRemoteInput()
-            }
-        }
-        .onChange(of: imeKeyboardHeight > 24) { active in
-            if active {
-                interruptRemoteInput()
-            }
-        }
-        .onChange(of: store.isPipMode) { active in
-            if active {
-                interruptRemoteInput()
-            }
-        }
-        .onChange(of: store.isExiting) { exiting in
-            if exiting { store.precisionPointerMode = false }
-        }
-        .onChange(of: bridge.hasFirstVideoFrame) { hasFirst in
-            if hasFirst {
-                syncHostCursorVisibility()
-            }
-        }
-        .task(id: "\(store.autoHideToolbar.rawValue)|\(store.isLandscape)|\(store.toolbarCollapsed)|\(store.showDrawer)|\(store.showKeyboard)|\(lastUiInteractionTick)") {
-            guard !store.toolbarCollapsed && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
-            let shouldAutoHide = store.autoHideToolbar == .always || (store.autoHideToolbar == .fullscreen && store.isLandscape)
-            guard shouldAutoHide else { return }
-            let waitNs: UInt64 = store.autoHideToolbar == .always ? 2_000_000_000 : 2_400_000_000
-            try? await Task.sleep(nanoseconds: waitNs)
-            guard !Task.isCancelled && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                store.toolbarCollapsed = true
-            }
-        }
-        .task(id: "\(bridge.isConnected)|\(bridge.hasFirstVideoFrame)") {
-            guard bridge.isConnected && !bridge.hasFirstVideoFrame else {
-                if bridge.hasFirstVideoFrame {
-                    firstFrameStallReason = nil
-                    firstFrameAutoFallbackTried = false
-                }
+        if phase == .background {
+            guard !store.isExiting else { return }
+            if store.backgroundSuspendState == .zeroPowerSuspended {
+                bgKeepAlive.stop(deactivateSession: true)
                 return
             }
-            firstFrameStallReason = nil
-            var waitStartedAt = CFAbsoluteTimeGetCurrent()
-            var codecFallbackSent = false
-            var stallHandled = false
-            while !Task.isCancelled && bridge.isConnected && !bridge.hasFirstVideoFrame {
-                if bridge.authChallengeRequired
-                    || isCaptureBlockedByWinlogonService
-                    || store.hostUpdateActive
-                    || store.backgroundSuspendState == .zeroPowerSuspended
-                    || scenePhase != .active
-                {
-                    waitStartedAt = CFAbsoluteTimeGetCurrent()
-                    codecFallbackSent = false
-                    stallHandled = false
-                    firstFrameStallReason = nil
-                    try? await Task.sleep(nanoseconds: 400_000_000)
-                    continue
-                }
-                if stallHandled {
-                    if let mapped = Self.localizedFirstFrameBlockedReason(bridge.captureBlockedReason),
-                       firstFrameStallReason != mapped {
-                        firstFrameStallReason = mapped
-                    }
-                    bridge.requestIdr()
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    continue
-                }
-                let elapsed = CFAbsoluteTimeGetCurrent() - waitStartedAt
-                if elapsed >= 3.0 && !codecFallbackSent {
-                    codecFallbackSent = true
-                    bridge.requestCodecFallback(fromCodec: 2, toCodec: 1, reason: "first_frame_timeout")
-                    bridge.requestIdr()
-                } else if elapsed >= 6.0 {
-                    let blocked = bridge.captureBlockedReason.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let onRelayPath = bridge.telemetry.isRelayOnly
-                    let noVideoArrived = (bridge.lastVideoFrameAt == .distantPast)
-                    if blocked.isEmpty
-                        && !firstFrameAutoFallbackTried
-                        && !onRelayPath
-                        && noVideoArrived
-                        && (store.allowPureRelay || store.allowCfRelay)
-                    {
-                        firstFrameAutoFallbackTried = true
-                        onForceRelayReconnect()
-                        return
-                    }
-                    stallHandled = true
-                    if let mapped = Self.localizedFirstFrameBlockedReason(blocked) {
-                        firstFrameStallReason = mapped
-                    } else if noVideoArrived {
-                        firstFrameStallReason = "未收到远程画面数据，请检查网络后重试"
-                    } else {
-                        firstFrameStallReason = "被控端桌面画面准备超时，请重试"
-                    }
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    continue
+            let willStartWarmKeepAlive = bridge.isConnected && !store.isPipMode && !pipManager.isActive
+            if !store.isPipMode && !pipManager.isActive && (store.micActive || bridge.isMicCaptureActive) {
+                store.micActive = false
+                bridge.setMicCaptureEnabled(false, deactivateOnStop: !willStartWarmKeepAlive)
+            }
+            if willStartWarmKeepAlive {
+                startBackgroundWarmKeepAlive()
+            }
+        } else if phase == .inactive {
+            if bridge.isConnected
+                && !store.isExiting
+                && store.backgroundSuspendState != .zeroPowerSuspended
+                && store.faceIdUnlockPhase != .authenticating
+                && !store.isPipMode
+                && !pipManager.isActive
+                && !store.bgAutoPipEnabled
+                && !store.micActive
+                && !bridge.isMicCaptureActive {
+                _ = bgKeepAlive.start(preserveMovieMode: false)
+            }
+        } else if phase == .active {
+            bgEpoch &+= 1
+            bgTimeoutTask?.cancel()
+            bgTimeoutTask = nil
+            let hadBgKeepAlive = bgKeepAlive.isActive
+            let shouldDeactivate = (wasBackgrounded || hadBgKeepAlive)
+                && (!bridge.isConnected || (!store.soundEnabled && !store.isPipMode && !pipManager.isActive && !store.micActive))
+            bgKeepAlive.stop(deactivateSession: shouldDeactivate)
+            if bridge.isConnected && store.soundEnabled {
+                bridge.audioEngine.restorePlaybackCategoryIfNeeded(
+                    reactivate: true,
+                    preserveMovieMode: store.isPipMode || pipManager.isActive || store.bgAutoPipEnabled
+                )
+            }
+            if bgTaskId != UIBackgroundTaskIdentifier.invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskId)
+                bgTaskId = UIBackgroundTaskIdentifier.invalid
+            }
+
+            if store.backgroundSuspendState == .zeroPowerSuspended {
+                resumeFromBackgroundSuspension()
+            } else if wasBackgrounded && !store.isPipMode {
+                wasBackgrounded = false
+                bgEnteredAt = nil
+                videoController.recreateDisplayLayer()
+                bridge.setVideoPaused(false)
+                if !bridge.isConnected {
+                    resumeFromBackgroundSuspension()
                 } else {
+                    store.backgroundSuspendState = .active
+                    let prevSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
                     bridge.requestIdr()
+                    resumeWatchdogTask?.cancel()
+                    resumeWatchdogTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        let curSubmittedAt = videoController.lastSubmittedFrameAt?.timeIntervalSinceReferenceDate ?? 0
+                        if !bridge.isConnected || curSubmittedAt <= prevSubmittedAt {
+                            resumeFromBackgroundSuspension()
+                        }
+                    }
                 }
+            } else if bridge.isConnected {
+                bridge.setVideoPaused(false)
+                if store.backgroundSuspendState != .active {
+                    store.backgroundSuspendState = .active
+                }
+            }
+            lastPasteboardChangeCount = UIPasteboard.general.changeCount
+        }
+    }
+
+    @MainActor
+    private func runToolbarAutoHideTask() async {
+        guard !store.toolbarCollapsed && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
+        let shouldAutoHide = store.autoHideToolbar == .always || (store.autoHideToolbar == .fullscreen && store.isLandscape)
+        guard shouldAutoHide else { return }
+        let waitNs: UInt64 = store.autoHideToolbar == .always ? 2_000_000_000 : 2_400_000_000
+        try? await Task.sleep(nanoseconds: waitNs)
+        guard !Task.isCancelled && !store.showDrawer && !store.showKeyboard && !store.showKeymapEditor else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            store.toolbarCollapsed = true
+        }
+    }
+
+    @MainActor
+    private func runFirstFrameWatchdogTask() async {
+        guard bridge.isConnected && !bridge.hasFirstVideoFrame else {
+            if bridge.hasFirstVideoFrame {
+                firstFrameStallReason = nil
+                firstFrameAutoFallbackTried = false
+            }
+            return
+        }
+        firstFrameStallReason = nil
+        var waitStartedAt = CFAbsoluteTimeGetCurrent()
+        var codecFallbackSent = false
+        var stallHandled = false
+        while !Task.isCancelled && bridge.isConnected && !bridge.hasFirstVideoFrame {
+            if bridge.authChallengeRequired
+                || isCaptureBlockedByWinlogonService
+                || store.hostUpdateActive
+                || store.backgroundSuspendState == .zeroPowerSuspended
+                || scenePhase != .active
+            {
+                waitStartedAt = CFAbsoluteTimeGetCurrent()
+                codecFallbackSent = false
+                stallHandled = false
+                firstFrameStallReason = nil
                 try? await Task.sleep(nanoseconds: 400_000_000)
+                continue
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
-            if store.clipboardSyncEnabled && scenePhase == .active {
-                syncLocalClipboardToHostIfNeeded(forceFromForeground: false)
+            if stallHandled {
+                if let mapped = Self.localizedFirstFrameBlockedReason(bridge.captureBlockedReason),
+                   firstFrameStallReason != mapped {
+                    firstFrameStallReason = mapped
+                }
+                bridge.requestIdr()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                continue
             }
+            let elapsed = CFAbsoluteTimeGetCurrent() - waitStartedAt
+            if elapsed >= 3.0 && !codecFallbackSent {
+                codecFallbackSent = true
+                bridge.requestCodecFallback(fromCodec: 2, toCodec: 1, reason: "first_frame_timeout")
+                bridge.requestIdr()
+            } else if elapsed >= 6.0 {
+                let blocked = bridge.captureBlockedReason.trimmingCharacters(in: .whitespacesAndNewlines)
+                let onRelayPath = bridge.telemetry.isRelayOnly
+                let noVideoArrived = (bridge.lastVideoFrameAt == .distantPast)
+                if blocked.isEmpty
+                    && !firstFrameAutoFallbackTried
+                    && !onRelayPath
+                    && noVideoArrived
+                    && (store.allowPureRelay || store.allowCfRelay)
+                {
+                    firstFrameAutoFallbackTried = true
+                    onForceRelayReconnect()
+                    return
+                }
+                stallHandled = true
+                if let mapped = Self.localizedFirstFrameBlockedReason(blocked) {
+                    firstFrameStallReason = mapped
+                } else if noVideoArrived {
+                    firstFrameStallReason = "未收到远程画面数据，请检查网络后重试"
+                } else {
+                    firstFrameStallReason = "被控端桌面画面准备超时，请重试"
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                continue
+            } else {
+                bridge.requestIdr()
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
         }
-        .onDisappear {
-            handleShellDisappear()
-        }
-        .onChange(of: store.isLandscape) { _ in
-            drawerExpanded = false
-            drawerDragOffset = 0
-        }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(store.showFileTransferModal ? .light : .dark)
-        .statusBarHidden(!store.showFileTransferModal)
-        // Keep the stage and orientation fixed while the IME is appearing. Only the
-        // input dock moves with the measured keyboard overlap.
-        .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
     }
 
     private func videoAndOverlaysStage(hudTopPad: CGFloat, hudLeadPad: CGFloat, zoomTrailPad: CGFloat) -> some View {
