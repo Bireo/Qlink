@@ -351,7 +351,7 @@ jobs:
           xcodegen generate
           xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
           APP="build-verify/Build/Products/Release-iphoneos/Qlink.app"
-          lipo -verify_arch arm64 "$APP/Qlink"
+          lipo "$APP/Qlink" -verify_arch arm64
           IOS_ARCHS="$(lipo -archs "$APP/Qlink")"
           test "$IOS_ARCHS" = arm64
           printf 'iPhone/iPad device binary: %s (cross-compiled; not run on a device)\n' "$IOS_ARCHS" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -418,7 +418,7 @@ jobs:
           xcodegen generate
           xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
           MAC_BIN="build-verify/Build/Products/Debug/Qlink.app/Contents/MacOS/Qlink"
-          lipo -verify_arch arm64 x86_64 "$MAC_BIN"
+          lipo "$MAC_BIN" -verify_arch arm64 x86_64
           MAC_ARCHS="$(lipo -archs "$MAC_BIN")"
           printf 'macOS universal binary: %s; XCTest execution: native x86_64 (not Apple Silicon)\n' "$MAC_ARCHS" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Run isolated deterministic macOS feature tests
