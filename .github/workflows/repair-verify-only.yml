@@ -74,10 +74,10 @@ jobs:
             $count = $names.Count
             # Verify selections before execution: no silent zero-test pass, no
             # newly added/unreviewed cases entering a scoped filter.
+            $names | Write-Host
             if ($count -ne $Expected) {
               throw "Unexpected discovered test count for $Package $Filter : $count (expected $Expected)"
             }
-            $names | Write-Host
             $runArgs = $base + @("--", "--test-threads=1")
             if ($Exact) { $runArgs += "--exact" }
             $result = & cargo @runArgs 2>&1
@@ -143,7 +143,18 @@ jobs:
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "low_rendition_gate::tests::" 4
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input_injection_lease::tests::" 4
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input::receipt_tests::" 3
-          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::input_" 5
+          # The Rust filter is a substring, so tests::input_ also matches
+          # input::receipt_tests::input_tracking_* (already tested above).
+          $hostInputQueueTests = @(
+            "tests::input_primary_scope_drop_closes_only_its_worker_and_normal_close_is_idempotent",
+            "tests::input_shutdown_discards_touch_discrete_hover_and_invalidates_inflight_generation",
+            "tests::input_release_precedes_new_generation_without_reordering_its_click",
+            "tests::input_permission_epoch_change_flushes_old_batch_and_revocation_cannot_replay",
+            "tests::input_shutdown_generation_and_owner_lease_prevent_late_old_release"
+          )
+          foreach ($case in $hostInputQueueTests) {
+            Invoke-ReviewedRustTests qlink-host-win qlink-host-win $case 1 -Exact
+          }
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::interaction_backlog_keeps_click_position_and_drag_sequence" 1 -Exact
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 12
@@ -151,7 +162,8 @@ jobs:
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::hud_never_substitutes_decode_or_receive_for_display_measurement" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::control_feedback_prefers_dxgi_displayed_then_submitted_then_decoded" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::pending_presents_confirm_once_and_expire_without_another_frame" 1 -Exact
-          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::recovery_gop_batch_preserves_contiguous_reference_chain" 1 -Exact          cargo build --locked --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::recovery_gop_batch_preserves_contiguous_reference_chain" 1 -Exact
+          cargo build --locked --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Desktop TypeScript, regression and native binary compile (no installer)
         shell: pwsh
