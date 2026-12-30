@@ -339,6 +339,25 @@ fn disarm_viewer_cf_ws(
     *cf_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Scoped cleanup for a proven promotion; a background CF dial cannot re-arm a
+/// retired tunnel between its handle teardown and the Mux route clear.
+fn retire_confirmed_viewer_relays(
+    mux: &MuxHandle, epoch: u64, peer: SocketAddr, release_udp: bool,
+    cf_slot: &Arc<Mutex<Option<CfRelayHandle>>>,
+    cf_bg_slot: &Arc<Mutex<Option<CfWsBackgroundDial>>>,
+    masque_slot: &Arc<Mutex<Option<qlink_net::masque_relay::MasqueRelayHandle>>>,
+) -> bool {
+    let retired = mux.retire_relay_tunnels_for_confirmed_switch(epoch, peer, release_udp, || {
+        if let Some(bg) = cf_bg_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            bg.disarm(None);
+        }
+        *cf_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    });
+    if retired { let _ = mux.refresh_transmit_segments(); }
+    retired
+}
+
 async fn wait_cf_ws_bg_if_pending(
     mux_handle: &MuxHandle,
     cf_ws_bg_slot: &Arc<Mutex<Option<CfWsBackgroundDial>>>,
@@ -633,6 +652,7 @@ impl ViewerSession {
         let connect_started = Instant::now();
         emit_stage("连接信令服务...");
         let (sig_tx, mut sig_rx) = connect_signaling(&opts.hub_ws_url).await?;
+        let trusted_relay_grant_origin = sig_tx.relay_grants_trusted();
         let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
 
         let runtime = Arc::new(quinn::TokioRuntime);
@@ -666,6 +686,7 @@ impl ViewerSession {
         let mut probe_key = [0u8; 32];
         let mut sid_bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut probe_key);
+        mux_handle.set_probe_key(probe_key);
         rand::thread_rng().fill_bytes(&mut sid_bytes);
         let session_id = hex::encode(sid_bytes);
 
@@ -986,6 +1007,7 @@ impl ViewerSession {
                 sid16,
                 'v',
                 effective_allow_pure_relay,
+                trusted_relay_grant_origin,
             )
             .await;
             if let Some(mh) = prepared.masque {
@@ -1673,6 +1695,7 @@ impl ViewerSession {
                         sid16,
                         'v',
                         effective_allow_pure_relay,
+                        trusted_relay_grant_origin,
                     )
                     .await;
                     if let Some(mh) = prepared.masque {
@@ -2067,6 +2090,7 @@ impl ViewerSession {
             PhysicalTarget::Direct(actual_remote)
         };
         mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
+        mux_handle.observe_authenticated_quic_progress(&conn.stats());
 
         // P4: Decoupled E2EE BGP Assist channel (`0x06`, tiny <=512kbps side-channel):
         // STRICTLY armed ONLY when the user explicitly opted into "中转辅助优化" (`persistent_bgp_assist`).
@@ -2445,7 +2469,7 @@ impl ViewerSession {
                                 if got_switch_ack && mux_handle.is_direct_confirmed() {
                                     break;
                                 }
-                                if !mux_handle.is_direct_confirmed()
+                                if (!got_switch_ack || !mux_handle.is_direct_confirmed())
                                     && last_reprobe.elapsed() >= Duration::from_millis(180)
                                 {
                                     last_reprobe = Instant::now();
@@ -2523,10 +2547,24 @@ impl ViewerSession {
                             }
                         }
                     }
-                    let confirmed_direct = if persistent_bgp_assist {
-                        mux_handle.is_direct_confirmed()
+                    // An ACK alone only proves the logical connection (possibly via Relay).
+                    // For old peers without this ACK, require a fresh exact physical proof
+                    // after the overlap; known-capable peers must ACK this specific switch.
+                    let path_confirmed = mux_handle.alias_snapshot().is_some_and(|alias| {
+                        alias.switch_count == epoch
+                            && mux_handle.is_current_direct(epoch, peer_addr)
+                            && (got_switch_ack || !host_supports_relay_rollback.load(Ordering::Acquire))
+                            && mux_handle.direct_confirmed_for_switch(epoch, peer_addr).is_some_and(|at| {
+                                is_direct_switch_confirmed(true, got_switch_ack, Instant::now(), alias.rescue_guard_until, at)
+                            })
+                    });
+                    let confirmed_direct = path_confirmed && if persistent_bgp_assist {
+                        mux_handle.direct_confirmed_for_switch(epoch, peer_addr).is_some()
                     } else {
-                        mux_handle.clear_relay_route_if_direct_confirmed()
+                        retire_confirmed_viewer_relays(
+                            &mux_handle, epoch, peer_addr, true, &cf_relay_slot,
+                            &cf_ws_bg_slot, &masque_relay_slot,
+                        )
                     };
                     if confirmed_direct {
                         won.route = match route_kind {
@@ -2545,12 +2583,6 @@ impl ViewerSession {
                             peer = %peer_addr,
                             "Minimal-traffic Punch-Assist Bootstrap confirmed Direct P2P; released Hub relay"
                         );
-                        if !persistent_bgp_assist {
-                            disarm_viewer_cf_ws(&mux_handle, &cf_relay_slot, &cf_ws_bg_slot);
-                            mux_handle.set_masque_relay(None);
-                            *masque_relay_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            let _ = mux_handle.refresh_transmit_segments();
-                        }
                         break;
                     } else {
                         tracing::warn!(
@@ -2844,6 +2876,7 @@ impl ViewerSession {
                         }
                     }
                     _ = tick.tick() => {
+                        dg_mux.observe_authenticated_quic_progress(&dg_conn.stats());
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         decoder.set_ltr_enabled(viewer_ltr_enabled());
                         let out = decoder.expire(Instant::now());
@@ -3524,13 +3557,10 @@ impl ViewerSession {
                                 if alias.switch_count != epoch || prom_generation.load(Ordering::Acquire) != active_generation {
                                     break;
                                 }
-                                if is_direct_switch_confirmed(
-                                    prom_mux.is_direct_confirmed(),
-                                    acked,
-                                    Instant::now(),
-                                    alias.rescue_guard_until,
-                                    alias.last_quic_rx_at,
-                                ) {
+                                if (acked || !prom_host_supports_relay_rollback.load(Ordering::Acquire))
+                                    && prom_mux.direct_confirmed_for_switch(epoch, peer_addr).is_some_and(|at| {
+                                        is_direct_switch_confirmed(true, acked, Instant::now(), alias.rescue_guard_until, at)
+                                    }) {
                                     confirmed = true;
                                     break;
                                 }
@@ -3596,12 +3626,11 @@ impl ViewerSession {
                                 match route_kind { 0 => "lan", 1 => "ipv6", _ => "ipv4_p2p" }, epoch,
                             );
                             tokio::time::sleep(Duration::from_millis(450)).await;
-                            if prom_generation.load(Ordering::Acquire) != active_generation
-                                || !prom_mux.is_current_direct(epoch, peer_addr) { continue; }
-                            disarm_viewer_cf_ws(&prom_mux, &prom_cf_slot, &prom_cf_ws_bg_slot);
-                            prom_mux.set_masque_relay(None);
-                            *prom_masque_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            let _ = prom_mux.refresh_transmit_segments();
+                            if prom_generation.load(Ordering::Acquire) != active_generation { continue; }
+                            let _ = retire_confirmed_viewer_relays(
+                                &prom_mux, epoch, peer_addr, false, &prom_cf_slot,
+                                &prom_cf_ws_bg_slot, &prom_masque_slot,
+                            );
                         }
                     }
                 })
@@ -3639,6 +3668,7 @@ impl ViewerSession {
                     loop {
                         tokio::select! {
                             _ = poll_tick.tick() => {
+                                dn_mux.observe_authenticated_quic_progress(&dn_conn.stats());
                                 observation.observe(&dn_mux, &dn_conn);
                                 {
                                     sync_host_candidates(
@@ -3965,15 +3995,15 @@ impl ViewerSession {
                                 // the rebound socket within 1200ms, close the dead QUIC immediately!
                                 let wd_conn = dn_conn.clone();
                                 let watchdog_generation = generation.clone();
-                                let before_rx = wd_conn.stats().udp_rx.datagrams;
+                                let before_rx = qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats());
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(1200)).await;
                                     if watchdog_generation.load(Ordering::Acquire) == current_generation
                                         && wd_conn.close_reason().is_none()
-                                        && wd_conn.stats().udp_rx.datagrams == before_rx
+                                        && qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats()) == before_rx
                                     {
                                         tracing::warn!(
-                                            "Viewer netmon: 0 QUIC packets received 1.2s after interface switch; closing stale QUIC for instant reconnect"
+                                            "Viewer netmon: no authenticated QUIC frame progress 1.2s after interface switch; closing stale QUIC for reconnect"
                                         );
                                         wd_conn.close(2u32.into(), b"network handover fast reconnect");
                                     }
@@ -4989,10 +5019,10 @@ fn is_direct_switch_confirmed(
     acked: bool,
     now: Instant,
     rescue_guard_until: Instant,
-    last_quic_rx_at: Instant,
+    last_direct_proof_at: Instant,
 ) -> bool {
     direct_confirmed
-        && (acked || (now >= rescue_guard_until && last_quic_rx_at >= rescue_guard_until))
+        && (acked || (now >= rescue_guard_until && last_direct_proof_at >= rescue_guard_until))
 }
 
 fn merge_trickled(known: &mut Vec<SocketAddr>, discovered: &Mutex<Vec<SocketAddr>>) {
@@ -5380,7 +5410,7 @@ mod late_candidate_tests {
         assert!(is_direct_switch_confirmed(true, true, now, future_guard, past_rx));
         // Without direct_confirmed, even acked cannot confirm.
         assert!(!is_direct_switch_confirmed(false, true, now, future_guard, past_rx));
-        // Legacy peer (acked=false) requires both time >= guard AND inbound QUIC >= guard.
+        // Legacy peer (acked=false) requires both time >= guard AND authenticated direct proof >= guard.
         assert!(!is_direct_switch_confirmed(true, false, now, future_guard, past_rx));
         assert!(!is_direct_switch_confirmed(true, false, future_guard, future_guard, past_rx));
         assert!(is_direct_switch_confirmed(

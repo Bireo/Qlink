@@ -6,8 +6,8 @@ use super::{relay_mono_ms, HubState, RelaySession};
 use anyhow::{anyhow, bail, Context, Result};
 use qlink_net::masque_relay::{
     decode_token_hex, encode_connect_udp_response_frame, encode_h3_control_stream_init,
-    is_valid_masque_udp_path, masque_endpoint_config, masque_server_config_self_signed,
-    masque_server_config_with_cert, parse_masque_role, process_peer_uni_stream,
+    is_valid_masque_udp_path, masque_endpoint_config, masque_server_config_self_signed_with_pin,
+    masque_server_config_with_cert, MasqueRelayPin, parse_masque_role, process_peer_uni_stream,
     read_connect_udp_request, unwrap_masque_udp_datagram, wrap_masque_udp_datagram, H3Settings,
     MasquePeerRole, MASQUE_DGRAM_BUF_BYTES,
 };
@@ -572,6 +572,7 @@ impl MasqueTunnelRegistry {
 
 pub struct MasqueServerHandle {
     local_addr: SocketAddr,
+    public_pin: MasqueRelayPin,
     endpoint: Endpoint,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -582,6 +583,8 @@ impl MasqueServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
+
+    pub fn public_pin(&self) -> &MasqueRelayPin { &self.public_pin }
 
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
@@ -601,20 +604,42 @@ impl Drop for MasqueServerHandle {
     }
 }
 
-fn load_server_config_from_env() -> Result<quinn::ServerConfig> {
+/// One listener configuration and its exact public TLS key identity. The pin
+/// is derived from the same leaf certificate consumed by Rustls.
+pub(crate) struct MasqueListenerIdentity {
+    pub(crate) config: quinn::ServerConfig,
+    pub(crate) pin: MasqueRelayPin,
+}
+
+fn listener_identity_with_cert(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<MasqueListenerIdentity> {
+    let pin = MasqueRelayPin::from_certificate(&cert)?;
+    let config = masque_server_config_with_cert(cert, key)?;
+    Ok(MasqueListenerIdentity { config, pin })
+}
+
+pub(crate) fn load_server_identity_from_env() -> Result<MasqueListenerIdentity> {
     let cert_path = std::env::var_os("QLINK_HUB_MASQUE_CERT");
     let key_path = std::env::var_os("QLINK_HUB_MASQUE_KEY");
-    if let (Some(c_path), Some(k_path)) = (cert_path, key_path) {
-        let cert_bytes = std::fs::read(&c_path)
-            .with_context(|| format!("read QLINK_HUB_MASQUE_CERT {:?}", c_path))?;
-        let key_bytes = std::fs::read(&k_path)
-            .with_context(|| format!("read QLINK_HUB_MASQUE_KEY {:?}", k_path))?;
-        let cert = rustls::pki_types::CertificateDer::from(cert_bytes);
-        let key = rustls::pki_types::PrivateKeyDer::try_from(key_bytes)
-            .map_err(|e| anyhow!("invalid QLINK_HUB_MASQUE_KEY DER: {e}"))?;
-        return masque_server_config_with_cert(cert, key);
+    match (cert_path, key_path) {
+        (Some(c_path), Some(k_path)) => {
+            let cert_bytes = std::fs::read(&c_path)
+                .with_context(|| format!("read QLINK_HUB_MASQUE_CERT {:?}", c_path))?;
+            let key_bytes = std::fs::read(&k_path)
+                .with_context(|| format!("read QLINK_HUB_MASQUE_KEY {:?}", k_path))?;
+            let cert = rustls::pki_types::CertificateDer::from(cert_bytes);
+            let key = rustls::pki_types::PrivateKeyDer::try_from(key_bytes)
+                .map_err(|e| anyhow!("invalid QLINK_HUB_MASQUE_KEY DER: {e}"))?;
+            listener_identity_with_cert(cert, key)
+        }
+        (None, None) => {
+            let (config, pin) = masque_server_config_self_signed_with_pin()?;
+            Ok(MasqueListenerIdentity { config, pin })
+        }
+        _ => bail!("QLINK_HUB_MASQUE_CERT and QLINK_HUB_MASQUE_KEY must be supplied together"),
     }
-    masque_server_config_self_signed()
 }
 
 pub(crate) fn bind_masque_udp_socket(bind_addr: SocketAddr) -> Result<(Arc<UdpSocket>, SocketAddr)> {
@@ -647,7 +672,8 @@ pub async fn start_masque_server(
     state: Arc<HubState>,
 ) -> Result<MasqueServerHandle> {
     let (udp_sock, local_addr) = bind_masque_udp_socket(bind_addr)?;
-    start_masque_server_on_socket(udp_sock, local_addr, state)
+    let identity = load_server_identity_from_env()?;
+    start_masque_server_on_socket(udp_sock, local_addr, state, identity)
 }
 
 /// Starts the MASQUE `CONNECT-UDP` server on a pre-bound UDP socket so `HubState` can
@@ -656,8 +682,9 @@ pub(crate) fn start_masque_server_on_socket(
     udp_sock: Arc<UdpSocket>,
     local_addr: SocketAddr,
     state: Arc<HubState>,
+    identity: MasqueListenerIdentity,
 ) -> Result<MasqueServerHandle> {
-    let server_cfg = load_server_config_from_env()?;
+    let MasqueListenerIdentity { config: server_cfg, pin: public_pin } = identity;
     let runtime = quinn::default_runtime()
         .ok_or_else(|| anyhow!("no Tokio runtime available for MASQUE server"))?;
     let mux_sock = Arc::new(MasqueMultiplexUdpSocket::new(
@@ -728,6 +755,7 @@ pub(crate) fn start_masque_server_on_socket(
     tracing::info!(addr = %local_addr, "Self-hosted RFC 9298 HTTP/3 MASQUE relay listening");
     Ok(MasqueServerHandle {
         local_addr,
+        public_pin,
         endpoint,
         shutdown_flag,
         shutdown_notify,
@@ -972,13 +1000,14 @@ mod tests {
             power_cooldowns: tokio::sync::RwLock::new(HashMap::new()),
             qr_sessions: tokio::sync::RwLock::new(HashMap::new()),
             otp_store: Arc::new(OtpStore::new()),
-            otp_gateways: Arc::new(OtpGatewayConfig::from_env()),
+            otp_gateways: Arc::new(OtpGatewayConfig::default()),
             accounts: Arc::new(AccountStore::open(None).unwrap()),
             security: Arc::new(SecurityState::new(sec, None)),
             public_stun_addr: String::new(),
             public_stun_secondary_addr: String::new(),
             public_relay_udp_addr: String::new(),
             public_masque_addr: String::new(),
+            public_masque_pin: None,
             cf_relay_ws_url: String::new(),
             cf_relay_hmac_secret: String::new(),
             telemetry: ConnectTelemetryStore::new(None),
@@ -995,23 +1024,63 @@ mod tests {
         })
     }
 
+    // Never inspect operator configured certificate/key paths in tests.
+    async fn start_test_masque_server(state: Arc<HubState>) -> Result<MasqueServerHandle> {
+        let (config, pin) = masque_server_config_self_signed_with_pin()?;
+        let (sock, addr) = bind_masque_udp_socket("127.0.0.1:0".parse().unwrap())?;
+        start_masque_server_on_socket(sock, addr, state, MasqueListenerIdentity { config, pin })
+    }
+
+    #[tokio::test]
+    async fn masque_listener_identity_pin_matches_actual_config_and_changes_with_fresh_key() {
+        let state = test_hub_state(100);
+        state.accounts.set_allow_pure_relay(true).unwrap();
+        let token = [0x72;16];
+        state.relay_sessions.insert(token,RelaySession::new(relay_mono_ms()));
+        let (cert,key) = qlink_net::masque_relay::generate_masque_self_signed_cert().unwrap();
+        let expected = MasqueRelayPin::from_certificate(&cert).unwrap();
+        let first = listener_identity_with_cert(cert,key).unwrap();
+        assert_eq!(first.pin,expected);
+        let (sock,addr)=bind_masque_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv=start_masque_server_on_socket(sock,addr,state.clone(),first).unwrap();
+        assert_eq!(srv.public_pin(),&expected);
+        let authorized=MasqueRelayHandle::connect_with_relay_pin(
+            addr,&addr.to_string(),token,'v',Duration::from_secs(3),None,Some(expected.clone())).await.unwrap();
+        // The same advertised pin was required to complete actual CONNECT-UDP on the actual listener.
+        assert!(!authorized.is_closed());
+        authorized.connection().close(0u32.into(),b"fixture done");
+        srv.shutdown();
+        drop(srv);
+        let fresh=start_test_masque_server(state.clone()).await.unwrap();
+        assert_ne!(fresh.public_pin(),&expected,"default regeneration changes the certificate key");
+        let addr2=fresh.local_addr();
+        let wrong_pin=MasqueRelayHandle::connect_with_relay_pin(
+            addr2,&addr2.to_string(),token,'v',Duration::from_secs(3),None,Some(expected)).await;
+        assert!(wrong_pin.is_err(), "old grant pin cannot authenticate a new listener identity");
+        let fresh_ok=MasqueRelayHandle::connect_with_relay_pin(
+            addr2,&addr2.to_string(),token,'v',Duration::from_secs(3),None,Some(fresh.public_pin().clone())).await.unwrap();
+        assert!(!fresh_ok.is_closed());
+        fresh.shutdown();
+    }
+
     #[tokio::test]
     async fn masque_server_rejects_unknown_token_and_disabled_pure_relay_anti_ssrf() {
         let state = test_hub_state(100);
-        let srv = start_masque_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        let srv = start_test_masque_server(state.clone())
             .await
             .unwrap();
         let addr = srv.local_addr();
 
         // 1) Unknown token (not in state.relay_sessions) -> 403 rejection.
         let unknown_tok = [0x99u8; 16];
-        let err = MasqueRelayHandle::connect(
+        let err = MasqueRelayHandle::connect_with_relay_pin(
             addr,
             &addr.to_string(),
             unknown_tok,
             'v',
             Duration::from_secs(3),
             None,
+            Some(srv.public_pin().clone()),
         )
         .await
         .unwrap_err();
@@ -1023,13 +1092,14 @@ mod tests {
             .relay_sessions
             .insert(valid_tok, RelaySession::new(relay_mono_ms()));
         let _ = state.accounts.set_allow_pure_relay(false);
-        let err2 = MasqueRelayHandle::connect(
+        let err2 = MasqueRelayHandle::connect_with_relay_pin(
             addr,
             &addr.to_string(),
             valid_tok,
             'h',
             Duration::from_secs(3),
             None,
+            Some(srv.public_pin().clone()),
         )
         .await
         .unwrap_err();
@@ -1037,13 +1107,14 @@ mod tests {
 
         // 3) Invalid x-qlink-role -> 400 rejection (must not silently default to Viewer).
         let _ = state.accounts.set_allow_pure_relay(true);
-        let err3 = MasqueRelayHandle::connect(
+        let err3 = MasqueRelayHandle::connect_with_relay_pin(
             addr,
             &addr.to_string(),
             valid_tok,
             'x',
             Duration::from_secs(3),
             None,
+            Some(srv.public_pin().clone()),
         )
         .await
         .unwrap_err();
@@ -1081,7 +1152,7 @@ mod tests {
     async fn masque_server_pairs_e2ee_tunnels_and_multiplexes_0x03_0x06_same_port() {
         let state = test_hub_state(100);
         state.accounts.set_allow_pure_relay(true).unwrap();
-        let srv = start_masque_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        let srv = start_test_masque_server(state.clone())
             .await
             .unwrap();
         let addr = srv.local_addr();
@@ -1093,21 +1164,23 @@ mod tests {
 
         let addr_str = addr.to_string();
         let (host_handle, viewer_handle) = tokio::try_join!(
-            MasqueRelayHandle::connect(
+            MasqueRelayHandle::connect_with_relay_pin(
                 addr,
                 &addr_str,
                 token,
                 'h',
                 Duration::from_secs(3),
                 None,
+                Some(srv.public_pin().clone()),
             ),
-            MasqueRelayHandle::connect(
+            MasqueRelayHandle::connect_with_relay_pin(
                 addr,
                 &addr_str,
                 token,
                 'v',
                 Duration::from_secs(3),
                 None,
+                Some(srv.public_pin().clone()),
             )
         )
         .unwrap();
@@ -1196,7 +1269,7 @@ mod tests {
         let state = Arc::new(state);
         state.accounts.set_allow_pure_relay(false).unwrap();
 
-        let srv = start_masque_server("127.0.0.1:0".parse().unwrap(), state.clone())
+        let srv = start_test_masque_server(state.clone())
             .await
             .unwrap();
         let addr = srv.local_addr();

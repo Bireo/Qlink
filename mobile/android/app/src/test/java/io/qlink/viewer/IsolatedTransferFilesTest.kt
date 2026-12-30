@@ -66,6 +66,7 @@ class IsolatedTransferFilesTest {
         val entered = java.util.concurrent.CountDownLatch(1)
         val resume = java.util.concurrent.CountDownLatch(1)
         val destroyed = java.util.concurrent.CountDownLatch(1)
+        val cancelled = java.util.concurrent.CountDownLatch(1)
         val events = java.util.concurrent.CopyOnWriteArrayList<String>()
         val reader = Thread {
             old.use({ 41L }) { pin ->
@@ -77,10 +78,11 @@ class IsolatedTransferFilesTest {
         reader.start()
         try {
             assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
-            old.close(41L, { events.add("cancel") }, { job -> Thread(job).start() }, { ptr -> events.add("free:$ptr"); destroyed.countDown() })
+            old.close(41L, { events.add("cancel"); cancelled.countDown() }, { job -> Thread(job).start() }, { ptr -> events.add("free:$ptr"); destroyed.countDown() })
             assertTrue(old.isClosing); assertNull(old.use({ 42L }) { fail("retired") })
             old.close(42L, { fail("duplicate cancel") }, { fail("duplicate reaper") }, { fail("wrong handle") })
             assertEquals(42L, fresh.use({ 42L }) { it }); assertEquals(1L, destroyed.count)
+            assertTrue(cancelled.await(5, java.util.concurrent.TimeUnit.SECONDS))
             resume.countDown(); assertTrue(destroyed.await(5, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(listOf("enter:41","cancel","exit:41","free:41"),events.toList())
         } finally { resume.countDown(); reader.join(5000) }

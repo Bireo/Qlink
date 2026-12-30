@@ -185,6 +185,21 @@ void qlink_client_request_idr_for_transport(
 /* Bidirectional clipboard & microphone PCM (48kHz stereo i16 -> IMA-ADPCM) */
 void qlink_client_send_clipboard(QlinkClient *client, const char *utf8_text);
 void qlink_client_send_mic_pcm(QlinkClient *client, const int16_t *pcm, size_t sample_count);
+/* Scoped microphone PCM: 0 accepted by original transport, 1 stale/no lane, negative error. */
+int32_t qlink_client_send_mic_pcm_for_transport(
+    QlinkClient *client, const int16_t *pcm, size_t sample_count,
+    uint64_t connection_epoch, uint64_t transport_attempt
+);
+
+/* Scoped microphone consent (each capture uses a positive monotonic generation). */
+int32_t qlink_client_set_mic_generation_for_transport(
+    QlinkClient *client, uint64_t connection_epoch, uint64_t transport_attempt,
+    uint64_t mic_generation, bool enabled
+);
+int32_t qlink_client_send_mic_pcm_for_transport_generation(
+    QlinkClient *client, const int16_t *pcm, size_t sample_count,
+    uint64_t connection_epoch, uint64_t transport_attempt, uint64_t mic_generation
+);
 
 /* Host security/system/display actions */
 #define QLINK_HOST_ACTION_QUALITY            0

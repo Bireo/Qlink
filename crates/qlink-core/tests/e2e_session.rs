@@ -2016,8 +2016,8 @@ async fn e2e_v227_compat_direct_confirmation_without_switch_path_ack() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     // Verifies the <= v2.2.7 Host backward-compatibility contract:
-    // even when an older Host does NOT echo SwitchPathAck on Stream 0, inbound direct
-    // PROBE_PONG or QUIC traffic on the active Direct socket confirms direct connectivity
+    // even when an older Host does NOT echo SwitchPathAck on Stream 0, nonce-matched keyed
+    // PROBE_PONG on the active Direct socket confirms direct connectivity
     // and permits `clear_relay_route_if_direct_confirmed()` to release Hub relay cleanly.
     let (_sock_v, mux_v, _ch_v) = bind_mux_socket(0).unwrap();
     let (_sock_h, mux_h, mut ch_h) = bind_mux_socket(0).unwrap();
@@ -2062,8 +2062,9 @@ async fn e2e_v227_compat_direct_confirmation_without_switch_path_ack() {
     )
     .unwrap();
 
-    // Simulate <= v2.2.7 Host replying direct PROBE_PONG (no SwitchPathAck on Stream 0):
+    // Simulate <= v2.2.7 Host replying keyed direct PROBE_PONG (no SwitchPathAck on Stream 0).
     let probe_key = [0x42u8; 32];
+    mux_v.set_probe_key(probe_key);
     let ping = qlink_net::connector::build_probe(0x01, [9u8; 8], &probe_key);
     mux_v.send_raw(&ping, h_addr).await.unwrap();
     let pkt = tokio::time::timeout(Duration::from_secs(1), ch_h.probe_rx.recv())

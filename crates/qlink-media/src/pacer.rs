@@ -12,7 +12,7 @@ use qlink_proto::media::{
     NackShardsDatagram, RlncSourceHeader, FLAG_RLNC_REPAIR, MEDIA_VIDEO_RLNC_V1,
     MEDIA_VIDEO_SHARD_V2, RLNC_REPAIR_PREFIX_LEN, RLNC_SOURCE_HEADER_LEN,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +29,36 @@ pub const DEFAULT_RING_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACED_QUEUE_SHARDS: usize = 3072;
 /// Minimum per-shard retransmission cooldown to prevent duplicate NACK amplification.
 const SHARD_NACK_COOLDOWN: Duration = Duration::from_millis(12);
+/// Independent repair-queue limits. The retransmit cache does not bound repeated Bytes clones.
+const MAX_REPAIR_QUEUE_SHARDS: usize = 512;
+const MAX_REPAIR_QUEUE_BYTES: usize = 512 * 1024;
+/// Bound time spent *locally* awaiting a repair handoff. Also obey the original cache TTL;
+/// neither is a claim that the receiver can still present this shard.
+const MAX_PFRAME_REPAIR_WAIT: Duration = Duration::from_millis(45);
+const MAX_KEYFRAME_REPAIR_WAIT: Duration = Duration::from_millis(160);
+/// Keep urgent repair preemption, but when ordinary video is ready service it after this burst.
+const MAX_CONSECUTIVE_REPAIR_SHARDS: u8 = 4;
+/// Guard rail on repair-only offered load, not a replacement for the shared QUIC congestion controller.
+const REPAIR_BUDGET_SHARE: f64 = 0.25;
+const REPAIR_MIN_BURST_BYTES: f64 = 8.0 * 1024.0;
+const REPAIR_MAX_BURST_BYTES: f64 = 64.0 * 1024.0;
+const REPAIR_DEFAULT_WIRE_KBPS: u32 = 12_000;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct RepairKey {
+    frame_id: u32,
+    generation: u64,
+    shard_index: u16,
+}
+
+struct QueuedRepair {
+    key: RepairKey,
+    payload: Bytes,
+    enqueued_at: Instant,
+    deadline: Instant,
+    is_keyframe: bool,
+}
+
 
 #[derive(Clone)]
 struct CachedShard {
@@ -37,6 +67,8 @@ struct CachedShard {
 }
 
 struct CachedFrame {
+    generation: u64,
+    is_keyframe: bool,
     expires_at: Instant,
     byte_len: usize,
     shards: Vec<Option<CachedShard>>,
@@ -47,6 +79,7 @@ pub struct RetransmitRing {
     frames: BTreeMap<u32, CachedFrame>,
     total_bytes: usize,
     max_bytes: usize,
+    next_generation: u64,
 }
 
 impl Default for RetransmitRing {
@@ -61,6 +94,7 @@ impl RetransmitRing {
             frames: BTreeMap::new(),
             total_bytes: 0,
             max_bytes: max_bytes.max(64 * 1024),
+            next_generation: 0,
         }
     }
 
@@ -166,7 +200,10 @@ impl RetransmitRing {
             }
         }
 
+        self.next_generation = self.next_generation.wrapping_add(1);
         let cached = CachedFrame {
+            generation: self.next_generation,
+            is_keyframe,
             expires_at: now + ttl,
             byte_len,
             shards: slots,
@@ -175,27 +212,59 @@ impl RetransmitRing {
         self.frames.insert(frame_id, cached);
     }
 
-    /// Resolves missing shards for a `0x24` NACK datagram, enforcing per-shard resend cooldown.
-    pub fn lookup_nack(&mut self, nack: &NackShardsDatagram, now: Instant) -> Vec<Bytes> {
+    /// Resolve without consuming the cooldown: a queued repair may be rejected, expire, or
+    /// be superseded before the transport callback runs.
+    fn repair_candidates(&mut self, nack: &NackShardsDatagram, now: Instant) -> Vec<QueuedRepair> {
         self.evict_expired(now);
-        let Some(frame) = self.frames.get_mut(&nack.frame_id) else {
+        let Some(frame) = self.frames.get(&nack.frame_id) else {
             return Vec::new();
         };
+        let wait = if frame.is_keyframe { MAX_KEYFRAME_REPAIR_WAIT } else { MAX_PFRAME_REPAIR_WAIT };
+        let deadline = frame.expires_at.min(now + wait);
         let mut out = Vec::new();
         for idx in nack.missing_indices() {
-            let Some(Some(slot)) = frame.shards.get_mut(idx as usize) else {
+            let Some(Some(slot)) = frame.shards.get(idx as usize) else {
                 continue;
             };
-            if slot
-                .last_resent_at
-                .is_some_and(|t| now.saturating_duration_since(t) < SHARD_NACK_COOLDOWN)
+            if slot.payload.is_empty()
+                || slot.last_resent_at.is_some_and(|t| now.saturating_duration_since(t) < SHARD_NACK_COOLDOWN)
             {
                 continue;
             }
-            slot.last_resent_at = Some(now);
-            out.push(slot.payload.clone());
+            out.push(QueuedRepair {
+                key: RepairKey { frame_id: nack.frame_id, generation: frame.generation, shard_index: idx },
+                payload: slot.payload.clone(),
+                enqueued_at: now,
+                deadline,
+                is_keyframe: frame.is_keyframe,
+            });
         }
         out
+    }
+
+    fn repair_is_current(&self, key: RepairKey, now: Instant) -> bool {
+        self.frames.get(&key.frame_id).is_some_and(|frame| {
+            frame.generation == key.generation && now < frame.expires_at
+        })
+    }
+
+    fn mark_repair_handoff(&mut self, key: RepairKey, now: Instant) {
+        if let Some(frame) = self.frames.get_mut(&key.frame_id) {
+            if frame.generation == key.generation {
+                if let Some(Some(slot)) = frame.shards.get_mut(key.shard_index as usize) {
+                    slot.last_resent_at = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Immediate-cache lookup API used by the deterministic FEC replay harnesses.
+    /// MicroPacer separately commits its cooldown only after its sink callback returns.
+    pub fn lookup_nack(&mut self, nack: &NackShardsDatagram, now: Instant) -> Vec<Bytes> {
+        self.repair_candidates(nack, now).into_iter().map(|repair| {
+            self.mark_repair_handoff(repair.key, now);
+            repair.payload
+        }).collect()
     }
 
     pub fn frame_count(&self) -> usize {
@@ -212,6 +281,11 @@ pub struct PacerStats {
     pub frames_enqueued: u64,
     pub shards_sent: u64,
     pub nack_shards_sent: u64,
+    /// Application payload bytes dispatched to the repair sink (not wire or delivery confirmation).
+    pub nack_bytes_dispatched: u64,
+    pub nack_shards_coalesced: u64,
+    pub nack_shards_dropped_capacity: u64,
+    pub nack_shards_dropped_expired: u64,
     pub lan_bypass_frames: u64,
     pub dropped_queue_overflow: u64,
 }
@@ -224,9 +298,188 @@ struct PacedShard {
     is_keyframe: bool,
 }
 
+/// FIFO repair queue, with cache-generation/fragment coalescing even while an item is in the sink.
+#[derive(Default)]
+struct RepairQueue {
+    items: VecDeque<QueuedRepair>,
+    pending: HashMap<RepairKey, Instant>,
+    active: Option<RepairKey>,
+    bytes: usize,
+    last_full_prune_at: Option<Instant>,
+}
+
+impl RepairQueue {
+    fn remove(&mut self, index: usize) -> QueuedRepair {
+        let repair = self.items.remove(index).expect("validated repair index");
+        self.pending.remove(&repair.key);
+        self.bytes = self.bytes.saturating_sub(repair.payload.len());
+        repair
+    }
+
+    fn current(repair: &QueuedRepair, ring: &RetransmitRing, now: Instant) -> bool {
+        now < repair.deadline && ring.repair_is_current(repair.key, now)
+    }
+
+    fn prune_head(&mut self, ring: &RetransmitRing, now: Instant, stats: &mut PacerStats) {
+        while self.items.front().is_some_and(|r| !Self::current(r, ring, now)) {
+            self.remove(0);
+            stats.nack_shards_dropped_expired += 1;
+        }
+    }
+
+    fn prune_all(&mut self, ring: &RetransmitRing, now: Instant, stats: &mut PacerStats) {
+        // Bounded queue; scan only before admission under pressure. No O(n) full scan per send.
+        let pending = &mut self.pending;
+        let bytes = &mut self.bytes;
+        self.items.retain(|repair| {
+            if Self::current(repair, ring, now) {
+                true
+            } else {
+                pending.remove(&repair.key);
+                *bytes = bytes.saturating_sub(repair.payload.len());
+                stats.nack_shards_dropped_expired += 1;
+                false
+            }
+        });
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        self.items.len() < MAX_REPAIR_QUEUE_SHARDS
+            && self.bytes.saturating_add(bytes) <= MAX_REPAIR_QUEUE_BYTES
+    }
+
+    fn admit(&mut self, repair: QueuedRepair, ring: &RetransmitRing, now: Instant, stats: &mut PacerStats) -> bool {
+        if !Self::current(&repair, ring, now) {
+            stats.nack_shards_dropped_expired += 1;
+            return false;
+        }
+        if self.active == Some(repair.key) {
+            stats.nack_shards_coalesced += 1;
+            return false;
+        }
+        if let Some(&previous_deadline) = self.pending.get(&repair.key) {
+            if now < previous_deadline {
+                stats.nack_shards_coalesced += 1;
+                return false;
+            }
+            // A locally expired repair did not consume its cooldown. Allow a fresh valid retry.
+            if let Some(index) = self.items.iter().position(|r| r.key == repair.key) {
+                self.remove(index);
+                stats.nack_shards_dropped_expired += 1;
+            }
+        }
+        let bytes = repair.payload.len();
+        // Full scans under a sustained request burst must also be bounded in frequency.
+        if !self.has_room(bytes)
+            && self.last_full_prune_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(2))
+        {
+            self.prune_all(ring, now, stats);
+            self.last_full_prune_at = Some(now);
+        }
+        // Preserve space for still-useful recovery keyframes under delta-repair overload.
+        // Never evict another keyframe just to accept a delta or a newer keyframe.
+        let mut promoted_keyframe = false;
+        if repair.is_keyframe && bytes <= MAX_REPAIR_QUEUE_BYTES {
+            while !self.has_room(bytes) {
+                let Some(victim) = self.items.iter().rposition(|item| !item.is_keyframe) else { break; };
+                self.remove(victim);
+                stats.nack_shards_dropped_capacity += 1;
+                promoted_keyframe = true;
+            }
+        }
+        if !self.has_room(bytes) {
+            stats.nack_shards_dropped_capacity += 1;
+            return false;
+        }
+        self.bytes += bytes;
+        self.pending.insert(repair.key, repair.deadline);
+        // Only change repair-vs-repair order when overloaded: a recovery keyframe that
+        // displaced a delta must not then wait behind every other delta in the full queue.
+        if promoted_keyframe {
+            let index = self.items.iter().position(|r| !r.is_keyframe).unwrap_or(self.items.len());
+            self.items.insert(index, repair);
+        } else {
+            self.items.push_back(repair);
+        }
+        true
+    }
+
+    fn take_for_dispatch(&mut self) -> Option<QueuedRepair> {
+        if self.items.is_empty() { return None; }
+        let item = self.remove(0);
+        self.active = Some(item.key);
+        Some(item)
+    }
+
+    fn clear_waiting(&mut self) {
+        self.items.clear();
+        self.pending.clear();
+        self.bytes = 0;
+        self.last_full_prune_at = None;
+    }
+}
+
+/// Byte-credit guard for repaired payloads. Uses the existing wire budget reference and
+/// a bounded initial burst for latency-sensitive recovery; normal video pacing is unchanged.
+struct RepairBudget {
+    credits: f64,
+    burst: f64,
+    bytes_per_sec: f64,
+    updated_at: Instant,
+}
+
+impl RepairBudget {
+    fn new(wire_kbps: u32, now: Instant) -> Self {
+        let (rate, burst) = Self::parameters(wire_kbps);
+        Self { credits: burst, burst, bytes_per_sec: rate, updated_at: now }
+    }
+
+    fn parameters(wire_kbps: u32) -> (f64, f64) {
+        let full_rate = f64::from(wire_kbps.max(1)) * 125.0;
+        let burst = (full_rate * 0.02).clamp(REPAIR_MIN_BURST_BYTES, REPAIR_MAX_BURST_BYTES);
+        ((full_rate * REPAIR_BUDGET_SHARE).max(1.0), burst)
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.updated_at).as_secs_f64();
+        self.credits = (self.credits + elapsed * self.bytes_per_sec).min(self.burst);
+        self.updated_at = self.updated_at.max(now);
+    }
+
+    fn set_wire_kbps(&mut self, wire_kbps: u32, now: Instant) {
+        self.refill(now);
+        let (rate, burst) = Self::parameters(wire_kbps);
+        // A budget update cannot mint a new burst or bank excess credits.
+        self.credits = self.credits.min(burst);
+        self.burst = burst;
+        self.bytes_per_sec = rate;
+    }
+
+    fn wait_for(&mut self, bytes: usize, now: Instant) -> Duration {
+        self.refill(now);
+        let required = bytes as f64;
+        if required > self.burst {
+            // Real datagrams are <= MTU and always fit. Oversize internal data cannot starve.
+            return Duration::MAX;
+        }
+        Duration::from_secs_f64(((required - self.credits).max(0.0)) / self.bytes_per_sec)
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.credits = (self.credits - bytes as f64).max(0.0);
+    }
+
+    fn refund_unsent(&mut self, bytes: usize) {
+        self.credits = (self.credits + bytes as f64).min(self.burst);
+    }
+}
+
 struct PacerShared {
     shutdown: bool,
-    high_prio_nack: VecDeque<Bytes>,
+    repair_queue: RepairQueue,
+    repair_budget: RepairBudget,
+    last_wire_hint_kbps: u32,
+    consecutive_repairs: u8,
     paced_queue: VecDeque<PacedShard>,
     /// Tracks the `frame_id` whose shards have already started transmitting on the wire,
     /// so overflow/IDR eviction NEVER truncates a half-sent P-frame (eliminates self-feeding loss storms!).
@@ -235,6 +488,31 @@ struct PacerShared {
     wire_clock_origin: Option<Instant>,
     retransmit_ring: RetransmitRing,
     stats: PacerStats,
+}
+
+impl PacerShared {
+    /// Recheck after the scheduling lock was dropped in case the worker was preempted
+    /// or frame/cache/close state changed before the real application handoff.
+    fn prepare_repair_handoff(&mut self, repair: &QueuedRepair, now: Instant) -> bool {
+        if self.shutdown
+            || self.repair_queue.active != Some(repair.key)
+            || !RepairQueue::current(repair, &self.retransmit_ring, now)
+        {
+            if self.repair_queue.active == Some(repair.key) {
+                self.repair_queue.active = None;
+            }
+            self.repair_budget.refund_unsent(repair.payload.len());
+            if !self.shutdown {
+                self.stats.nack_shards_dropped_expired += 1;
+            }
+            return false;
+        }
+        self.consecutive_repairs = self.consecutive_repairs.saturating_add(1);
+        self.stats.nack_shards_sent += 1;
+        self.stats.shards_sent += 1;
+        self.stats.nack_bytes_dispatched = self.stats.nack_bytes_dispatched.saturating_add(repair.payload.len() as u64);
+        true
+    }
 }
 
 /// Stamps application-to-transport handoff time (`send_ts_ms_low`, u16 BE) into `0x11` RS-FEC or
@@ -316,7 +594,10 @@ impl MicroPacer {
         let shared = Arc::new((
             Mutex::new(PacerShared {
                 shutdown: false,
-                high_prio_nack: VecDeque::with_capacity(64),
+                repair_queue: RepairQueue::default(),
+                repair_budget: RepairBudget::new(REPAIR_DEFAULT_WIRE_KBPS, Instant::now()),
+                last_wire_hint_kbps: 0,
+                consecutive_repairs: 0,
                 paced_queue: VecDeque::with_capacity(MAX_PACED_QUEUE_SHARDS),
                 in_flight_frame_id: None,
                 last_release_at: None,
@@ -346,6 +627,16 @@ impl MicroPacer {
     #[inline]
     pub fn sync_single_loop_budget_kbps(&self, wire_kbps: u32) {
         self.external_budget_kbps.store(wire_kbps, Ordering::Release);
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let effective = match (self.single_loop_budget_kbps(), st.last_wire_hint_kbps) {
+            (0, 0) => REPAIR_DEFAULT_WIRE_KBPS,
+            (0, hint) => hint,
+            (ceiling, 0) => ceiling,
+            (ceiling, hint) => ceiling.min(hint),
+        };
+        st.repair_budget.set_wire_kbps(effective, Instant::now());
+        cv.notify_one();
     }
 
     /// Returns the active single-loop budget ceiling (`kbps`, `0` if unset).
@@ -617,7 +908,11 @@ impl MicroPacer {
         let direct_send_shards: Option<(Vec<Bytes>, Option<Instant>)> = {
             let mut st = lock.lock().unwrap();
 
-            if low_rtt_bypass && st.paced_queue.is_empty() && st.high_prio_nack.is_empty() {
+            if wire_kbps > 0 {
+                st.last_wire_hint_kbps = wire_kbps;
+                st.repair_budget.set_wire_kbps(self.effective_wire_budget_kbps(wire_kbps), Instant::now());
+            }
+            if low_rtt_bypass && st.paced_queue.is_empty() && st.repair_queue.items.is_empty() {
                 st.retransmit_ring
                     .insert_frame(frame_id, is_keyframe, &shards, rtt_ms, now);
                 st.stats.frames_enqueued += 1;
@@ -810,13 +1105,18 @@ impl MicroPacer {
     }
 
     /// Handles an incoming 14-byte `0x24` `NackShardsDatagram`.
-    /// Queues matching cached shards into the highest-priority preemption queue (0 sleep).
+    /// Queues valid, unique, bounded repair shards. Admission is not a delivery guarantee.
     pub fn handle_nack(&self, nack: NackShardsDatagram) -> usize {
         let now = Instant::now();
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap();
-        let shards = st.retransmit_ring.lookup_nack(&nack, now);
-        let count = shards.len();
+        if st.shutdown { return 0; }
+        let repairs = st.retransmit_ring.repair_candidates(&nack, now);
+        let PacerShared { repair_queue, retransmit_ring, stats, .. } = &mut *st;
+        repair_queue.prune_head(retransmit_ring, now, stats);
+        let count = repairs.into_iter().map(|repair| usize::from(
+            repair_queue.admit(repair, retransmit_ring, now, stats)
+        )).sum::<usize>();
         if count > 0 {
             crate::metrics::emit_decision_trace(
                 crate::metrics::ControllerSource::MicroPacer,
@@ -825,13 +1125,10 @@ impl MicroPacer {
                 count as f64,
                 "nack_shard_preemption",
                 crate::metrics::DecisionContext {
-                    queued_bytes: st.high_prio_nack.len(),
+                    queued_bytes: st.repair_queue.bytes,
                     ..Default::default()
                 },
             );
-            for s in shards {
-                st.high_prio_nack.push_back(s);
-            }
             cv.notify_one();
         }
         count
@@ -841,9 +1138,14 @@ impl MicroPacer {
     pub fn pending_sample(&self) -> Option<(usize, Duration)> {
         let st = self.shared.0.try_lock().ok()?;
         let bytes = st.paced_queue.iter().map(|p| p.payload.len()).sum::<usize>()
-            + st.high_prio_nack.iter().map(Bytes::len).sum::<usize>();
-        let age = st.paced_queue.front().map_or(Duration::ZERO, |p| p.enqueued_at.elapsed());
-        Some((bytes, age))
+            .saturating_add(st.repair_queue.bytes);
+        let now = Instant::now();
+        let video_age = st.paced_queue.front().map_or(Duration::ZERO, |p| now.saturating_duration_since(p.enqueued_at));
+        let repair_age = st.repair_queue.items.iter()
+            .map(|p| now.saturating_duration_since(p.enqueued_at))
+            .max().unwrap_or(Duration::ZERO);
+        // Both queues contribute to bytes and age; already-dispatched sink calls are not queueing.
+        Some((bytes, video_age.max(repair_age)))
     }
     pub fn stats(&self) -> PacerStats {
         let (lock, _) = &*self.shared;
@@ -855,7 +1157,7 @@ impl MicroPacer {
     pub fn is_queue_empty(&self) -> bool {
         let (lock, _) = &*self.shared;
         let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.paced_queue.is_empty() && st.high_prio_nack.is_empty()
+        st.paced_queue.is_empty() && st.repair_queue.items.is_empty()
     }
 
     pub fn cached_frames(&self) -> usize {
@@ -873,6 +1175,8 @@ impl Drop for MicroPacer {
             let (lock, cv) = &*self.shared;
             let mut st = lock.lock().unwrap();
             st.shutdown = true;
+            st.repair_queue.clear_waiting();
+            st.paced_queue.clear();
             cv.notify_all();
         }
         if let Some(handle) = self.worker.take() {
@@ -890,20 +1194,38 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
     loop {
         let next_action = {
             let mut st = lock.lock().unwrap();
-            loop {
-                // 1. Highest priority: preempt regular pacing immediately for NACK retransmits!
-                if let Some(nack_pkt) = st.high_prio_nack.pop_front() {
-                    st.stats.nack_shards_sent += 1;
-                    st.stats.shards_sent += 1;
-                    break PacerAction::SendNow(nack_pkt, st.wire_clock_origin);
-                }
+            'decision: loop {
                 if st.shutdown {
                     break PacerAction::Exit;
                 }
-                // 2. Check next scheduled video shard.
+                let now = Instant::now();
+                let PacerShared { repair_queue, retransmit_ring, stats, .. } = &mut *st;
+                repair_queue.prune_head(retransmit_ring, now, stats);
+                let regular_ready = st.paced_queue.front().is_some_and(|front| now >= front.release_at);
+                let mut repair_wakeup = None;
+                if !regular_ready || st.consecutive_repairs < MAX_CONSECUTIVE_REPAIR_SHARDS {
+                    while let Some((len, deadline)) = st.repair_queue.items.front().map(|r| (r.payload.len(), r.deadline)) {
+                        let wait = st.repair_budget.wait_for(len, now);
+                        if wait.is_zero() {
+                            let repair = st.repair_queue.take_for_dispatch().unwrap();
+                            st.repair_budget.consume(len);
+                            break 'decision PacerAction::SendRepair(repair, st.wire_clock_origin);
+                        }
+                        if wait >= deadline.saturating_duration_since(now) {
+                            // Even the local rate guard cannot dispatch this before its deadline.
+                            st.repair_queue.remove(0);
+                            st.stats.nack_shards_dropped_expired += 1;
+                            let PacerShared { repair_queue, retransmit_ring, stats, .. } = &mut *st;
+                            repair_queue.prune_head(retransmit_ring, now, stats);
+                            continue;
+                        }
+                        repair_wakeup = Some(now + wait);
+                        break;
+                    }
+                }
+                // Regular video always gets a turn after the bounded repair burst when due.
                 if let Some(front) = st.paced_queue.front() {
-                    let now = Instant::now();
-                    if now >= front.release_at {
+                    if regular_ready {
                         let item = st.paced_queue.pop_front().unwrap();
                         st.in_flight_frame_id = if st
                             .paced_queue
@@ -915,13 +1237,15 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                             None
                         };
                         st.stats.shards_sent += 1;
+                        st.consecutive_repairs = 0;
                         break PacerAction::SendNow(item.payload, st.wire_clock_origin);
                     }
-                    let wait_for = front.release_at.saturating_duration_since(now);
+                    let next = repair_wakeup.map_or(front.release_at, |repair_at| repair_at.min(front.release_at));
+                    let wait_for = next.saturating_duration_since(now);
                     // For short waits (<= 1.5ms), release lock and use HiResWaiter to avoid OS condvar jitter;
                     // for longer waits, park on Condvar so an incoming NACK wakes us instantaneously!
                     if wait_for <= Duration::from_micros(1500) {
-                        break PacerAction::WaitUntil(front.release_at);
+                        break PacerAction::WaitUntil(next);
                     }
                     let (guard, _) = cv
                         .wait_timeout(st, wait_for.saturating_sub(Duration::from_micros(600)))
@@ -929,7 +1253,18 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
                     st = guard;
                     continue;
                 }
-                // 3. Idle: park completely on Condvar (0% CPU).
+                // No ready normal video; wait for repair byte credits or a new queue event.
+                if let Some(next) = repair_wakeup {
+                    let wait_for = next.saturating_duration_since(now);
+                    if wait_for <= Duration::from_micros(1500) {
+                        break PacerAction::WaitUntil(next);
+                    }
+                    let (guard, _) = cv.wait_timeout(st, wait_for.saturating_sub(Duration::from_micros(600))).unwrap();
+                    st = guard;
+                    continue;
+                }
+                // Idle: park completely.
+                st.consecutive_repairs = 0;
                 st = cv.wait(st).unwrap();
             }
         };
@@ -937,6 +1272,20 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
         match next_action {
             PacerAction::Exit => break,
             PacerAction::SendNow(pkt, origin) => (sink)(stamp_transport_handoff(pkt, origin)),
+            PacerAction::SendRepair(repair, origin) => {
+                if !lock.lock().unwrap().prepare_repair_handoff(&repair, Instant::now()) {
+                    continue;
+                }
+                let key = repair.key;
+                (sink)(stamp_transport_handoff(repair.payload, origin));
+                // Dispatch was already charged; callback return is an application-level event,
+                // not a transport or display acknowledgement.
+                let mut st = lock.lock().unwrap();
+                st.retransmit_ring.mark_repair_handoff(key, Instant::now());
+                if st.repair_queue.active == Some(key) {
+                    st.repair_queue.active = None;
+                }
+            }
             PacerAction::WaitUntil(deadline) => {
                 waiter.wait_until(deadline);
             }
@@ -947,6 +1296,7 @@ fn pacer_thread_main(shared: Arc<(Mutex<PacerShared>, Condvar)>, sink: DatagramS
 enum PacerAction {
     Exit,
     SendNow(Bytes, Option<Instant>),
+    SendRepair(QueuedRepair, Option<Instant>),
     WaitUntil(Instant),
 }
 
@@ -1156,6 +1506,281 @@ mod tests {
         let expired = ring.lookup_nack(&nack, t0 + Duration::from_millis(125));
         assert!(expired.is_empty(), "P-frame shards must expire after 120ms");
         assert_eq!(ring.frame_count(), 0);
+    }
+
+
+    /// An older generation's pending repair must not survive replacement of the same wire frame ID.
+    #[test]
+    fn repair_generation_expiry_and_actual_handoff_cooldown() {
+        let now = Instant::now();
+        let mut ring = RetransmitRing::default();
+        let mut q = RepairQueue::default();
+        let mut stats = PacerStats::default();
+        let old = Bytes::from_static(b"old");
+        ring.insert_frame(u32::MAX, false, &[old], 6.0, now);
+        let nack = NackShardsDatagram::from_missing_indices(u32::MAX, false, &[0]).unwrap();
+        let original = ring.repair_candidates(&nack, now).pop().unwrap();
+        let key = original.key;
+        assert!(q.admit(original, &ring, now, &mut stats));
+        let retry = now + Duration::from_millis(14);
+        let duplicate = ring.repair_candidates(&nack, retry).pop().unwrap();
+        assert!(!q.admit(duplicate, &ring, retry, &mut stats));
+        assert_eq!(stats.nack_shards_coalesced, 1);
+        let in_flight = q.take_for_dispatch().unwrap();
+        assert_eq!(in_flight.key, key);
+        let active = ring.repair_candidates(&nack, retry).pop().unwrap();
+        assert!(!q.admit(active, &ring, retry, &mut stats));
+        ring.mark_repair_handoff(key, retry);
+        q.active = None;
+        assert!(ring.repair_candidates(&nack, retry + Duration::from_millis(1)).is_empty());
+        let later = retry + SHARD_NACK_COOLDOWN;
+        let legitimate = ring.repair_candidates(&nack, later).pop().unwrap();
+        assert!(q.admit(legitimate, &ring, later, &mut stats));
+        // Raw sequence is reused; a new generation with the same shard index is distinct.
+        ring.insert_frame(0, true, &[Bytes::from_static(b"wrap")], 6.0, later);
+        ring.insert_frame(u32::MAX, true, &[Bytes::from_static(b"new")], 6.0, later);
+        q.prune_head(&ring, later, &mut stats);
+        assert!(q.items.is_empty());
+        assert_eq!(q.bytes, 0);
+        let new = ring.repair_candidates(&nack, later).pop().unwrap();
+        assert_ne!(new.key, key);
+        assert_eq!(new.payload.as_ref(), b"new");
+        assert!(q.admit(new, &ring, later, &mut stats));
+        q.prune_head(&ring, later + MAX_KEYFRAME_REPAIR_WAIT, &mut stats);
+        assert_eq!(stats.nack_shards_dropped_expired, 2);
+        assert!(q.items.is_empty());
+        // Expiry/rejection did not consume a cooldown: still within the original cache lifetime.
+        let next = later + MAX_KEYFRAME_REPAIR_WAIT + Duration::from_millis(1);
+        assert!(!ring.repair_candidates(&nack, next).is_empty());
+    }
+
+    #[test]
+    fn repair_queue_bounds_keep_keyframes_and_dont_burn_rejected_cooldown() {
+        let now = Instant::now();
+        let mut ring = RetransmitRing::default();
+        let mut q = RepairQueue::default();
+        let mut stats = PacerStats::default();
+        let n = MAX_REPAIR_QUEUE_SHARDS + 3;
+        let payload = Bytes::from(vec![9; 512]);
+        ring.insert_frame(3, false, &vec![payload.clone(); n], 6.0, now);
+        for idx in 0..n {
+            let req = NackShardsDatagram::from_missing_indices(3, false, &[idx as u16]).unwrap();
+            let repair = ring.repair_candidates(&req, now).pop().unwrap();
+            assert_eq!(q.admit(repair, &ring, now, &mut stats), idx < MAX_REPAIR_QUEUE_SHARDS);
+        }
+        assert_eq!(q.items.len(), MAX_REPAIR_QUEUE_SHARDS);
+        assert_eq!(q.pending.len(), MAX_REPAIR_QUEUE_SHARDS);
+        assert_eq!(q.bytes, MAX_REPAIR_QUEUE_SHARDS * 512);
+        assert_eq!(stats.nack_shards_dropped_capacity, 3);
+        ring.insert_frame(4, true, &[Bytes::from_static(b"key")], 6.0, now);
+        let req = NackShardsDatagram::from_missing_indices(4, true, &[0]).unwrap();
+        assert!(q.admit(ring.repair_candidates(&req, now).pop().unwrap(), &ring, now, &mut stats));
+        assert_eq!(stats.nack_shards_dropped_capacity, 4);
+        assert_eq!(q.items.len(), MAX_REPAIR_QUEUE_SHARDS);
+        assert!(q.items.front().unwrap().is_keyframe, "overload-admitted recovery must not wait behind old deltas");
+        // The queue's independent byte bound is real, regardless of shard count.
+        let mut q2 = RepairQueue::default();
+        let n2 = MAX_REPAIR_QUEUE_BYTES / 2048 + 1;
+        ring.insert_frame(5, true, &vec![Bytes::from(vec![4; 2048]); n2], 6.0, now);
+        for idx in 0..n2 {
+            let req = NackShardsDatagram::from_missing_indices(5, true, &[idx as u16]).unwrap();
+            let repair = ring.repair_candidates(&req, now).pop().unwrap();
+            assert_eq!(q2.admit(repair, &ring, now, &mut stats), idx < n2 - 1);
+        }
+        assert_eq!(q2.bytes, MAX_REPAIR_QUEUE_BYTES);
+        let rejected = NackShardsDatagram::from_missing_indices(5, true, &[(n2-1) as u16]).unwrap();
+        assert!(!ring.repair_candidates(&rejected, now).is_empty());
+        // Full keyframe queue protected; no eviction to make room for delta repair.
+        let delta = NackShardsDatagram::from_missing_indices(3, false, &[0]).unwrap();
+        assert!(!q2.admit(ring.repair_candidates(&delta, now).pop().unwrap(), &ring, now, &mut stats));
+        q2.clear_waiting();
+        assert!(q2.admit(ring.repair_candidates(&rejected, now).pop().unwrap(), &ring, now, &mut stats));
+    }
+
+    #[test]
+    fn repair_byte_credits_are_bounded_and_updates_do_not_mint_bursts() {
+        let t0 = Instant::now();
+        let mut budget = RepairBudget::new(1800, t0);
+        let burst = budget.burst as usize;
+        assert_eq!(burst, REPAIR_MIN_BURST_BYTES as usize);
+        assert!(budget.wait_for(burst, t0).is_zero());
+        budget.consume(burst);
+        let wait = budget.wait_for(1_000, t0);
+        assert_eq!(wait.as_micros(), 17_777);
+        budget.set_wire_kbps(1800, t0);
+        assert_eq!(budget.wait_for(1_000, t0), wait);
+        let future = t0 + wait + Duration::from_nanos(1);
+        assert!(budget.wait_for(1_000, future).is_zero());
+        budget.consume(1_000);
+        budget.set_wire_kbps(12_000, future);
+        assert!(!budget.wait_for(1_000, future).is_zero());
+        // A concurrent caller may provide an older observation. It cannot rewind the refill clock.
+        let before = budget.credits;
+        budget.refill(t0);
+        budget.refill(future);
+        assert_eq!(budget.credits, before);
+        let far = future + Duration::from_secs(10);
+        assert!(budget.wait_for(budget.burst as usize, far).is_zero());
+        assert!(budget.credits <= budget.burst);
+    }
+
+
+    #[test]
+    fn selected_but_not_handed_off_is_rechecked_for_expiry_and_close() {
+        let t0 = Instant::now();
+        let p = MicroPacer::new(Arc::new(|_| {}));
+        let mut s = p.shared.0.lock().unwrap();
+        s.retransmit_ring.insert_frame(17, true, &[Bytes::from_static(&[7; 1000])], 350.0, t0);
+        let req = NackShardsDatagram::from_missing_indices(17,true,&[0]).unwrap();
+        let repair = s.retransmit_ring.repair_candidates(&req, t0).pop().unwrap();
+        s.repair_queue.active = Some(repair.key);
+        s.repair_budget.consume(1000);
+        let prior = s.repair_budget.credits;
+        assert!(!s.prepare_repair_handoff(&repair, t0 + MAX_KEYFRAME_REPAIR_WAIT));
+        assert_eq!(s.stats.nack_shards_sent,0);
+        assert_eq!(s.stats.nack_bytes_dispatched,0);
+        assert_eq!(s.stats.nack_shards_dropped_expired,1);
+        assert_eq!(s.repair_budget.credits, prior+1000.0);
+        assert!(s.repair_queue.active.is_none());
+        let retry = s.retransmit_ring.repair_candidates(&req,t0 + MAX_KEYFRAME_REPAIR_WAIT).pop().unwrap();
+        s.repair_queue.active = Some(retry.key);
+        s.repair_budget.consume(1000);
+        s.shutdown = true;
+        assert!(!s.prepare_repair_handoff(&retry,t0 + MAX_KEYFRAME_REPAIR_WAIT));
+        assert_eq!(s.stats.nack_shards_sent,0);
+        assert_eq!(s.stats.nack_shards_dropped_expired,1);
+        assert!(s.repair_queue.active.is_none());
+    }
+
+    #[test]
+    fn repair_only_pending_age_and_active_dedup_on_real_worker() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some(release_rx));
+        let (tag_tx, tag_rx) = std::sync::mpsc::channel::<u8>();
+        let pacer = MicroPacer::new(Arc::new(move |p| {
+            if let Some(rx) = gate.lock().unwrap().take() {
+                entered_tx.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let _ = tag_tx.send(p[0]);
+        }));
+        let parts = [Bytes::from_static(&[7; 1000]), Bytes::from_static(&[8; 1000])];
+        pacer.record_lan_fast_frame(12, true, &parts, 6.0);
+        let req = NackShardsDatagram::from_missing_indices(12, true, &[0, 1]).unwrap();
+        assert_eq!(pacer.handle_nack(req), 2);
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let (bytes, age) = pacer.pending_sample().unwrap();
+        assert_eq!(bytes, 1000, "only waiting repair bytes, not the dispatched sink item");
+        assert!(age >= Duration::from_millis(15), "repair-only queue age must not be zero");
+        assert_eq!(pacer.handle_nack(req), 0, "both queued and active repair coalesce across previous cooldown");
+        release_tx.send(()).unwrap();
+        assert_eq!(tag_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
+        assert_eq!(tag_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 8);
+        // Allow the real handoff completion to establish a cooldown, then a legitimate new NACK.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(pacer.handle_nack(req), 2);
+        assert_eq!(tag_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 7);
+        assert_eq!(tag_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 8);
+        assert_eq!(pacer.stats().nack_shards_sent, 4);
+        assert_eq!(pacer.stats().nack_bytes_dispatched, 4000);
+    }
+
+
+    #[test]
+    fn expired_waiting_repair_is_not_emitted_but_cached_retry_can_recover() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some(release_rx));
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<u8>();
+        let pacer = MicroPacer::new(Arc::new(move |p| {
+            if let Some(rx) = gate.lock().unwrap().take() {
+                entered_tx.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let _ = out_tx.send(p[0]);
+        }));
+        // A high RTT keyframe has a long cache lifetime but a separate bounded local wait.
+        pacer.record_lan_fast_frame(8, true, &[Bytes::from_static(&[7; 1000]), Bytes::from_static(&[8; 1000])], 350.0);
+        let request = NackShardsDatagram::from_missing_indices(8,true,&[0,1]).unwrap();
+        assert_eq!(pacer.handle_nack(request), 2);
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(MAX_KEYFRAME_REPAIR_WAIT + Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+        assert_eq!(out_rx.recv_timeout(Duration::from_secs(1)).unwrap(),7);
+        let until = Instant::now() + Duration::from_secs(1);
+        while !pacer.is_queue_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pacer.is_queue_empty());
+        assert!(out_rx.try_recv().is_err(), "the expired waiting shard must not be sent");
+        assert_eq!(pacer.stats().nack_shards_dropped_expired,1);
+        let retry = NackShardsDatagram::from_missing_indices(8,true,&[1]).unwrap();
+        assert_eq!(pacer.handle_nack(retry),1, "a locally expired shard must not burn the real retry cooldown");
+        assert_eq!(out_rx.recv_timeout(Duration::from_secs(1)).unwrap(),8);
+    }
+
+    #[test]
+    fn repair_burst_cannot_starve_ready_regular_video() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some(release_rx));
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<u8>();
+        let pacer = MicroPacer::new(Arc::new(move |p| {
+            if let Some(rx) = gate.lock().unwrap().take() {
+                entered_tx.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let _ = out_tx.send(p[0]);
+        }));
+        let cached = vec![Bytes::from_static(&[77u8; 1000]); 8];
+        pacer.record_lan_fast_frame(10, true, &cached, 6.0);
+        let request = NackShardsDatagram::from_missing_indices(10, true, &[0,1,2,3,4,5,6,7]).unwrap();
+        assert_eq!(pacer.handle_nack(request), 8);
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pacer.enqueue_frame_routed_checked(11, false, vec![Bytes::from_static(&[99; 1000])], 12_000, 80.0, false, false), EnqueueOutcome::Queued);
+        release_tx.send(()).unwrap();
+        let values: Vec<u8> = (0..9).map(|_| out_rx.recv_timeout(Duration::from_secs(1)).unwrap()).collect();
+        let pos = values.iter().position(|&x| x == 99).unwrap();
+        assert!(pos > 0 && pos <= usize::from(MAX_CONSECUTIVE_REPAIR_SHARDS), "repair preemption remains, but normal video must not starve: {values:?}");
+        assert_eq!(values.iter().filter(|&&v| v==77).count(), 8, "all valid repairs still sent");
+    }
+
+    #[test]
+    fn repair_shutdown_drops_waiting_not_already_dispatched() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Mutex::new(Some(release_rx));
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let pacer = MicroPacer::new(Arc::new(move |_| {
+            c.fetch_add(1, Ordering::Relaxed);
+            if let Some(rx) = gate.lock().unwrap().take() {
+                entered_tx.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }));
+        pacer.record_lan_fast_frame(10, true, &vec![Bytes::from_static(&[9; 1000]); 6], 6.0);
+        let request = NackShardsDatagram::from_missing_indices(10,true,&[0,1,2,3,4,5]).unwrap();
+        assert_eq!(pacer.handle_nack(request),6);
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let shared = pacer.shared.clone();
+        let close = std::thread::spawn(move || drop(pacer));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !shared.0.lock().unwrap().shutdown && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let s = shared.0.lock().unwrap();
+            assert!(s.shutdown);
+            assert!(s.repair_queue.items.is_empty());
+            assert!(s.repair_queue.pending.is_empty());
+            assert_eq!(s.repair_queue.bytes,0);
+        }
+        release_tx.send(()).unwrap();
+        close.join().unwrap();
+        assert_eq!(count.load(Ordering::Relaxed),1, "only the already-dispatched sink callback may finish");
     }
 
     #[test]

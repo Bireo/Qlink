@@ -27,7 +27,7 @@ const HOST_CAP_CONTROL_INJECT: u32 = 1 << 0;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
@@ -311,8 +311,19 @@ impl VideoFrameChannel {
     }
 }
 
+// Process-wide sequence: capture receipts cannot be reused after host handle recreation.
+static HOST_MEDIA_GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn host_media_scope_matches(current: Option<u64>, requested: u64) -> bool {
+    requested != 0 && current == Some(requested)
+}
+
 struct LiveHostSession {
     session_id: String,
+    media_generation: u64,
+    scoped_audio_seq: AtomicU32,
+    scoped_audio_ts: AtomicU32,
+    scoped_audio_encoder: Mutex<StereoAdpcmEncoder>,
     role: SessionRole,
     is_file_only: bool,
     perms: Arc<qlink_tools::SessionToolPermissions>,
@@ -345,7 +356,7 @@ pub struct QlinkHost {
     audio_seq: AtomicU32,
     audio_encoder: Mutex<StereoAdpcmEncoder>,
     desktop_input_cb: DesktopInputSlot,
-    file_root: Arc<Mutex<Option<std::path::PathBuf>>>,
+    file_root: Arc<Mutex<Option<qlink_tools::file_transfer::FileRootBinding>>>,
     allow_remote_assist: Arc<AtomicBool>,
     allow_file_transfer: Arc<AtomicBool>,
     clipboard_mode: Arc<AtomicU32>,
@@ -389,6 +400,31 @@ fn emit_session_event(
             if let Ok(c) = CString::new(value.to_string()) {
                 unsafe { f(cb.user_data, c.as_ptr()) };
             }
+        }
+    });
+}
+
+/// New frontends use the generation-tagged event; the C callback is retained
+/// for legacy frontends. The receipt is captured by the producing session, not
+/// looked up after a delayed callback fires.
+fn emit_scoped_encoder_config(
+    slot: &Arc<RwLock<Option<QlinkHostCallbacks>>>,
+    session_id: &str,
+    media_generation: u64,
+    bitrate_kbps: u32,
+    fps: u32,
+    request_idr: bool,
+) {
+    if media_generation != 0 {
+        emit_session_event(slot, &serde_json::json!({
+            "type": "encoder_config", "session_id": session_id,
+            "host_media_generation": media_generation, "bitrate_kbps": bitrate_kbps,
+            "fps": fps, "request_idr": request_idr,
+        }));
+    }
+    with_host_cb(slot, |cb| {
+        if let Some(f) = cb.on_encoder_config {
+            unsafe { f(cb.user_data, bitrate_kbps, fps, request_idr) };
         }
     });
 }
@@ -516,7 +552,7 @@ async fn handle_host_peer(
     pending_approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     cb_slot: Arc<RwLock<Option<QlinkHostCallbacks>>>,
     desktop_input_cb: DesktopInputSlot,
-    file_root: Arc<Mutex<Option<std::path::PathBuf>>>,
+    file_root: Arc<Mutex<Option<qlink_tools::file_transfer::FileRootBinding>>>,
     allow_remote_assist: Arc<AtomicBool>,
     allow_file_transfer: Arc<AtomicBool>,
     clipboard_mode: Arc<AtomicU32>,
@@ -844,6 +880,28 @@ async fn handle_host_peer(
         video_sender.sync_single_loop_cc_budget(initial_br_kbps);
     }
     let video_queue = VideoFrameChannel::new();
+    // Serialize publication with generation allocation. An old capture event
+    // cannot borrow the next session's queue, even if the session ID is reused.
+    let host_media_generation = {
+        let Ok(mut guard) = live_session.write() else { peer.close(); return; };
+        let Ok(previous) = HOST_MEDIA_GENERATIONS.fetch_update(
+            Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1),
+        ) else { peer.close(); return; };
+        let generation = previous + 1;
+        let new_live = LiveHostSession {
+            session_id: session_id.clone(), media_generation: generation,
+            scoped_audio_seq: AtomicU32::new(1),
+            scoped_audio_ts: AtomicU32::new(0),
+            scoped_audio_encoder: Mutex::new(StereoAdpcmEncoder::new()),
+            role: granted_role, is_file_only, perms: perms.clone(),
+            video_queue: video_queue.clone(), audio_tx: peer.audio_sender(),
+            control_tx: out_ctrl_tx.clone(), close_handle: close_handle.clone(),
+        };
+        if let Some(prev) = guard.replace(new_live) {
+            prev.close_handle.close(b"kicked: preempted");
+        }
+        generation
+    };
 
     // Dedicated ordered async video sender task:
     // - Assigns contiguous `frame_id` strictly at dequeue/send time (zero false loss gaps).
@@ -853,12 +911,15 @@ async fn handle_host_peer(
         let vtx = video_sender.clone();
         let cb_v = cb_slot.clone();
         let snap_v = status_snap.clone();
+        let sid_v = session_id.clone();
+        let live_v = live_session.clone();
         tokio::spawn(async move {
             let mono_origin = Instant::now();
             let mut next_frame_id: u32 = 1;
             let mut last_idr_req = Instant::now() - Duration::from_secs(5);
             loop {
                 while let Some(frame) = vq.pop() {
+                    if !live_v.read().map(|g| host_media_scope_matches(g.as_ref().map(|s| s.media_generation), host_media_generation)).unwrap_or(false) { return; }
                     let frame_id = next_frame_id;
                     next_frame_id = next_frame_id.wrapping_add(1).max(1);
                     let meta = FrameMeta {
@@ -886,15 +947,9 @@ async fn handle_host_peer(
                                 continue;
                             }
                             last_idr_req = Instant::now();
-                            with_host_cb(&cb_v, |cb| {
-                                if let Some(f) = cb.on_encoder_config {
-                                    let (br, fps) = snap_v
-                                        .lock()
-                                        .map(|s| (s.bitrate_kbps, s.fps))
-                                        .unwrap_or((initial_br_kbps, initial_fps));
-                                    unsafe { f(cb.user_data, br, fps, true) };
-                                }
-                            });
+                            let (br, fps) = snap_v.lock().map(|s| (s.bitrate_kbps, s.fps))
+                                .unwrap_or((initial_br_kbps, initial_fps));
+                            emit_scoped_encoder_config(&cb_v, &sid_v, host_media_generation, br, fps, true);
                         }
                         Ok(_) => {}
                         Err(_) => return,
@@ -905,24 +960,8 @@ async fn handle_host_peer(
         })
     };
 
-    let new_live = LiveHostSession {
-        session_id: session_id.clone(),
-        role: granted_role,
-        is_file_only,
-        perms: perms.clone(),
-        video_queue: video_queue.clone(),
-        audio_tx: peer.audio_sender(),
-        control_tx: out_ctrl_tx.clone(),
-        close_handle: close_handle.clone(),
-    };
-    if let Ok(mut guard) = live_session.write() {
-        if let Some(prev) = guard.replace(new_live) {
-            prev.close_handle.close(b"kicked: preempted");
-        }
-    }
-
     emit_host_state(&cb_slot, QLINK_HOST_STATE_IN_SESSION, &viewer_name);
-    let session_started_evt = build_session_started_event(
+    let mut session_started_evt = build_session_started_event(
         &session_id,
         &peer.viewer_device_id,
         &viewer_name,
@@ -939,23 +978,21 @@ async fn handle_host_peer(
         viewer_supports_hevc,
         video_sender.is_sliding_rlnc_enabled(),
     );
+    session_started_evt["host_media_generation"] = serde_json::json!(host_media_generation);
+    session_started_evt["host_media_view_allowed"] = serde_json::json!(!is_file_only && perms.has_cap(qlink_proto::capability::CAP_VIEW));
+    session_started_evt["host_media_audio_allowed"] = serde_json::json!(!is_file_only && perms.has_cap(qlink_proto::capability::CAP_SYSTEM_AUDIO));
     emit_session_event(&cb_slot, &session_started_evt);
 
-    // Ask native encoder for immediate IDR keyframe at negotiated initial rate
-    with_host_cb(&cb_slot, |cb| {
-        if let Some(f) = cb.on_encoder_config {
-            unsafe { f(cb.user_data, initial_br_kbps, initial_fps, true) };
-        }
-    });
+    // Ask native encoder for immediate IDR on this session's receipt.
+    emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, initial_br_kbps, initial_fps, true);
 
     // Mount unified auxiliary Bi-Stream dispatcher on desktop Host (Input V2 + Audio V2 + File Transfer + Port Forward),
     // and keep lightweight input_v2 acceptor for mobile Host.
     let aux_task = if is_desktop {
         let mut tool_ctx = qlink_tools::ToolHostContext::default().with_session_permissions(perms);
-        if let Ok(g) = file_root.lock() {
-            if let Some(root) = g.clone() {
-                tool_ctx = tool_ctx.with_file_root(root);
-            }
+        let binding = file_root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(root) = binding {
+            tool_ctx = tool_ctx.with_bound_file_root(root);
         }
         qlink_tools::spawn_host_tool_dispatcher_with_media(
             peer.conn.clone(),
@@ -974,8 +1011,13 @@ async fn handle_host_peer(
 
     let can_inject = granted_role == SessionRole::Controller;
 
-    // 6. Main bidirectional session loop
+    // 6. Main bidirectional session loop. Replacement makes the old loop
+    // ineligible before it can begin handling another command/callback.
+    let is_current = || live_session.read().map(|g| host_media_scope_matches(
+        g.as_ref().map(|s| s.media_generation), host_media_generation,
+    )).unwrap_or(false);
     loop {
+        if !is_current() { break; }
         tokio::select! {
             biased;
 
@@ -991,6 +1033,7 @@ async fn handle_host_peer(
             }
 
             Ok(()) = fast_mouse_rx.changed() => {
+                if !is_current() { break; }
                 if can_inject && allow_remote_assist.load(Ordering::Acquire) {
                     if let Some((_seq, x, y)) = *fast_mouse_rx.borrow_and_update() {
                         let _ = emit_desktop_input(
@@ -1008,12 +1051,14 @@ async fn handle_host_peer(
             }
 
             Some(fast_ev) = fast_input_rx.recv() => {
+                if !is_current() { break; }
                 if can_inject && allow_remote_assist.load(Ordering::Acquire) {
                     dispatch_input_event(&fast_ev, &cb_slot, &desktop_input_cb);
                 }
             }
 
             Some(mic_dgram) = mic_rx.recv() => {
+                if !is_current() { break; }
                 let pcm_opt = match mic_dgram.kind {
                     MEDIA_AUDIO_ADPCM => decode_stereo_adpcm(&mic_dgram.payload),
                     MEDIA_AUDIO_OPUS => opus_dec.as_mut().and_then(|d| d.decode_packet(&mic_dgram.payload)),
@@ -1031,6 +1076,7 @@ async fn handle_host_peer(
             }
 
             ctrl_opt = peer.recv_control() => {
+                if !is_current() { break; }
                 let Some(msg) = ctrl_opt else {
                     break;
                 };
@@ -1048,18 +1094,14 @@ async fn handle_host_peer(
                             &status_snap,
                             &cb_slot,
                             &desktop_input_cb,
+                            &session_id,
+                            host_media_generation,
                         );
                     }
                     Some(ControlPayload::RequestIdr(_)) => {
-                        with_host_cb(&cb_slot, |cb| {
-                            if let Some(f) = cb.on_encoder_config {
-                                let (br, fps) = status_snap
-                                    .lock()
-                                    .map(|s| (s.bitrate_kbps, s.fps))
-                                    .unwrap_or((if is_desktop { 8000 } else { 4000 }, 60));
-                                unsafe { f(cb.user_data, br, fps, true) };
-                            }
-                        });
+                        let (br, fps) = status_snap.lock().map(|s| (s.bitrate_kbps, s.fps))
+                            .unwrap_or((if is_desktop { 8000 } else { 4000 }, 60));
+                        emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, br, fps, true);
                     }
                     Some(ControlPayload::QualityIntent(qi)) => {
                         let next_fps = if qi.max_fps >= 15 {
@@ -1099,6 +1141,8 @@ async fn handle_host_peer(
                             &cb_slot,
                             &serde_json::json!({
                                 "type": "quality_intent",
+                                "session_id": session_id,
+                                "host_media_generation": host_media_generation,
                                 "bitrate_kbps": next_br,
                                 "fps": next_fps,
                                 "scale_pct": scale_pct,
@@ -1106,11 +1150,7 @@ async fn handle_host_peer(
                                 "is_auto": is_auto,
                             }),
                         );
-                        with_host_cb(&cb_slot, |cb| {
-                            if let Some(f) = cb.on_encoder_config {
-                                unsafe { f(cb.user_data, next_br, next_fps, false) };
-                            }
-                        });
+                        emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, next_br, next_fps, false);
                         if let Ok(s) = status_snap.lock() {
                             let st = s.to_host_status(true, "quality_updated".into(), granted_role);
                             let _ = out_ctrl_tx.try_send(ControlPayload::HostStatus(st));
@@ -1128,6 +1168,8 @@ async fn handle_host_peer(
                             &cb_slot,
                             &serde_json::json!({
                                 "type": "codec_switch",
+                                "session_id": session_id,
+                                "host_media_generation": host_media_generation,
                                 "codec": next_codec,
                                 "reason": cf.reason,
                             }),
@@ -1210,6 +1252,7 @@ async fn handle_host_peer(
                                             &serde_json::json!({
                                                 "type": "qos_budget",
                                                 "session_id": session_id,
+                                                "host_media_generation": host_media_generation,
                                                 "route": format!("{:?}", live_route),
                                                 "bitrate_kbps": clamped,
                                                 "fps": next_fps,
@@ -1221,25 +1264,13 @@ async fn handle_host_peer(
                                             }),
                                         );
                                     }
-                                    with_host_cb(&cb_slot, |cb| {
-                                        if let Some(f) = cb.on_encoder_config {
-                                            unsafe { f(cb.user_data, clamped, next_fps, req_idr) };
-                                        }
-                                    });
+                                    emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, clamped, next_fps, req_idr);
                                 }
                             } else if req_idr {
-                                with_host_cb(&cb_slot, |cb| {
-                                    if let Some(f) = cb.on_encoder_config {
-                                        unsafe { f(cb.user_data, cur_br, cur_fps, true) };
-                                    }
-                                });
+                                emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, cur_br, cur_fps, true);
                             }
                         } else if req_idr {
-                            with_host_cb(&cb_slot, |cb| {
-                                if let Some(f) = cb.on_encoder_config {
-                                    unsafe { f(cb.user_data, cur_br, cur_fps, true) };
-                                }
-                            });
+                            emit_scoped_encoder_config(&cb_slot, &session_id, host_media_generation, cur_br, cur_fps, true);
                         }
                     }
                     Some(ControlPayload::Annotation(ann)) => {
@@ -1292,7 +1323,7 @@ async fn handle_host_peer(
 
     let mut cleared = false;
     if let Ok(mut guard) = live_session.write() {
-        if guard.as_ref().is_some_and(|s| s.session_id == session_id) {
+        if guard.as_ref().is_some_and(|s| s.session_id == session_id && s.media_generation == host_media_generation) {
             *guard = None;
             cleared = true;
         }
@@ -1304,6 +1335,7 @@ async fn handle_host_peer(
             &serde_json::json!({
                 "type": "session_ended",
                 "session_id": session_id,
+                "host_media_generation": host_media_generation,
                 "viewer_name": viewer_name,
             }),
         );
@@ -1394,6 +1426,8 @@ fn handle_host_command(
     status_snap: &Arc<Mutex<MobileHostStatusSnapshot>>,
     cb_slot: &Arc<RwLock<Option<QlinkHostCallbacks>>>,
     desktop_input_cb: &DesktopInputSlot,
+    session_id: &str,
+    host_media_generation: u64,
 ) {
     let max_br_kbps: u32 = if is_desktop { 60_000 } else { 16_000 };
     let max_fps_cap: u32 = if is_desktop { 144 } else { 60 };
@@ -1416,6 +1450,8 @@ fn handle_host_command(
             cb_slot,
             &serde_json::json!({
                 "type": "quality_intent",
+                "session_id": session_id,
+                "host_media_generation": host_media_generation,
                 "bitrate_kbps": next_br,
                 "fps": next_fps,
                 "scale_pct": 100u32,
@@ -1423,11 +1459,7 @@ fn handle_host_command(
                 "is_auto": false,
             }),
         );
-        with_host_cb(cb_slot, |cb| {
-            if let Some(f) = cb.on_encoder_config {
-                unsafe { f(cb.user_data, next_br, next_fps, true) };
-            }
-        });
+        emit_scoped_encoder_config(cb_slot, session_id, host_media_generation, next_br, next_fps, true);
         return;
     }
 
@@ -1695,6 +1727,84 @@ pub unsafe extern "C" fn qlink_host_respond_request(
         -4
     }
 }
+
+/// Current, actually view-authorized Host media receipt. Used only to confirm
+/// a session event before capture starts, never to re-label old async buffers.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_host_media_generation(host: *mut QlinkHost) -> u64 {
+    let Some(host) = host.as_ref() else { return 0; };
+    host.live_session.read().ok().and_then(|g| g.as_ref().filter(|s| {
+        !s.is_file_only && s.perms.has_cap(qlink_proto::capability::CAP_VIEW)
+    }).map(|s| s.media_generation)).unwrap_or(0)
+}
+
+/// Scope a native captured video frame to the original Host media generation.
+/// Zero means no matching permitted view or privacy pause; 1 enqueued;
+/// 2 asks for one independent keyframe, negatives are invalid inputs.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_host_push_video_nalu_v2_for_generation(
+    host: *mut QlinkHost, codec: u8, keyframe: bool, rtp_ts_90k: u32,
+    rotation_deg: u32, cap_delta_10us: u16, enc_delta_10us: u16,
+    extra_flags: u8, data: *const u8, len: usize, media_generation: u64,
+) -> i32 {
+    if host.is_null() || data.is_null() || len == 0 || len > 64 * 1024 * 1024 {
+        return -1;
+    }
+    if media_generation == 0 { return 0; }
+    let host = &*host;
+    // Reject stale/unpermitted input before copying. Revalidate after the copy
+    // so a slow encoder copy cannot borrow a replacement queue.
+    let permitted = |s: &LiveHostSession| {
+        host_media_scope_matches(Some(s.media_generation), media_generation)
+            && !s.is_file_only && s.perms.has_cap(qlink_proto::capability::CAP_VIEW)
+    };
+    if !host.live_session.read().map(|g| g.as_ref().is_some_and(&permitted)).unwrap_or(false) {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts(data, len).to_vec();
+    let Ok(live) = host.live_session.read() else { return 0; };
+    let Some(s) = live.as_ref().filter(|s| permitted(s)) else { return 0; };
+    // Holding the read lease until bounded enqueue ensures the generation and
+    // media queue cannot be replaced during publication.
+    let display_index = {
+        let Ok(mut status) = host.status.lock() else { return 0; };
+        if status.privacy_paused { return 0; }
+        status.rotation = rotation_deg % 360;
+        status.active_display as u8
+    };
+    if s.video_queue.push(PendingVideoFrame {
+        bytes, codec, keyframe, display_index, rtp_ts_90k,
+        cap_delta_10us, enc_delta_10us, extra_flags,
+    }) { 2 } else { 1 }
+}
+
+/// Scope captured Host system audio to the original permitted live session.
+/// Session-local ADPCM state, sequence and sample clock must not cross clients.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_host_push_audio_pcm_for_generation(
+    host: *mut QlinkHost, sample_rate: u32, channels: u16, pcm: *const i16,
+    sample_count: usize, media_generation: u64,
+) -> i32 {
+    if host.is_null() || pcm.is_null() || sample_rate != 48_000 || channels != 2
+        || sample_count == 0 || sample_count > 16_384 || sample_count % 2 != 0 {
+        return -1;
+    }
+    let host = &*host;
+    let Ok(live) = host.live_session.read() else { return 0; };
+    let Some(s) = live.as_ref().filter(|s| {
+        host_media_scope_matches(Some(s.media_generation), media_generation)
+            && !s.is_file_only && s.perms.has_cap(qlink_proto::capability::CAP_SYSTEM_AUDIO)
+    }) else { return 0; };
+    let samples = std::slice::from_raw_parts(pcm, sample_count);
+    let Ok(mut enc) = s.scoped_audio_encoder.lock() else { return -2; };
+    let encoded = enc.encode_packet(samples);
+    let seq = s.scoped_audio_seq.fetch_add(1, Ordering::Relaxed);
+    let ts_48k = s.scoped_audio_ts.fetch_add((sample_count / 2) as u32, Ordering::Relaxed);
+    if s.audio_tx.send_audio_packet(MEDIA_AUDIO_ADPCM, seq, ts_48k, &encoded).is_ok() {
+        1
+    } else { -3 }
+}
+
 
 #[no_mangle]
 pub unsafe extern "C" fn qlink_host_push_video_nalu(
@@ -2016,12 +2126,19 @@ pub unsafe extern "C" fn qlink_host_set_file_root(
     if host.is_null() {
         return;
     }
-    let root = read_c_str(root_path_utf8)
-        .filter(|s| !s.trim().is_empty())
-        .map(std::path::PathBuf::from);
-    if let Ok(mut g) = (&*host).file_root.lock() {
-        *g = root;
-    }
+    // An invalid non-null UTF-8 configuration must not silently remove the
+    // existing restriction. A configured but unavailable root stays denied.
+    let root = if root_path_utf8.is_null() {
+        None
+    } else {
+        let Some(path) = read_c_str(root_path_utf8) else { return; };
+        if path.trim().is_empty() {
+            None
+        } else {
+            Some(qlink_tools::file_transfer::FileRootBinding::bind(std::path::PathBuf::from(path)))
+        }
+    };
+    *(&*host).file_root.lock().unwrap_or_else(|e| e.into_inner()) = root;
 }
 
 /// Configures runtime Host security policies:
@@ -2153,7 +2270,7 @@ impl Drop for AbortOnDrop {
 
 async fn handle_pure_file_peer(
     mut peer: HostPeer,
-    file_root: std::path::PathBuf,
+    file_root: qlink_tools::file_transfer::FileRootBinding,
     os_name: String,
 ) {
     let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -2258,7 +2375,7 @@ async fn handle_pure_file_peer(
     // Pure file-only dispatcher: strictly sandboxed to `file_root`, zero video/audio/input!
     let tool_ctx = qlink_tools::ToolHostContext::default()
         .with_session_permissions(perms)
-        .with_file_root(file_root);
+        .with_bound_file_root(file_root);
     let _aux_guard = AbortOnDrop(qlink_tools::spawn_host_tool_dispatcher_with_media(
         peer.conn.clone(),
         Arc::new(tool_ctx),
@@ -2315,6 +2432,12 @@ pub(crate) fn start_pure_file_host(
     if !file_root.is_dir() {
         anyhow::bail!("file_root is not a directory");
     }
+    // Bind once before starting the host; peers must never reopen a configured
+    // pathname that may since have been replaced.
+    let root_binding = qlink_tools::file_transfer::FileRootBinding::bind(file_root.clone());
+    if !root_binding.is_ready() {
+        anyhow::bail!("restricted file root unavailable");
+    }
     if let Some(ref stun) = stun_addr {
         tracing::debug!(stun = %stun, "pure_file_host custom stun hint noted");
     }
@@ -2334,7 +2457,7 @@ pub(crate) fn start_pure_file_host(
 
     let active_peers = Arc::new(Mutex::new(PureFilePeerRegistry::default()));
     let peers_for_accept = Arc::clone(&active_peers);
-    let root_for_accept = file_root.clone();
+    let root_for_accept = root_binding;
     let os_for_accept = os_name;
     let rt_accept = rt.clone();
     let accept_task = rt.spawn(async move {
@@ -2402,6 +2525,66 @@ pub(crate) fn start_pure_file_host(
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn host_media_generation_receipt_rejects_no_session_and_mismatched_generation() {
+        assert!(!host_media_scope_matches(None, 1));
+        assert!(!host_media_scope_matches(Some(0), 0));
+        assert!(!host_media_scope_matches(Some(13), 12));
+        assert!(!host_media_scope_matches(Some(13), 14));
+        assert!(host_media_scope_matches(Some(13), 13));
+        unsafe {
+            let platform = CString::new("macos").unwrap();
+            let host = qlink_host_create(std::ptr::null(), platform.as_ptr());
+            assert!(!host.is_null());
+            // No real connection or capture. A stale/missing receipt cannot
+            // modify the current Host metadata or enqueue video/audio.
+            let orig_rotation = (&*host).status.lock().unwrap().rotation;
+            let nalu = [0u8, 0, 0, 1, 0x65];
+            let pcm = [0i16, 0, 1, 1];
+            assert_eq!(qlink_host_media_generation(host), 0);
+            assert_eq!(qlink_host_push_video_nalu_v2_for_generation(
+                host, 1, true, 123, 90, 0, 0, 0, nalu.as_ptr(), nalu.len(), 11), 0);
+            assert_eq!((&*host).status.lock().unwrap().rotation, orig_rotation);
+            assert_eq!(qlink_host_push_audio_pcm_for_generation(host, 48_000, 2, pcm.as_ptr(), pcm.len(), 11), 0);
+            assert_eq!(qlink_host_push_audio_pcm_for_generation(host, 44_100, 2, pcm.as_ptr(), pcm.len(), 11), -1);
+            assert_eq!(qlink_host_push_video_nalu_v2_for_generation(
+                host, 1, true, 123, 90, 0, 0, 0, std::ptr::null(), 1, 11), -1);
+            qlink_host_destroy(host);
+        }
+    }
+
+    #[test]
+    fn scoped_host_encoder_event_preserves_generation_and_legacy_callback() {
+        #[derive(Default)]
+        struct Recorder { events: Vec<serde_json::Value>, legacy: Vec<(u32, u32, bool)> }
+        unsafe extern "C" fn event(data: *mut c_void, json: *const c_char) {
+            let recorder = &mut *(data as *mut Recorder);
+            recorder.events.push(serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap());
+        }
+        unsafe extern "C" fn legacy(data: *mut c_void, br: u32, fps: u32, idr: bool) {
+            (&mut *(data as *mut Recorder)).legacy.push((br, fps, idr));
+        }
+        let mut recorder = Recorder::default();
+        let callbacks = QlinkHostCallbacks {
+            user_data: &mut recorder as *mut Recorder as *mut c_void,
+            on_host_state: None, on_incoming_request: None, on_session_event: Some(event),
+            on_text_input: None, on_annotation_json: None, on_clipboard: None,
+            on_viewer_audio_pcm: None, on_encoder_config: Some(legacy),
+        };
+        let slot = Arc::new(RwLock::new(Some(callbacks)));
+        emit_scoped_encoder_config(&slot, "old", 21, 8000, 120, true);
+        emit_scoped_encoder_config(&slot, "new", 22, 4000, 60, false);
+        emit_scoped_encoder_config(&slot, "legacy", 0, 4000, 60, true);
+        assert_eq!(recorder.events.len(), 2);
+        assert_eq!(recorder.events[0]["session_id"], "old");
+        assert_eq!(recorder.events[0]["host_media_generation"], 21);
+        assert_eq!(recorder.events[0]["request_idr"], true);
+        assert_eq!(recorder.events[1]["session_id"], "new");
+        assert_eq!(recorder.events[1]["host_media_generation"], 22);
+        assert_eq!(recorder.events[1]["request_idr"], false);
+        assert_eq!(recorder.legacy, vec![(8000,120,true),(4000,60,false),(4000,60,true)]);
+    }
 
     #[test]
     fn host_policy_flags_update_state_and_session_caps() {
@@ -2577,9 +2760,9 @@ mod tests {
                 enabled: en,
                 arg: arg.to_string(),
             };
-            handle_host_command(&cmd, true, true, &status_snap, &cb_slot, &desktop_slot);
+            handle_host_command(&cmd, true, true, &status_snap, &cb_slot, &desktop_slot, "synthetic", 0);
             // When can_inject == false, must NOT forward
-            handle_host_command(&cmd, false, true, &status_snap, &cb_slot, &desktop_slot);
+            handle_host_command(&cmd, false, true, &status_snap, &cb_slot, &desktop_slot, "synthetic", 0);
         }
 
         let got = cap.events.lock().unwrap();

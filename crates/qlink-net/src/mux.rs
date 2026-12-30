@@ -23,6 +23,7 @@ use anyhow::Result;
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -141,6 +142,7 @@ pub fn mux_endpoint_config() -> quinn::EndpointConfig {
 
 #[derive(Clone, Debug)]
 struct SocketSlot {
+    generation: u64,
     sock: Arc<UdpSocket>,
     local_addr: SocketAddr,
     udp_state: Option<Arc<quinn::udp::UdpSocketState>>,
@@ -158,9 +160,12 @@ impl SocketSlot {
         local_addr: SocketAddr,
         rio_socket_flagged: bool,
     ) -> Self {
+        static NEXT_SLOT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_SLOT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let rio = Arc::new(crate::win_rio::SlotRioState::new(rio_socket_flagged));
         match quinn::udp::UdpSocketState::new((&*sock).into()) {
             Ok(state) => Self {
+                generation,
                 sock,
                 local_addr,
                 udp_state: Some(Arc::new(state)),
@@ -174,6 +179,7 @@ impl SocketSlot {
                     "UdpSocketState::new failed; gracefully disabling GSO for socket slot"
                 );
                 Self {
+                    generation,
                     sock,
                     local_addr,
                     udp_state: None,
@@ -252,6 +258,110 @@ pub struct DemuxPacket {
     pub data: Vec<u8>,
 }
 
+/// A Direct proof describes one physical socket incarnation, alias switch and peer.
+/// A logical QUIC connection or reused local UDP port is insufficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectStamp {
+    switch_count: u64,
+    slot: u64,
+    peer: SocketAddr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingDirectProbe {
+    stamp: DirectStamp,
+    nonce: [u8; 8],
+    sent: Instant,
+}
+
+#[derive(Default)]
+struct DirectProofState {
+    key: Option<[u8; 32]>,
+    pending: VecDeque<PendingDirectProbe>,
+    confirmed: Option<(DirectStamp, Instant)>,
+}
+
+const DIRECT_PROBE_TTL: Duration = Duration::from_secs(2);
+const DIRECT_PROBE_LIMIT: usize = 32;
+const DIRECT_PROOF_MAX_AGE: Duration = Duration::from_secs(3);
+impl DirectProofState {
+    fn track(&mut self, stamp: DirectStamp, data: &[u8], now: Instant) -> Option<PendingDirectProbe> {
+        let key = self.key.as_ref()?;
+        let (kind, nonce) = crate::connector::verify_probe(data, key)?;
+        if kind != 0x01 { return None; }
+        self.pending.retain(|p| p.stamp == stamp && now.saturating_duration_since(p.sent) <= DIRECT_PROBE_TTL);
+        // Retransmission may not extend a challenge's original lifetime.
+        if self.pending.iter().any(|p| p.nonce == nonce) { return None; }
+        if self.pending.len() >= DIRECT_PROBE_LIMIT { self.pending.pop_front(); }
+        let ticket = PendingDirectProbe { stamp, nonce, sent: now };
+        self.pending.push_back(ticket);
+        Some(ticket)
+    }
+
+    fn cancel(&mut self, ticket: PendingDirectProbe) {
+        self.pending.retain(|p| *p != ticket);
+    }
+
+    fn confirm(&mut self, stamp: DirectStamp, data: &[u8], now: Instant) -> bool {
+        let Some(key) = self.key.as_ref() else { return false; };
+        let Some((kind, nonce)) = crate::connector::verify_probe(data, key) else { return false; };
+        if kind != 0x02 { return false; }
+        let Some(pos) = self.pending.iter().position(|p| {
+            p.stamp == stamp && p.nonce == nonce && now.saturating_duration_since(p.sent) <= DIRECT_PROBE_TTL
+        }) else { return false; };
+        self.pending.remove(pos);
+        self.confirmed = Some((stamp, now));
+        true
+    }
+
+    fn confirmation_at(&self, stamp: DirectStamp) -> Option<Instant> {
+        self.confirmed.filter(|(proved, at)| {
+            *proved == stamp && Instant::now().saturating_duration_since(*at) <= DIRECT_PROOF_MAX_AGE
+        }).map(|(_, at)| at)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QadRegistration {
+    server: SocketAddr,
+    token: [u8; 16],
+    slot: u64,
+    sent: Instant,
+}
+
+#[derive(Default)]
+struct RelayQadState {
+    pending: VecDeque<QadRegistration>,
+    observation: Option<(u64, SocketAddr)>,
+}
+
+const QAD_REPLY_TTL: Duration = Duration::from_secs(3);
+const QAD_PENDING_LIMIT: usize = 8;
+impl RelayQadState {
+    fn track(&mut self, server: SocketAddr, token: [u8; 16], slot: u64, now: Instant) {
+        self.pending.retain(|p| p.slot == slot && now.saturating_duration_since(p.sent) <= QAD_REPLY_TTL);
+        // QAD v1 has no per-registration nonce: replace the previous outstanding echo.
+        self.pending.retain(|p| !(p.server == server && p.token == token && p.slot == slot));
+        if self.pending.len() >= QAD_PENDING_LIMIT { self.pending.pop_front(); }
+        self.pending.push_back(QadRegistration { server, token, slot, sent: now });
+    }
+
+    fn accept(&mut self, from: SocketAddr, token: [u8; 16], slot: u64, observed: SocketAddr, now: Instant) -> bool {
+        if !is_usable_direct_addr(observed) { return false; }
+        let Some(pos) = self.pending.iter().position(|p| {
+            p.server == from && p.token == token && p.slot == slot
+                && now.saturating_duration_since(p.sent) <= QAD_REPLY_TTL
+        }) else { return false; };
+        self.pending.remove(pos);
+        self.observation = Some((slot, observed));
+        true
+    }
+
+    fn observed(&self, slot: u64) -> Option<SocketAddr> {
+        self.observation.filter(|(generation, _)| *generation == slot).map(|(_, addr)| addr)
+    }
+}
+
 /// Shared handle to send raw STUN/Probe/Relay control packets and configure relay routing
 /// on the exact same dual-socket multiplexer owned by `quinn::Endpoint`.
 #[derive(Clone)]
@@ -265,13 +375,14 @@ pub struct MuxHandle {
     masque_relay: Arc<RwLock<Option<MasqueRelayRoute>>>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
     known_direct_candidates: Arc<RwLock<Vec<SocketAddr>>>,
-    direct_confirmed: Arc<AtomicBool>,
+    direct_proof: Arc<Mutex<DirectProofState>>,
     mux_origin: Instant,
     last_quic_rx_ms: Arc<AtomicU64>,
+    authenticated_rx_progress: Arc<AtomicU64>,
     /// `0` when no outbound traffic is currently unanswered; otherwise `ms + 1` since `mux_origin`
     /// of the first outbound QUIC packet sent since the last received QUIC packet.
     unanswered_since_ms_plus1: Arc<AtomicU64>,
-    /// Last relay channel that delivered a valid inbound QUIC packet (`0=None, 1=Udp, 2=Ws, 3=Masque`).
+    /// Last relay demux channel (an address/routing hint, not an authenticated QUIC path verdict).
     last_relay_rx_kind: Arc<AtomicU8>,
     ws_inbound_tx: mpsc::Sender<Vec<u8>>,
     masque_inbound_tx: mpsc::Sender<Vec<u8>>,
@@ -280,7 +391,7 @@ pub struct MuxHandle {
     bypass_if_index: Arc<RwLock<Option<u32>>>,
     last_bypass_refresh_ms: Arc<AtomicU64>,
     /// Most recent public address echoed by our UDP Relay via QAD (`0x05`).
-    relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
+    relay_qad: Arc<Mutex<RelayQadState>>,
     /// P4: Inbound receiver for decoupled E2EE BGP Assist packets (`0x06`), taken once by session.
     assist_rx: Arc<Mutex<Option<mpsc::Receiver<Vec<u8>>>>>,
     /// P4: Client-side 200ms smooth rate bucket (`<=512 kbps`) for outbound `0x06` BGP Assist packets.
@@ -385,7 +496,8 @@ impl MuxHandle {
 
     /// Returns the latest public address observed by the UDP Relay server (QAD `0x05`), if any.
     pub fn relay_observed_addr(&self) -> Option<SocketAddr> {
-        *self.relay_qad_addr.read().unwrap()
+        let slot = self.relay_slot.read().unwrap();
+        self.relay_qad.lock().unwrap().observed(slot.generation)
     }
 
     /// Takes ownership of the decoupled `0x06` BGP Assist inbound channel (called once per session).
@@ -522,30 +634,77 @@ impl MuxHandle {
         self.relay_slot.read().unwrap().clone()
     }
 
+    /// Bind the keyed discovery proof to this transport; changing the key retires
+    /// every outstanding old challenge. No wire change is required.
+    pub fn set_probe_key(&self, key: [u8; 32]) {
+        let mut proof = self.direct_proof.lock().unwrap();
+        if proof.key != Some(key) {
+            *proof = DirectProofState { key: Some(key), ..Default::default() };
+        }
+    }
+
+    fn track_direct_probe(&self, slot: &SocketSlot, to: SocketAddr, data: &[u8]) -> Option<PendingDirectProbe> {
+        if data.len() < 2 || data[0] != MAGIC_PROBE || data[1] != 0x01 { return None; }
+        let to = unwrap_v4_mapped(to);
+        self.with_current_direct_stamp(|stamp| {
+            if stamp.slot == slot.generation && stamp.peer == to {
+                self.direct_proof.lock().unwrap().track(stamp, data, Instant::now())
+            } else { None }
+        }).flatten()
+    }
+
+    /// While the alias and actual active physical slot are read-locked, perform a
+    /// proof operation. Socket replacement cannot race relay teardown.
+    fn with_current_direct_stamp<T>(&self, op: impl FnOnce(DirectStamp) -> T) -> Option<T> {
+        let alias_guard = self.peer_alias.read().unwrap();
+        let alias = alias_guard.as_ref()?;
+        let PhysicalTarget::Direct(peer) = alias.active else { return None; };
+        let direct_slot = self.direct_slot.read().unwrap();
+        let apply = |slot: &SocketSlot| op(DirectStamp {
+            switch_count: alias.switch_count,
+            slot: slot.generation,
+            peer,
+        });
+        Some(match direct_slot.as_ref() {
+            Some(slot) => apply(slot),
+            None => apply(&self.relay_slot.read().unwrap()),
+        })
+    }
+
     /// Sends a raw datagram on the active direct socket (or primary socket if no separate direct socket is promoted).
     pub async fn send_raw(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         let slot = self.active_direct_slot();
+        let ticket = self.track_direct_probe(&slot, to, data);
         let target = normalize_target(slot.local_addr, to);
-        match slot.sock.send_to(data, target).await {
+        let result = match slot.sock.send_to(data, target).await {
             Ok(n) => Ok(n),
             Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(to, &e) => {
                 slot.sock.send_to(data, target).await
             }
             Err(e) => Err(e),
+        };
+        if result.is_err() {
+            if let Some(ticket) = ticket { self.direct_proof.lock().unwrap().cancel(ticket); }
         }
+        result
     }
 
     /// `bytes::Bytes` zero-copy-friendly extension of `send_raw`.
     pub async fn send_raw_bytes(&self, data: Bytes, to: SocketAddr) -> io::Result<usize> {
         let slot = self.active_direct_slot();
+        let ticket = self.track_direct_probe(&slot, to, &data);
         let target = normalize_target(slot.local_addr, to);
-        match slot.sock.send_to(&data, target).await {
+        let result = match slot.sock.send_to(&data, target).await {
             Ok(n) => Ok(n),
             Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(to, &e) => {
                 slot.sock.send_to(&data, target).await
             }
             Err(e) => Err(e),
+        };
+        if result.is_err() {
+            if let Some(ticket) = ticket { self.direct_proof.lock().unwrap().cancel(ticket); }
         }
+        result
     }
 
     /// Sends a raw datagram explicitly over the relay-anchored primary socket.
@@ -579,7 +738,6 @@ impl MuxHandle {
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
-        self.direct_confirmed.store(false, Ordering::Release);
         *self.relay_slot.write().unwrap() = SocketSlot::new(new_socket, new_addr);
         let _ = self.socket_swap_tx.try_send(());
         Ok(new_addr)
@@ -591,7 +749,6 @@ impl MuxHandle {
         let new_addr = new_socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_socket);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
-        self.direct_confirmed.store(false, Ordering::Release);
         *self.direct_slot.write().unwrap() = Some(SocketSlot::new(new_socket, new_addr));
         let _ = self.socket_swap_tx.try_send(());
         Ok(new_addr)
@@ -599,7 +756,6 @@ impl MuxHandle {
 
     /// Clears any dedicated direct socket (e.g. after network interface change teardown).
     pub fn clear_direct_socket(&self) {
-        self.direct_confirmed.store(false, Ordering::Release);
         *self.direct_slot.write().unwrap() = None;
         let _ = self.socket_swap_tx.try_send(());
     }
@@ -612,9 +768,8 @@ impl MuxHandle {
         let new_addr = new_sock.local_addr()?;
         let sock_ref = socket2::SockRef::from(&*new_sock);
         set_udp_sockref_buffers_best_effort(&sock_ref, 4 * 1024 * 1024);
-        self.direct_confirmed.store(false, Ordering::Release);
         *self.bypass_if_index.write().unwrap() = None;
-        *self.relay_qad_addr.write().unwrap() = None;
+        *self.relay_qad.lock().unwrap() = RelayQadState::default();
         *self.direct_slot.write().unwrap() = None;
         *self.relay_slot.write().unwrap() = SocketSlot::new(new_sock, new_addr);
         let _ = self.socket_swap_tx.try_send(());
@@ -699,8 +854,27 @@ impl MuxHandle {
         let mut pkt = [0u8; RELAY_HEADER_LEN];
         pkt[0] = MAGIC_RELAY;
         pkt[1..17].copy_from_slice(&token);
-        self.send_raw_on_relay_socket(&pkt, server_addr).await?;
-        Ok(())
+        // Track before sending so an immediate legitimate echo cannot outrun the registration.
+        let server_addr = unwrap_v4_mapped(server_addr);
+        let sent = Instant::now();
+        let slot = {
+            let slot = self.relay_slot.read().unwrap();
+            self.relay_qad.lock().unwrap().track(server_addr, token, slot.generation, sent);
+            slot.clone()
+        };
+        let target = normalize_target(slot.local_addr, server_addr);
+        let result = match slot.sock.send_to(&pkt, target).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_interface_route_error(&e) && self.refresh_tun_bypass_on_error(server_addr, &e) => {
+                slot.sock.send_to(&pkt, target).await.map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
+        if result.is_err() {
+            self.relay_qad.lock().unwrap().pending.retain(|p|
+                !(p.server == server_addr && p.token == token && p.slot == slot.generation && p.sent == sent));
+        }
+        result
     }
 
     /// Phase 2.2: Arms the Logical Peer Alias table for seamless Relay <-> P2P hot switching.
@@ -724,7 +898,6 @@ impl MuxHandle {
         let now_ms = self.mux_origin.elapsed().as_millis() as u64;
         self.last_quic_rx_ms.store(now_ms, Ordering::Relaxed);
         self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
-        self.direct_confirmed.store(false, Ordering::Release);
         let known_direct_v4 = known_direct.filter(SocketAddr::is_ipv4);
         let known_direct_v6 = known_direct.filter(SocketAddr::is_ipv6);
         {
@@ -734,7 +907,13 @@ impl MuxHandle {
                 push_known_direct_addr(&mut list, kd);
             }
         }
-        *self.peer_alias.write().unwrap() = Some(PeerAliasState {
+        let mut alias_guard = self.peer_alias.write().unwrap();
+        {
+            let mut proof = self.direct_proof.lock().unwrap();
+            proof.pending.clear();
+            proof.confirmed = None;
+        }
+        *alias_guard = Some(PeerAliasState {
             logical_peer: unwrap_v4_mapped(logical_peer),
             active: norm_active,
             dual_send: None,
@@ -850,7 +1029,6 @@ impl MuxHandle {
         alias.dual_send = None;
         alias.rescue_guard_until = Instant::now();
         alias.switch_count = alias.switch_count.saturating_add(1);
-        self.direct_confirmed.store(false, Ordering::Release);
         self.unanswered_since_ms_plus1.store(0, Ordering::Release);
         self.path_epoch.fetch_add(1, Ordering::AcqRel);
         drop(guard);
@@ -858,27 +1036,51 @@ impl MuxHandle {
         true
     }
 
-    /// Returns `true` only when the active alias target is `PhysicalTarget::Direct(_)` AND at
-    /// least one inbound direct QUIC or `PROBE_PONG` packet has arrived on the active `Direct`
-    /// target/socket since it became active.
-    pub fn is_direct_confirmed(&self) -> bool {
-        let guard = self.peer_alias.read().unwrap();
-        let Some(alias) = guard.as_ref() else {
-            return false;
-        };
-        matches!(alias.active, PhysicalTarget::Direct(_))
-            && self.direct_confirmed.load(Ordering::Acquire)
+    /// Latest keyed, nonce-matched proof of the exact current physical path.
+    /// Logical QUIC traffic or a datagram with only a recognizable prefix is not sufficient.
+    pub fn direct_confirmed_at(&self) -> Option<Instant> {
+        self.with_current_direct_stamp(|stamp| self.direct_proof.lock().unwrap().confirmation_at(stamp)).flatten()
     }
 
-    /// Non-destructive Relay release: clears `relay_route` ONLY after at least 1 inbound direct
-    /// QUIC or `PROBE_PONG` packet has arrived on the active `Direct` target/socket.
-    /// Returns `true` if direct traffic was confirmed (and `relay_route` cleared), `false` otherwise.
+    pub fn is_direct_confirmed(&self) -> bool {
+        self.direct_confirmed_at().is_some()
+    }
+
+    /// A delayed confirmation/teardown for switch A must not act on a later
+    /// switch B whose own challenge has happened to succeed.
+    pub fn direct_confirmed_for_switch(&self, epoch: u64, peer: SocketAddr) -> Option<Instant> {
+        self.with_current_direct_stamp(|stamp| {
+            if stamp.switch_count != epoch || stamp.peer != unwrap_v4_mapped(peer) { return None; }
+            self.direct_proof.lock().unwrap().confirmation_at(stamp)
+        }).flatten()
+    }
+
+    /// Retire fallbacks at a single linearization point under the exact, fresh
+    /// physical proof. The small callback retires externally owned tunnel handles
+    /// and MUST NOT call back into Mux (or wait on the network).
+    pub fn retire_relay_tunnels_for_confirmed_switch(
+        &self, epoch: u64, peer: SocketAddr, release_udp: bool, retire_handles: impl FnOnce(),
+    ) -> bool {
+        self.with_current_direct_stamp(|stamp| {
+            if stamp.switch_count != epoch || stamp.peer != unwrap_v4_mapped(peer) { return false; }
+            let proof = self.direct_proof.lock().unwrap();
+            if proof.confirmation_at(stamp).is_none() { return false; }
+            retire_handles();
+            if release_udp { *self.relay.write().unwrap() = None; }
+            *self.ws_relay.write().unwrap() = None;
+            *self.masque_relay.write().unwrap() = None;
+            true
+        }).unwrap_or(false)
+    }
+
+    /// Clear relay only while the proven alias and socket incarnation remain current.
     pub fn clear_relay_route_if_direct_confirmed(&self) -> bool {
-        if !self.is_direct_confirmed() {
-            return false;
-        }
-        self.set_relay_route(None);
-        true
+        self.with_current_direct_stamp(|stamp| {
+            let proof = self.direct_proof.lock().unwrap();
+            if proof.confirmation_at(stamp).is_none() { return false; }
+            self.set_relay_route(None);
+            true
+        }).unwrap_or(false)
     }
 
     /// Phase 2.2: Switches the active physical transport target with an overlap window (`200ms` dual-send)
@@ -912,7 +1114,6 @@ impl MuxHandle {
         if alias.active == normalized {
             return alias.switch_count;
         }
-        self.direct_confirmed.store(false, Ordering::Release);
         let prev = std::mem::replace(&mut alias.active, normalized);
         let now = Instant::now();
         if !overlap.is_zero() {
@@ -940,7 +1141,6 @@ impl MuxHandle {
         let mut guard = self.peer_alias.write().unwrap();
         let alias = guard.as_mut()?;
         let relay = alias.armed_relay.clone()?;
-        self.direct_confirmed.store(false, Ordering::Release);
         let prev = std::mem::replace(&mut alias.active, PhysicalTarget::UdpRelay(relay.clone()));
         alias.dual_send = match prev {
             PhysicalTarget::Direct(addr) => Some((
@@ -1005,6 +1205,15 @@ impl MuxHandle {
         Some(snap)
     }
 
+    /// Authenticated logical QUIC progress, not evidence of which physical path carried it.
+    pub fn observe_authenticated_quic_progress(&self, stats: &quinn::ConnectionStats) {
+        let progress = authenticated_quic_frame_count(stats);
+        if progress > self.authenticated_rx_progress.fetch_max(progress, Ordering::AcqRel) {
+            self.last_quic_rx_ms.store(self.mux_origin.elapsed().as_millis() as u64, Ordering::Release);
+            self.unanswered_since_ms_plus1.store(0, Ordering::Release);
+        }
+    }
+
     /// Marks outbound QUIC activity (also used by unit tests simulating outbound probe/traffic during blackhole).
     pub fn mark_outbound_tx(&self) {
         let now_plus1 = (self.mux_origin.elapsed().as_millis() as u64).saturating_add(1);
@@ -1024,6 +1233,20 @@ impl MuxHandle {
         let rx_ms = self.last_quic_rx_ms.load(Ordering::Relaxed);
         Some(now_ms.saturating_sub(rx_ms))
     }
+}
+
+/// Quinn counts these frames after packet processing. Use on an established,
+/// TLS-authenticated connection; deliberately carries no physical-path identity.
+pub fn authenticated_quic_frame_count(stats: &quinn::ConnectionStats) -> u64 {
+    let f = &stats.frame_rx;
+    [
+        f.acks, f.ack_frequency, f.connection_close, f.crypto, f.data_blocked,
+        f.datagram, u64::from(f.handshake_done), f.immediate_ack, f.max_data,
+        f.max_stream_data, f.max_streams_bidi, f.max_streams_uni, f.new_connection_id,
+        f.new_token, f.path_challenge, f.path_response, f.ping, f.reset_stream,
+        f.retire_connection_id, f.stop_sending, f.stream, f.stream_data_blocked,
+        f.streams_blocked_bidi, f.streams_blocked_uni,
+    ].into_iter().fold(0u64, u64::saturating_add)
 }
 
 fn is_usable_direct_addr(addr: SocketAddr) -> bool {
@@ -1113,12 +1336,12 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let peer_alias = Arc::new(RwLock::new(None));
     let known_direct_candidates = Arc::new(RwLock::new(Vec::new()));
     let path_epoch = Arc::new(AtomicU64::new(0));
-    let direct_confirmed = Arc::new(AtomicBool::new(false));
+    let direct_proof = Arc::new(Mutex::new(DirectProofState::default()));
     let mux_origin = Instant::now();
     let last_quic_rx_ms = Arc::new(AtomicU64::new(0));
     let unanswered_since_ms_plus1 = Arc::new(AtomicU64::new(0));
     let last_relay_rx_kind = Arc::new(AtomicU8::new(RELAY_RX_NONE));
-    let relay_qad_addr = Arc::new(RwLock::new(None));
+    let relay_qad = Arc::new(Mutex::new(RelayQadState::default()));
     let (stun_tx, stun_rx) = mpsc::channel(64);
     let (probe_tx, probe_rx) = mpsc::channel(1024);
     let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
@@ -1140,9 +1363,10 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         masque_relay: masque_relay.clone(),
         peer_alias: peer_alias.clone(),
         known_direct_candidates: known_direct_candidates.clone(),
-        direct_confirmed: direct_confirmed.clone(),
+        direct_proof: direct_proof.clone(),
         mux_origin,
         last_quic_rx_ms: last_quic_rx_ms.clone(),
+        authenticated_rx_progress: Arc::new(AtomicU64::new(0)),
         unanswered_since_ms_plus1: unanswered_since_ms_plus1.clone(),
         last_relay_rx_kind: last_relay_rx_kind.clone(),
         ws_inbound_tx,
@@ -1151,7 +1375,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket_swap_tx,
         bypass_if_index: bypass_if_index.clone(),
         last_bypass_refresh_ms: last_bypass_refresh_ms.clone(),
-        relay_qad_addr: relay_qad_addr.clone(),
+        relay_qad: relay_qad.clone(),
         assist_rx: Arc::new(Mutex::new(Some(assist_rx))),
         assist_bucket_200ms: Arc::new(AtomicU64::new(0)),
         assist_bucket_bytes: Arc::new(AtomicU64::new(0)),
@@ -1167,11 +1391,9 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         ws_relay,
         masque_relay,
         peer_alias,
-        known_direct_candidates,
         path_epoch,
-        direct_confirmed,
+        direct_proof,
         mux_origin,
-        last_quic_rx_ms,
         unanswered_since_ms_plus1,
         last_relay_rx_kind,
         ws_inbound_rx: Mutex::new(ws_inbound_rx),
@@ -1180,7 +1402,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket_swap_rx: Mutex::new(socket_swap_rx),
         stun_tx,
         probe_tx,
-        relay_qad_addr,
+        relay_qad,
         assist_tx,
         ws_was_armed,
         masque_was_armed,
@@ -1686,11 +1908,9 @@ pub struct MuxUdpSocket {
     ws_relay: Arc<RwLock<Option<WsRelayRoute>>>,
     masque_relay: Arc<RwLock<Option<MasqueRelayRoute>>>,
     peer_alias: Arc<RwLock<Option<PeerAliasState>>>,
-    known_direct_candidates: Arc<RwLock<Vec<SocketAddr>>>,
     path_epoch: Arc<AtomicU64>,
-    direct_confirmed: Arc<AtomicBool>,
+    direct_proof: Arc<Mutex<DirectProofState>>,
     mux_origin: Instant,
-    last_quic_rx_ms: Arc<AtomicU64>,
     unanswered_since_ms_plus1: Arc<AtomicU64>,
     last_relay_rx_kind: Arc<AtomicU8>,
     ws_inbound_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -1699,7 +1919,7 @@ pub struct MuxUdpSocket {
     socket_swap_rx: Mutex<mpsc::Receiver<()>>,
     stun_tx: mpsc::Sender<DemuxPacket>,
     probe_tx: mpsc::Sender<DemuxPacket>,
-    relay_qad_addr: Arc<RwLock<Option<SocketAddr>>>,
+    relay_qad: Arc<Mutex<RelayQadState>>,
     assist_tx: mpsc::Sender<Vec<u8>>,
     ws_was_armed: Arc<AtomicBool>,
     masque_was_armed: Arc<AtomicBool>,
@@ -1979,13 +2199,6 @@ impl MuxUdpSocket {
         let from = unwrap_v4_mapped(from_raw);
         let filled = &buf_out[..len];
         let first = filled[0];
-        let is_active_direct_socket = self
-            .direct_slot
-            .read()
-            .unwrap()
-            .as_ref()
-            .map_or(true, |d| d.local_addr == slot.local_addr);
-
         // 1) STUN response / request -> demux to STUN channel
         if stun::is_stun_packet(filled) {
             let _ = self.stun_tx.try_send(DemuxPacket {
@@ -1997,10 +2210,22 @@ impl MuxUdpSocket {
 
         // 2) Qlink P2P / Disco Probe packet (26B compact or 1200B RFC 9000 MTU-safe PING/PONG)
         if first == MAGIC_PROBE && (len == 26 || len == 1200) && matches!(filled[1], 0x01 | 0x02) {
-            if filled[1] == 0x02 && is_active_direct_socket {
-                if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
+            if filled[1] == 0x02 {
+                let alias_guard = self.peer_alias.read().unwrap();
+                if let Some(alias) = alias_guard.as_ref() {
                     if matches!(alias.active, PhysicalTarget::Direct(p) if p == from) {
-                        self.direct_confirmed.store(true, Ordering::Release);
+                        let direct_slot = self.direct_slot.read().unwrap();
+                        let confirm = |current: &SocketSlot| {
+                            if slot.generation == current.generation {
+                                self.direct_proof.lock().unwrap().confirm(
+                                    DirectStamp { switch_count: alias.switch_count, slot: current.generation, peer: from },
+                                    filled, Instant::now());
+                            }
+                        };
+                        match direct_slot.as_ref() {
+                            Some(current) => confirm(current),
+                            None => confirm(&self.relay_slot.read().unwrap()),
+                        }
                     }
                 }
             }
@@ -2030,8 +2255,11 @@ impl MuxUdpSocket {
 
         // 2.8) M4 Relay QAD observed-address echo (`0x05`, exact 24B v4 / 36B v6)
         if first == MAGIC_RELAY_QAD {
-            if let Some((_tok, observed)) = parse_relay_qad_echo(filled) {
-                *self.relay_qad_addr.write().unwrap() = Some(observed);
+            if let Some((token, observed)) = parse_relay_qad_echo(filled) {
+                let current = self.relay_slot.read().unwrap();
+                if slot.generation == current.generation {
+                    self.relay_qad.lock().unwrap().accept(from, token, current.generation, observed, Instant::now());
+                }
                 return false;
             }
         }
@@ -2049,13 +2277,14 @@ impl MuxUdpSocket {
                 .unwrap()
                 .as_ref()
                 .and_then(|a| a.armed_relay.as_ref())
-                .is_some_and(|r| r.session_token.as_slice() == token_slice)
+                .is_some_and(|r| unwrap_v4_mapped(r.server_addr) == from && r.session_token.as_slice() == token_slice)
                 || self
                     .relay
                     .read()
                     .unwrap()
                     .as_ref()
-                    .is_some_and(|r| r.session_token.as_slice() == token_slice);
+                    .is_some_and(|r| unwrap_v4_mapped(r.server_addr) == from && r.session_token.as_slice() == token_slice);
+            let token_ok = token_ok && slot.generation == self.relay_slot.read().unwrap().generation;
             if token_ok {
                 let _ = self.assist_tx.try_send(filled[RELAY_HEADER_LEN..].to_vec());
                 return false;
@@ -2067,19 +2296,15 @@ impl MuxUdpSocket {
         if first == MAGIC_RELAY && len > RELAY_HEADER_LEN {
             let token_slice = &filled[1..RELAY_HEADER_LEN];
             let mut matched_peer: Option<SocketAddr> = None;
-            let mut need_rescue_flip = false;
+            let mut rescue_epoch = None;
 
             if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
                 let token_ok = alias
                     .armed_relay
                     .as_ref()
-                    .is_some_and(|r| r.session_token.as_slice() == token_slice);
+                    .is_some_and(|r| unwrap_v4_mapped(r.server_addr) == from && r.session_token.as_slice() == token_slice)
+                    && slot.generation == self.relay_slot.read().unwrap().generation;
                 if token_ok {
-                    self.last_quic_rx_ms.store(
-                        self.mux_origin.elapsed().as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                     let now = Instant::now();
                     let in_overlap = now < alias.rescue_guard_until
                         || alias
@@ -2087,13 +2312,13 @@ impl MuxUdpSocket {
                             .as_ref()
                             .is_some_and(|(_, until)| now < *until);
                     if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_overlap {
-                        need_rescue_flip = true;
+                        rescue_epoch = Some(alias.switch_count);
                     }
                     matched_peer = Some(alias.logical_peer);
                 }
             }
 
-            if need_rescue_flip {
+            if let Some(rescue_epoch) = rescue_epoch {
                 if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
                     let now = Instant::now();
                     let in_overlap = now < alias.rescue_guard_until
@@ -2101,13 +2326,14 @@ impl MuxUdpSocket {
                             .dual_send
                             .as_ref()
                             .is_some_and(|(_, until)| now < *until);
-                    if matches!(alias.active, PhysicalTarget::Direct(_)) && !in_overlap {
-                        if let Some(armed) = alias.armed_relay.clone() {
+                    if alias.switch_count == rescue_epoch && matches!(alias.active, PhysicalTarget::Direct(_)) && !in_overlap {
+                        if let Some(armed) = alias.armed_relay.clone().filter(|r|
+                            unwrap_v4_mapped(r.server_addr) == from && r.session_token.as_slice() == token_slice
+                                && slot.generation == self.relay_slot.read().unwrap().generation) {
                             alias.active = PhysicalTarget::UdpRelay(armed);
                             alias.dual_send = None;
                             alias.rescued_to_relay = true;
                             alias.switch_count = alias.switch_count.saturating_add(1);
-                            self.direct_confirmed.store(false, Ordering::Release);
                             self.path_epoch.fetch_add(1, Ordering::AcqRel);
                             tracing::warn!(
                                 logical_peer = %alias.logical_peer,
@@ -2121,7 +2347,10 @@ impl MuxUdpSocket {
 
             if matched_peer.is_none() {
                 matched_peer = self.relay.read().unwrap().as_ref().and_then(|route| {
-                    if token_slice == route.session_token.as_slice() {
+                    if token_slice == route.session_token.as_slice()
+                        && unwrap_v4_mapped(route.server_addr) == from
+                        && slot.generation == self.relay_slot.read().unwrap().generation
+                    {
                         Some(route.virtual_peer)
                     } else {
                         None
@@ -2145,10 +2374,10 @@ impl MuxUdpSocket {
             }
         }
 
-        // 4) Standard QUIC packet -> lock-light read + atomic rx timestamp
+        // 4) Logical address translation only. Quinn authenticates the payload after
+        // demux. Raw packets cannot confirm a Direct path, heal the alias, or reset
+        // the authenticated progress/blackhole watchdog.
         let mut effective_addr = from_raw;
-        let mut need_direct_heal = false;
-        let mut confirmed_direct_rx = false;
         if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
             let matches_direct = matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
                 || alias.known_direct == Some(from)
@@ -2156,54 +2385,8 @@ impl MuxUdpSocket {
                 || alias.known_direct_v6 == Some(from)
                 || alias.logical_peer == from;
             if matches_direct {
-                self.last_quic_rx_ms.store(
-                    self.mux_origin.elapsed().as_millis() as u64,
-                    Ordering::Relaxed,
-                );
-                self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                 effective_addr = normalize_target(slot.local_addr, alias.logical_peer);
-                if is_active_direct_socket
-                    && matches!(alias.active, PhysicalTarget::Direct(p) if p == from)
-                {
-                    confirmed_direct_rx = true;
-                }
-                if alias.rescued_to_relay && matches!(alias.active, PhysicalTarget::UdpRelay(_)) {
-                    need_direct_heal = true;
-                }
             }
-        }
-        if need_direct_heal {
-            if let Some(alias) = self.peer_alias.write().unwrap().as_mut() {
-                if alias.rescued_to_relay && matches!(alias.active, PhysicalTarget::UdpRelay(_)) {
-                    alias.active = PhysicalTarget::Direct(from);
-                    if is_usable_direct_addr(from) {
-                        alias.known_direct = Some(from);
-                        if from.is_ipv6() {
-                            alias.known_direct_v6 = Some(from);
-                        } else {
-                            alias.known_direct_v4 = Some(from);
-                        }
-                        push_known_direct_addr(
-                            &mut self.known_direct_candidates.write().unwrap(),
-                            from,
-                        );
-                    }
-                    alias.dual_send = None;
-                    alias.rescued_to_relay = false;
-                    alias.switch_count = alias.switch_count.saturating_add(1);
-                    self.path_epoch.fetch_add(1, Ordering::AcqRel);
-                    if is_active_direct_socket {
-                        confirmed_direct_rx = true;
-                    }
-                    tracing::info!(
-                        peer = %from,
-                        "Healed outbound alias back to Direct P2P after receiving live Direct QUIC traffic"
-                    );
-                }
-            }
-        }
-        if confirmed_direct_rx {
-            self.direct_confirmed.store(true, Ordering::Release);
         }
         *meta_out = RecvMeta {
             addr: effective_addr,
@@ -2557,12 +2740,6 @@ impl AsyncUdpSocket for MuxUdpSocket {
             while count < cap {
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some((from, data))) => {
-                        let unwrapped_from = unwrap_v4_mapped(from);
-                        if let Some(alias) = self.peer_alias.read().unwrap().as_ref() {
-                            if matches!(alias.active, PhysicalTarget::Direct(p) if p == unwrapped_from) {
-                                self.direct_confirmed.store(true, Ordering::Release);
-                            }
-                        }
                         let n = data.len().min(bufs[count].len());
                         bufs[count][..n].copy_from_slice(&data[..n]);
                         let addr = normalize_target(norm_local, from);
@@ -2595,11 +2772,6 @@ impl AsyncUdpSocket for MuxUdpSocket {
                             {
                                 *self.relay.write().unwrap() = None;
                             }
-                            self.last_quic_rx_ms.store(
-                                self.mux_origin.elapsed().as_millis() as u64,
-                                Ordering::Relaxed,
-                            );
-                            self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                             self.last_relay_rx_kind.store(RELAY_RX_WS, Ordering::Release);
                             let peer_target = self
                                 .peer_alias
@@ -2636,11 +2808,6 @@ impl AsyncUdpSocket for MuxUdpSocket {
                             if !masque_active {
                                 continue;
                             }
-                            self.last_quic_rx_ms.store(
-                                self.mux_origin.elapsed().as_millis() as u64,
-                                Ordering::Relaxed,
-                            );
-                            self.unanswered_since_ms_plus1.store(0, Ordering::Relaxed);
                             self.last_relay_rx_kind
                                 .store(RELAY_RX_MASQUE, Ordering::Release);
                             let peer_target = self
@@ -3290,13 +3457,13 @@ mod tests {
         use crate::masque_relay::{
             decode_connect_udp_request_headers, decode_qpack_headers,
             encode_connect_udp_response_frame, encode_h3_control_stream_init, masque_endpoint_config,
-            masque_server_config_self_signed, process_peer_uni_stream, read_h3_frame,
+            masque_server_config_self_signed_with_pin, process_peer_uni_stream, read_h3_frame,
             unwrap_masque_udp_datagram, wrap_masque_udp_datagram, MasqueRelayHandle,
             H3_FRAME_HEADERS,
         };
         use futures_util::future::poll_fn;
 
-        let server_cfg = masque_server_config_self_signed().unwrap();
+        let (server_cfg, server_pin) = masque_server_config_self_signed_with_pin().unwrap();
         let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_srv.set_nonblocking(true).unwrap();
         let server_addr = std_srv.local_addr().unwrap();
@@ -3355,13 +3522,14 @@ mod tests {
 
         let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
         let baseline = mux_sock.max_transmit_segments();
-        let handle = MasqueRelayHandle::connect(
+        let handle = MasqueRelayHandle::connect_with_relay_pin(
             server_addr,
             &server_addr.to_string(),
             [0x33; 16],
             'v',
             Duration::from_secs(3),
             Some(mux.masque_inbound_sender()),
+            Some(server_pin),
         )
         .await
         .unwrap();
@@ -3681,80 +3849,185 @@ mod tests {
         assert!(!mux_sock.try_rebind_plain_slot_on_rio_fallback().unwrap());
     }
 
+    fn process_fixture(mux: &MuxUdpSocket, slot: &SocketSlot, from: SocketAddr, mut data: Vec<u8>) -> bool {
+        let len = data.len();
+        mux.process_udp_packet(slot, from, &mut data, len, &mut RecvMeta::default())
+    }
+
     #[tokio::test]
-    async fn clear_relay_route_if_direct_confirmed_requires_inbound_quic_or_pong_on_active_direct() {
+    async fn direct_proof_requires_key_nonce_epoch_peer_and_current_socket_before_relay_release() {
         let (mux_sock, mux, _ch) = bind_mux_socket(0).unwrap();
         let relay = RelayRoute {
             server_addr: "127.0.0.1:3479".parse().unwrap(),
-            session_token: [0x55; 16],
-            virtual_peer: RELAY_VIRTUAL_PEER_V4,
+            session_token: [0x55; 16], virtual_peer: RELAY_VIRTUAL_PEER_V4,
         };
-        let peer_v4: SocketAddr = "198.51.100.10:41000".parse().unwrap();
-        let peer_v4_b: SocketAddr = "198.51.100.11:41001".parse().unwrap();
+        // TEST-NET addresses are passed only to the demux fixture; no packets sent.
+        let peer: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let other: SocketAddr = "192.0.2.11:41001".parse().unwrap();
+        let key = [0x42;32];
+        mux.set_probe_key(key);
+        mux.set_relay_route(Some(relay.clone()));
+        mux.set_logical_peer_alias(RELAY_VIRTUAL_PEER_V4, PhysicalTarget::UdpRelay(relay.clone()), Some(relay.clone()));
+        assert!(!mux.clear_relay_route_if_direct_confirmed());
+        let ep = mux.switch_alias_with_dual_send(PhysicalTarget::Direct(peer), Duration::from_millis(120));
+        let slot = mux.active_direct_slot();
+        // Reverse the old regression: arbitrary raw QUIC / invalid PONG must not confirm.
+        assert!(process_fixture(&mux_sock, &slot, peer, vec![0x40;40]));
+        let mut bad = vec![MAGIC_PROBE,0x02];
+        bad.resize(26,0xaa);
+        assert!(!process_fixture(&mux_sock, &slot, peer, bad));
+        assert!(!mux.clear_relay_route_if_direct_confirmed());
+
+        let ping = crate::connector::build_probe(0x01,[1;8],&key);
+        let pong = crate::connector::build_probe(0x02,[1;8],&key).to_vec();
+        assert!(!process_fixture(&mux_sock, &slot, peer, pong.clone()));
+        assert!(!mux.is_direct_confirmed(), "unsolicited valid PONG");
+        assert!(mux.track_direct_probe(&slot,peer,&ping).is_some());
+        assert!(!process_fixture(&mux_sock, &slot, other, pong.clone()));
+        assert!(!process_fixture(&mux_sock, &slot, peer, crate::connector::build_probe(0x02,[2;8],&key).to_vec()));
+        assert!(!process_fixture(&mux_sock, &slot, peer, crate::connector::build_probe(0x02,[1;8],&[9;32]).to_vec()));
+        assert!(!mux.is_direct_confirmed(), "wrong source, nonce or key");
+        assert!(!process_fixture(&mux_sock, &slot, peer, pong.clone()));
+        assert!(mux.direct_confirmed_for_switch(ep,peer).is_some());
+        let proof_time = mux.direct_confirmed_at().unwrap();
+        assert!(!process_fixture(&mux_sock, &slot, peer, pong.clone()));
+        assert_eq!(mux.direct_confirmed_at(),Some(proof_time), "replay must not refresh proof");
+        assert!(mux.clear_relay_route_if_direct_confirmed());
 
         mux.set_relay_route(Some(relay.clone()));
-        mux.set_logical_peer_alias(
-            RELAY_VIRTUAL_PEER_V4,
-            PhysicalTarget::UdpRelay(relay.clone()),
-            Some(relay.clone()),
-        );
-        // Active alias is still UdpRelay -> must NOT clear relay_route
-        assert!(!mux.clear_relay_route_if_direct_confirmed());
+        let ep2 = mux.switch_alias_with_dual_send(PhysicalTarget::Direct(other),Duration::ZERO);
+        let ping2 = crate::connector::build_probe(0x01,[3;8],&key);
+        let pong2 = crate::connector::build_probe(0x02,[3;8],&key).to_vec();
+        assert!(mux.track_direct_probe(&slot,other,&ping2).is_some());
+        // Same socket address is not enough: replace the actual socket incarnation.
+        let d = Arc::new(bind_aux_udp_socket().unwrap());
+        mux.promote_direct_socket(d).unwrap();
+        let current = mux.active_direct_slot();
+        assert_ne!(slot.generation,current.generation);
+        assert!(!process_fixture(&mux_sock,&slot,other,pong2.clone()));
+        assert!(!process_fixture(&mux_sock,&current,other,pong2));
+        assert!(!mux.is_direct_confirmed(), "old physical socket proof");
+        let ping3=crate::connector::build_probe(0x01,[4;8],&key);
+        assert!(mux.track_direct_probe(&current,other,&ping3).is_some());
+        assert!(!process_fixture(&mux_sock,&current,other,crate::connector::build_probe(0x02,[4;8],&key).to_vec()));
+        assert!(mux.direct_confirmed_for_switch(ep2,other).is_some());
+        let called=std::cell::Cell::new(false);
+        assert!(!mux.retire_relay_tunnels_for_confirmed_switch(ep,peer,true,||called.set(true)));
+        assert!(!called.get());
         assert!(mux.relay_route().is_some());
-
-        // Switch alias to Direct(peer_v4), still zero inbound direct packets -> must NOT clear
-        mux.switch_alias_with_dual_send(
-            PhysicalTarget::Direct(peer_v4),
-            Duration::from_millis(120),
-        );
-        assert!(!mux.clear_relay_route_if_direct_confirmed());
-        assert!(mux.relay_route().is_some());
-
-        // Inbound 0x03 relay packet must NOT count as direct confirmation
-        let slot = mux.relay_socket_slot();
-        let mut relay_pkt = vec![MAGIC_RELAY];
-        relay_pkt.extend_from_slice(&relay.session_token);
-        relay_pkt.extend_from_slice(b"\x40relay");
-        let rlen = relay_pkt.len();
-        let mut meta = RecvMeta::default();
-        assert!(mux_sock.process_udp_packet(&slot, relay.server_addr, &mut relay_pkt, rlen, &mut meta));
-        assert!(!mux.clear_relay_route_if_direct_confirmed());
-        assert!(mux.relay_route().is_some());
-
-        // Inbound PROBE_PONG from active Direct peer_v4 confirms direct path!
-        let mut pong = vec![MAGIC_PROBE, 0x02];
-        pong.resize(26, 0xAA);
-        let plen = pong.len();
-        assert!(!mux_sock.process_udp_packet(&slot, peer_v4, &mut pong, plen, &mut meta));
-        assert!(mux.clear_relay_route_if_direct_confirmed());
+        assert!(mux.retire_relay_tunnels_for_confirmed_switch(ep2,other,true,||called.set(true)));
+        assert!(called.get());
         assert!(mux.relay_route().is_none());
+    }
 
-        // Re-arm relay, promote dedicated direct_slot, and switch to peer_v4_b -> must reset confirmation
+    #[tokio::test]
+    async fn direct_raw_or_replayed_probe_cannot_heal_rescue_or_mask_missing_quic_progress() {
+        let (mux_sock,mux,_ch)=bind_mux_socket(0).unwrap();
+        let peer:SocketAddr="192.0.2.21:40200".parse().unwrap();
+        let relay=RelayRoute {server_addr:"127.0.0.1:3479".parse().unwrap(),session_token:[7;16],virtual_peer:RELAY_VIRTUAL_PEER_V4};
+        mux.set_logical_peer_alias(peer,PhysicalTarget::Direct(peer),Some(relay.clone()));
         mux.set_relay_route(Some(relay.clone()));
-        let direct_sock = Arc::new(bind_aux_udp_socket().unwrap());
-        let direct_local = mux.promote_direct_socket(direct_sock).unwrap();
-        mux.switch_alias_with_dual_send(
-            PhysicalTarget::Direct(peer_v4_b),
-            Duration::from_millis(120),
-        );
-        assert!(!mux.clear_relay_route_if_direct_confirmed());
+        mux.mark_outbound_tx();
+        let outstanding=mux.unanswered_since_ms_plus1.load(Ordering::Acquire);
+        assert!(outstanding>0);
+        let slot=mux.relay_socket_slot();
+        let mut relay_pkt=vec![MAGIC_RELAY]; relay_pkt.extend_from_slice(&relay.session_token); relay_pkt.extend_from_slice(b"\x40fixture");
+        // Right token from wrong source is rejected as relay; no route flip.
+        let _=process_fixture(&mux_sock,&slot,peer,relay_pkt.clone());
+        assert!(matches!(mux.alias_snapshot().unwrap().active,PhysicalTarget::Direct(_)));
+        let mut wrong_token=relay_pkt.clone(); wrong_token[1]^=1;
+        let _=process_fixture(&mux_sock,&slot,relay.server_addr,wrong_token);
+        assert!(matches!(mux.alias_snapshot().unwrap().active,PhysicalTarget::Direct(_)));
+        // Legitimate already-authorized relay endpoint retains compatible unilateral rescue.
+        assert!(process_fixture(&mux_sock,&slot,relay.server_addr,relay_pkt));
+        assert!(matches!(mux.alias_snapshot().unwrap().active,PhysicalTarget::UdpRelay(_)));
+        let epoch=mux.path_epoch();
+        assert!(process_fixture(&mux_sock,&slot,peer,vec![0x40;40]));
+        assert!(matches!(mux.alias_snapshot().unwrap().active,PhysicalTarget::UdpRelay(_)));
+        assert_eq!(mux.path_epoch(),epoch);
+        assert_eq!(mux.unanswered_since_ms_plus1.load(Ordering::Acquire),outstanding);
+        let mut stats=quinn::ConnectionStats::default();
+        stats.udp_rx.datagrams=99;
+        mux.observe_authenticated_quic_progress(&stats);
+        assert_eq!(mux.unanswered_since_ms_plus1.load(Ordering::Acquire),outstanding);
+        stats.frame_rx.acks=1;
+        mux.observe_authenticated_quic_progress(&stats);
+        assert_eq!(mux.unanswered_since_ms_plus1.load(Ordering::Acquire),0);
+        // Explicit authenticated promotion is still available, only raw auto-heal is removed.
+        mux.set_probe_key([3;32]);
+        let ep=mux.switch_alias_with_dual_send(PhysicalTarget::Direct(peer),Duration::ZERO);
+        assert!(mux.track_direct_probe(&slot,peer,&crate::connector::build_probe(0x01,[5;8],&[3;32])).is_some());
+        let _=process_fixture(&mux_sock,&slot,peer,crate::connector::build_probe(0x02,[5;8],&[3;32]).to_vec());
+        assert!(mux.direct_confirmed_for_switch(ep,peer).is_some());
+    }
 
-        // Direct QUIC packet arriving on the OLD relay_slot must NOT confirm when direct_slot is active
-        let mut quic_pkt = vec![0x40u8; 40];
-        let qlen = quic_pkt.len();
-        assert!(mux_sock.process_udp_packet(&slot, peer_v4_b, &mut quic_pkt, qlen, &mut meta));
-        assert!(
-            !mux.clear_relay_route_if_direct_confirmed(),
-            "old relay_slot packet must not confirm newly promoted direct_slot"
-        );
-        assert!(mux.relay_route().is_some());
+    #[test]
+    fn expired_or_prior_path_probes_cannot_be_reused() {
+        let mut p=DirectProofState{key:Some([1;32]),..Default::default()};
+        let stamp=DirectStamp{switch_count:1,slot:1,peer:"192.0.2.1:42000".parse().unwrap()};
+        let now=Instant::now();
+        let ping=crate::connector::build_probe(0x01,[1;8],&[1;32]);
+        let pong=crate::connector::build_probe(0x02,[1;8],&[1;32]);
+        assert!(p.track(stamp,&ping,now).is_some());
+        assert!(!p.confirm(DirectStamp{switch_count:2,..stamp},&pong,now));
+        assert!(!p.confirm(DirectStamp{slot:2,..stamp},&pong,now));
+        assert!(!p.confirm(stamp,&pong,now+DIRECT_PROBE_TTL+Duration::from_millis(1)));
+        assert!(p.confirmation_at(stamp).is_none());
+    }
 
-        // Direct QUIC packet arriving on the active direct_slot from peer_v4_b DOES confirm!
-        let d_slot = mux.active_direct_slot();
-        assert_eq!(d_slot.local_addr, direct_local);
-        assert!(mux_sock.process_udp_packet(&d_slot, peer_v4_b, &mut quic_pkt, qlen, &mut meta));
-        assert!(mux.clear_relay_route_if_direct_confirmed());
-        assert!(mux.relay_route().is_none());
+    #[test]
+    fn failed_direct_send_cancels_only_its_own_pending_challenge() {
+        let mut proof=DirectProofState{key:Some([1;32]),..Default::default()};
+        let stamp=DirectStamp{switch_count:1,slot:1,peer:"192.0.2.1:42000".parse().unwrap()};
+        let now=Instant::now();
+        let ping=crate::connector::build_probe(0x01,[1;8],&[1;32]);
+        let pong=crate::connector::build_probe(0x02,[1;8],&[1;32]);
+        let failed=proof.track(stamp,&ping,now).unwrap();
+        assert!(proof.track(stamp,&ping,now).is_none(), "a duplicate cannot replace the first challenge");
+        proof.cancel(failed);
+        assert!(!proof.confirm(stamp,&pong,now));
+        let sent=proof.track(stamp,&ping,now+Duration::from_millis(1)).unwrap();
+        assert!(sent.sent>failed.sent);
+        proof.cancel(failed);
+        assert!(proof.confirm(stamp,&pong,now+Duration::from_millis(2)));
+    }
+
+    #[tokio::test]
+    async fn qad_echo_requires_registered_token_source_current_socket_and_fresh_receipt() {
+        let (mux_sock,mux,_ch)=bind_mux_socket(0).unwrap();
+        let relay:SocketAddr="127.0.0.1:3479".parse().unwrap();
+        let wrong_source:SocketAddr="127.0.0.1:3480".parse().unwrap();
+        let token=[8;16];
+        let observed="192.0.2.55:44000".parse().unwrap();
+        let old=mux.relay_socket_slot();
+        let echo=build_relay_qad_echo(&token,observed);
+        assert!(!process_fixture(&mux_sock,&old,relay,echo.clone()));
+        assert_eq!(mux.relay_observed_addr(),None);
+        {
+            let mut q=mux.relay_qad.lock().unwrap();
+            q.track(relay,token,old.generation,Instant::now());
+        }
+        assert!(!process_fixture(&mux_sock,&old,wrong_source,echo.clone()));
+        assert!(!process_fixture(&mux_sock,&old,relay,build_relay_qad_echo(&[9;16],observed)));
+        assert_eq!(mux.relay_observed_addr(),None);
+        assert!(!process_fixture(&mux_sock,&old,relay,echo.clone()));
+        assert_eq!(mux.relay_observed_addr(),Some(observed));
+        let fake="192.0.2.56:44001".parse().unwrap();
+        assert!(!process_fixture(&mux_sock,&old,relay,build_relay_qad_echo(&token,fake)));
+        assert_eq!(mux.relay_observed_addr(),Some(observed), "consumed receipt does not replay");
+        mux.relay_qad.lock().unwrap().track(relay,token,old.generation,Instant::now());
+        mux.rebind_sockets_for_handover().unwrap();
+        let current=mux.relay_socket_slot();
+        assert_ne!(current.generation,old.generation);
+        assert!(!process_fixture(&mux_sock,&old,relay,echo.clone()));
+        assert!(!process_fixture(&mux_sock,&current,relay,echo.clone()));
+        assert_eq!(mux.relay_observed_addr(),None);
+        mux.relay_qad.lock().unwrap().track(relay,token,current.generation,Instant::now()-QAD_REPLY_TTL-Duration::from_millis(1));
+        assert!(!process_fixture(&mux_sock,&current,relay,echo.clone()));
+        assert_eq!(mux.relay_observed_addr(),None);
+        mux.relay_qad.lock().unwrap().track(relay,token,current.generation,Instant::now());
+        assert!(!process_fixture(&mux_sock,&current,relay,echo));
+        assert_eq!(mux.relay_observed_addr(),Some(observed));
     }
 
     #[tokio::test]
@@ -3803,7 +4076,8 @@ mod tests {
     async fn rebind_sockets_for_handover_clears_stale_relay_qad_addr() {
         let (_sock, mux, _ch) = bind_mux_socket(0).unwrap();
         let pre_handover_pub: SocketAddr = "203.0.113.55:44330".parse().unwrap();
-        *mux.relay_qad_addr.write().unwrap() = Some(pre_handover_pub);
+        let generation = mux.relay_socket_slot().generation;
+        mux.relay_qad.lock().unwrap().observation = Some((generation, pre_handover_pub));
         assert_eq!(mux.relay_observed_addr(), Some(pre_handover_pub));
 
         let new_local = mux.rebind_sockets_for_handover().unwrap();

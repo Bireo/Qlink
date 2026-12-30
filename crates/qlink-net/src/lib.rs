@@ -25,6 +25,7 @@ pub mod qlog;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+pub mod update_trust;
 pub mod win_rio;
 
 pub use bytes;

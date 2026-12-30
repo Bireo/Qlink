@@ -78,6 +78,7 @@ pub struct BoundHub {
     pub stun_addr: SocketAddr,
     pub relay_addr: SocketAddr,
     pub masque_addr: Option<SocketAddr>,
+    pub masque_pin: Option<qlink_net::masque_relay::MasqueRelayPin>,
 }
 
 #[derive(Clone)]
@@ -946,6 +947,7 @@ pub struct HubState {
     public_stun_secondary_addr: String,
     public_relay_udp_addr: String,
     public_masque_addr: String,
+    public_masque_pin: Option<qlink_net::masque_relay::MasqueRelayPin>,
     cf_relay_ws_url: String,
     cf_relay_hmac_secret: String,
     telemetry: ConnectTelemetryStore,
@@ -1346,9 +1348,18 @@ pub async fn start_hub_with_security(
         },
         None => None,
     };
-    let masque_addr = masque_bound.as_ref().map(|(_, addr)| *addr);
+    // Generate/load the actual listener TLS identity exactly once, before any
+    // grant can advertise its key. A public address override does not mint a
+    // pretend pin when there is no local listener.
+    let masque_bound = masque_bound.map(|(sock, addr)| {
+        let identity = masque::load_server_identity_from_env()?;
+        Ok::<_, anyhow::Error>((sock, addr, identity))
+    }).transpose()?;
+    let masque_addr = masque_bound.as_ref().map(|(_, addr, _)| *addr);
     let public_masque_addr =
         masque::resolve_public_masque_addr(&sanitized_public_host, masque_addr);
+    let public_masque_pin = masque_bound.as_ref().map(|(_, _, identity)| identity.pin.clone());
+    let bound_masque_pin = public_masque_pin.clone();
     let state = Arc::new(HubState {
         hosts: RwLock::new(HashMap::new()),
         mobile_presence: RwLock::new(HashMap::new()),
@@ -1369,6 +1380,7 @@ pub async fn start_hub_with_security(
         public_stun_secondary_addr,
         public_relay_udp_addr: format_host_port(&sanitized_public_host, relay_addr.port()),
         public_masque_addr,
+        public_masque_pin,
         cf_relay_ws_url: std::env::var("QLINK_CF_RELAY_WS_URL")
             .unwrap_or_default()
             .trim()
@@ -1405,8 +1417,8 @@ pub async fn start_hub_with_security(
         tokio::spawn(run_relay_server(Arc::new(rv6), state.clone()));
     }
     let masque_handle = match masque_bound {
-        Some((udp_sock, local_addr)) => {
-            Some(masque::start_masque_server_on_socket(udp_sock, local_addr, state.clone())?)
+        Some((udp_sock, local_addr, identity)) => {
+            Some(masque::start_masque_server_on_socket(udp_sock, local_addr, state.clone(), identity)?)
         }
         None => None,
     };
@@ -1638,6 +1650,7 @@ pub async fn start_hub_with_security(
             stun_addr,
             relay_addr,
             masque_addr,
+            masque_pin: bound_masque_pin,
         },
         handle,
     ))
@@ -4675,6 +4688,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         now_secs,
                         cf_relay_cap_kbps(),
                     );
+                    let (masque_pin_version, masque_pin) = if allow_pure_relay && !state.public_masque_addr.is_empty() {
+                        state.public_masque_pin.as_ref().map(|p| p.to_grant_fields()).unwrap_or_default()
+                    } else { (0, Vec::new()) };
                     let base_grant = RelayGrant {
                         relay_udp_addr: if allow_pure_relay || state.bgp_assist_enabled {
                             state.public_relay_udp_addr.clone()
@@ -4691,6 +4707,8 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         } else {
                             String::new()
                         },
+                        relay_masque_pin_version: masque_pin_version,
+                        relay_masque_pin: masque_pin,
                     };
                     let mut h_grant = base_grant.clone();
                     h_grant.relay_tls_addr = host_cf_url;
@@ -4755,6 +4773,16 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     if !state.accounts.allow_cf_relay() {
                         viewer_grant.relay_tls_addr.clear();
                         host_grant.relay_tls_addr.clear();
+                    }
+                    // If permission changed while the Host was deciding, do not
+                    // advertise a now-disabled MASQUE endpoint or its grant pin.
+                    if !allow_pure_relay {
+                        viewer_grant.relay_masque_addr.clear();
+                        viewer_grant.relay_masque_pin_version = 0;
+                        viewer_grant.relay_masque_pin.clear();
+                        host_grant.relay_masque_addr.clear();
+                        host_grant.relay_masque_pin_version = 0;
+                        host_grant.relay_masque_pin.clear();
                     }
                     let has_cf_grant = !viewer_grant.relay_tls_addr.is_empty()
                         && !host_grant.relay_tls_addr.is_empty();

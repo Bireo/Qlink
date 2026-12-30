@@ -22,6 +22,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
@@ -31,6 +33,11 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.security.KeyFactory
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
@@ -38,6 +45,8 @@ data class UpdatePlatformAsset(
     val url: String = "",
     val sha256: String = "",
     val size: Long = 0L,
+    val minVersion: String = "",
+    val signatureHex: String = "",
 )
 
 data class UpdateManifest(
@@ -69,6 +78,70 @@ sealed class ApkInstallLaunchResult {
 }
 
 object AppUpdater {
+    internal const val MANUAL_UPDATE = "更新未通过可信发布校验，已保留当前版本和数据。请从 GitHub 官方 Releases 人工核验。"
+    private const val RELEASE_ROOT_METADATA = "io.qlink.update.ROOT_PUBLIC_KEY"
+    private const val MAX_UPDATE_BYTES = 8L * 1024L * 1024L * 1024L
+    private const val MIN_UPDATE_BYTES = 100_000L
+    private val updateAttempt = AtomicLong(0)
+    private val downloadMutex = Mutex()
+    private val authorizedApk = AtomicReference<AuthorizedApk?>(null)
+    private data class AuthorizedApk(val attempt: Long, val path: String, val proof: VerifiedAndroidUpdate)
+    internal data class VerifiedAndroidUpdate(val version: String, val fileName: String, val url: String, val sha256: String, val size: Long)
+    private data class StrictVersion(val core: List<Int>, val rank: Int, val dev: Boolean)
+
+    private fun strictVersion(raw: String): StrictVersion? {
+        val clean = raw.trim().removePrefix("v").removePrefix("V")
+        val match = Regex("(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})(-dev([1-9][0-9]{0,8})?)?").matchEntire(clean) ?: return null
+        val fields = (1..3).map { match.groupValues[it].toInt() }
+        val dev = match.groupValues[4].isNotEmpty()
+        return StrictVersion(fields, if (dev) match.groupValues[5].toIntOrNull() ?: 0 else Int.MAX_VALUE, dev)
+    }
+    private fun strictCompare(a: StrictVersion, b: StrictVersion): Int {
+        for (i in 0..2) if (a.core[i] != b.core[i]) return a.core[i].compareTo(b.core[i])
+        return a.rank.compareTo(b.rank)
+    }
+    private fun String.hasHexLength(n: Int) = length == n && all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    private fun String.hexBytes() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    // The trust anchor MUST come from the signed installed APK's manifest;
+    // never learn it from an update server or an untrusted download.
+    private fun embeddedReleaseRoot(context: Context): String? = runCatching {
+        @Suppress("DEPRECATION")
+        context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+            .metaData?.getString(RELEASE_ROOT_METADATA)
+    }.getOrNull()
+    private fun trustedCurrentVersion(context: Context): String = runCatching {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+    }.getOrDefault("")
+
+    // Uses the existing Qlink offline Ed25519 manifest tuple. Provider support
+    // varies on older Android; no provider/key/valid signature means manual only.
+    internal fun verifyReleaseProof(asset: UpdatePlatformAsset, manifestVersion: String, currentVersion: String,
+                                    channel: String, rootHex: String?): VerifiedAndroidUpdate? {
+        val current = strictVersion(currentVersion) ?: return null
+        val target = strictVersion(manifestVersion) ?: return null
+        val minimum = strictVersion(asset.minVersion) ?: return null
+        if (channel !in setOf("prod", "dev") || current.dev != (channel == "dev") || target.dev != current.dev
+            || strictCompare(target, current) <= 0 || strictCompare(current, minimum) < 0 || strictCompare(target, minimum) < 0) return null
+        val version = manifestVersion.trim().removePrefix("v").removePrefix("V")
+        val prefix = if (channel == "dev") "Qlink-Dev" else "Qlink"
+        val name = "$prefix-Android-$version.apk"
+        val exact = "https://github.com/Bireo/Qlink/releases/download/v$version/$name"
+        val latest = "https://github.com/Bireo/Qlink/releases/latest/download/$name"
+        if ((asset.url != exact && !(channel == "prod" && asset.url == latest))
+            || asset.size !in MIN_UPDATE_BYTES..MAX_UPDATE_BYTES || !asset.sha256.hasHexLength(64)
+            || !asset.signatureHex.hasHexLength(128) || rootHex?.hasHexLength(64) != true) return null
+        val root = rootHex ?: return null
+        val sha = asset.sha256.lowercase(Locale.ROOT)
+        val authorized = runCatching {
+            val key = KeyFactory.getInstance("Ed25519").generatePublic(X509EncodedKeySpec("302a300506032b6570032100".hexBytes() + root.hexBytes()))
+            val signed = "QLINK-UPDATE-V2\n${manifestVersion.trim()}\n$name\n$sha\n${asset.minVersion.trim()}".toByteArray(Charsets.UTF_8)
+            Signature.getInstance("Ed25519").run { initVerify(key); update(signed); verify(asset.signatureHex.hexBytes()) }
+        }.getOrDefault(false)
+        return if (authorized) VerifiedAndroidUpdate(version, name, exact, sha, asset.size) else null
+    }
+
     private const val UPDATES_SUBDIR = "updates"
     private const val MAX_REDIRECTS = 5
     private const val MAX_DOWNLOAD_RETRIES = 3
@@ -206,8 +279,9 @@ object AppUpdater {
         val version = obj.optString("version", "").trim()
         if (version.isEmpty()) return null
         val notes = obj.optString("notes", "").trim().ifEmpty { "性能优化与体验升级" }
-        val mandatory = obj.optBoolean("mandatory", false)
-        val androidObj = obj.optJSONObject("android")
+        // The existing signature tuple does not sign mandatory/notes metadata.
+        val mandatory = false
+        val androidObj = obj.optJSONObject("platforms")?.optJSONObject("android") ?: obj.optJSONObject("android")
         val rawUrl = androidObj?.optString("url", "")?.trim().orEmpty()
         if (
             requireOfficialProdUrl &&
@@ -222,12 +296,14 @@ object AppUpdater {
             return null
         }
         val sha256 = androidObj?.optString("sha256", "")?.trim().orEmpty()
-        val size = androidObj?.optLong("size", 0L)?.coerceAtLeast(0L) ?: 0L
+        val size = (androidObj?.opt("size") as? Number)?.let { n -> n.toLong().takeIf { n.toDouble() == it.toDouble() && it >= 0L } } ?: 0L
         return UpdateManifest(
             version = version,
             notes = notes,
             mandatory = mandatory,
-            android = UpdatePlatformAsset(url = resolvedUrl, sha256 = sha256, size = size),
+            android = UpdatePlatformAsset(url = resolvedUrl, sha256 = sha256, size = size,
+                minVersion = obj.optString("min_version", "").trim(),
+                signatureHex = androidObj?.optString("ed25519_sig", "")?.trim()?.ifEmpty { obj.optString("ed25519_sig", "").trim() } ?: obj.optString("ed25519_sig", "").trim()),
         )
     }
 
@@ -403,6 +479,7 @@ object AppUpdater {
                     rangeEndBytes = PROBE_RANGE_BYTES,
                     connectionClose = true,
                     activeConnRef = activeConn,
+                    strictArtifact = true,
                     isCancelled = { job?.isActive == false },
                 )
                 try {
@@ -437,6 +514,15 @@ object AppUpdater {
         }
     }
 
+    internal fun isAllowedArtifactTransport(raw: String): Boolean = runCatching {
+        val u = URL(raw)
+        if (u.protocol != "https" || u.userInfo != null || (u.port != -1 && u.port != 443)) return@runCatching false
+        val host = u.host.lowercase(Locale.ROOT)
+        if (host == "github.com") return@runCatching u.path.startsWith("/Bireo/Qlink/releases/")
+        host in setOf("objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com") ||
+            GITHUB_MIRROR_PREFIXES.any { URL(it).host.equals(host, ignoreCase = true) }
+    }.getOrDefault(false)
+
     private fun openFollowedConnection(
         initialUrl: String,
         connectTimeoutMs: Int,
@@ -445,10 +531,12 @@ object AppUpdater {
         rangeEndBytes: Long? = null,
         connectionClose: Boolean = false,
         activeConnRef: AtomicReference<HttpURLConnection?>? = null,
+        strictArtifact: Boolean = false,
         isCancelled: () -> Boolean = { false },
     ): HttpURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
+            if (strictArtifact && !isAllowedArtifactTransport(currentUrl)) throw IllegalStateException(MANUAL_UPDATE)
             if (isCancelled()) throw CancellationException("Request cancelled")
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -495,24 +583,36 @@ object AppUpdater {
         asset: UpdatePlatformAsset,
         version: String,
         onState: (UpdateDownloadState) -> Unit,
-    ): File = withContext(Dispatchers.IO) {
-        val safeVer = version.replace(Regex("[^0-9A-Za-z._-]"), "_")
+    ): File = withContext(Dispatchers.IO) { downloadMutex.withLock {
+        val attempt = updateAttempt.incrementAndGet()
+        authorizedApk.set(null)
+        val proof = verifyReleaseProof(asset, version, trustedCurrentVersion(context), BuildConfig.QLINK_CHANNEL,
+            embeddedReleaseRoot(context)) ?: throw IllegalStateException(MANUAL_UPDATE)
         val updatesDir = File(context.cacheDir, UPDATES_SUBDIR).apply { mkdirs() }
-        // Clean stale APK files from previous update attempts
-        updatesDir.listFiles()?.forEach { f ->
-            if (f.isFile && !f.name.startsWith("Qlink-Android-$safeVer")) {
-                runCatching { f.delete() }
+        // A different signed digest is a different cache artifact. Do not erase
+        // an APK which may still be read by the OS installer from a prior handoff.
+        val cacheName = proof.fileName.removeSuffix(".apk") + "-" + proof.sha256 + ".apk"
+        val finalFile = File(updatesDir, cacheName)
+        val partFile = File(updatesDir, cacheName + ".part")
+        fun acceptVerifiedFile(file: File): File {
+            if (updateAttempt.get() != attempt || file.length() != proof.size || !computeSha256Hex(file).equals(proof.sha256, true))
+                throw IllegalStateException(MANUAL_UPDATE)
+            preflightVerifyApk(context, file, proof.version)?.let { throw IllegalStateException(it) }
+            val receipt = AuthorizedApk(attempt, file.canonicalPath, proof)
+            authorizedApk.set(receipt)
+            if (updateAttempt.get() != attempt) {
+                authorizedApk.compareAndSet(receipt, null)
+                throw IllegalStateException(MANUAL_UPDATE)
             }
+            return file
         }
-        val finalFile = File(updatesDir, "Qlink-Android-$safeVer.apk")
-        val partFile = File(updatesDir, "Qlink-Android-$safeVer.apk.part")
 
         // Reuse already-downloaded APK when SHA-256 matches
-        if (finalFile.isFile && finalFile.length() > 0L && asset.sha256.isNotBlank()) {
+        if (finalFile.isFile && finalFile.length() == proof.size) {
             onState(UpdateDownloadState.Verifying)
             val existingHash = computeSha256Hex(finalFile)
-            if (existingHash.equals(asset.sha256.trim(), ignoreCase = true)) {
-                return@withContext finalFile
+            if (existingHash.equals(proof.sha256, ignoreCase = true)) {
+                return@withContext acceptVerifiedFile(finalFile)
             }
             runCatching { finalFile.delete() }
         }
@@ -522,9 +622,9 @@ object AppUpdater {
         onState(UpdateDownloadState.Downloading(initialShownBytes, asset.size.coerceAtLeast(0L)))
 
         // Run parallel 2.5s 64 KiB Range probe on Direct GitHub + top 3 mirrors, then rank routes
-        val probeResults = probeDownloadRoutes(asset.url)
-        val rankedRoutes = rankDownloadRoutes(asset.url, probeResults)
-            .ifEmpty { listOf(asset.url) }
+        val probeResults = probeDownloadRoutes(proof.url)
+        val rankedRoutes = rankDownloadRoutes(proof.url, probeResults)
+            .ifEmpty { listOf(proof.url) }
 
         var lastError: Throwable? = null
         val singleRouteMode = rankedRoutes.size == 1
@@ -567,6 +667,7 @@ object AppUpdater {
                         readTimeoutMs = if (hasNextRoute) 10_000 else 45_000,
                         rangeStartBytes = resumeOffset,
                         activeConnRef = activeConn,
+                        strictArtifact = true,
                         isCancelled = { job?.isActive == false },
                     )
                     val code = conn.responseCode
@@ -596,11 +697,9 @@ object AppUpdater {
                     wasResumed = isResumed
                     val baseOffset = if (isResumed) resumeOffset else 0L
                     val respLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
-                    val totalLen = when {
-                        isResumed && respLen > 0L -> baseOffset + respLen
-                        !isResumed && respLen > 0L -> respLen
-                        else -> asset.size.coerceAtLeast(0L)
-                    }
+                    if (baseOffset > proof.size || (respLen > 0L && respLen != proof.size - baseOffset))
+                        throw IllegalStateException(MANUAL_UPDATE)
+                    val totalLen = proof.size
                     var downloaded = baseOffset
                     var routeBytes = 0L
                     val routeStartMs = System.nanoTime() / 1_000_000L
@@ -616,6 +715,7 @@ object AppUpdater {
                                 currentCoroutineContext().ensureActive()
                                 val read = input.read(buf)
                                 if (read < 0) break
+                                if (downloaded > proof.size - read || updateAttempt.get() != attempt) throw IllegalStateException(MANUAL_UPDATE)
                                 output.write(buf, 0, read)
                                 downloaded += read
                                 routeBytes += read
@@ -660,14 +760,12 @@ object AppUpdater {
                         runCatching { partFile.delete() }
                         throw IllegalStateException("下载的安装包为空")
                     }
-                    if (asset.size > 0L && downloaded < asset.size) {
-                        throw IllegalStateException("下载中断（仅完成 ${formatByteSize(downloaded)} / ${formatByteSize(asset.size)}）")
-                    }
+                    if (downloaded != proof.size) throw IllegalStateException(MANUAL_UPDATE)
 
                     onState(UpdateDownloadState.Verifying)
                     val actualHash = computeSha256Hex(partFile)
-                    val expectedHash = asset.sha256.trim()
-                    if (expectedHash.isNotEmpty() && !actualHash.equals(expectedHash, ignoreCase = true)) {
+                    val expectedHash = proof.sha256
+                    if (!actualHash.equals(expectedHash, ignoreCase = true)) {
                         runCatching { partFile.delete() }
                         if (!hasNextRoute && wasResumed && !retriedCleanSha) {
                             retriedCleanSha = true
@@ -682,7 +780,7 @@ object AppUpdater {
                         partFile.copyTo(finalFile, overwrite = true)
                         runCatching { partFile.delete() }
                     }
-                    return@withContext finalFile
+                    return@withContext acceptVerifiedFile(finalFile)
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     lastError = t
@@ -702,7 +800,7 @@ object AppUpdater {
             }
         }
         throw (lastError ?: IllegalStateException("下载更新失败，请检查网络后重试"))
-    }
+    } }
 
     private fun computeSha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -753,7 +851,7 @@ object AppUpdater {
         }.toSet()
     }
 
-    private fun preflightVerifyApk(context: Context, apkFile: File): String? {
+    private fun preflightVerifyApk(context: Context, apkFile: File, expectedVersion: String): String? {
         val pm = context.packageManager
         val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
@@ -767,19 +865,24 @@ object AppUpdater {
         if (archiveInfo.packageName != context.packageName) {
             return "安装包渠道不匹配（包名 ${archiveInfo.packageName} != ${context.packageName}），请下载对应渠道安装包"
         }
+        val archiveVersion = archiveInfo.versionName.orEmpty().trim().removePrefix("v").removePrefix("V")
+        if (archiveVersion != expectedVersion) return MANUAL_UPDATE
         @Suppress("DEPRECATION")
-        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, sigFlag) }.getOrNull()
-        if (installedInfo != null) {
-            val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installedInfo.longVersionCode else @Suppress("DEPRECATION") installedInfo.versionCode.toLong()
-            val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
-            if (archiveCode < installedCode) {
-                return "下载的安装包版本代码 ($archiveCode) 低于当前已安装版本 ($installedCode)，无法覆盖安装"
-            }
-            val installedCerts = signingCertSha256Set(installedInfo)
-            val archiveCerts = signingCertSha256Set(archiveInfo)
-            if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() && installedCerts.intersect(archiveCerts).isEmpty()) {
-                return "新版本签名证书与当前旧测试版不同，请先卸载当前旧版后再安装新版（此后更新可无缝覆盖安装）"
-            }
+        val installedInfo = runCatching { pm.getPackageInfo(context.packageName, sigFlag) }.getOrNull() ?: return MANUAL_UPDATE
+        val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installedInfo.longVersionCode else @Suppress("DEPRECATION") installedInfo.versionCode.toLong()
+        val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
+        if (archiveCode < installedCode) return MANUAL_UPDATE
+        fun currentSigners(info: PackageInfo): Set<String> {
+            val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.signingInfo?.apkContentsSigners else @Suppress("DEPRECATION") info.signatures
+            return sigs.orEmpty().map { sig -> MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02x".format(it) } }.toSet()
+        }
+        val installedCurrent = currentSigners(installedInfo)
+        val archiveCurrent = currentSigners(archiveInfo)
+        val validLineage = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && installedCurrent.size == 1 && archiveCurrent.size == 1
+            && archiveInfo.signingInfo?.hasPastSigningCertificates() == true
+            && signingCertSha256Set(archiveInfo).containsAll(installedCurrent + archiveCurrent)
+        if (installedCurrent.isEmpty() || archiveCurrent.isEmpty() || (installedCurrent != archiveCurrent && !validLineage)) {
+            return "安装包签名与当前版本不兼容。请保留旧版和数据，不要卸载；从 GitHub 官方 Releases 人工核验。"
         }
         return null
     }
@@ -788,9 +891,15 @@ object AppUpdater {
         if (!apkFile.isFile || apkFile.length() <= 0L) {
             return ApkInstallLaunchResult.Failed("安装包文件不存在，请重新下载")
         }
-        preflightVerifyApk(context, apkFile)?.let { reason ->
-            return ApkInstallLaunchResult.Failed(reason)
+        // Revalidate the exact in-process publisher-authorized file before OS handoff.
+        val authorization = authorizedApk.get()
+        if (authorization == null || authorization.attempt != updateAttempt.get() || !runCatching { apkFile.canonicalPath == authorization.path
+                && apkFile.length() == authorization.proof.size
+                && computeSha256Hex(apkFile).equals(authorization.proof.sha256, true)
+                && isNewerVersion(authorization.proof.version, trustedCurrentVersion(context)) }.getOrDefault(false)) {
+            return ApkInstallLaunchResult.Failed(MANUAL_UPDATE)
         }
+        preflightVerifyApk(context, apkFile, authorization.proof.version)?.let { reason -> return ApkInstallLaunchResult.Failed(reason) }
         if (!canInstallPackages(context)) {
             return ApkInstallLaunchResult.NeedsUnknownSourcesPermission
         }

@@ -462,6 +462,9 @@ private struct PtyViewIdentity {
     }
 }
 
+typealias ScopedMicGenerationControl = (OpaquePointer, UInt64, UInt64, UInt64, Bool) -> Int32
+typealias ScopedMicGenerationWriter = (OpaquePointer, UnsafePointer<Int16>, Int, UInt64, UInt64, UInt64) -> Int32
+
 /// One native desktop transport captured at CONNECTED, never looked up from a later
 /// bridge state. Revocation fences outstanding feedback before client destruction;
 /// native scoped APIs also compare the immutable request epoch and transport attempt.
@@ -470,6 +473,11 @@ final class DesktopMediaLane: @unchecked Sendable {
     let transportAttempt: UInt64
     private let lock = NSLock()
     private var handle: OpaquePointer?
+    // Reserved locally before asking permission; enabled natively only after permission is granted.
+    private var nextMicGeneration: UInt64 = 0
+    private var activeMicGeneration: UInt64?
+    private var nativeMicEnabled = false
+    private var micGenerationControl: ScopedMicGenerationControl?
 
     init(handle: OpaquePointer, connectionEpoch: UInt64, transportAttempt: UInt64) {
         self.handle = handle
@@ -488,8 +496,99 @@ final class DesktopMediaLane: @unchecked Sendable {
         body(handle, connectionEpoch, transportAttempt)
     }
 
+    func reserveMicCapture(control: @escaping ScopedMicGenerationControl,
+                           onNativeStale: (@Sendable (DesktopMicCaptureReceipt) -> Void)? = nil) -> DesktopMicCaptureReceipt? {
+        lock.lock(); defer { lock.unlock() }
+        guard handle != nil, connectionEpoch != 0, transportAttempt != 0,
+              activeMicGeneration == nil, nextMicGeneration < UInt64.max else { return nil }
+        nextMicGeneration += 1
+        activeMicGeneration = nextMicGeneration
+        nativeMicEnabled = false
+        micGenerationControl = control
+        return DesktopMicCaptureReceipt(lane: self, generation: nextMicGeneration, onNativeStale: onNativeStale)
+    }
+
+    fileprivate func micReceiptIsActive(_ generation: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return handle != nil && activeMicGeneration == generation
+    }
+
+    fileprivate func activateMic(_ generation: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let h = handle, activeMicGeneration == generation, let control = micGenerationControl else { return false }
+        if nativeMicEnabled { return true }
+        guard control(h, connectionEpoch, transportAttempt, generation, true) == 0 else {
+            activeMicGeneration = nil
+            micGenerationControl = nil
+            return false
+        }
+        nativeMicEnabled = true
+        return true
+    }
+
+    fileprivate func withMicHandle(_ generation: UInt64,
+                                   _ body: (OpaquePointer, UInt64, UInt64, UInt64) -> Int32) -> Int32? {
+        lock.lock(); defer { lock.unlock() }
+        guard let h = handle, activeMicGeneration == generation, nativeMicEnabled else { return nil }
+        return body(h, connectionEpoch, transportAttempt, generation)
+    }
+
+    @discardableResult
+    fileprivate func revokeMic(_ generation: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        // A delayed old tap, permission callback or stop may not disable a replacement generation.
+        guard activeMicGeneration == generation else { return false }
+        let wasEnabled = nativeMicEnabled
+        let control = micGenerationControl
+        activeMicGeneration = nil
+        nativeMicEnabled = false
+        micGenerationControl = nil
+        if wasEnabled, let h = handle, let control {
+            _ = control(h, connectionEpoch, transportAttempt, generation, false)
+        }
+        return true
+    }
+
     func revoke() {
-        lock.lock(); handle = nil; lock.unlock()
+        lock.lock()
+        // A transport callback is already a native transport boundary; never call back into Rust
+        // from that boundary while its callback may hold a native lock. Explicit local stop,
+        // disconnect, replacement and destroy synchronously disable the old generation first.
+        activeMicGeneration = nil
+        nativeMicEnabled = false
+        micGenerationControl = nil
+        handle = nil
+        lock.unlock()
+    }
+}
+
+/// An immutable capture-generation receipt. It cannot acquire another native handle or transport.
+final class DesktopMicCaptureReceipt: @unchecked Sendable {
+    private let lane: DesktopMediaLane
+    let generation: UInt64
+    private let onNativeStale: (@Sendable (DesktopMicCaptureReceipt) -> Void)?
+
+    fileprivate init(lane: DesktopMediaLane, generation: UInt64,
+                     onNativeStale: (@Sendable (DesktopMicCaptureReceipt) -> Void)?) {
+        self.lane = lane
+        self.generation = generation
+        self.onNativeStale = onNativeStale
+    }
+
+    var isActive: Bool { lane.micReceiptIsActive(generation) }
+    func activate() -> Bool { lane.activateMic(generation) }
+    @discardableResult func revoke() -> Bool { lane.revokeMic(generation) }
+
+    @discardableResult
+    func send(_ ptr: UnsafePointer<Int16>, sampleCount: Int, using writer: ScopedMicGenerationWriter) -> Bool {
+        guard sampleCount > 0 else { return false }
+        guard let result = lane.withMicHandle(generation, { h, epoch, attempt, micGeneration in
+            writer(h, ptr, sampleCount, epoch, attempt, micGeneration)
+        }) else { return false }
+        // Native rejected this original generation. Only the winning local retirement schedules
+        // UI-owner cleanup; duplicate/late callbacks cannot stop another microphone invocation.
+        if result == 1, revoke() { onNativeStale?(self) }
+        return result == 0
     }
 }
 
@@ -648,6 +747,7 @@ private final class MediaCallbackBox: @unchecked Sendable {
 
 private final class MicPcmChunker: @unchecked Sendable {
     let chunkSamples: Int
+    private let lock = NSLock()
     private var pending: [Int16] = []
 
     init(chunkFrames: Int = 960, channels: Int = 2) {
@@ -655,25 +755,33 @@ private final class MicPcmChunker: @unchecked Sendable {
         self.pending.reserveCapacity(self.chunkSamples * 4)
     }
 
-    func push(ptr: UnsafePointer<Int16>, sampleCount: Int, handle: OpaquePointer) {
+    func push(ptr: UnsafePointer<Int16>, sampleCount: Int,
+              receipt: DesktopMicCaptureReceipt, using writer: ScopedMicGenerationWriter) {
         guard sampleCount > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard receipt.isActive else {
+            pending.removeAll(keepingCapacity: true)
+            return
+        }
         if pending.isEmpty && sampleCount == chunkSamples {
-            qlink_client_send_mic_pcm(handle, ptr, chunkSamples)
+            _ = receipt.send(ptr, sampleCount: chunkSamples, using: writer)
             return
         }
         pending.append(contentsOf: UnsafeBufferPointer(start: ptr, count: sampleCount))
         var offset = 0
         while pending.count - offset >= chunkSamples {
-            pending.withUnsafeBufferPointer { buf in
-                if let base = buf.baseAddress {
-                    qlink_client_send_mic_pcm(handle, base.advanced(by: offset), chunkSamples)
-                }
+            let accepted = pending.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return false }
+                return receipt.send(base.advanced(by: offset), sampleCount: chunkSamples, using: writer)
+            }
+            guard accepted else {
+                // Never retain a failed/stale fragment or retry it under a later generation.
+                pending.removeAll(keepingCapacity: true)
+                return
             }
             offset += chunkSamples
         }
-        if offset > 0 {
-            pending.removeFirst(offset)
-        }
+        if offset > 0 { pending.removeFirst(offset) }
         if pending.count > chunkSamples * 8 {
             pending.removeFirst(pending.count - chunkSamples * 2)
         }
@@ -762,7 +870,10 @@ final class QlinkBridge: ObservableObject {
     private var micCaptureEngine: AVAudioEngine? = nil
     private var desiredMicEnabled: Bool = false
     private var micToggleGeneration: UInt64 = 0
-    var isMicCaptureActive: Bool { desiredMicEnabled || micCaptureEngine != nil }
+    private var micCaptureReceipt: DesktopMicCaptureReceipt? = nil
+    var isMicCaptureActive: Bool {
+        (desiredMicEnabled || micCaptureEngine != nil) && micCaptureReceipt?.isActive == true
+    }
 
     private struct PendingConnectRequest {
         let hubUrl: String
@@ -1101,8 +1212,8 @@ final class QlinkBridge: ObservableObject {
         clearDesktopHostStatus()
         lastTelemetryExAt = .distantPast
         lastTelemetryAt = .distantPast
-        if wasConnected {
-            resetRendererRate()
+        if wasConnected { resetRendererRate() }
+        if wasConnected || desiredMicEnabled || micCaptureEngine != nil || micCaptureReceipt != nil {
             setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
         }
     }
@@ -1546,6 +1657,7 @@ final class QlinkBridge: ObservableObject {
         }
         pendingConnectRequest = nil
         setConnectionAttemptActive(true)
+        setMicCaptureEnabled(false, deactivateOnStop: false, notifyIfActive: true)
         DevTelemetry.log(
             level: "INFO",
             domain: "ffi.session",
@@ -1567,7 +1679,6 @@ final class QlinkBridge: ObservableObject {
         if authChallengeRequired { authChallengeRequired = false }
         if authRejectedMessage != nil { authRejectedMessage = nil }
         resetRendererRate()
-        setMicCaptureEnabled(false, deactivateOnStop: false)
         isConnected = false
         hasFirstVideoFrame = false
         clearDesktopHostStatus()
@@ -1769,12 +1880,22 @@ final class QlinkBridge: ObservableObject {
     }
 
     func setMicCaptureEnabled(_ enabled: Bool, deactivateOnStop: Bool = false, notifyIfActive: Bool = false) {
-        let wasActive = desiredMicEnabled || (micCaptureEngine != nil)
-        desiredMicEnabled = enabled
+        let wasActive = desiredMicEnabled || micCaptureEngine != nil || micCaptureReceipt != nil
+        // Duplicate setting synchronizations must not rotate the active receipt or repeat permission.
+        // If its transport was revoked, retire it; only a subsequent explicit new enable gets a new lane.
+        if enabled, desiredMicEnabled {
+            if micCaptureReceipt?.isActive == true { return }
+            setMicCaptureEnabled(false, deactivateOnStop: false, notifyIfActive: true)
+            return
+        }
         micToggleGeneration &+= 1
         let currentGen = micToggleGeneration
 
         if !enabled {
+            // Synchronously disable the precise native mic generation before stopping the tap/engine.
+            micCaptureReceipt?.revoke()
+            micCaptureReceipt = nil
+            desiredMicEnabled = false
             let hadEngine = micCaptureEngine != nil
             if let eng = micCaptureEngine {
                 eng.inputNode.removeTap(onBus: 0)
@@ -1802,28 +1923,46 @@ final class QlinkBridge: ObservableObject {
             onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
             return
         }
-        guard micCaptureEngine == nil else { return }
+        guard micCaptureEngine == nil, micCaptureReceipt == nil else {
+            setMicCaptureEnabled(false, deactivateOnStop: false, notifyIfActive: true)
+            return
+        }
+
+        // Pin the original immutable transport before an asynchronous system-permission prompt.
+        // The permission completion must never acquire a later desktop lane.
+        var reserved: DesktopMicCaptureReceipt?
+        desktopTicket?.withMediaLane { _, lane in
+            reserved = lane.reserveMicCapture(control: { h, epoch, attempt, micGeneration, enable in
+                qlink_client_set_mic_generation_for_transport(h, epoch, attempt, micGeneration, enable)
+            }, onNativeStale: { [weak self] stale in
+                Task { @MainActor in
+                    guard let self, self.micCaptureReceipt === stale else { return }
+                    self.setMicCaptureEnabled(false, deactivateOnStop: !self.isConnected)
+                    self.onMicCaptureStateChanged?(false, "麦克风通道已失效，请重新开启")
+                }
+            })
+        }
+        guard let receipt = reserved else {
+            desiredMicEnabled = false
+            onMicCaptureStateChanged?(false, "麦克风连接尚未就绪，请重试")
+            return
+        }
+        micCaptureReceipt = receipt
+        desiredMicEnabled = true
         #if os(iOS)
         let handlePermissionResult: @MainActor (Bool) -> Void = { [weak self] granted in
-            guard let self else { return }
-            // Generation + desiredMicEnabled guard prevents async permission callbacks from
-            // turning the microphone back ON after the user disabled it or disconnected.
-            guard self.micToggleGeneration == currentGen, self.desiredMicEnabled else {
-                return
-            }
-            guard self.isConnected else {
-                self.desiredMicEnabled = false
-                self.onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+            guard let self, self.micToggleGeneration == currentGen, self.desiredMicEnabled,
+                  self.micCaptureReceipt === receipt else { return }
+            guard self.isConnected, receipt.isActive else {
+                self.failMicRequest(receipt, message: "麦克风连接已变化，请重新开启")
                 return
             }
             guard granted else {
-                self.desiredMicEnabled = false
-                self.audioEngine.restorePlaybackCategoryIfNeeded(reactivate: self.isConnected)
-                self.onMicPermissionDenied?()
-                self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
+                self.failMicRequest(receipt, message: "未授予麦克风权限，请在系统设置中开启",
+                                    restorePlayback: true, permissionDenied: true)
                 return
             }
-            self.startMicEngineInternal(generation: currentGen)
+            self.startMicEngineInternal(generation: currentGen, receipt: receipt)
         }
 
         if #available(iOS 17.0, *) {
@@ -1857,34 +1996,39 @@ final class QlinkBridge: ObservableObject {
         #else
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
             Task { @MainActor in
-                guard let self else { return }
-                guard self.micToggleGeneration == currentGen, self.desiredMicEnabled else {
-                    return
-                }
-                guard self.isConnected else {
-                    self.desiredMicEnabled = false
-                    self.onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+                guard let self, self.micToggleGeneration == currentGen, self.desiredMicEnabled,
+                      self.micCaptureReceipt === receipt else { return }
+                guard self.isConnected, receipt.isActive else {
+                    self.failMicRequest(receipt, message: "麦克风连接已变化，请重新开启")
                     return
                 }
                 guard granted else {
-                    self.desiredMicEnabled = false
-                    self.onMicPermissionDenied?()
-                    self.onMicCaptureStateChanged?(false, "未授予麦克风权限，请在系统设置中开启")
+                    self.failMicRequest(receipt, message: "未授予麦克风权限，请在系统设置中开启",
+                                        permissionDenied: true)
                     return
                 }
-                self.startMicEngineInternal(generation: currentGen)
+                self.startMicEngineInternal(generation: currentGen, receipt: receipt)
             }
         }
         #endif
     }
 
-    private func startMicEngineInternal(generation: UInt64) {
-        guard micToggleGeneration == generation, desiredMicEnabled, micCaptureEngine == nil else {
-            return
-        }
-        guard isConnected else {
-            desiredMicEnabled = false
-            onMicCaptureStateChanged?(false, "当前未连接到远端，无法开启麦克风")
+    private func failMicRequest(_ receipt: DesktopMicCaptureReceipt, message: String,
+                                restorePlayback: Bool = false, permissionDenied: Bool = false) {
+        guard micCaptureReceipt === receipt else { return }
+        receipt.revoke()
+        micCaptureReceipt = nil
+        desiredMicEnabled = false
+        if restorePlayback { audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected) }
+        if permissionDenied { onMicPermissionDenied?() }
+        onMicCaptureStateChanged?(false, message)
+    }
+
+    private func startMicEngineInternal(generation: UInt64, receipt: DesktopMicCaptureReceipt) {
+        guard micToggleGeneration == generation, desiredMicEnabled, micCaptureEngine == nil,
+              micCaptureReceipt === receipt else { return }
+        guard isConnected, receipt.isActive else {
+            failMicRequest(receipt, message: "麦克风连接已变化，请重新开启")
             return
         }
         #if os(iOS)
@@ -1893,9 +2037,7 @@ final class QlinkBridge: ObservableObject {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
             try session.setActive(true)
         } catch {
-            desiredMicEnabled = false
-            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
-            onMicCaptureStateChanged?(false, "麦克风音频会话初始化失败")
+            failMicRequest(receipt, message: "麦克风音频会话初始化失败", restorePlayback: true)
             return
         }
         #endif
@@ -1903,21 +2045,20 @@ final class QlinkBridge: ObservableObject {
         let input = engine.inputNode
         let hwFormat = input.inputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0 else {
-            desiredMicEnabled = false
-            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
-            onMicCaptureStateChanged?(false, "麦克风初始化失败")
+            failMicRequest(receipt, message: "麦克风初始化失败", restorePlayback: true)
             return
         }
         guard let dstFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true),
               let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else {
-            desiredMicEnabled = false
-            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
-            onMicCaptureStateChanged?(false, "麦克风音频格式不支持")
+            failMicRequest(receipt, message: "麦克风音频格式不支持", restorePlayback: true)
             return
         }
 
-        // Install audio tap via a nonisolated helper so Swift 6 never binds @MainActor isolation
-        // onto CoreAudio's real-time audio render callback thread.
+        // Native generation activation is a mandatory synchronous gate BEFORE any audio tap.
+        guard receipt.activate() else {
+            failMicRequest(receipt, message: "麦克风通道未就绪，请重新开启", restorePlayback: true)
+            return
+        }
         let chunker = MicPcmChunker(chunkFrames: 960, channels: 2)
         Self.installMicTap(
             input: input,
@@ -1925,18 +2066,31 @@ final class QlinkBridge: ObservableObject {
             dstFormat: dstFormat,
             converter: converter,
             chunker: chunker,
-            mediaCallbacks: mediaCallbacks
+            receipt: receipt
         )
         do {
+            // The transport may have ended while the tap was being installed.
+            guard receipt.isActive else {
+                input.removeTap(onBus: 0)
+                engine.stop()
+                failMicRequest(receipt, message: "麦克风连接已变化，请重新开启", restorePlayback: true)
+                return
+            }
             try engine.start()
+            guard receipt.isActive else {
+                receipt.revoke()
+                input.removeTap(onBus: 0)
+                engine.stop()
+                failMicRequest(receipt, message: "麦克风连接已变化，请重新开启", restorePlayback: true)
+                return
+            }
             micCaptureEngine = engine
             onMicCaptureStateChanged?(true, nil)
         } catch {
+            receipt.revoke()
             input.removeTap(onBus: 0)
             engine.stop()
-            desiredMicEnabled = false
-            audioEngine.restorePlaybackCategoryIfNeeded(reactivate: isConnected)
-            onMicCaptureStateChanged?(false, "麦克风启动失败")
+            failMicRequest(receipt, message: "麦克风启动失败", restorePlayback: true)
         }
     }
 
@@ -1946,14 +2100,16 @@ final class QlinkBridge: ObservableObject {
         dstFormat: AVAudioFormat,
         converter: AVAudioConverter,
         chunker: MicPcmChunker,
-        mediaCallbacks: MediaCallbackBox
+        receipt: DesktopMicCaptureReceipt
     ) {
         input.installTap(onBus: 0, bufferSize: 960, format: hwFormat) { buffer, _ in
+            // A callback retained by CoreAudio after toggle-off/transport close is harmless.
+            guard receipt.isActive else { return }
             let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * (48_000.0 / hwFormat.sampleRate) + 32)
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: max(960, outFrames)) else { return }
             var provided = false
             var convErr: NSError?
-            converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+            let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
                 if provided {
                     outStatus.pointee = .noDataNow
                     return nil
@@ -1963,8 +2119,10 @@ final class QlinkBridge: ObservableObject {
                 return buffer
             }
             let frames = Int(outBuf.frameLength)
-            guard frames > 0, let ptr = outBuf.int16ChannelData?[0], let h = mediaCallbacks.rawHandle else { return }
-            chunker.push(ptr: ptr, sampleCount: frames * 2, handle: h)
+            guard status != .error, convErr == nil, frames > 0, let ptr = outBuf.int16ChannelData?[0] else { return }
+            chunker.push(ptr: ptr, sampleCount: frames * 2, receipt: receipt) { h, samples, count, epoch, attempt, generation in
+                qlink_client_send_mic_pcm_for_transport_generation(h, samples, count, epoch, attempt, generation)
+            }
         }
     }
 
@@ -2033,10 +2191,15 @@ final class QlinkBridge: ObservableObject {
         text.withCString { qlink_client_send_clipboard(h, $0) }
     }
     func sendMicPcm(_ pcm: [Int16]) {
-        guard let h = handle, !pcm.isEmpty else { return }
+        // This legacy Swift entry remains callable, but cannot bypass current mic permission,
+        // receipt and native generation. No production caller uses this direct helper today.
+        guard desiredMicEnabled, micCaptureEngine != nil, let receipt = micCaptureReceipt,
+              receipt.isActive, !pcm.isEmpty else { return }
         pcm.withUnsafeBufferPointer { buf in
             if let ptr = buf.baseAddress {
-                qlink_client_send_mic_pcm(h, ptr, buf.count)
+                receipt.send(ptr, sampleCount: buf.count) { h, samples, count, epoch, attempt, generation in
+                    qlink_client_send_mic_pcm_for_transport_generation(h, samples, count, epoch, attempt, generation)
+                }
             }
         }
     }
@@ -2694,6 +2857,7 @@ final class QlinkBridge: ObservableObject {
 
     private func disconnectDesktop(closeAllTools: Bool) {
         setConnectionAttemptActive(false)
+        setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
         desktopTicket?.revoke()
         desktopTicket = nil
         desktopEventFence = DesktopEventFence()
@@ -2702,7 +2866,6 @@ final class QlinkBridge: ObservableObject {
         statusText = "连接已断开"
         pendingConnectRequest = nil
         DevTelemetry.log(level: "INFO", domain: "ffi.session", action: "disconnect", outcome: "ok", phase: "DISCONNECTING")
-        setMicCaptureEnabled(false, deactivateOnStop: true, notifyIfActive: true)
         audioEngine.resetForNewSession()
         videoController.resetForNewSession()
         isConnected = false
@@ -2743,6 +2906,8 @@ final class QlinkBridge: ObservableObject {
     }
 
     deinit {
+        // Stop accepting the original native mic generation before losing its handle.
+        micCaptureReceipt?.revoke()
         desktopTicket?.revoke()
         eventTicket?.revoke()
         ptyLaunchTicket?.revoke()

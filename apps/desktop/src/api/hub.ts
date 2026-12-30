@@ -524,7 +524,7 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
       if (res.ok) {
         const data = (await res.json()) as UpdateManifest;
         if (data && typeof data.version === "string" && data.version.trim()) {
-          return data;
+          return { ...data, mandatory: false };
         }
       }
     } catch {
@@ -544,7 +544,7 @@ export async function hubLatestUpdate(hubHttp: string): Promise<UpdateManifest> 
     });
     const data = JSON.parse(rawJson) as UpdateManifest;
     if (data && typeof data.version === "string" && data.version.trim()) {
-      return data;
+      return { ...data, mandatory: false };
     }
   } catch {
     // Fall through to GitHub REST API (CORS-enabled)

@@ -482,6 +482,52 @@ JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMicPcm(JNIEnv 
     }
 }
 
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMicPcmForTransport(
+    JNIEnv *env, jobject t, jlong h, jshortArray jPcm, jlong epoch, jlong attempt
+) {
+    (void)t;
+    if (!h || !jPcm) return -1;
+    if (epoch <= 0 || attempt <= 0) return 1;
+    jsize len = (*env)->GetArrayLength(env, jPcm);
+    if (len <= 0 || len > 16384) return -1;
+    jshort *ptr = (*env)->GetShortArrayElements(env, jPcm, NULL);
+    if (!ptr) return -1;
+    int32_t rc = qlink_client_send_mic_pcm_for_transport(
+        (QlinkClient *)(uintptr_t)h, (const int16_t *)ptr, (size_t)len, (uint64_t)epoch, (uint64_t)attempt
+    );
+    (*env)->ReleaseShortArrayElements(env, jPcm, ptr, JNI_ABORT);
+    return (jint)rc;
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSetMicGenerationForTransport(
+    JNIEnv *e, jobject t, jlong h, jlong epoch, jlong attempt, jlong generation, jboolean enabled
+) {
+    (void)e; (void)t;
+    if (!h) return -1;
+    if (epoch <= 0 || attempt <= 0 || generation <= 0) return 1;
+    return (jint)qlink_client_set_mic_generation_for_transport(
+        (QlinkClient *)(uintptr_t)h, (uint64_t)epoch, (uint64_t)attempt, (uint64_t)generation, enabled == JNI_TRUE
+    );
+}
+
+JNIEXPORT jint JNICALL Java_io_qlink_viewer_QlinkNative_nativeSendMicPcmForTransportGeneration(
+    JNIEnv *env, jobject t, jlong h, jshortArray jPcm, jlong epoch, jlong attempt, jlong generation
+) {
+    (void)t;
+    if (!h || !jPcm) return -1;
+    if (epoch <= 0 || attempt <= 0 || generation <= 0) return 1;
+    jsize len = (*env)->GetArrayLength(env, jPcm);
+    if (len <= 0 || len > 16384) return -1;
+    jshort *ptr = (*env)->GetShortArrayElements(env, jPcm, NULL);
+    if (!ptr) return -1;
+    int32_t rc = qlink_client_send_mic_pcm_for_transport_generation(
+        (QlinkClient *)(uintptr_t)h, (const int16_t *)ptr, (size_t)len,
+        (uint64_t)epoch, (uint64_t)attempt, (uint64_t)generation
+    );
+    (*env)->ReleaseShortArrayElements(env, jPcm, ptr, JNI_ABORT);
+    return (jint)rc;
+}
+
 static jint pty_open_impl(
     JNIEnv *env, jobject t, jlong h, jstring jHub, jstring jTarget, jstring jSid, jint cols, jint rows, jboolean forceRelay, uint64_t ticket
 ) {

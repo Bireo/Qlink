@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use qlink_net::update_trust::{self, ReleaseChannel, ReleasePlatform, ReleaseProof, VerifiedUpdate};
 
 pub const UPDATE_MANIFEST_URL: &str =
     "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
@@ -388,15 +389,36 @@ fn send_phase(tx: &mpsc::UnboundedSender<String>, phase: &str, pct: u32, detail:
 #[derive(Debug)]
 struct WindowsUpdateAsset {
     version: String,
+    manifest_version: String,
+    min_version: String,
+    signature_hex: String,
     file_name: String,
     url: String,
     sha256: Option<String>,
     size: u64,
 }
 
+// The security comparison uses the embedded release version rather than an
+// arbitrary runtime override or the UI's requested version.
+fn trusted_current_release() -> String {
+    let raw = serde_json::from_str::<serde_json::Value>(include_str!("../../../apps/desktop/package.json"))
+        .ok().and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_default();
+    if cfg!(feature = "dev-telemetry") && !raw.contains("-dev") { format!("{raw}-dev") } else { raw }
+}
+
+fn release_proof<'a>(asset: &'a WindowsUpdateAsset, current: &'a str) -> ReleaseProof<'a> {
+    ReleaseProof { platform: ReleasePlatform::Windows,
+        channel: if cfg!(feature = "dev-telemetry") { ReleaseChannel::Dev } else { ReleaseChannel::Prod },
+        current_version: current, manifest_version: &asset.manifest_version, min_version: &asset.min_version,
+        file_name: &asset.file_name, source_url: &asset.url, sha256: asset.sha256.as_deref().unwrap_or(""),
+        size: asset.size, signature_hex: &asset.signature_hex, release_root_hex: update_trust::embedded_release_root() }
+}
+
 fn parse_manifest(json_bytes: &[u8]) -> Result<WindowsUpdateAsset, String> {
     let root: serde_json::Value =
         serde_json::from_slice(json_bytes).map_err(|e| format!("更新清单解析失败: {e}"))?;
+    let manifest_version = root.get("version").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
     let version = root
         .get("version")
         .and_then(|v| v.as_str())
@@ -409,6 +431,9 @@ fn parse_manifest(json_bytes: &[u8]) -> Result<WindowsUpdateAsset, String> {
         .and_then(|p| p.get("windows").or_else(|| p.get("windows-x86_64")))
         .or_else(|| root.get("windows"));
 
+    let min_version = root.get("min_version").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+    let signature_hex = win.and_then(|v| v.get("ed25519_sig")).and_then(|v| v.as_str())
+        .or_else(|| root.get("ed25519_sig").and_then(|v| v.as_str())).unwrap_or("").trim().to_owned();
     let (file_name, url, sha256, size) = if let Some(obj) = win {
         let f = obj
             .get("fileName")
@@ -455,6 +480,9 @@ fn parse_manifest(json_bytes: &[u8]) -> Result<WindowsUpdateAsset, String> {
     }
     Ok(WindowsUpdateAsset {
         version,
+        manifest_version,
+        min_version,
+        signature_hex,
         file_name,
         url,
         sha256,
@@ -485,9 +513,12 @@ pub fn spawn_remote_update(status_tx: mpsc::UnboundedSender<String>, force: bool
 }
 
 #[cfg(windows)]
-fn fetch_manifest_with_mirrors() -> Result<WindowsUpdateAsset, String> {
+fn fetch_manifest_with_mirrors(current: &str) -> Result<WindowsUpdateAsset, String> {
     use std::sync::{mpsc as std_mpsc, Arc};
 
+    if update_trust::embedded_release_root().is_none() {
+        return Err(update_trust::MANUAL_UPDATE.to_string());
+    }
     let candidates = build_mirror_candidate_urls(UPDATE_MANIFEST_URL);
     if candidates.is_empty() {
         return Err("无效的官方更新清单地址".into());
@@ -500,9 +531,14 @@ fn fetch_manifest_with_mirrors() -> Result<WindowsUpdateAsset, String> {
     for url in candidates {
         let tx = tx.clone();
         let cancel = Arc::clone(&cancel);
+        let current = current.to_owned();
         std::thread::spawn(move || {
             let result = winhttp_get_bytes(&url, 256 * 1024, 6_000, Some(Arc::clone(&cancel)))
-                .and_then(|bytes| parse_manifest(&bytes));
+                .and_then(|bytes| parse_manifest(&bytes))
+                .and_then(|asset| {
+                    update_trust::verify_release_metadata(release_proof(&asset, &current))?;
+                    Ok(asset)
+                });
             let _ = tx.send((url, result));
         });
     }
@@ -609,6 +645,7 @@ fn download_asset_with_smart_mirrors(
             asset.size,
             has_fallback,
             |chunk, received, total| {
+                if received > asset.size { return Err(update_trust::MANUAL_UPDATE.to_string()); }
                 if let Err(e) = file.write_all(chunk) {
                     return Err(format!("写入更新包失败: {e}"));
                 }
@@ -628,7 +665,7 @@ fn download_asset_with_smart_mirrors(
 
         match dl_res {
             Ok(total_downloaded) => {
-                if total_downloaded < 100_000 {
+                if total_downloaded != asset.size {
                     let _ = std::fs::remove_file(target);
                     last_err = "下载的安装包不完整，请重试".into();
                     tracing::warn!(
@@ -639,8 +676,8 @@ fn download_asset_with_smart_mirrors(
                     continue;
                 }
                 let actual_sha = hex::encode(hasher.finalize());
-                if let Some(ref exp) = asset.sha256 {
-                    if !actual_sha.eq_ignore_ascii_case(exp) {
+                {
+                    if !asset.sha256.as_deref().is_some_and(|exp| actual_sha.eq_ignore_ascii_case(exp)) {
                         let _ = std::fs::remove_file(target);
                         last_err = "安装包 SHA-256 校验失败，已中止更新".into();
                         tracing::warn!(
@@ -727,20 +764,35 @@ fn spawn_detached_updater(
 }
 
 #[cfg(windows)]
+fn hold_verified_installer(path: &std::path::Path, proof: &VerifiedUpdate) -> Result<std::fs::File, String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
+        .map_err(|_| update_trust::MANUAL_UPDATE.to_string())?;
+    let size = file.metadata().map_err(|_| update_trust::MANUAL_UPDATE.to_string())?.len();
+    if size != proof.size { return Err(update_trust::MANUAL_UPDATE.to_string()); }
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buf).map_err(|_| update_trust::MANUAL_UPDATE.to_string())?;
+        if count == 0 { break; }
+        hash.update(&buf[..count]);
+    }
+    update_trust::check_release_bytes(proof, size, &hex::encode(hash.finalize()))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
 fn run_remote_update_sync(
     status_tx: &mpsc::UnboundedSender<String>,
     force: bool,
 ) -> Result<(), String> {
 
-    let cur_ver = current_app_version();
+    let trusted_current = trusted_current_release();
+    let cur_ver = trusted_current.as_str();
     send_phase(status_tx, "checking", 2, cur_ver);
-
-    // Upfront permission guard: fail fast with a clear message instead of downloading or emitting
-    // `restarting` when running non-elevated against a protected Program Files installation.
-    let install_dir = resolve_qlink_install_dir();
-    check_update_write_permission(install_dir.as_deref())?;
-
-    let asset = fetch_manifest_with_mirrors()?;
+    let mut asset = fetch_manifest_with_mirrors(cur_ver)?;
     tracing::info!(
         current = cur_ver,
         remote = %asset.version,
@@ -749,11 +801,19 @@ fn run_remote_update_sync(
         "Remote host update manifest fetched"
     );
 
-    if !force && !is_newer_version(cur_ver, &asset.version) {
+    // Force is not a release authorization or a downgrade/reinstall bypass.
+    if !update_trust::release_is_strictly_newer(cur_ver, &asset.version) {
         send_phase(status_tx, "up_to_date", 100, cur_ver);
         UPDATE_IN_PROGRESS.store(false, Ordering::Release);
         return Ok(());
     }
+    let proof = update_trust::authorize_release(release_proof(&asset, cur_ver))?;
+    asset.url = proof.canonical_url.clone();
+    asset.sha256 = Some(proof.sha256.clone());
+    asset.size = proof.size;
+    // Do not touch the installation directory until proof has been accepted.
+    let install_dir = resolve_qlink_install_dir();
+    check_update_write_permission(install_dir.as_deref())?;
 
     let updates_dir = std::env::temp_dir().join("qlink-updates");
     let _ = std::fs::create_dir_all(&updates_dir);
@@ -763,18 +823,10 @@ fn run_remote_update_sync(
     let (total_downloaded, actual_sha) =
         download_asset_with_smart_mirrors(&asset, &target, status_tx)?;
 
-    if total_downloaded < 100_000 {
-        let _ = std::fs::remove_file(&target);
-        return Err("下载的安装包不完整，请重试".into());
-    }
-
     send_phase(status_tx, "verifying", 92, &asset.version);
-    if let Some(ref exp) = asset.sha256 {
-        if !actual_sha.eq_ignore_ascii_case(exp) {
-            let _ = std::fs::remove_file(&target);
-            return Err("安装包 SHA-256 校验失败，已中止更新".into());
-        }
-    }
+    update_trust::check_release_bytes(&proof, total_downloaded, &actual_sha)?;
+    let _installer_guard = hold_verified_installer(&target, &proof)?;
+    update_trust::verify_signed_windows_image(&target)?;
 
     send_phase(status_tx, "installing", 96, &asset.version);
     // `qlink-host-win.exe` is typically located in `<install_dir>\bin\qlink-host-win.exe`.
@@ -782,7 +834,7 @@ fn run_remote_update_sync(
     let launch_args = build_headless_update_args(
         install_dir.as_deref(),
         &asset.version,
-        asset.sha256.as_deref().or(Some(actual_sha.as_str())),
+        Some(proof.sha256.as_str()),
     );
 
     // Spawn the headless transactional updater FIRST, detached from qlink-host-win's process
@@ -1409,6 +1461,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_update_manifest_host_gate_preserves_valid_and_rejects_missing_proof() {
+        // Public half/signature of an offline synthetic fixture, not production trust.
+        let root = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
+        let sig = "a10741123780d5b85ab0a69de9db8c84f5b4666714f3580ac95da6f120eaab9b40f39fd7b4bb4e2440ace75667ad94e6de7b820d08bda5fbe2f7b07c2c114d01";
+        let mut doc = serde_json::json!({"version":"2.4.0","min_version":"2.0.0","platforms":{"windows":{
+            "fileName":"Qlink_2.4.0_x64-setup.exe","url":"https://github.com/Bireo/Qlink/releases/download/v2.4.0/Qlink_2.4.0_x64-setup.exe",
+            "sha256":"a".repeat(64),"size":123456,"ed25519_sig":sig}}});
+        let asset = parse_manifest(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut authorized = release_proof(&asset, "2.3.2");
+        authorized.channel = ReleaseChannel::Prod;
+        authorized.release_root_hex = Some(root);
+        let verified = update_trust::authorize_release(authorized).unwrap();
+        assert_eq!(verified.size,123456);
+        let mut blocked = release_proof(&asset, "2.4.0");
+        blocked.channel = ReleaseChannel::Prod;
+        blocked.release_root_hex = Some(root);
+        assert!(update_trust::authorize_release(blocked).is_err());
+        doc["platforms"]["windows"].as_object_mut().unwrap().remove("sha256");
+        let legacy = parse_manifest(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut blocked = release_proof(&legacy, "2.3.2");
+        blocked.channel = ReleaseChannel::Prod;
+        blocked.release_root_hex = Some(root);
+        assert!(update_trust::authorize_release(blocked).is_err());
+    }
 
     #[test]
     fn semver_comparison_works() {

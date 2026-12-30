@@ -7106,11 +7106,10 @@ mod winhttp_updater {
         let header_len = query_header_string(opened.req.0, WINHTTP_QUERY_CONTENT_LENGTH)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        let total = if header_len > 0 {
-            header_len
-        } else {
-            expected_size
-        };
+        if expected_size == 0 || (header_len > 0 && header_len != expected_size) {
+            return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
+        }
+        let total = expected_size;
 
         let mut file =
             std::fs::File::create(target_path).map_err(|e| format!("创建临时安装包失败: {e}"))?;
@@ -7144,6 +7143,11 @@ mod winhttp_updater {
             }
             if bytes_read == 0 {
                 break;
+            }
+            if received.saturating_add(bytes_read as u64) > expected_size {
+                drop(file);
+                let _ = std::fs::remove_file(target_path);
+                return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
             }
             file.write_all(&buf[..bytes_read as usize])
                 .map_err(|e| format!("写入更新包失败: {e}"))?;
@@ -7203,7 +7207,7 @@ mod winhttp_updater {
         }
 
         file.flush().map_err(|e| format!("刷新安装包失败: {e}"))?;
-        if received < 128 * 1024 {
+        if received != expected_size {
             drop(file);
             let _ = std::fs::remove_file(target_path);
             return Err("下载的安装包数据不完整".into());
@@ -7248,6 +7252,10 @@ fn race_fetch_manifest_urls(candidates: Vec<String>) -> Result<String, String> {
         let url = &candidates[0];
         let body = winhttp_get_text(url, 256 * 1024)?;
         validate_update_manifest_body(url, &body)?;
+        if url.ends_with("/update-manifest.json") {
+            let parsed = serde_json::from_str(&body).map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?;
+            authorize_desktop_update(&parsed)?;
+        }
         return Ok(body);
     }
 
@@ -7258,6 +7266,10 @@ fn race_fetch_manifest_urls(candidates: Vec<String>) -> Result<String, String> {
         std::thread::spawn(move || {
             let res = winhttp_get_text(&url, 256 * 1024).and_then(|body| {
                 validate_update_manifest_body(&url, &body)?;
+                if url.ends_with("/update-manifest.json") {
+                    let parsed = serde_json::from_str(&body).map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?;
+                    authorize_desktop_update(&parsed)?;
+                }
                 Ok(body)
             });
             let _ = tx.send(res);
@@ -7365,6 +7377,71 @@ async fn fetch_update_manifest(urls: Vec<String>) -> Result<String, String> {
     .map_err(|e| format!("检查更新线程异常: {e}"))?
 }
 
+fn authorize_desktop_update(manifest: &serde_json::Value) -> Result<qlink_net::update_trust::VerifiedUpdate, String> {
+    use qlink_net::update_trust::{self, ReleaseChannel};
+    if IS_LAB_CHANNEL { return Err(update_trust::MANUAL_UPDATE.to_string()); }
+    let channel = if IS_DEV_CHANNEL { ReleaseChannel::Dev } else { ReleaseChannel::Prod };
+    authorize_desktop_update_with_root(manifest, APP_VERSION, channel, update_trust::embedded_release_root())
+}
+
+// Explicit arguments are private for deterministic offline regression tests; every Tauri command
+// above this policy uses the compiled application identity and embedded trusted root.
+fn authorize_desktop_update_with_root(manifest: &serde_json::Value, current_version: &str, channel: qlink_net::update_trust::ReleaseChannel, root_hex: Option<&str>) -> Result<qlink_net::update_trust::VerifiedUpdate, String> {
+    use qlink_net::update_trust::{self, ReleasePlatform, ReleaseProof};
+    let asset = manifest.get("platforms").and_then(|p| p.get("windows").or_else(|| p.get("windows-x86_64")))
+        .or_else(|| manifest.get("windows")).ok_or_else(|| update_trust::MANUAL_UPDATE.to_string())?;
+    let url = asset.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let file_name = asset.get("fileName").or_else(|| asset.get("file_name")).and_then(|v| v.as_str())
+        .or_else(|| url.rsplit('/').next()).unwrap_or("");
+    update_trust::authorize_release(ReleaseProof {
+        platform: ReleasePlatform::Windows, channel, current_version,
+        manifest_version: manifest.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+        min_version: manifest.get("min_version").and_then(|v| v.as_str()).unwrap_or(""),
+        file_name, source_url: url,
+        sha256: asset.get("sha256").and_then(|v| v.as_str()).unwrap_or(""),
+        size: asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+        signature_hex: asset.get("ed25519_sig").and_then(|v| v.as_str())
+            .or_else(|| manifest.get("ed25519_sig").and_then(|v| v.as_str())).unwrap_or(""),
+        release_root_hex: root_hex,
+    })
+}
+
+fn authorize_pending_desktop_update(state: &AppState, file_name: &str) -> Result<qlink_net::update_trust::VerifiedUpdate, String> {
+    use qlink_net::update_trust::MANUAL_UPDATE;
+    let task = lock_unpoisoned(&state.pending_update).clone().ok_or_else(|| MANUAL_UPDATE.to_string())?;
+    let proof = authorize_desktop_update(&task.manifest)?;
+    if proof.file_name != file_name { return Err(MANUAL_UPDATE.to_string()); }
+    Ok(proof)
+}
+
+fn desktop_update_staging_dir() -> PathBuf { rollback_updates_dir().join("incoming") }
+
+fn sha256_reader(mut file: impl std::io::Read) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| format!("读取更新文件失败: {e}"))?;
+        if n == 0 { break; }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn hold_verified_desktop_installer(path: &Path, proof: &qlink_net::update_trust::VerifiedUpdate) -> Result<std::fs::File, String> {
+    use qlink_net::update_trust::{self, MANUAL_UPDATE};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    { use std::os::windows::fs::OpenOptionsExt; options.share_mode(1); }
+    let mut file = options.open(path).map_err(|_| MANUAL_UPDATE.to_string())?;
+    let size = file.metadata().map_err(|_| MANUAL_UPDATE.to_string())?.len();
+    if size != proof.size { return Err(MANUAL_UPDATE.to_string()); }
+    let digest = sha256_reader(&mut file)?;
+    update_trust::check_release_bytes(proof, size, &digest)?;
+    Ok(file)
+}
+
 #[tauri::command]
 async fn download_update_file(
     app: AppHandle,
@@ -7373,26 +7450,19 @@ async fn download_update_file(
     file_name: String,
     expected_size: Option<u64>,
 ) -> Result<u64, String> {
+    use qlink_net::update_trust::MANUAL_UPDATE;
     let trimmed = file_name.trim().to_string();
-    if !is_safe_update_installer_name(&trimmed) {
-        return Err("无效的安装包文件名".into());
-    }
-    let valid_urls: Vec<String> = urls
-        .into_iter()
-        .map(|u| u.trim().to_string())
-        .filter(|u| is_allowed_update_download_url(u))
-        .collect();
-    if valid_urls.is_empty() {
-        return Err("未提供有效的官方 GitHub 更新地址".into());
-    }
-    let expanded_urls = expand_github_urls_with_mirrors(&valid_urls);
-
-    let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
+    let proof = authorize_pending_desktop_update(&state, &trimmed)?;
+    if expected_size.is_some_and(|n| n != proof.size) { return Err(MANUAL_UPDATE.to_string()); }
+    // Caller/mirror URLs cannot replace the publisher-approved artifact.
+    let _ = urls;
+    let expanded_urls = expand_github_urls_with_mirrors(&[proof.canonical_url.clone()]);
+    let dir = desktop_update_staging_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let target = dir.join(&trimmed);
     let cancel = state.update_cancel.clone();
     cancel.store(false, Ordering::Release);
-    let exp_size = expected_size.unwrap_or(0);
+    let exp_size = proof.size;
 
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -7407,7 +7477,13 @@ async fn download_update_file(
                 let has_fallback = idx + 1 < total_routes;
                 match winhttp_download_to_file(&app, &url, &target, exp_size, &cancel, has_fallback)
                 {
-                    Ok(n) => return Ok(n),
+                    Ok(n) => {
+                        if n == proof.size && hold_verified_desktop_installer(&target, &proof).is_ok() {
+                            return Ok(n);
+                        }
+                        let _ = std::fs::remove_file(&target);
+                        last_err = MANUAL_UPDATE.to_string();
+                    }
                     Err(e) => {
                         if cancel.load(Ordering::Acquire) {
                             return Err("已取消更新".into());
@@ -7448,12 +7524,10 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn begin_update_download(file_name: String) -> Result<String, String> {
+fn begin_update_download(state: State<'_, AppState>, file_name: String) -> Result<String, String> {
     let trimmed = file_name.trim();
-    if !is_safe_update_installer_name(trimmed) {
-        return Err("无效的安装包文件名".into());
-    }
-    let dir = std::env::temp_dir().join(UPDATES_DIR_NAME);
+    let _proof = authorize_pending_desktop_update(&state, trimmed)?;
+    let dir = desktop_update_staging_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
     let target = dir.join(trimmed);
     std::fs::File::create(&target).map_err(|e| format!("创建临时安装包失败: {e}"))?;
@@ -7461,20 +7535,22 @@ fn begin_update_download(file_name: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn append_update_chunk(file_name: String, chunk_base64: String) -> Result<u64, String> {
+fn append_update_chunk(state: State<'_, AppState>, file_name: String, chunk_base64: String) -> Result<u64, String> {
     use base64::Engine as _;
     use std::io::Write as _;
-    if !is_safe_update_installer_name(&file_name) {
-        return Err("无效的安装包文件名".into());
-    }
+    let proof = authorize_pending_desktop_update(&state, &file_name)?;
+    if chunk_base64.len() as u64 > proof.size.saturating_mul(2) { return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()); }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk_base64.trim())
         .map_err(|_| "更新数据块解码失败".to_string())?;
-    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&target)
-        .map_err(|e| format!("写入更新包失败: {e}"))?;
+    let target = desktop_update_staging_dir().join(&file_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(windows)]
+    { use std::os::windows::fs::OpenOptionsExt; options.share_mode(1); }
+    let mut f = options.open(&target).map_err(|e| format!("写入更新包失败: {e}"))?;
+    let existing = f.metadata().map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?.len();
+    if existing.saturating_add(bytes.len() as u64) > proof.size { return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()); }
     f.write_all(&bytes)
         .map_err(|e| format!("写入更新包失败: {e}"))?;
     Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
@@ -7594,6 +7670,10 @@ async fn launch_standalone_updater(
     current_version: String,
     dark: bool,
 ) -> Result<(), String> {
+    authorize_desktop_update(&manifest)?;
+    let mut manifest = manifest;
+    // The existing signed tuple does not authenticate a force/mandatory flag.
+    if let Some(obj) = manifest.as_object_mut() { obj.insert("mandatory".into(), serde_json::Value::Bool(false)); }
     *lock_unpoisoned(&state.pending_update) = Some(PendingUpdateTask {
         manifest,
         current_version,
@@ -7702,122 +7782,6 @@ async fn cancel_updater_and_restore_main(
     Ok(())
 }
 
-fn verify_windows_authenticode(path: &std::path::Path, require_signed: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        use std::os::windows::ffi::OsStrExt;
-
-        #[repr(C)]
-        struct Guid {
-            data1: u32,
-            data2: u16,
-            data3: u16,
-            data4: [u8; 8],
-        }
-        #[repr(C)]
-        struct WinTrustFileInfo {
-            cb_struct: u32,
-            pcwsz_file_path: *const u16,
-            h_file: *mut c_void,
-            pg_known_subject: *mut Guid,
-        }
-        #[repr(C)]
-        struct WinTrustData {
-            cb_struct: u32,
-            p_policy_callback_data: *mut c_void,
-            p_sip_client_data: *mut c_void,
-            dw_ui_choice: u32,
-            fdw_revocation_checks: u32,
-            dw_union_choice: u32,
-            p_file: *mut WinTrustFileInfo,
-            dw_state_action: u32,
-            h_wvt_state_data: *mut c_void,
-            pwsz_url_reference: *mut u16,
-            dw_prov_flags: u32,
-            dw_ui_context: u32,
-            p_signature_settings: *mut c_void,
-        }
-        #[link(name = "wintrust")]
-        extern "system" {
-            fn WinVerifyTrust(
-                hwnd: *mut c_void,
-                pg_action_id: *mut Guid,
-                p_wvt_data: *mut c_void,
-            ) -> i32;
-        }
-        const WTD_UI_NONE: u32 = 2;
-        const WTD_REVOKE_NONE: u32 = 0;
-        const WTD_CHOICE_FILE: u32 = 1;
-        const WTD_STATEACTION_VERIFY: u32 = 1;
-        const WTD_STATEACTION_CLOSE: u32 = 2;
-        const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
-        const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003u32 as i32;
-        const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001u32 as i32;
-
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut file_info = WinTrustFileInfo {
-            cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
-            pcwsz_file_path: wide.as_mut_ptr(),
-            h_file: std::ptr::null_mut(),
-            pg_known_subject: std::ptr::null_mut(),
-        };
-        let mut action_guid = Guid {
-            data1: 0x00AA_C56B,
-            data2: 0xCD44,
-            data3: 0x11D0,
-            data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
-        };
-        let mut wtd = WinTrustData {
-            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
-            p_policy_callback_data: std::ptr::null_mut(),
-            p_sip_client_data: std::ptr::null_mut(),
-            dw_ui_choice: WTD_UI_NONE,
-            fdw_revocation_checks: WTD_REVOKE_NONE,
-            dw_union_choice: WTD_CHOICE_FILE,
-            p_file: &mut file_info,
-            dw_state_action: WTD_STATEACTION_VERIFY,
-            h_wvt_state_data: std::ptr::null_mut(),
-            pwsz_url_reference: std::ptr::null_mut(),
-            dw_prov_flags: 0,
-            dw_ui_context: 0,
-            p_signature_settings: std::ptr::null_mut(),
-        };
-        let status = unsafe {
-            let st = WinVerifyTrust(
-                (-1isize) as *mut c_void,
-                &mut action_guid,
-                (&mut wtd as *mut WinTrustData).cast(),
-            );
-            wtd.dw_state_action = WTD_STATEACTION_CLOSE;
-            let _ = WinVerifyTrust(
-                (-1isize) as *mut c_void,
-                &mut action_guid,
-                (&mut wtd as *mut WinTrustData).cast(),
-            );
-            st
-        };
-        if status == 0 {
-            return Ok(());
-        }
-        let unsigned = matches!(
-            status,
-            TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN
-        );
-        if unsigned && !require_signed {
-            return Ok(());
-        }
-        Err(format!(
-            "安装包 Windows Authenticode 数字签名校验失败 (0x{:08X})，已拒绝执行",
-            status as u32
-        ))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (path, require_signed);
-        Ok(())
-    }
-}
 
 fn rollback_updates_dir() -> PathBuf {
     if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
@@ -7892,6 +7856,35 @@ fn validate_rollback_paths(
     Ok((canon_backup, canon_prev))
 }
 
+#[cfg(windows)]
+fn system_powershell_for_rollback() -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" { fn GetSystemDirectoryW(buffer: *mut u16, len: u32) -> u32; }
+    let mut wide = vec![0u16; 32768];
+    let n = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    if n == 0 || n >= wide.len() { return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()); }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide[..n])).join(r"WindowsPowerShell\v1.0\powershell.exe"))
+}
+
+#[cfg(windows)]
+const ROLLBACK_PUBLISHER_CHECK: &str = "$a=Get-AuthenticodeSignature -LiteralPath $env:QLINK_RB_SRC; $b=Get-AuthenticodeSignature -LiteralPath $env:QLINK_RB_DST; if ($a.Status -ne 'Valid' -or $b.Status -ne 'Valid' -or !$a.SignerCertificate -or !$b.SignerCertificate -or [Convert]::ToBase64String($a.SignerCertificate.RawData) -ne [Convert]::ToBase64String($b.SignerCertificate.RawData)) { exit 1 };";
+
+#[cfg(windows)]
+fn verify_rollback_publisher(current: &Path, backup: &Path) -> Result<(), String> {
+    qlink_net::update_trust::verify_signed_windows_image(current)?;
+    qlink_net::update_trust::verify_signed_windows_image(backup)?;
+    // Require the same publisher certificate as the running installed app;
+    // a different OS-trusted publisher is not an approved rollback target.
+    let script = format!("$ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} exit 0");
+    let status = Command::new(system_powershell_for_rollback()?).creation_flags(CREATE_NO_WINDOW)
+        .env("QLINK_RB_SRC", strip_win_verbatim_prefix(backup)).env("QLINK_RB_DST", strip_win_verbatim_prefix(current))
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
+        .map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?;
+    if status.success() { Ok(()) } else { Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()) }
+}
+
 #[tauri::command]
 fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
     let slot = get_rollback_slot().ok_or_else(|| "当前没有可回滚的备份版本".to_string())?;
@@ -7916,12 +7909,15 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
     let (canon_backup, canon_prev) =
         validate_rollback_paths(backup, prev_exe, &current_exe, &rollback_backup_root_dir())?;
 
-    let self_is_signed = verify_windows_authenticode(&canon_prev, true).is_ok();
-    let force_strict = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let require_authenticode = self_is_signed || force_strict;
-    verify_windows_authenticode(&canon_backup, require_authenticode)?;
+    let backup_hash = slot.get("backup_sha256").and_then(|v| v.as_str()).unwrap_or("");
+    if backup_hash.len() != 64 || !backup_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !std::fs::File::open(&canon_backup).ok().and_then(|f| sha256_reader(f).ok()).is_some_and(|actual| actual.eq_ignore_ascii_case(backup_hash)) {
+        return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
+    }
+    #[cfg(windows)]
+    verify_rollback_publisher(&canon_prev, &canon_backup)?;
+    #[cfg(not(windows))]
+    qlink_net::update_trust::verify_signed_windows_image(&canon_backup)?;
 
     #[cfg(windows)]
     {
@@ -7933,15 +7929,21 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
         let slot_path = rollback_slot_path();
         let ps = format!(
             "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
-             Copy-Item -LiteralPath $env:QLINK_RB_SRC -Destination $env:QLINK_RB_DST -Force; \
+             $ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} \
+             if ((Get-FileHash -LiteralPath $env:QLINK_RB_SRC -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) {{ exit 1 }}; \
+             $stage=$env:QLINK_RB_DST+'.qlink-rollback-'+[Guid]::NewGuid().ToString('N'); \
+             Copy-Item -LiteralPath $env:QLINK_RB_SRC -Destination $stage; \
+             if (((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) -or ((Get-AuthenticodeSignature -LiteralPath $stage).Status -ne 'Valid')) {{ Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue; exit 1 }}; \
+             [IO.File]::Replace($stage,$env:QLINK_RB_DST,$null); \
              Remove-Item -LiteralPath $env:QLINK_RB_SLOT -Force -ErrorAction SilentlyContinue; \
              Start-Process -FilePath $env:QLINK_RB_DST"
         );
-        let mut cmd = Command::new("powershell");
+        let mut cmd = Command::new(system_powershell_for_rollback()?);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .env("QLINK_RB_SRC", strip_win_verbatim_prefix(&canon_backup))
             .env("QLINK_RB_DST", strip_win_verbatim_prefix(&canon_prev))
             .env("QLINK_RB_SLOT", strip_win_verbatim_prefix(&slot_path))
+            .env("QLINK_RB_SHA", backup_hash)
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
         cmd.spawn().map_err(|e| format!("启动回滚任务失败: {e}"))?;
         let handle = app.clone();
@@ -7994,74 +7996,21 @@ fn commit_and_launch_update(
     manifest_min_version: Option<String>,
     manifest_sig_hex: Option<String>,
 ) -> Result<(), String> {
-    use sha2::{Digest as _, Sha256};
-    if !is_safe_update_installer_name(&file_name) {
-        return Err("无效的安装包文件名".into());
+    use qlink_net::update_trust::{self, MANUAL_UPDATE};
+    let proof = authorize_pending_desktop_update(&state, &file_name)?;
+    if state.update_cancel.load(Ordering::Acquire) { return Err(MANUAL_UPDATE.to_string()); }
+    if expected_sha256.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case(&proof.sha256))
+        || manifest_version.as_deref().is_some_and(|v| v.trim_start_matches(['v','V']) != proof.version) {
+        return Err(MANUAL_UPDATE.to_string());
     }
-    let target = std::env::temp_dir().join(UPDATES_DIR_NAME).join(&file_name);
-    let bytes = std::fs::read(&target).map_err(|e| format!("读取安装包失败: {e}"))?;
-    if bytes.len() < 100_000 {
-        let _ = std::fs::remove_file(&target);
-        return Err("下载的安装包不完整，请重试".into());
-    }
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
-    if let Some(exp) = expected_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() == 64)
-    {
-        if !actual_sha.eq_ignore_ascii_case(exp) {
-            let _ = std::fs::remove_file(&target);
-            return Err("安装包 SHA-256 校验失败，已中止更新".into());
-        }
-    }
-    // v2.0 Supply-Chain Gate 1: verify offline Ed25519 root signature whenever embedded or env pubkey is set.
-    let configured_root_pk = std::env::var("QLINK_UPDATE_ROOT_PUBKEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| option_env!("QLINK_UPDATE_ROOT_PUBKEY").map(|s| s.to_string()));
-    if let Some(pk_hex) = configured_root_pk {
-        let pk_bytes = hex::decode(pk_hex.trim())
-            .ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
-            .ok_or_else(|| "更新根公钥配置无效".to_string())?;
-        let sig_hex = manifest_sig_hex
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                let _ = std::fs::remove_file(&target);
-                "更新清单缺少离线 Ed25519 签名，已拒绝执行".to_string()
-            })?;
-        let ver = manifest_version.as_deref().unwrap_or("");
-        let min_ver = manifest_min_version.as_deref().unwrap_or("2.0.0");
-        if !qlink_net::identity::verify_signed_update_manifest(
-            ver,
-            &file_name,
-            &actual_sha,
-            min_ver,
-            sig_hex,
-            &pk_bytes,
-        ) {
-            let _ = std::fs::remove_file(&target);
-            return Err("更新清单离线 Ed25519 签名验证失败，已删除可疑安装包".into());
-        }
-    }
-    // v2.0 Supply-Chain Gate 2: Self-consistent Windows Authenticode parity gate (`WinVerifyTrust`).
-    // - Always rejects tampered, corrupt, or revoked signatures unconditionally.
-    // - Only enforces `require_signed` when the currently running binary is itself Authenticode-signed
-    //   (or `QLINK_REQUIRE_AUTHENTICODE=1` is explicitly forced), preventing false `0x800B0100`
-    //   (`TRUST_E_NOSIGNATURE`) failures on unsigned builds already verified by HTTPS + SHA-256.
-    let self_is_signed = std::env::current_exe()
-        .ok()
-        .is_some_and(|cur| verify_windows_authenticode(&cur, true).is_ok());
-    let force_strict = std::env::var("QLINK_REQUIRE_AUTHENTICODE")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let require_authenticode = self_is_signed || force_strict;
-    if let Err(reason) = verify_windows_authenticode(&target, require_authenticode) {
-        let _ = std::fs::remove_file(&target);
-        return Err(reason);
-    }
+    // The immutable native task carries the signed minimum/version/digest.
+    // Legacy arguments are informational only; they cannot supply a different trust root.
+    let _ = (manifest_min_version, manifest_sig_hex);
+    let target = desktop_update_staging_dir().join(&file_name);
+    let _installer_guard = hold_verified_desktop_installer(&target, &proof)?;
+    update_trust::verify_signed_windows_image(&target)?;
+    let actual_sha = proof.sha256.clone();
+    if state.update_cancel.load(Ordering::Acquire) { return Err(MANUAL_UPDATE.to_string()); }
     // Record real A/B rollback slot + backup current binary inside user-local updates dir
     // (`%LOCALAPPDATA%\<APP_DIR_NAME>\updates`) rather than shared `%TEMP%`.
     if let Ok(exe_path) = std::env::current_exe() {
@@ -8069,6 +8018,7 @@ fn commit_and_launch_update(
         let _ = std::fs::create_dir_all(&backup_dir);
         let backup_exe = backup_dir.join("Qlink.exe");
         let backup_ok = std::fs::copy(&exe_path, &backup_exe).is_ok();
+        let backup_sha256 = if backup_ok { std::fs::File::open(&backup_exe).ok().and_then(|f| sha256_reader(f).ok()).unwrap_or_default() } else { String::new() };
         let rollback_meta = rollback_slot_path();
         if let Some(parent) = rollback_meta.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -8078,8 +8028,9 @@ fn commit_and_launch_update(
             serde_json::json!({
                 "previous_exe": exe_path.to_string_lossy(),
                 "backup_exe": if backup_ok { backup_exe.to_string_lossy().to_string() } else { String::new() },
-                "previous_version": env!("CARGO_PKG_VERSION"),
-                "target_version": manifest_version.as_deref().unwrap_or(""),
+                "previous_version": APP_VERSION,
+                "backup_sha256": backup_sha256,
+                "target_version": proof.version.to_string(),
                 "target_installer": file_name,
                 "target_sha256": actual_sha,
             })
@@ -8545,6 +8496,24 @@ pub fn run() {
 
 #[cfg(test)]
 mod red_team_tests {
+    #[test]
+    fn trusted_update_manifest_native_gate_binds_signed_asset_and_rejects_legacy() {
+        use qlink_net::update_trust::ReleaseChannel;
+        let root = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
+        let sig = "a10741123780d5b85ab0a69de9db8c84f5b4666714f3580ac95da6f120eaab9b40f39fd7b4bb4e2440ace75667ad94e6de7b820d08bda5fbe2f7b07c2c114d01";
+        let mut doc = serde_json::json!({"version":"2.4.0","min_version":"2.0.0","windows":{
+            "url":"https://github.com/Bireo/Qlink/releases/latest/download/Qlink_2.4.0_x64-setup.exe",
+            "sha256":"a".repeat(64),"size":123456,"ed25519_sig":sig}});
+        let verify = |doc: &serde_json::Value, pin: Option<&str>| super::authorize_desktop_update_with_root(doc, "2.3.2", ReleaseChannel::Prod, pin);
+        let proof = verify(&doc, Some(root)).unwrap();
+        assert_eq!(proof.canonical_url,"https://github.com/Bireo/Qlink/releases/download/v2.4.0/Qlink_2.4.0_x64-setup.exe");
+        assert!(verify(&doc,None).is_err());
+        doc["windows"]["url"] = serde_json::json!("https://github.com/Other/Qlink/releases/download/v2.4.0/Qlink_2.4.0_x64-setup.exe");
+        assert!(verify(&doc,Some(root)).is_err());
+        doc["windows"]["url"] = serde_json::json!(proof.canonical_url);
+        doc["windows"].as_object_mut().unwrap().remove("ed25519_sig");
+        assert!(verify(&doc,Some(root)).is_err());
+    }
     use super::*;
 
     #[test]

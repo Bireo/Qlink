@@ -92,6 +92,7 @@ enum OutboundCmd {
     AuthResponse(qlink_proto::control::AuthResponse),
     Clipboard(String),
     MicPcm(Vec<i16>),
+    MicPcmForGeneration { generation: u64, samples: Vec<i16> },
     RequestIdr,
     Disconnect,
 }
@@ -301,6 +302,62 @@ fn old_auth_dialog_cannot_answer_rotated_challenge() {
     assert!(selected_auth_challenge(&pending, 2).is_none());
 }
 
+/// Microphone consent/capture lifetime within one transport lane. A stopped
+/// generation may not be restarted by a late callback. Legacy callers are
+/// permitted only before this lane opts in to explicit mic generations.
+#[derive(Default)]
+struct MicGenerationGate {
+    last_started: u64,
+    active: Option<u64>,
+}
+impl MicGenerationGate {
+    fn set(&mut self, generation: u64, enabled: bool) -> bool {
+        if generation == 0 { return false; }
+        if enabled {
+            if self.active == Some(generation) { return true; }
+            if generation <= self.last_started { return false; }
+            self.last_started = generation;
+            self.active = Some(generation);
+            true
+        } else if self.active == Some(generation) {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+    fn permits(&self, generation: u64) -> bool {
+        if generation == 0 { self.last_started == 0 } else { self.active == Some(generation) }
+    }
+}
+#[cfg(test)]
+#[test]
+fn mic_revoke_serializes_against_admitted_consumer_and_denies_replay() {
+    use std::sync::Barrier;
+    let gate = Arc::new(Mutex::new(MicGenerationGate::default()));
+    assert!(gate.lock().unwrap().set(12, true));
+    let barrier = Arc::new(Barrier::new(2));
+    let other = gate.clone();
+    let b = barrier.clone();
+    let locked = gate.lock().unwrap();
+    assert!(locked.permits(12));
+    let worker = std::thread::spawn(move || {
+        b.wait();
+        assert!(other.lock().unwrap().set(12, false));
+    });
+    barrier.wait();
+    assert!(locked.permits(12)); // consumer already admitted; revoke must serialize
+    drop(locked);
+    worker.join().unwrap();
+    let mut state = gate.lock().unwrap();
+    assert!(!state.permits(12));
+    assert!(!state.set(12, true));
+    assert!(state.set(13, true));
+    assert!(!state.set(12, false));
+    assert!(state.permits(13));
+    assert!(!state.permits(12));
+    assert!(!state.permits(0));
+}
 #[derive(Clone)]
 struct TransportCommandLane {
     attempt: u64,
@@ -312,6 +369,7 @@ struct TransportCommandLane {
     cmd_tx: mpsc::Sender<OutboundCmd>,
     motion: Arc<MotionCoalescer>,
     pending_challenge: Arc<Mutex<Option<PendingAuthChallenge>>>,
+    mic_generation: Arc<Mutex<MicGenerationGate>>,
 }
 impl TransportCommandLane {
     fn new(attempt: u64, session_id: String, conn: Option<quinn::Connection>)
@@ -324,6 +382,7 @@ impl TransportCommandLane {
             cmd_tx,
             motion: Arc::new(MotionCoalescer::default()),
             pending_challenge: Arc::new(Mutex::new(None)),
+            mic_generation: Arc::new(Mutex::new(MicGenerationGate::default())),
         }, cmd_rx)
     }
     fn is_active(&self) -> bool {
@@ -334,6 +393,7 @@ impl TransportCommandLane {
         if let Ok(mut challenge) = self.pending_challenge.lock() {
             *challenge = None;
         }
+        if let Ok(mut mic) = self.mic_generation.lock() { mic.active = None; }
     }
 }
 
@@ -1931,6 +1991,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let task_motion = lane.motion.clone();
             let task_pending_ch = lane.pending_challenge.clone();
             let tx_lane_active = lane.active.clone();
+            let tx_mic_generation = lane.mic_generation.clone();
             let mut quality_rx = task_mailbox.quality.subscribe();
             task_mailbox.install(lane);
             let _retirement = TransportLaneRetirement {
@@ -2083,6 +2144,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 let mut mic_ts_48k = 0u32;
                 let mut mic_pcm_buf: Vec<i16> = Vec::with_capacity(960 * 2 * 4);
                 let mut mic_adpcm = StereoAdpcmEncoder::new();
+                let mut mic_buffer_generation: Option<u64> = None;
                 let mut clip_seq = 1u64;
                 let mut last_clip_sent_at = Instant::now() - Duration::from_secs(2);
                 let mut last_clip_hash: u64 = 0;
@@ -2243,23 +2305,54 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                         source_id: tx_local_id.clone(),
                                     })).await;
                                 }
-                                Some(OutboundCmd::MicPcm(pcm)) => {
-                                    // Slice arbitrary OS capture buffers (e.g. iOS 4096-4800 frames)
-                                    // into fixed 20ms (960 stereo frames = 1920 i16 samples) chunks
-                                    // so every ADPCM packet stays <= 977B (safely below QUIC MTU).
+                                Some(cmd @ (OutboundCmd::MicPcm(_) | OutboundCmd::MicPcmForGeneration { .. })) => {
+                                    let (generation, pcm) = match cmd {
+                                        OutboundCmd::MicPcm(samples) => (0, samples),
+                                        OutboundCmd::MicPcmForGeneration { generation, samples } => (generation, samples),
+                                        _ => unreachable!(),
+                                    };
+                                    // Check the gate again when the queued command is consumed.
+                                    // The per-lane generation is not transferable to another
+                                    // transport; old samples never blend into a new recording.
+                                    if !tx_mic_generation.lock().map(|g| g.permits(generation)).unwrap_or(false) {
+                                        if mic_buffer_generation == Some(generation) {
+                                            mic_pcm_buf.clear();
+                                            mic_buffer_generation = None;
+                                            mic_adpcm.reset();
+                                        }
+                                        continue;
+                                    }
+                                    if mic_buffer_generation != Some(generation) {
+                                        mic_pcm_buf.clear();
+                                        mic_adpcm.reset();
+                                        mic_buffer_generation = Some(generation);
+                                    }
+                                    // Same wire-compatible 20ms packets and bounded backlog.
                                     const MIC_CHUNK_SAMPLES: usize = 960 * 2;
                                     const MIC_MAX_BACKLOG_SAMPLES: usize = MIC_CHUNK_SAMPLES * 6;
                                     mic_pcm_buf.extend_from_slice(&pcm);
                                     if mic_pcm_buf.len() > MIC_MAX_BACKLOG_SAMPLES {
                                         let drop_n = mic_pcm_buf.len() - MIC_MAX_BACKLOG_SAMPLES;
-                                        let aligned = drop_n - (drop_n % 2);
-                                        mic_pcm_buf.drain(..aligned);
+                                        mic_pcm_buf.drain(..(drop_n - drop_n % 2));
                                     }
                                     while mic_pcm_buf.len() >= MIC_CHUNK_SAMPLES {
-                                        let chunk: Vec<i16> =
-                                            mic_pcm_buf.drain(..MIC_CHUNK_SAMPLES).collect();
+                                        let chunk: Vec<i16> = mic_pcm_buf.drain(..MIC_CHUNK_SAMPLES).collect();
                                         let adpcm = mic_adpcm.encode_packet(&chunk);
-                                        let _ = tx_session.send_mic_packet(mic_seq, mic_ts_48k, &adpcm);
+                                        // A nonblocking datagram enqueue is serialized against
+                                        // consent revocation. No lock is held across an await.
+                                        let allowed = tx_mic_generation.lock().map(|g| {
+                                            if !tx_lane_active.load(std::sync::atomic::Ordering::Acquire) || !g.permits(generation) {
+                                                return false;
+                                            }
+                                            let _ = tx_session.send_mic_packet(mic_seq, mic_ts_48k, &adpcm);
+                                            true
+                                        }).unwrap_or(false);
+                                        if !allowed {
+                                            mic_pcm_buf.clear();
+                                            mic_buffer_generation = None;
+                                            mic_adpcm.reset();
+                                            break;
+                                        }
                                         mic_seq = mic_seq.wrapping_add(1);
                                         mic_ts_48k = mic_ts_48k.wrapping_add(960);
                                     }
@@ -6392,6 +6485,167 @@ pub unsafe extern "C" fn qlink_client_send_mic_pcm(
     let slice = std::slice::from_raw_parts(pcm, sample_count);
     let client = &*client;
     try_send_cmd(client, OutboundCmd::MicPcm(slice.to_vec()));
+}
+
+/// Enqueue captured PCM only for the transport that originally acquired the
+/// microphone. A delayed audio callback must never borrow a replacement lane.
+/// 0 means accepted by that lane, 1 means stale/no matching lane, -1 invalid
+/// input and -2 means the original lane's bounded channel is closed/full.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mic_pcm_for_transport(
+    client: *mut QlinkClient,
+    pcm: *const i16,
+    sample_count: usize,
+    connection_epoch: u64,
+    transport_attempt: u64,
+) -> i32 {
+    if client.is_null() || pcm.is_null() || sample_count == 0 || sample_count > 16_384 {
+        return -1;
+    }
+    let client = &*client;
+    with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        let Ok(gate) = lane.mic_generation.lock() else { return -2; };
+        if !gate.permits(0) { return 1; }
+        let samples = std::slice::from_raw_parts(pcm, sample_count).to_vec();
+        match lane.cmd_tx.try_send(OutboundCmd::MicPcm(samples)) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }).unwrap_or(1)
+}
+
+/// Activate or revoke the capture generation only on its original transport.
+/// A delayed stop cannot turn off a newer generation, and a stopped generation
+/// cannot be enabled again. No wire protocol or account grant is changed.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_set_mic_generation_for_transport(
+    client: *mut QlinkClient,
+    connection_epoch: u64,
+    transport_attempt: u64,
+    mic_generation: u64,
+    enabled: bool,
+) -> i32 {
+    let Some(client) = client.as_ref() else { return -1; };
+    if mic_generation == 0 { return -1; }
+    with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        let Ok(mut gate) = lane.mic_generation.lock() else { return -2; };
+        if gate.set(mic_generation, enabled) { 0 } else { 1 }
+    }).unwrap_or(1)
+}
+
+/// Send PCM with both transport identity and capture generation. Acceptance is
+/// still bounded queue admission, never a claim of remote playback. The native
+/// consumer rechecks consent before consuming and handing off every datagram.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_send_mic_pcm_for_transport_generation(
+    client: *mut QlinkClient,
+    pcm: *const i16,
+    sample_count: usize,
+    connection_epoch: u64,
+    transport_attempt: u64,
+    mic_generation: u64,
+) -> i32 {
+    if client.is_null() || pcm.is_null() || sample_count == 0
+        || sample_count > 16_384 || sample_count % 2 != 0 || mic_generation == 0 {
+        return -1;
+    }
+    let client = &*client;
+    with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        let Ok(gate) = lane.mic_generation.lock() else { return -2; };
+        if !gate.permits(mic_generation) { return 1; }
+        let samples = std::slice::from_raw_parts(pcm, sample_count).to_vec();
+        match lane.cmd_tx.try_send(OutboundCmd::MicPcmForGeneration { generation: mic_generation, samples }) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }).unwrap_or(1)
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_mic_abi_rejects_retired_attempt_and_request_and_preserves_original_lane() {
+    use std::sync::atomic::Ordering;
+    // No public STUN warm-up, network connection, real microphone or account.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let client = new_ffi_client(rt, DeviceIdentity::generate(), None);
+    let old_pcm = [10i16, 11, 12, 13];
+    let new_pcm = [20i16, 21, 22, 23];
+    let mailbox = Arc::new(SessionCommandMailbox::new());
+    let (old_lane, mut old_rx) = TransportCommandLane::new(7, "synthetic-old".into(), None);
+    mailbox.install(old_lane.clone());
+    unsafe {
+        let c = &*client;
+        c.connection_epoch.store(42, Ordering::Release);
+        let task = c.rt.spawn(std::future::pending::<()>());
+        *c.active.lock().unwrap() = Some(ActiveSession {
+            hub_ws_url: String::new(), target_device_id: "synthetic".into(),
+            raw_target_device_id: "synthetic".into(), force_relay: false,
+            mailbox: mailbox.clone(), live_cb: Arc::new(Mutex::new(None)),
+            live_conn: Arc::new(Mutex::new(None)), live_session_id: Arc::new(Mutex::new(None)),
+            live_path_epoch: Arc::new(Mutex::new(None)), live_latency: Arc::new(Mutex::new(None)),
+            live_local_drops: Arc::new(Mutex::new(None)),
+            link_coord: Arc::new(Mutex::new(qlink_media::link_coordinator::LinkCoordinator::new(
+                qlink_media::link_coordinator::RouteBudgetKind::DirectP2p, 24_000,
+            ))),
+            task, tx_task: None,
+        });
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 42, 7), 0);
+        assert!(matches!(old_rx.try_recv().unwrap(), OutboundCmd::MicPcm(samples) if samples == old_pcm));
+
+        // Retry in original request replaces the transport; old callback
+        // must not move a single PCM chunk into the replacement mailbox.
+        let (new_lane, mut new_rx) = TransportCommandLane::new(8, "synthetic-retry".into(), None);
+        mailbox.install(new_lane.clone());
+        assert!(!old_lane.is_active());
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 42, 7), 1);
+        assert!(old_rx.try_recv().is_err());
+        assert!(new_rx.try_recv().is_err());
+
+        // A new logical request can reuse an attempt number.
+        c.connection_epoch.store(43, Ordering::Release);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 42, 8), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 0, 8), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 43, 0), 1);
+        assert!(new_rx.try_recv().is_err());
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, new_pcm.as_ptr(), new_pcm.len(), 43, 8), 0);
+        assert!(matches!(new_rx.try_recv().unwrap(), OutboundCmd::MicPcm(samples) if samples == new_pcm));
+
+        // The capture generation is independent of the transport identity:
+        // old samples already queued before stopping must be rejected by the
+        // same gate checked by the native outbound consumer.
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 43, 8, 1, true), 0);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, old_pcm.as_ptr(), old_pcm.len(), 43, 8, 1), 0);
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 43, 8, 1, false), 0);
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 43, 8, 1, true), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, old_pcm.as_ptr(), old_pcm.len(), 43, 8, 1), 1);
+        let queued = new_rx.try_recv().unwrap();
+        assert!(matches!(queued, OutboundCmd::MicPcmForGeneration { generation: 1, samples } if samples == old_pcm));
+        assert!(!new_lane.mic_generation.lock().unwrap().permits(1));
+        assert!(!new_lane.mic_generation.lock().unwrap().permits(0));
+
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 43, 8, 2, true), 0);
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 43, 8, 1, false), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 43, 8), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, old_pcm.as_ptr(), old_pcm.len(), 43, 8, 1), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, new_pcm.as_ptr(), new_pcm.len(), 43, 8, 2), 0);
+        assert!(matches!(new_rx.try_recv().unwrap(), OutboundCmd::MicPcmForGeneration { generation: 2, samples } if samples == new_pcm));
+        assert!(new_lane.mic_generation.lock().unwrap().permits(2));
+        assert!(!new_lane.mic_generation.lock().unwrap().permits(1));
+        assert_eq!(qlink_client_set_mic_generation_for_transport(client, 42, 8, 2, false), 1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, new_pcm.as_ptr(), 3, 43, 8, 2), -1);
+
+        // A bounded/full channel cannot be reported as accepted.
+        for _ in 0..512 { assert!(new_lane.cmd_tx.try_send(OutboundCmd::RequestIdr).is_ok()); }
+        assert_eq!(qlink_client_send_mic_pcm_for_transport_generation(client, new_pcm.as_ptr(), new_pcm.len(), 43, 8, 2), -2);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, std::ptr::null(), new_pcm.len(), 43, 8), -1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, new_pcm.as_ptr(), 0, 43, 8), -1);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, new_pcm.as_ptr(), 16_385, 43, 8), -1);
+        mailbox.retire(Some(8));
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, new_pcm.as_ptr(), new_pcm.len(), 43, 8), 1);
+        qlink_client_disconnect(client);
+        assert_eq!(qlink_client_send_mic_pcm_for_transport(client, new_pcm.as_ptr(), new_pcm.len(), 43, 8), 1);
+        qlink_client_destroy(client);
+    }
 }
 
 /// Opens or re-attaches a persistent ConPTY remote terminal session over QUIC Bi-Stream (`0x02`).

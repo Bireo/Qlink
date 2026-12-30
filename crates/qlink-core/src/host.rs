@@ -1981,6 +1981,7 @@ async fn accept_peer_session(
         .map_err(|_| anyhow!("invalid 32-byte probe_key"))?;
 
     let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
+    mux_handle.set_probe_key(probe_key);
     if stun_addr.is_some_and(|sa| !sa.ip().is_loopback()) {
         mux_handle.enable_tun_bypass();
     }
@@ -2286,6 +2287,7 @@ async fn accept_peer_session(
     let cf_relay_slot: Arc<Mutex<Option<CfRelayHandle>>> = Arc::new(Mutex::new(None));
     let cf_ws_bg_slot: Arc<Mutex<Option<CfWsBackgroundDial>>> = Arc::new(Mutex::new(None));
     let relay_race_disarmed = Arc::new(AtomicBool::new(false));
+    let trusted_relay_grant_origin = sig_tx.relay_grants_trusted();
     let relay_mode_now;
     // CF Edge Relay Escalation Gate: NEVER prematurely dial CF Workers WS before the Two-Round
     // × 5-Attempt (10 total) hole-punch state machine completes! Only pre-dial upfront when
@@ -2297,6 +2299,7 @@ async fn accept_peer_session(
             sid16,
             'h',
             host_allow_pure_relay,
+            trusted_relay_grant_origin,
         )
         .await;
         relay_mode_now = prepared_relay.mode;
@@ -2312,6 +2315,7 @@ async fn accept_peer_session(
                 sid16,
                 'h',
                 host_allow_pure_relay,
+                trusted_relay_grant_origin,
             )
             .await;
             relay_mode_now = prepared_relay.mode;
@@ -2335,6 +2339,7 @@ async fn accept_peer_session(
                         sid16,
                         'h',
                         host_allow_pure_relay,
+                        trusted_relay_grant_origin,
                     )
                     .await;
                     if bg_disarmed.load(AtomicOrdering::Acquire) {
@@ -2984,6 +2989,7 @@ async fn accept_peer_session(
         PhysicalTarget::MasqueRelay | PhysicalTarget::WsRelay
     ) && host_has_edge_free_relay;
     mux_handle.set_logical_peer_alias(actual_remote, initial_physical, armed_relay);
+    mux_handle.observe_authenticated_quic_progress(&conn.stats());
 
     // Host arms BGP Assist ONLY when the Viewer explicitly opted into persistent relay assist!
     let bgp_assist = BgpAssistChannel::from_quic_connection(
@@ -3896,6 +3902,18 @@ async fn accept_peer_session(
                     applied_switch_epoch = Some(sw.epoch);
                     let local_switch = ctrl_mux
                         .switch_alias_with_dual_send(PhysicalTarget::Direct(peer_addr), overlap);
+                    // The host must prove its own freshly switched physical path.
+                    let proof_mux = ctrl_mux.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..8 {
+                            if !proof_mux.is_current_direct(local_switch, peer_addr) { break; }
+                            let nonce = rand::random::<[u8; 8]>();
+                            let ping = qlink_net::connector::build_probe(0x01, nonce, &probe_key);
+                            let _ = proof_mux.send_raw(&ping, peer_addr).await;
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            if proof_mux.is_direct_confirmed() { break; }
+                        }
+                    });
                     ctrl_cc_bridge.bump_epoch();
                     let _ = ctrl_mux.refresh_transmit_segments();
                     ctrl_pacer.reset_pacing_timeline();
@@ -3936,26 +3954,15 @@ async fn accept_peer_session(
                                 }
                                 tokio::time::sleep(Duration::from_millis(25)).await;
                             }
-                            if !clean_mux.is_current_direct(local_switch, peer_addr)
-                                || !clean_mux.is_direct_confirmed()
-                            {
-                                return;
-                            }
-                            if release_udp_assist {
-                                clean_mux.set_relay_route(None);
-                            }
-                            if let Some(bg) = clean_cf_ws_bg
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .take()
-                            {
-                                bg.disarm(Some(&clean_mux));
-                            }
-                            clean_mux.set_ws_relay(None);
-                            clean_mux.set_masque_relay(None);
-                            *clean_cf.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            *clean_masque.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            let _ = clean_mux.refresh_transmit_segments();
+                            let retired = clean_mux.retire_relay_tunnels_for_confirmed_switch(
+                                local_switch, peer_addr, release_udp_assist, || {
+                                if let Some(bg) = clean_cf_ws_bg.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                    bg.disarm(None);
+                                }
+                                *clean_cf.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *clean_masque.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            });
+                            if retired { let _ = clean_mux.refresh_transmit_segments(); }
                         });
                     }
                     // Atomically update live RouteKind, pacing, FEC & DF-PMTU so HostVideoSender,

@@ -858,18 +858,19 @@ pub fn verify_signed_update_manifest(
     verify_ed25519(root_pubkey_32, msg.as_bytes(), &sig_bytes)
 }
 
-/// Extracts the 32-byte raw Ed25519 public key from a DER X.509 certificate by finding the
-/// RFC 8410 Ed25519 SubjectPublicKeyInfo header (`30 2a 30 05 06 03 2b 65 70 03 21 00` + 32 bytes).
+/// Extract exactly the structurally parsed X.509 SubjectPublicKeyInfo. A matching
+/// byte pattern in a subject, issuer, extension, signature or trailing content is
+/// not the certificate's public key. RFC 8410 Ed25519 has absent parameters and
+/// exactly 32 bytes in an octet-aligned BIT STRING.
 pub fn extract_ed25519_pubkey_from_cert(cert_der: &[u8]) -> Option<[u8; 32]> {
     const SPKI_HEADER: [u8; 12] = [
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     ];
-    let pos = cert_der
-        .windows(SPKI_HEADER.len())
-        .position(|w| w == SPKI_HEADER)?;
-    let start = pos + SPKI_HEADER.len();
-    let end = start + 32;
-    cert_der.get(start..end)?.try_into().ok()
+    let der = CertificateDer::from(cert_der);
+    let parsed = rustls::server::ParsedCertificate::try_from(&der).ok()?;
+    let spki = parsed.subject_public_key_info();
+    let raw = spki.as_ref().strip_prefix(&SPKI_HEADER)?;
+    raw.try_into().ok()
 }
 
 /// Extracts the 32-byte raw Ed25519 public key from a connected QUIC peer's TLS certificate.
@@ -1009,6 +1010,37 @@ mod tests {
         let extracted = extract_ed25519_pubkey_from_cert(cert.as_ref()).unwrap();
         assert_eq!(extracted, id.public_key_bytes());
         assert!(id.device_id.starts_with("QL-"));
+    }
+
+    #[test]
+    fn pinned_ed25519_uses_real_spki_not_matching_issuer_bytes() {
+        // A valid, different private key signs a valid certificate; an issuer name
+        // embeds a decoy SPKI-shaped byte string before the true SPKI.
+        const HEADER: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let decoy = [0x41; 32];
+        let mut decoy_der = HEADER.to_vec();
+        decoy_der.extend_from_slice(&decoy);
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let actual: [u8; 32] = key.public_key_raw().try_into().unwrap();
+        assert_ne!(actual, decoy);
+        let mut params = CertificateParams::new(vec!["qlink.local".into()]).unwrap();
+        params.distinguished_name.push(
+            rcgen::DnType::CommonName, String::from_utf8(decoy_der).unwrap(),
+        );
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der();
+        let first = der.as_ref().windows(HEADER.len()).position(|w| w == HEADER).unwrap();
+        assert_eq!(&der.as_ref()[first+HEADER.len()..first+HEADER.len()+32], &decoy,
+            "old byte scan would have accepted the decoy");
+        assert_eq!(extract_ed25519_pubkey_from_cert(der.as_ref()), Some(actual));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let wrong = PinnedEd25519Verifier { expected_pubkey: Some(decoy), provider: provider.clone() };
+        let right = PinnedEd25519Verifier { expected_pubkey: Some(actual), provider };
+        assert!(wrong.check_cert(der).is_err());
+        assert!(right.check_cert(der).is_ok());
+        assert_eq!(extract_ed25519_pubkey_from_cert(&[0x30, 0x01, 0x00]), None);
     }
 
     #[tokio::test]

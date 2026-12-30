@@ -152,6 +152,18 @@ int32_t qlink_host_push_audio_pcm(
     size_t sample_count
 );
 
+/* Current authorized capture generation; obtain once with the session event. */
+uint64_t qlink_host_media_generation(QlinkHost *host);
+int32_t qlink_host_push_video_nalu_v2_for_generation(
+    QlinkHost *host, uint8_t codec, bool keyframe, uint32_t rtp_ts_90k,
+    uint32_t rotation_deg, uint16_t cap_delta_10us, uint16_t enc_delta_10us,
+    uint8_t extra_flags, const uint8_t *data, size_t len, uint64_t media_generation
+);
+int32_t qlink_host_push_audio_pcm_for_generation(
+    QlinkHost *host, uint32_t sample_rate, uint16_t channels,
+    const int16_t *pcm, size_t sample_count, uint64_t media_generation
+);
+
 /* Pushes updated clipboard text from the hosted mobile device to the active Viewer. */
 void qlink_host_send_clipboard(QlinkHost *host, const char *utf8_text);
 

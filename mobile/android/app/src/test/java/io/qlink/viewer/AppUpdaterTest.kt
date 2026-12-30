@@ -152,4 +152,69 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isRejectedBinaryContentType("application/octet-stream"))
         assertFalse(AppUpdater.isRejectedBinaryContentType(null))
     }
+    private data class SignedFixture(val root: String, val asset: UpdatePlatformAsset)
+    private fun signedAndroidFixture(version: String, channel: String): SignedFixture {
+        val keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+        val root = keys.public.encoded.takeLast(32).toByteArray().hex()
+        val prefix = if (channel == "dev") "Qlink-Dev" else "Qlink"
+        val name = "$prefix-Android-$version.apk"
+        val sha = "a".repeat(64)
+        val min = "2.0.0"
+        val signed = "QLINK-UPDATE-V2\n$version\n$name\n$sha\n$min".toByteArray(Charsets.UTF_8)
+        val sig = java.security.Signature.getInstance("Ed25519").run { initSign(keys.private); update(signed); sign().hex() }
+        return SignedFixture(root, UpdatePlatformAsset(
+            url = "https://github.com/Bireo/Qlink/releases/download/v$version/$name", sha256 = sha,
+            size = 123456L, minVersion = min, signatureHex = sig))
+    }
+
+    @Test
+    fun trustedReleaseProof_allowsValidPublisherSignatureAndNormalizesLatest() {
+        val f = signedAndroidFixture("2.4.0", "prod")
+        val verified = AppUpdater.verifyReleaseProof(f.asset, "2.4.0", "2.3.2", "prod", f.root)
+        assertNotNull(verified)
+        assertEquals(f.asset.url, verified!!.url)
+        val latest = f.asset.copy(url = "https://github.com/Bireo/Qlink/releases/latest/download/Qlink-Android-2.4.0.apk")
+        assertEquals(verified, AppUpdater.verifyReleaseProof(latest, "2.4.0", "2.3.2", "prod", f.root))
+        val dev = signedAndroidFixture("2.4.0-dev2", "dev")
+        assertNotNull(AppUpdater.verifyReleaseProof(dev.asset, "2.4.0-dev2", "2.4.0-dev", "dev", dev.root))
+    }
+
+    @Test
+    fun trustedReleaseProof_rejectsAbsentRootSignatureDigestAndLength() {
+        val f = signedAndroidFixture("2.4.0", "prod")
+        fun blocked(a: UpdatePlatformAsset, root: String? = f.root) = AppUpdater.verifyReleaseProof(a, "2.4.0", "2.3.2", "prod", root) == null
+        assertTrue(blocked(f.asset, null))
+        assertTrue(blocked(f.asset, "b".repeat(64)))
+        assertTrue(blocked(f.asset.copy(signatureHex = "")))
+        assertTrue(blocked(f.asset.copy(sha256 = "")))
+        assertTrue(blocked(f.asset.copy(sha256 = "b".repeat(64))))
+        assertTrue(blocked(f.asset.copy(size = 0)))
+        assertTrue(blocked(f.asset.copy(size = 9L * 1024 * 1024 * 1024)))
+    }
+
+    @Test
+    fun trustedReleaseProof_rejectsRollbackChannelFilenameSourceAndMinVersion() {
+        val f = signedAndroidFixture("2.4.0", "prod")
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset, "2.4.0", "2.4.0", "prod", f.root) == null)
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset, "2.4.0", "2.5.0", "prod", f.root) == null)
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset, "2.4.0", "2.3.2-dev", "dev", f.root) == null)
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset.copy(url = f.asset.url.replace("Android", "iOS")), "2.4.0", "2.3.2", "prod", f.root) == null)
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset.copy(url = f.asset.url.replace("Bireo", "Other")), "2.4.0", "2.3.2", "prod", f.root) == null)
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset.copy(minVersion = "2.4.0"), "2.4.0", "2.3.2", "prod", f.root) == null)
+    }
+
+    @Test
+    fun artifactRedirects_onlyApprovedHttpsTransportCanReceiveRequests() {
+        val official = "https://github.com/Bireo/Qlink/releases/download/v2.4.0/Qlink-Android-2.4.0.apk"
+        assertTrue(AppUpdater.isAllowedArtifactTransport(official))
+        assertTrue(AppUpdater.isAllowedArtifactTransport("https://release-assets.githubusercontent.com/path?token=fixture"))
+        assertTrue(AppUpdater.isAllowedArtifactTransport("https://ghproxy.net/$official"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("http://github.com/Bireo/Qlink/releases/latest"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://github.com/Other/Qlink/releases/latest"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://github.com@evil.example/releases/latest"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://evil.example/$official"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://localhost/artifact.apk"))
+    }
+
 }

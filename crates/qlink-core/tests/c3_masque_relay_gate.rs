@@ -13,7 +13,7 @@ use qlink_hub::{start_hub_with_security, BoundHub, HubArgs};
 use qlink_net::connector::{prepare_relay_race, race_free_first_with_trickle, NatType};
 use qlink_net::masque_relay::{
     decode_connect_udp_request_headers, decode_qpack_headers, encode_connect_udp_response_frame,
-    encode_h3_control_stream_init, masque_endpoint_config, masque_server_config_self_signed,
+    encode_h3_control_stream_init, masque_endpoint_config, masque_server_config_self_signed_with_pin,
     process_peer_uni_stream, read_h3_frame, relay_mode_from_env, unwrap_masque_udp_datagram,
     wrap_masque_udp_datagram, MasqueRelayHandle, RelayMode, H3_FRAME_HEADERS, MASQUE_INITIAL_MTU,
 };
@@ -790,13 +790,14 @@ async fn c3_gate1_e2e_masque_tunnel_e2ee_gso1_and_inner_mtu_clamp() {
     // 直接校验 MuxUdpSocket 在 MasqueRelay 模式下 max_transmit_segments() == 1
     {
         let (mux_sock, mux_check, _ch) = bind_mux_socket(0).unwrap();
-        let dummy_masque = MasqueRelayHandle::connect(
+        let dummy_masque = MasqueRelayHandle::connect_with_relay_pin(
             real_masque_addr,
             &real_masque_addr.to_string(),
             [0x11; 16],
             'v',
             Duration::from_secs(2),
             Some(mux_check.masque_inbound_sender()),
+            bound.masque_pin.clone(),
         )
         .await;
         // 未在 hub.relay_sessions 注册 token 会被 403 拒绝（亦顺带验证防开放代理墙生效）；
@@ -979,7 +980,7 @@ async fn c3_gate1_e2e_masque_tunnel_e2ee_gso1_and_inner_mtu_clamp() {
         let (tx_sock, tx_mux, _tx_ch) = bind_mux_socket(0).unwrap();
         let (rx_sock, rx_mux, _rx_ch) = bind_mux_socket(0).unwrap();
 
-        let srv_cfg = masque_server_config_self_signed().unwrap();
+        let (srv_cfg, server_pin) = masque_server_config_self_signed_with_pin().unwrap();
         let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_srv.set_nonblocking(true).unwrap();
         let srv_addr = std_srv.local_addr().unwrap();
@@ -1057,21 +1058,23 @@ async fn c3_gate1_e2e_masque_tunnel_e2ee_gso1_and_inner_mtu_clamp() {
 
         let tok = [0x99u8; 16];
         let (mh_a, mh_b) = tokio::try_join!(
-            MasqueRelayHandle::connect(
+            MasqueRelayHandle::connect_with_relay_pin(
                 srv_addr,
                 "masque.qlink.local",
                 tok,
                 'h',
                 Duration::from_secs(2),
                 Some(tx_mux.masque_inbound_sender()),
+                Some(server_pin.clone()),
             ),
-            MasqueRelayHandle::connect(
+            MasqueRelayHandle::connect_with_relay_pin(
                 srv_addr,
                 "masque.qlink.local",
                 tok,
                 'v',
                 Duration::from_secs(2),
                 Some(rx_mux.masque_inbound_sender()),
+                Some(server_pin.clone()),
             )
         )
         .unwrap();
@@ -1314,6 +1317,7 @@ async fn c3_gate3_udp_blocked_500ms_auto_fallback_to_cf_ws_relay_and_e2ee_quic()
         relay_tls_addr: format!("{}?sid={sid}&exp=9999999999&sig=00", mock_cf.ws_base_url()),
         relay_masque_addr: blackhole_masque.local_addr().unwrap().to_string(),
         session_token: vec![0xA3; 16],
+        expires_at_unix: u64::MAX,
         ..Default::default()
     };
 
@@ -1324,8 +1328,8 @@ async fn c3_gate3_udp_blocked_500ms_auto_fallback_to_cf_ws_relay_and_e2ee_quic()
 
     let t0 = Instant::now();
     let (h_prep, v_prep) = tokio::join!(
-        prepare_relay_race(&h_mux, Some(&grant), Some(sid16), 'h', true),
-        prepare_relay_race(&v_mux, Some(&grant), Some(sid16), 'v', true),
+        prepare_relay_race(&h_mux, Some(&grant), Some(sid16), 'h', true, true),
+        prepare_relay_race(&v_mux, Some(&grant), Some(sid16), 'v', true, true),
     );
     let race_elapsed = t0.elapsed();
     eprintln!("[C3-GATE3] 500ms UDP-blocked MASQUE->WS fallback elapsed={race_elapsed:?}");

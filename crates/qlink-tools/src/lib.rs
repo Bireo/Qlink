@@ -350,6 +350,9 @@ pub type BulkPaceFn = Arc<dyn Fn(usize) -> std::time::Duration + Send + Sync>;
 pub struct ToolHostContext {
     pub terminals: Arc<terminal::TerminalRegistry>,
     pub file_root: Option<PathBuf>,
+    /// Persistent root capability bound before requests; Some with missing/failed/mismatched
+    /// binding never delegates to unrestricted path resolution.
+    pub file_scope: Option<file_transfer::FileRootBinding>,
     pub allow_port_forward: bool,
     pub allow_remote_shell: bool,
     pub allow_file_transfer: bool,
@@ -367,6 +370,7 @@ impl Default for ToolHostContext {
         Self {
             terminals: Arc::new(terminal::TerminalRegistry::new()),
             file_root: None,
+            file_scope: None,
             allow_port_forward: true,
             allow_remote_shell: true,
             allow_file_transfer: true,
@@ -378,9 +382,23 @@ impl Default for ToolHostContext {
 }
 
 impl ToolHostContext {
-    pub fn with_file_root(mut self, root: PathBuf) -> Self {
-        self.file_root = Some(root);
+    pub fn with_file_root(self, root: PathBuf) -> Self {
+        self.with_bound_file_root(file_transfer::FileRootBinding::bind(root))
+    }
+
+    pub fn with_bound_file_root(mut self, binding: file_transfer::FileRootBinding) -> Self {
+        self.file_root = Some(binding.path().to_path_buf());
+        self.file_scope = Some(binding);
         self
+    }
+
+    fn file_scope_for_request(&self) -> Option<file_transfer::FileRootBinding> {
+        match (&self.file_root, &self.file_scope) {
+            (None, None) => None,
+            (Some(path), Some(binding)) if binding.path() == path.as_path() => Some(binding.clone()),
+            (Some(path), _) => Some(file_transfer::FileRootBinding::denied_binding(path.clone())),
+            (None, Some(binding)) => Some(file_transfer::FileRootBinding::denied_binding(binding.path().to_path_buf())),
+        }
     }
 
     pub fn with_session_permissions(mut self, perms: Arc<SessionToolPermissions>) -> Self {
@@ -524,11 +542,12 @@ pub fn spawn_host_tool_dispatcher_with_media(
                             let _ = file_transfer::write_error_response(&mut send, "file transfer disabled on host").await;
                             return;
                         }
-                        file_transfer::handle_host_stream_with_perms_paced(
+                        let scope = ctx.file_scope_for_request();
+                        file_transfer::handle_host_stream_with_scope_paced(
                             send,
                             recv,
-                            ctx.file_root.as_deref(),
-                            ctx.session_perms.as_deref(),
+                            scope.as_ref(),
+                            ctx.session_perms.clone(),
                             ctx.bulk_pacer.as_ref(),
                         )
                         .await

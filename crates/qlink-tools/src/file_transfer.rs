@@ -16,6 +16,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
+#[path = "scoped_file.rs"]
+mod scoped_file;
+pub use scoped_file::FileRootBinding;
+use scoped_file::ScopedUpload;
+
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Returns a unique sibling staging path `<target>.qlink-part-<ts>-<seq>` so failed or
@@ -287,6 +292,62 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+/// Normalize client names for the restricted capability boundary. Returns only literal
+/// components; no ambient filesystem resolution or path-based authorization.
+pub(super) fn restricted_components(requested: &str) -> Result<Vec<String>> {
+    if requested.contains('\0') {
+        return Err(anyhow!("invalid NUL byte in path rejected"));
+    }
+    let trimmed = requested.trim();
+    // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive prefixes
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(anyhow!("UNC path outside file_root rejected"));
+    }
+    #[cfg(windows)]
+    if !trimmed.is_empty() && requested.ends_with(' ') {
+        return Err(anyhow!("Windows trailing dot or space path rejected"));
+    }
+    if has_windows_drive_prefix(trimmed) {
+        return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+    }
+    // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(anyhow!("encoded path traversal rejected"));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                return Err(anyhow!("path traversal outside file_root rejected"));
+            }
+            s => {
+                if has_windows_drive_prefix(s) {
+                    return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+                }
+                if s.contains(':') {
+                    return Err(anyhow!("NTFS ADS or colon in path segment rejected: {s}"));
+                }
+                #[cfg(windows)]
+                if s.ends_with('.') || s.ends_with(' ') {
+                    return Err(anyhow!("Windows trailing dot or space segment rejected: {s}"));
+                }
+                if is_windows_reserved_name(s) {
+                    return Err(anyhow!("Windows reserved device filename rejected: {s}"));
+                }
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    for comp in Path::new(trimmed).components() {
+        if matches!(comp, Component::Prefix(_)) {
+            return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
+        }
+    }
+    Ok(parts)
+}
+
 /// Resolves `requested` path, enforcing strict `root` containment when `file_root` is configured.
 /// Hardened against `../`, `..\`, UNC (`\\host\share`), absolute paths, reserved Windows device names,
 /// NUL bytes, and symlink/junction escapes (`FILE-05`, `FILE-06`, `VIEW-03`).
@@ -297,51 +358,9 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
     }
     let trimmed = requested.trim();
     if let Some(root) = file_root {
-        // Reject UNC paths (`\\server\share` / `//server/share`) and absolute drive prefixes
-        if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-            return Err(anyhow!("UNC path outside file_root rejected"));
-        }
-        #[cfg(windows)]
-        if !trimmed.is_empty() && requested.ends_with(' ') {
-            return Err(anyhow!("Windows trailing dot or space path rejected"));
-        }
-        if has_windows_drive_prefix(trimmed) {
-            return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
-        }
-        // Reject URL-encoded traversal attempts (`%2e%2e`, `%2f`, `%5c`)
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-            return Err(anyhow!("encoded path traversal rejected"));
-        }
         let mut rel = PathBuf::new();
-        for seg in trimmed.split(['\\', '/']) {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    return Err(anyhow!("path traversal outside file_root rejected"));
-                }
-                s => {
-                    if has_windows_drive_prefix(s) {
-                        return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
-                    }
-                    if s.contains(':') {
-                        return Err(anyhow!("NTFS ADS or colon in path segment rejected: {s}"));
-                    }
-                    #[cfg(windows)]
-                    if s.ends_with('.') || s.ends_with(' ') {
-                        return Err(anyhow!("Windows trailing dot or space segment rejected: {s}"));
-                    }
-                    if is_windows_reserved_name(s) {
-                        return Err(anyhow!("Windows reserved device filename rejected: {s}"));
-                    }
-                    rel.push(s);
-                }
-            }
-        }
-        for comp in Path::new(trimmed).components() {
-            if matches!(comp, Component::Prefix(_)) {
-                return Err(anyhow!("absolute drive/UNC prefix outside file_root rejected"));
-            }
+        for part in restricted_components(requested)? {
+            rel.push(part);
         }
         let candidate = root.join(&rel);
         // Fail closed on root canonicalization and walk ancestors via `symlink_metadata` so
@@ -721,7 +740,22 @@ mod win_native {
         }
     }
 
-    fn is_unmapped_in_current_context(path: &Path) -> bool {
+    pub(super) fn console_session_id() -> u32 {
+        unsafe { WTSGetActiveConsoleSessionId() }
+    }
+
+    /// Retain the same user token for a restricted mapped root. Unlike a fresh
+    /// request-time impersonation lookup, later operations cannot bind to another user.
+    pub(super) fn persistent_console_token() -> Option<(u32, std::os::windows::io::OwnedHandle)> {
+        use std::os::windows::io::FromRawHandle;
+        let sid = console_session_id();
+        let token = active_console_user_token()?;
+        if sid != console_session_id() { return None; }
+        let token = std::mem::ManuallyDrop::new(token);
+        Some((sid, unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(token.0.0) }))
+    }
+
+    pub(super) fn is_unmapped_in_current_context(path: &Path) -> bool {
         let s = path.to_string_lossy();
         let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
         let bytes = trimmed.as_bytes();
@@ -735,7 +769,7 @@ mod win_native {
         false
     }
 
-    fn is_not_found_or_path_err(err: &std::io::Error) -> bool {
+    pub(super) fn is_not_found_or_path_err(err: &std::io::Error) -> bool {
         err.kind() == std::io::ErrorKind::NotFound
             || matches!(err.raw_os_error(), Some(2 | 3 | 15 | 21 | 53 | 67))
     }
@@ -1369,6 +1403,46 @@ async fn hash_file_prefix(path: &Path, max_bytes: u64) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// A restricted list must enumerate the selected directory handle. An ambient path
+/// resolver is retained only for the existing explicitly unrestricted mode.
+async fn list_host_bound(path: String, scope: Option<&FileRootBinding>)
+    -> std::result::Result<(String, EnumeratedDir), (String, &'static str)> {
+    if let Some(scope) = scope {
+        let scope = scope.clone();
+        return tokio::task::spawn_blocking(move || {
+            scope.list(&path).map_err(|e| (format!("restricted directory unavailable: {e}"), classify_io_error(&e)))
+        }).await.map_err(|_| ("restricted directory worker failed".into(), "io_error"))?;
+    }
+    let target = resolve_host_path(&path, None).map_err(|e| (e.to_string(), "permission_denied"))?;
+    let display = format_listed_path(&target, None);
+    let listed = enumerate_dir_async(target).await?;
+    Ok((display, listed))
+}
+
+fn file_cap(perms: Option<&crate::SessionToolPermissions>, cap: u32, why: &'static str) -> bool {
+    perms.is_none_or(|p| p.check_cap(cap, None, why))
+}
+
+async fn hash_open_prefix(file: &mut fs::File, max_bytes: u64, perms: Option<&crate::SessionToolPermissions>) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = max_bytes;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    while remaining > 0 {
+        if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_hash_revoked") {
+            return Err(anyhow!("file download capability revoked"));
+        }
+        let want = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let n = file.read(&mut buf[..want]).await?;
+        if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_hash_revoked") {
+            return Err(anyhow!("file download capability revoked"));
+        }
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Host-side handler for one `STREAM_FILE_TRANSFER` (`0x03`) QUIC Bi-Stream.
 pub async fn handle_host_stream(
     send: quinn::SendStream,
@@ -1390,10 +1464,34 @@ pub async fn handle_host_stream_with_perms(
 
 /// Host-side handler with optional M3 `LinkCoordinator` pacing so bulk downloads never starve video/input.
 pub async fn handle_host_stream_with_perms_paced(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
     file_root: Option<&Path>,
     perms: Option<&crate::SessionToolPermissions>,
+    bulk_pacer: Option<&crate::BulkPaceFn>,
+) -> Result<()> {
+    // Compatibility entry for callers providing a trusted configuration path directly.
+    // The daemon dispatcher uses its persistent authorization-time binding instead.
+    let scope = file_root.map(|root| FileRootBinding::bind(root.to_path_buf()));
+    handle_host_stream_impl(send, recv, scope.as_ref(), perms, None, bulk_pacer).await
+}
+
+pub(crate) async fn handle_host_stream_with_scope_paced(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    scope: Option<&FileRootBinding>,
+    perms: Option<std::sync::Arc<crate::SessionToolPermissions>>,
+    bulk_pacer: Option<&crate::BulkPaceFn>,
+) -> Result<()> {
+    handle_host_stream_impl(send, recv, scope, perms.as_deref(), perms.clone(), bulk_pacer).await
+}
+
+async fn handle_host_stream_impl(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    scope: Option<&FileRootBinding>,
+    perms: Option<&crate::SessionToolPermissions>,
+    owned_perms: Option<std::sync::Arc<crate::SessionToolPermissions>>,
     bulk_pacer: Option<&crate::BulkPaceFn>,
 ) -> Result<()> {
     let req: FileRequest = read_json_frame(&mut recv).await?;
@@ -1412,7 +1510,7 @@ pub async fn handle_host_stream_with_perms_paced(
                     .await;
                 }
             }
-            if file_root.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
+            if scope.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
                 let drives = tokio::task::spawn_blocking(list_windows_drives)
                     .await
                     .unwrap_or_default();
@@ -1427,15 +1525,13 @@ pub async fn handle_host_stream_with_perms_paced(
                 let _ = send.finish();
                 return Ok(());
             }
-            let target = match resolve_host_path(&path, file_root) {
-                Ok(p) => p,
-                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
-            };
-            let display_path = format_listed_path(&target, file_root);
-            let listed = match enumerate_dir_async(target).await {
+            let (display_path, listed) = match list_host_bound(path, scope).await {
                 Ok(r) => r,
                 Err((msg, _)) => return write_error_response(&mut send, &msg).await,
             };
+            if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_list_revoked") {
+                return write_error_response(&mut send, "permission denied: FILE_DOWNLOAD capability revoked").await;
+            }
             write_json_frame(
                 &mut send,
                 &FileResponse::DirList {
@@ -1475,7 +1571,7 @@ pub async fn handle_host_stream_with_perms_paced(
                     return Ok(());
                 }
             }
-            if file_root.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
+            if scope.is_none() && path.trim().eq_ignore_ascii_case("DRIVES") {
                 let drives = tokio::task::spawn_blocking(list_windows_drives)
                     .await
                     .unwrap_or_default();
@@ -1503,65 +1599,25 @@ pub async fn handle_host_stream_with_perms_paced(
                 let _ = send.finish();
                 return Ok(());
             }
-            let target = match resolve_host_path(&path, file_root) {
-                Ok(p) => p,
-                Err(_) => {
-                    write_json_frame(
-                        &mut send,
-                        &FileResponse::DirPage {
-                            path,
-                            entries: Vec::new(),
-                            total_count: 0,
-                            next_cursor: 0,
-                            has_more: false,
-                            skipped_count: 0,
-                            error_kind: "permission_denied".to_string(),
-                        },
-                    )
-                    .await?;
-                    let _ = send.finish();
-                    return Ok(());
-                }
-            };
-            let display_path = format_listed_path(&target, file_root);
-            match enumerate_dir_async(target).await {
-                Ok(listed) => {
-                    let page = paginate_dir_entries(
-                        display_path,
-                        listed.entries,
-                        listed.skipped_count,
-                        cursor,
-                        limit,
-                        &query,
-                    );
-                    write_json_frame(
-                        &mut send,
-                        &FileResponse::DirPage {
-                            path: page.path,
-                            entries: page.entries,
-                            total_count: page.total_count,
-                            next_cursor: page.next_cursor,
-                            has_more: page.has_more,
-                            skipped_count: page.skipped_count,
-                            error_kind: page.error_kind,
-                        },
-                    )
-                    .await?;
+            let requested_path = path.clone();
+            match list_host_bound(path, scope).await {
+                Ok((display_path, listed)) => {
+                    let page = if file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_list_revoked") {
+                        paginate_dir_entries(display_path, listed.entries, listed.skipped_count, cursor, limit, &query)
+                    } else {
+                        DirListingPage { path:display_path, entries:Vec::new(), total_count:0, next_cursor:0,
+                            has_more:false, skipped_count:0, error_kind:"permission_denied".into() }
+                    };
+                    write_json_frame(&mut send, &FileResponse::DirPage {
+                        path:page.path, entries:page.entries, total_count:page.total_count,
+                        next_cursor:page.next_cursor, has_more:page.has_more, skipped_count:page.skipped_count, error_kind:page.error_kind,
+                    }).await?;
                 }
                 Err((_msg, kind)) => {
-                    write_json_frame(
-                        &mut send,
-                        &FileResponse::DirPage {
-                            path: display_path,
-                            entries: Vec::new(),
-                            total_count: 0,
-                            next_cursor: 0,
-                            has_more: false,
-                            skipped_count: 0,
-                            error_kind: kind.to_string(),
-                        },
-                    )
-                    .await?;
+                    write_json_frame(&mut send, &FileResponse::DirPage {
+                        path:requested_path, entries:Vec::new(), total_count:0, next_cursor:0,
+                        has_more:false, skipped_count:0, error_kind:kind.to_string(),
+                    }).await?;
                 }
             }
             let _ = send.finish();
@@ -1583,44 +1639,53 @@ pub async fn handle_host_stream_with_perms_paced(
                     .await;
                 }
             }
-            let target = match resolve_host_path(&path, file_root) {
-                Ok(p) => to_win_extended_path(&p),
-                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+            let response = if let Some(binding) = scope {
+                let binding = binding.clone();
+                let wants_hash = hash_prefix_bytes > 0;
+                let opened = tokio::task::spawn_blocking(move || {
+                    if wants_hash {
+                        if let Ok(f) = binding.metadata_file(&path, true) { return Ok((f, true)); }
+                    }
+                    binding.metadata_file(&path, false).map(|f| (f, false))
+                }).await.map_err(|_| anyhow!("restricted stat worker failed"))?;
+                match opened {
+                    Ok((opened, may_hash)) => {
+                        let (mut file, _hold) = opened.into_async();
+                        let meta = file.metadata().await?;
+                        let prefix_blake3_hex = if may_hash && !meta.is_dir() {
+                            hash_open_prefix(&mut file, hash_prefix_bytes.min(meta.len()), perms).await.ok()
+                        } else { None };
+                        FileResponse::StatInfo { exists:true, is_dir:meta.is_dir(), size:if meta.is_dir(){0}else{meta.len()},
+                            modified_unix_s:modified_unix_seconds(&meta), prefix_blake3_hex }
+                    }
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound => FileResponse::StatInfo {
+                        exists:false, is_dir:false, size:0, modified_unix_s:0, prefix_blake3_hex:None,
+                    },
+                    Err(_) => return write_error_response(&mut send,"restricted stat denied").await,
+                }
+            } else {
+                let target = match resolve_host_path(&path, None) {
+                    Ok(p) => to_win_extended_path(&p),
+                    Err(e) => return write_error_response(&mut send,&e.to_string()).await,
+                };
+                match stat_host_file(target.clone()).await {
+                    Ok(meta) => {
+                        let prefix_blake3_hex = if !meta.is_dir() && hash_prefix_bytes > 0 {
+                            match open_host_file_read(target).await {
+                                Ok(mut file) => hash_open_prefix(&mut file,hash_prefix_bytes.min(meta.len()),perms).await.ok(),
+                                Err(_) => None,
+                            }
+                        } else { None };
+                        FileResponse::StatInfo { exists:true,is_dir:meta.is_dir(),size:if meta.is_dir(){0}else{meta.len()},
+                            modified_unix_s:modified_unix_seconds(&meta),prefix_blake3_hex }
+                    }
+                    Err(_) => FileResponse::StatInfo { exists:false,is_dir:false,size:0,modified_unix_s:0,prefix_blake3_hex:None },
+                }
             };
-            match stat_host_file(target.clone()).await {
-                Ok(meta) => {
-                    let prefix_blake3_hex = if !meta.is_dir() && hash_prefix_bytes > 0 {
-                        let n = hash_prefix_bytes.min(meta.len());
-                        hash_file_prefix(&target, n).await.ok()
-                    } else {
-                        None
-                    };
-                    write_json_frame(
-                        &mut send,
-                        &FileResponse::StatInfo {
-                            exists: true,
-                            is_dir: meta.is_dir(),
-                            size: if meta.is_dir() { 0 } else { meta.len() },
-                            modified_unix_s: modified_unix_seconds(&meta),
-                            prefix_blake3_hex,
-                        },
-                    )
-                    .await?;
-                }
-                Err(_) => {
-                    write_json_frame(
-                        &mut send,
-                        &FileResponse::StatInfo {
-                            exists: false,
-                            is_dir: false,
-                            size: 0,
-                            modified_unix_s: 0,
-                            prefix_blake3_hex: None,
-                        },
-                    )
-                    .await?;
-                }
+            if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_stat_revoked") {
+                return write_error_response(&mut send,"permission denied: FILE_DOWNLOAD capability revoked").await;
             }
+            write_json_frame(&mut send,&response).await?;
             let _ = send.finish();
         }
         FileRequest::Download {
@@ -1641,13 +1706,22 @@ pub async fn handle_host_stream_with_perms_paced(
                     .await;
                 }
             }
-            let target = match resolve_host_path(&remote_path, file_root) {
-                Ok(p) => to_win_extended_path(&p),
-                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
-            };
-            let mut file = match open_host_file_read(target).await {
-                Ok(f) => f,
-                Err(e) => return write_error_response(&mut send, &format!("open failed: {e}")).await,
+            let (mut file, _hold) = if let Some(binding) = scope {
+                let binding = binding.clone();
+                match tokio::task::spawn_blocking(move || binding.download(&remote_path))
+                    .await.map_err(|_| anyhow!("restricted download worker failed"))? {
+                    Ok(opened) => { let (file,hold) = opened.into_async(); (file,Some(hold)) }
+                    Err(_) => return write_error_response(&mut send,"restricted download denied").await,
+                }
+            } else {
+                let target = match resolve_host_path(&remote_path, None) {
+                    Ok(p) => to_win_extended_path(&p),
+                    Err(e) => return write_error_response(&mut send, &e.to_string()).await,
+                };
+                match open_host_file_read(target).await {
+                    Ok(f) => (f,None),
+                    Err(e) => return write_error_response(&mut send,&format!("open failed: {e}")).await,
+                }
             };
             let meta = file.metadata().await?;
             let total_size = meta.len();
@@ -1666,6 +1740,9 @@ pub async fn handle_host_stream_with_perms_paced(
                 available
             };
 
+            if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_download_revoked") {
+                return write_error_response(&mut send, "permission denied: FILE_DOWNLOAD capability revoked").await;
+            }
             write_json_frame(
                 &mut send,
                 &FileResponse::DownloadStart {
@@ -1687,11 +1764,8 @@ pub async fn handle_host_stream_with_perms_paced(
                         None,
                         "file_download_revoked_mid_stream",
                     ) {
-                        return write_error_response(
-                            &mut send,
-                            "download aborted: FILE_DOWNLOAD capability revoked",
-                        )
-                        .await;
+                        let _ = send.reset(quinn::VarInt::from_u32(1));
+                        return Err(anyhow!("download aborted: FILE_DOWNLOAD capability revoked"));
                     }
                 }
                 let want = (remaining as usize).min(buf.len());
@@ -1706,8 +1780,20 @@ pub async fn handle_host_stream_with_perms_paced(
                         tokio::time::sleep(delay).await;
                     }
                 }
+                if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_download_revoked_before_send") {
+                    let _ = send.reset(quinn::VarInt::from_u32(1));
+                    return Err(anyhow!("download aborted: capability revoked"));
+                }
                 send.write_all(&buf[..n]).await?;
                 remaining -= n as u64;
+            }
+            if remaining != 0 {
+                let _ = send.reset(quinn::VarInt::from_u32(1));
+                return Err(anyhow!("download source became shorter than advertised"));
+            }
+            if !file_cap(perms, qlink_proto::capability::CAP_FILE_DOWNLOAD, "file_download_revoked_before_done") {
+                let _ = send.reset(quinn::VarInt::from_u32(1));
+                return Err(anyhow!("download aborted: capability revoked"));
             }
             write_json_frame(
                 &mut send,
@@ -1737,32 +1823,57 @@ pub async fn handle_host_stream_with_perms_paced(
                     .await;
                 }
             }
-            let target = match resolve_host_path(&remote_path, file_root) {
-                Ok(p) => to_win_extended_path(&p),
-                Err(e) => return write_error_response(&mut send, &e.to_string()).await,
-            };
-            if let Some(parent) = target.parent() {
-                if let Err(e) = prepare_host_upload_parent(parent.to_path_buf(), data_bytes).await {
-                    return write_error_response(&mut send, &e.to_string()).await;
-                }
-            }
-            // v2.0 atomic commit: full/fresh uploads (offset==0 && truncate_if_zero) write into a
-            // sibling `.qlink-part-*` staging file and atomically rename ONLY after full transfer + fsync,
-            // guaranteeing an interrupted or revoked upload NEVER destroys the existing target file!
             let use_staging = offset == 0 && truncate_if_zero;
-            let write_path = if use_staging {
-                make_staging_path(&target)
+            // Scope guard declared before file: async abort drops the data handle before
+            // cleanup of the verified stage object, and never re-resolves a scoped name.
+            let mut scoped_upload: Option<ScopedUpload> = None;
+            let mut legacy_paths: Option<(PathBuf,PathBuf)> = None;
+            let mut file = if let Some(binding) = scope {
+                let binding = binding.clone();
+                let result = if let Some(owner) = owned_perms.clone() {
+                    tokio::task::spawn_blocking(move || binding.upload(&remote_path,use_staging,data_bytes, ||
+                        file_cap(Some(owner.as_ref()), qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_open_worker")))
+                        .await.map_err(|_| anyhow!("restricted upload worker failed"))?
+                } else if perms.is_some() {
+                    // Compatibility caller supplies only a borrowed live capability gate;
+                    // no task can outlive the borrow or mutate after an asynchronous wait.
+                    binding.upload(&remote_path,use_staging,data_bytes, ||
+                        file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_open"))
+                } else {
+                    tokio::task::spawn_blocking(move || binding.upload(&remote_path,use_staging,data_bytes, || true))
+                        .await.map_err(|_| anyhow!("restricted upload worker failed"))?
+                };
+                match result {
+                    Ok((file, upload)) => { scoped_upload=Some(upload); fs::File::from_std(file) }
+                    Err(_) => return write_error_response(&mut send,"restricted upload denied or unavailable").await,
+                }
             } else {
-                target.clone()
-            };
-            let mut file = match open_host_file_write(write_path.clone(), use_staging).await {
-                Ok(f) => f,
-                Err(e) => return write_error_response(&mut send, &format!("open for write failed: {e}")).await,
+                let target = match resolve_host_path(&remote_path,None) {
+                    Ok(p) => to_win_extended_path(&p),
+                    Err(e) => return write_error_response(&mut send,&e.to_string()).await,
+                };
+                if let Some(parent) = target.parent() {
+                    if let Err(e)=prepare_host_upload_parent(parent.to_path_buf(),data_bytes).await {
+                        return write_error_response(&mut send,&e.to_string()).await;
+                    }
+                }
+                let write_path = if use_staging { make_staging_path(&target) } else { target.clone() };
+                match open_host_file_write(write_path.clone(),use_staging).await {
+                    Ok(f) => { legacy_paths=Some((write_path,target)); f }
+                    Err(e) => return write_error_response(&mut send,&format!("open for write failed: {e}")).await,
+                }
             };
             if offset > 0 {
                 file.seek(SeekFrom::Start(offset)).await?;
             }
 
+            if !file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_before_ready") {
+                drop(file);
+                if use_staging {
+                    if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
+                }
+                return write_error_response(&mut send,"upload aborted: FILE_UPLOAD capability revoked").await;
+            }
             write_json_frame(&mut send, &FileResponse::UploadReady { offset }).await?;
 
             let mut hasher = blake3::Hasher::new();
@@ -1778,7 +1889,7 @@ pub async fn handle_host_stream_with_perms_paced(
                     ) {
                         drop(file);
                         if use_staging {
-                            remove_host_file_quiet(write_path.clone()).await;
+                            if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
                         }
                         return write_error_response(
                             &mut send,
@@ -1794,7 +1905,7 @@ pub async fn handle_host_stream_with_perms_paced(
                     Err(e) => {
                         drop(file);
                         if use_staging {
-                            remove_host_file_quiet(write_path.clone()).await;
+                            if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
                         }
                         return Err(e.into());
                     }
@@ -1802,7 +1913,7 @@ pub async fn handle_host_stream_with_perms_paced(
                 if n == 0 {
                     drop(file);
                     if use_staging {
-                        remove_host_file_quiet(write_path.clone()).await;
+                        if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
                     }
                     return write_error_response(
                         &mut send,
@@ -1810,10 +1921,17 @@ pub async fn handle_host_stream_with_perms_paced(
                     )
                     .await;
                 }
+                if !file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_before_write") {
+                    drop(file);
+                    if use_staging {
+                        if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
+                    }
+                    return write_error_response(&mut send,"upload aborted: FILE_UPLOAD capability revoked").await;
+                }
                 if let Err(e) = file.write_all(&buf[..n]).await {
                     drop(file);
                     if use_staging {
-                        remove_host_file_quiet(write_path.clone()).await;
+                        if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
                     }
                     return Err(e.into());
                 }
@@ -1826,9 +1944,28 @@ pub async fn handle_host_stream_with_perms_paced(
                 file.sync_all().await?;
                 let final_size = file.metadata().await?.len();
                 drop(file);
-                if let Err(e) = atomic_commit(&write_path, &target).await {
-                    remove_host_file_quiet(write_path.clone()).await;
-                    return write_error_response(&mut send, &format!("atomic commit failed: {e}")).await;
+                if !file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_before_commit") {
+                    if let Some((write_path,_)) = legacy_paths.as_ref() { remove_host_file_quiet(write_path.clone()).await; }
+                    return write_error_response(&mut send,"upload aborted: FILE_UPLOAD capability revoked").await;
+                }
+                if let Some(mut upload) = scoped_upload.take() {
+                    // Revalidate again inside the blocking commit, immediately before mutation.
+                    let result = if let Some(owner) = owned_perms.clone() {
+                        tokio::task::spawn_blocking(move || upload.commit(||
+                            file_cap(Some(owner.as_ref()), qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_commit_worker")))
+                            .await.map_err(|_| anyhow!("restricted commit worker failed"))?
+                    } else if perms.is_some() {
+                        upload.commit(|| file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_commit"))
+                    } else {
+                        tokio::task::spawn_blocking(move || upload.commit(|| true))
+                            .await.map_err(|_| anyhow!("restricted commit worker failed"))?
+                    };
+                    if result.is_err() { return write_error_response(&mut send,"restricted atomic commit failed or denied").await; }
+                } else if let Some((write_path,target))=legacy_paths.as_ref() {
+                    if let Err(e)=atomic_commit(write_path,target).await {
+                        remove_host_file_quiet(write_path.clone()).await;
+                        return write_error_response(&mut send,&format!("atomic commit failed: {e}")).await;
+                    }
                 }
                 write_json_frame(
                     &mut send,
@@ -1841,6 +1978,9 @@ pub async fn handle_host_stream_with_perms_paced(
                 .await?;
             } else {
                 let final_size = file.metadata().await?.len();
+                if !file_cap(perms, qlink_proto::capability::CAP_FILE_UPLOAD, "file_upload_revoked_before_done") {
+                    return write_error_response(&mut send,"upload aborted: FILE_UPLOAD capability revoked").await;
+                }
                 write_json_frame(
                     &mut send,
                     &FileResponse::UploadDone {
@@ -2675,7 +2815,38 @@ mod tests {
         assert_eq!(page_esc.error_kind, "permission_denied");
         assert!(page_esc.entries.is_empty());
 
+        // 5. All five actual protocol requests through the persistent scoped
+        // dispatcher: stat prefix, new/replaced upload, resume, download/resume.
+        let readme = b"hello";
+        let stat = stat_remote_file(&client_conn, "/readme.txt", 3).await.unwrap();
+        assert!(matches!(stat, FileResponse::StatInfo {exists:true,is_dir:false,size:5,prefix_blake3_hex:Some(h),..}
+            if h == blake3::hash(&readme[..3]).to_hex().to_string()));
+        let local_download = root.join("client-copy.bin");
+        std::fs::write(&local_download, &readme[..2]).unwrap();
+        let downloaded = download_file_resumable(&client_conn,"/readme.txt",&local_download,0,|_,_|{}).await.unwrap();
+        assert_eq!(downloaded.resumed_from_offset,2);
+        assert_eq!(std::fs::read(&local_download).unwrap(),readme);
+        let local_upload = root.join("client-source.bin");
+        let content = b"synthetic scoped file transfer";
+        std::fs::write(&local_upload,content).unwrap();
+        let remote = "/DCIM/new/owned.bin";
+        let full = upload_file_resumable(&client_conn,&local_upload,remote,|_,_|{}).await.unwrap();
+        assert_eq!(full.resumed_from_offset,0);
+        let remote_file = root.join("DCIM/new/owned.bin");
+        assert_eq!(std::fs::read(&remote_file).unwrap(),content);
+        std::fs::write(&remote_file,b"mismatched original").unwrap();
+        let replaced = upload_file_resumable(&client_conn,&local_upload,remote,|_,_|{}).await.unwrap();
+        assert_eq!(replaced.resumed_from_offset,0);
+        assert_eq!(std::fs::read(&remote_file).unwrap(),content);
+        std::fs::write(&remote_file,&content[..6]).unwrap();
+        let resumed = upload_file_resumable(&client_conn,&local_upload,remote,|_,_|{}).await.unwrap();
+        assert_eq!(resumed.resumed_from_offset,6);
+        assert_eq!(std::fs::read(&remote_file).unwrap(),content);
+        assert!(download_file_resumable(&client_conn,"/",&local_download,0,|_,_|{}).await.is_err());
+        assert!(upload_file_resumable(&client_conn,&local_upload,"/",|_,_|{}).await.is_err());
+
         host_task.abort();
+        let _ = host_task.await;
         client_conn.close(0u32.into(), b"done");
         server_conn.close(0u32.into(), b"done");
         let _ = std::fs::remove_dir_all(&root);
