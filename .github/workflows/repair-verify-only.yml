@@ -309,9 +309,13 @@ jobs:
           XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
           if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
           export DEVELOPER_DIR="$XCODE/Contents/Developer"
-          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
-          xcodebuild -version | grep -Eq '^Xcode 26([. ]|$)'
-          xcodebuild -showsdks | grep -E 'iphoneos26([.0-9]*)'
+          # Capture the full native process output before matching: an early
+          # grep -q pipe close can abort xcodebuild while Foundation is writing.
+          XCODE_VERSION="$(xcodebuild -version)"
+          printf '%s\n' "$XCODE_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -Eq '^Xcode 26([. ]|$)' <<< "$XCODE_VERSION"
+          XCODE_SDKS="$(xcodebuild -showsdks)"
+          grep -E 'iphoneos26([.0-9]*)' <<< "$XCODE_SDKS"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
@@ -360,9 +364,13 @@ jobs:
           XCODE="$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' -print | sort | tail -n 1)"
           if [ -z "$XCODE" ]; then XCODE=/Applications/Xcode.app; fi
           export DEVELOPER_DIR="$XCODE/Contents/Developer"
-          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
-          xcodebuild -version | grep -Eq '^Xcode 26([. ]|$)'
-          xcodebuild -showsdks | grep -E 'macosx26([.0-9]*)'
+          # Capture the full native process output before matching: an early
+          # grep -q pipe close can abort xcodebuild while Foundation is writing.
+          XCODE_VERSION="$(xcodebuild -version)"
+          printf '%s\n' "$XCODE_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -Eq '^Xcode 26([. ]|$)' <<< "$XCODE_VERSION"
+          XCODE_SDKS="$(xcodebuild -showsdks)"
+          grep -E 'macosx26([.0-9]*)' <<< "$XCODE_SDKS"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
