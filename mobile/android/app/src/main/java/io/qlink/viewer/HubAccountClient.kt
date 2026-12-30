@@ -828,7 +828,7 @@ object HubAccountClient {
                     hostname = d.optString("hostname", "我的设备"),
                     osName = d.optString("os_name", "windows"),
                     alias = d.optString("alias", ""),
-                    allowControl = d.optBoolean("allow_control", true),
+                    allowControl = d.optBoolean("allow_control", false),
                     isFavorite = d.optBoolean("is_favorite", false),
                     online = d.optBoolean("online", false),
                     hostOnline = d.optBoolean("host_online", false),

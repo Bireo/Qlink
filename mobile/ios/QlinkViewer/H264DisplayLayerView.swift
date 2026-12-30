@@ -14,6 +14,32 @@ struct SubmittedVideoReceipt: Equatable {
     let height: UInt32
 }
 
+/// Local presentation ordering, not a measured render clock. Wrapping RTP is forward when the
+/// signed half-range says so; delayed/backward packets must not change the good sequence anchor.
+struct AppleRtpPresentationClock {
+    private(set) var lastRtp90k: UInt32?
+    private(set) var pts90k: Int64 = 0
+    init() {}
+
+    mutating func advance(_ raw: UInt32) -> Int64 {
+        guard let previous = lastRtp90k else {
+            lastRtp90k = raw
+            pts90k = 1_000
+            return pts90k
+        }
+        let delta = raw &- previous
+        if delta > 0 && delta <= UInt32(Int32.max) {
+            lastRtp90k = raw
+            // DisplayImmediately is retained; bound a long hiatus without fabricating a new RTP anchor.
+            pts90k += Int64(min(delta, 90_000))
+        } else {
+            // Preserve decoder ordering even for legacy sender duplicate/backward PTS, never poison anchor.
+            pts90k += delta == 0 ? 1 : 1_000
+        }
+        return pts90k
+    }
+}
+
 /// Zero-copy Apple VideoToolbox / AVSampleBufferDisplayLayer H.264 Annex-B renderer.
 /// Supports native 120Hz ProMotion displays, CMTimebase monotonic sync, strict IDR gating,
 /// bounded anti-backlog dropping, foreground auto-recovery, and thread-safe aspect ratio reporting.
@@ -61,8 +87,7 @@ final class H264DisplayLayerController {
     private var hevcLayerFailWindowStart = Date.distantPast
     private var notReadyBackpressureStreak: Int = 0
     private var lastIdrRecovery = Date.distantPast
-    private var lastRtpTs90k: UInt32?
-    private var monotonicPts90k: Int64 = 0
+    private var presentationClock = AppleRtpPresentationClock()
     private var _videoAspect: CGFloat = 16.0 / 9.0
     private var _videoWidth: Int = 0
     private var _videoHeight: Int = 0
@@ -572,8 +597,7 @@ final class H264DisplayLayerController {
                 hevcLayerFailWindowStart = .distantPast
                 notReadyBackpressureStreak = 0
                 lastIdrRecovery = .distantPast
-                lastRtpTs90k = nil
-                monotonicPts90k = 0
+                presentationClock = AppleRtpPresentationClock()
                 lastSubmitAt = 0
                 layer.flushAndRemoveImage()
             } else if recreated {
@@ -584,8 +608,7 @@ final class H264DisplayLayerController {
                 encodedFormatSize = nil
                 waitingForKeyframe = true
                 notReadyBackpressureStreak = 0
-                lastRtpTs90k = nil
-                monotonicPts90k = 0
+                presentationClock = AppleRtpPresentationClock()
             } else if interrupted {
                 waitingForKeyframe = true
                 notReadyBackpressureStreak = 0
@@ -1071,23 +1094,9 @@ final class H264DisplayLayerController {
         }
         guard status == noErr, let blockBuf else { return }
 
-        // Monotonic 90kHz PTS derived from RTP timestamps prevents CoreMedia/VideoToolbox
-        // HEVC inter-frame reordering artifacts caused by feeding duplicate `CMTime.zero` PTS
-        // on burst-clumped P-frames, while keeping `DisplayImmediately = true` for 0-queue latency.
-        if isIdr || needDecoderReset || lastRtpTs90k == nil {
-            lastRtpTs90k = rtpTs90k
-            if monotonicPts90k <= 0 {
-                monotonicPts90k = 1000
-            } else {
-                monotonicPts90k += 1500
-            }
-        } else if let prevRtp = lastRtpTs90k {
-            let delta = Int32(bitPattern: rtpTs90k &- prevRtp)
-            lastRtpTs90k = rtpTs90k
-            let step = (delta > 0 && delta <= 90_000) ? Int64(delta) : 1000
-            monotonicPts90k += step
-        }
-        let pts = CMTime(value: monotonicPts90k, timescale: 90_000)
+        // Keep relative presentation timestamps ordered across RTP wrap, IDRs and late samples.
+        // Ordinary IDRs retain the real cadence instead of injecting a fixed 60fps interval.
+        let pts = CMTime(value: presentationClock.advance(rtpTs90k), timescale: 90_000)
 
         var sampleBuf: CMSampleBuffer?
         var sampleSize = avcc.count

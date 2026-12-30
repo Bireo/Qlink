@@ -59,7 +59,7 @@ jobs:
               [switch]$Exact
             )
             $base = @("test", "--locked", "-p", $Package)
-            if ($Target -eq "lib") { $base += "--lib" } else { $base += @("--bin", $Target) }
+            if ($Target -eq "lib") { $base += "--lib" } elseif ($Target.StartsWith("test:")) { $base += @("--test", $Target.Substring(5)) } else { $base += @("--bin", $Target) }
             if ($Filter) { $base += $Filter }
             $listArgs = $base + @("--", "--list")
             if ($Exact) { $listArgs += "--exact" }
@@ -93,13 +93,69 @@ jobs:
             }
           }
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
-          Invoke-ReviewedRustTests qlink-proto lib "" 21
-          Invoke-ReviewedRustTests qlink-media lib "" 161
+          Invoke-ReviewedRustTests qlink-proto lib "" 22
+          Invoke-ReviewedRustTests qlink-media lib "" 169
+
+          # Exact, reviewed Phase2 transport/security tests. These use pure state
+          # or localhost only; no public discovery, external relay or real Host.
+          $networkTests = @(
+            "mux::tests::direct_proof_requires_key_nonce_epoch_peer_and_current_socket_before_relay_release",
+            "mux::tests::direct_raw_or_replayed_probe_cannot_heal_rescue_or_mask_missing_quic_progress",
+            "mux::tests::expired_or_prior_path_probes_cannot_be_reused",
+            "mux::tests::failed_direct_send_cancels_only_its_own_pending_challenge",
+            "mux::tests::qad_echo_requires_registered_token_source_current_socket_and_fresh_receipt",
+            "mux::tests::rebind_sockets_for_handover_clears_stale_relay_qad_addr",
+            "mux::tests::assist_0x06_demux_never_triggers_relay_rescue_flip",
+            "connector::tests::stun_reply_must_match_sent_transaction_source_and_not_duplicate",
+            "connector::tests::valid_ipv6_only_observation_is_not_udp_blocked_ipv4_nat_remains_unknown",
+            "connector::tests::compact_reply_cannot_promote_padded_mtu_challenge_to_verified",
+            "connector::tests::classifies_nat_types_accurately",
+            "identity::tests::pinned_ed25519_uses_real_spki_not_matching_issuer_bytes",
+            "identity::tests::cert_embeds_exact_permanent_ed25519_pubkey",
+            "migration::tests::migration_controller_enforces_exponential_schedule_and_3_consecutive_wins",
+            "migration::tests::migration_controller_triggers_unilateral_rescue_and_mbb_escalation",
+            "mux::tests::quinn_loopback_gso_high_throughput_transfer",
+            "identity::tests::alpn_selects_file_tools_only_when_client_offers_it",
+            "masque_relay::tests::masque_webpki_validates_actual_dns_or_ip_with_local_ca_and_rejects_wrong_identity",
+            "signaling::tests::masque_grant_plain_signal_requires_real_local_peer_and_local_authority_without_proxy",
+            "signaling::tests::masque_grant_trust_uses_established_verified_wss_stream",
+            "connector::tests::masque_grant_legacy_json_defaults_absent_pin_without_changing_token",
+            "connector::tests::masque_grant_pin_validation_is_fail_closed_for_untrusted_expired_and_bad_version",
+            "connector::tests::masque_grant_bad_trust_sends_no_connect_token_and_preserves_permitted_backup",
+            "masque_relay::tests::masque_version2_spki_pin_authorizes_actual_non_ed25519_self_signed_connect_udp",
+            "masque_relay::tests::masque_reference_name_uses_real_ipv4_ipv6_or_dns_and_rejects_malformed",
+            "masque_relay::tests::masque_loopback_handshake_uni_grease_and_datagram_exchange",
+            "masque_relay::tests::connect_reject_status_403_fails_fast_and_inbound_drop_closes_conn",
+            "mux::tests::masque_relay_disables_gso_splits_segments_and_maps_rx_source",
+            "connector::tests::connector_500ms_race_masque_wins_and_falls_back_to_ws_and_honors_kill_switches",
+            "connector::tests::prepare_relay_race_skips_masque_when_pure_relay_disabled_or_assist_only_while_dialing_cf_ws",
+            "update_trust::tests::valid_signed_release_keeps_update_and_versioned_latest_compatibility",
+            "update_trust::tests::absent_or_malformed_root_hash_signature_size_fail_closed",
+            "update_trust::tests::source_channel_platform_target_and_minimum_are_bound",
+            "update_trust::tests::authentic_metadata_is_not_authorization_and_dev_channel_still_updates"
+          )
+          foreach ($case in $networkTests) {
+            Invoke-ReviewedRustTests qlink-net lib $case 1 -Exact
+          }
+          $hubTests = @(
+            "masque::tests::masque_listener_identity_pin_matches_actual_config_and_changes_with_fresh_key",
+            "masque::tests::masque_server_rejects_unknown_token_and_disabled_pure_relay_anti_ssrf",
+            "masque::tests::masque_server_pairs_e2ee_tunnels_and_multiplexes_0x03_0x06_same_port",
+            "masque::tests::masque_multiplex_enforces_split_assist_and_qad_buckets_when_pure_relay_off"
+          )
+          foreach ($case in $hubTests) {
+            Invoke-ReviewedRustTests qlink-hub lib $case 1 -Exact
+          }
+          Invoke-ReviewedRustTests qlink-core "test:e2e_session" "e2e_v227_compat_direct_confirmation_without_switch_path_ack" 1 -Exact
+          Invoke-ReviewedRustTests qlink-media "test:phase2_red_team_stress" "red_team_phase2_apocalyptic_wan_pacer_nack_fec_beats_80pct_target" 1 -Exact
+          Invoke-ReviewedRustTests qlink-media "test:phase2_red_team_stress" "red_team_phase2_low_rtt_25ms_os_micro_pacer_nack_preemption_zero_blocking" 1 -Exact
 
           # Core typed attempt/recovery and Tools partial-frame cancellation on Tokio duplex.
           Invoke-ReviewedRustTests qlink-core lib "viewer::late_candidate_tests::" 11
           Invoke-ReviewedRustTests qlink-core lib "attempt::tests::" 3
           Invoke-ReviewedRustTests qlink-tools lib "terminal::cancel_safe_terminal_tests::" 2
+          Invoke-ReviewedRustTests qlink-tools lib "scoped_file::tests::" 11
+          Invoke-ReviewedRustTests qlink-tools lib "file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation" 1 -Exact
 
           # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
           # production service, real devices, shell commands or broadcast are exercised.
@@ -117,6 +173,10 @@ jobs:
             "caller_tools_generation_fences_queued_bulk_entries_at_actual_c_abi_after_logout",
             "late_port_forward_install_rejects_old_account_and_primary_scope",
             "transport_stamp_rejects_older_request_and_attempt_without_new_counter_mutation",
+            "scoped_mic_abi_rejects_retired_attempt_and_request_and_preserves_original_lane",
+            "mic_revoke_serializes_against_admitted_consumer_and_denies_replay",
+            "mobile_host::tests::host_media_generation_receipt_rejects_no_session_and_mismatched_generation",
+            "mobile_host::tests::scoped_host_encoder_event_preserves_generation_and_legacy_callback",
             "tests::file_conn_p2p_grace_is_3000ms_and_singleflight_coalesces_same_target",
             "tests::file_conn_pool_cleans_slot_after_error_and_cancellation",
             "tests::file_conn_pool_dials_distinct_targets_in_parallel",
@@ -157,7 +217,7 @@ jobs:
           }
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::interaction_backlog_keeps_click_position_and_drag_sequence" 1 -Exact
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
-          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 12
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 13
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 9
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::hud_never_substitutes_decode_or_receive_for_display_measurement" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::control_feedback_prefers_dxgi_displayed_then_submitted_then_decoded" 1 -Exact
@@ -184,6 +244,13 @@ jobs:
           }
           cargo build --locked --manifest-path src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $case = 'red_team_tests::trusted_update_manifest_native_gate_binds_signed_asset_and_rejects_legacy'
+          $run = & cargo test --locked --manifest-path src-tauri/Cargo.toml --lib $case -- --exact --test-threads=1 2>&1
+          $code = $LASTEXITCODE
+          $lines = $run | ForEach-Object { $_.ToString() }
+          $lines | Write-Host
+          if ($code -ne 0) { exit $code }
+          if (@($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) { throw 'Missing exact desktop signed-update test result' }
           # No Tauri bundler, setup packer, service installer or executable launch.
       - name: QA guard tests
         shell: pwsh
@@ -260,7 +327,7 @@ jobs:
           cases = [c for p in paths for c in ET.parse(p).getroot().iter("testcase")]
           identities = {(c.get("classname"), c.get("name")) for c in cases}
           assert len(cases) == len(identities), "Duplicate JUnit case identifiers"
-          assert len(cases) == 100, f"Expected 100 frozen Android unit tests, got {len(cases)}"
+          assert len(cases) == 118, f"Expected 118 frozen Android unit tests, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
@@ -274,7 +341,7 @@ jobs:
             if [ -z "$SO" ]; then echo "Missing JNI for $ABI"; exit 1; fi
             # Exact JNI symbols must exist in both ABIs, including scoped callbacks.
             SYMBOLS="$("$READELF" --dyn-syms --wide "$SO")"
-            for FN in nativeConnectionEpoch nativePtyOpenWithTicket nativePtyCloseWithTicket nativePtyWriteWithTicket nativePtyResizeWithTicket nativeDisconnectDesktop nativeTransportAttempt nativeScopedIdr nativeScopedFallback nativeScopedOutput nativeScopedTiming nativeSubmitAssistCodeForTransport nativePtyOpen nativePtyClose nativePtyWrite nativePtyResize nativeSubmitAssistCode nativeDisconnect nativeToolsGeneration nativeFileListForToolsGeneration nativeListDirPageForToolsGeneration nativeFileDownloadForToolsGeneration nativeFileUploadForToolsGeneration nativeFilePauseForToolsGeneration nativePortForwardStartForToolsGeneration nativePortForwardStopForToolsGeneration nativeFileList nativeListDirPage nativeFileDownload nativeFileUpload nativeFilePause nativePortForwardStart nativePortForwardStop; do
+            for FN in nativeConnectionEpoch nativePtyOpenWithTicket nativePtyCloseWithTicket nativePtyWriteWithTicket nativePtyResizeWithTicket nativeDisconnectDesktop nativeTransportAttempt nativeScopedIdr nativeScopedFallback nativeScopedOutput nativeScopedTiming nativeSubmitAssistCodeForTransport nativePtyOpen nativePtyClose nativePtyWrite nativePtyResize nativeSubmitAssistCode nativeDisconnect nativeToolsGeneration nativeFileListForToolsGeneration nativeListDirPageForToolsGeneration nativeFileDownloadForToolsGeneration nativeFileUploadForToolsGeneration nativeFilePauseForToolsGeneration nativePortForwardStartForToolsGeneration nativePortForwardStopForToolsGeneration nativeFileList nativeListDirPage nativeFileDownload nativeFileUpload nativeFilePause nativePortForwardStart nativePortForwardStop nativeSendMicPcmForTransport nativeSetMicGenerationForTransport nativeSendMicPcmForTransportGeneration; do
               if ! grep -Eq "[[:space:]]Java_io_qlink_viewer_QlinkNative_${FN}$" <<< "$SYMBOLS"; then
                 echo "Missing JNI symbol in $ABI: $FN"; exit 1
               fi
@@ -339,6 +406,9 @@ jobs:
         run: |
           python3 -B mobile/ios/Tests/check_apple_wiring.py
           python3 -B mobile/ios/Tests/apple_candidate_contracts.py
+          python3 -B mobile/ios/Tests/mic_generation_contracts.py
+          python3 -B mobile/ios/Tests/apple_media_clock_contracts.py
+          python3 -B mobile/ios/Tests/check_update_release_trust.py
       - name: Core linking and actual unsigned iPhone/iPad SDK compile
         shell: bash
         run: |
@@ -403,6 +473,21 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
+      - name: Scoped file authorization on the native macOS filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          for selector in scoped_file::tests:: file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation; do
+            expected=11
+            args=()
+            if [[ "$selector" == file_transfer::* ]]; then expected=1; args+=(--exact); fi
+            output="$(cargo test --locked -p qlink-tools --lib "$selector" -- --list "${args[@]}")"
+            printf '%s\n' "$output"
+            count="$(grep -Ec '^.+: test$' <<< "$output")"
+            test "$count" = "$expected"
+            cargo test --locked -p qlink-tools --lib "$selector" -- --test-threads=1 "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
+            grep -Eq "^test result: ok\. $expected passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/qlink-scoped-$expected.log"
+          done
       - name: Link universal native core and compile application and test target
         shell: bash
         run: |

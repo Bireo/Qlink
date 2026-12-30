@@ -1599,16 +1599,21 @@ async fn main() -> Result<()> {
     println!("  Signaling Hub       : {}", args.hub_url);
     println!("============================================================");
 
-    let tool_ctx = Arc::new(qlink_tools::ToolHostContext {
+    let mut tool_ctx = qlink_tools::ToolHostContext {
         terminals: Arc::new(qlink_tools::terminal::TerminalRegistry::new()),
-        file_root: args.file_root,
+        file_root: None,
+        file_scope: None,
         allow_port_forward: !args.no_port_forward,
         allow_remote_shell: !args.no_remote_shell,
         allow_file_transfer: !args.no_file_transfer,
         session_perms: None,
         reject_bulk_on_interactive: false,
         bulk_pacer: None,
-    });
+    };
+    if let Some(root) = args.file_root {
+        tool_ctx = tool_ctx.with_file_root(root);
+    }
+    let tool_ctx = Arc::new(tool_ctx);
 
     let (peer_tx, mut peer_rx) = mpsc::channel::<HostPeer>(8);
     let cfg = HostAgentConfig {

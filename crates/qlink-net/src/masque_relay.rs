@@ -16,7 +16,7 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -923,9 +923,75 @@ pub fn masque_transport_config() -> Result<quinn::TransportConfig> {
     Ok(transport)
 }
 
+/// Versioned, publicly shareable TLS key identity from the *actual* listener
+/// certificate. Ed25519 preserves the existing pinned-key API; the DER form
+/// also supports legitimate configured RSA/ECDSA keys without weakening trust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MasqueRelayPin {
+    Ed25519([u8; 32]),
+    SpkiDer(Vec<u8>),
+}
+
+const MAX_RELAY_SPKI_DER_BYTES: usize = 4096;
+
+impl MasqueRelayPin {
+    pub fn from_certificate(cert: &CertificateDer<'_>) -> Result<Self> {
+        if let Some(key) = crate::identity::extract_ed25519_pubkey_from_cert(cert.as_ref()) {
+            return Ok(Self::Ed25519(key));
+        }
+        let parsed = rustls::server::ParsedCertificate::try_from(cert)
+            .context("parse MASQUE listener certificate")?;
+        let spki = parsed.subject_public_key_info();
+        let bytes = spki.as_ref().to_vec();
+        if bytes.len() > MAX_RELAY_SPKI_DER_BYTES {
+            bail!("MASQUE listener SPKI exceeds the grant size bound");
+        }
+        Ok(Self::SpkiDer(bytes))
+    }
+
+    pub fn to_grant_fields(&self) -> (u32, Vec<u8>) {
+        match self {
+            Self::Ed25519(key) => (1, key.to_vec()),
+            Self::SpkiDer(der) => (2, der.clone()),
+        }
+    }
+
+    /// Missing pin is a *different* trust mode (normal WebPKI), not invalid pin
+    /// fallback. Explicit malformed/unknown versions fail closed.
+    pub fn from_grant_fields(version: u32, pin: &[u8]) -> Result<Option<Self>> {
+        match version {
+            0 if pin.is_empty() => Ok(None),
+            1 if pin.len() == 32 => Ok(Some(Self::Ed25519(pin.try_into().unwrap()))),
+            2 if (16..=MAX_RELAY_SPKI_DER_BYTES).contains(&pin.len()) && pin.first() == Some(&0x30) =>
+                Ok(Some(Self::SpkiDer(pin.to_vec()))),
+            _ => bail!("invalid or unsupported MASQUE relay pin version/length"),
+        }
+    }
+
+    fn matches_certificate(&self, cert: &CertificateDer<'_>) -> bool {
+        match self {
+            Self::Ed25519(expected) =>
+                crate::identity::extract_ed25519_pubkey_from_cert(cert.as_ref()) == Some(*expected),
+            Self::SpkiDer(expected) => rustls::server::ParsedCertificate::try_from(cert)
+                .is_ok_and(|parsed| parsed.subject_public_key_info().as_ref() == expected.as_slice()),
+        }
+    }
+}
+
+/// The bearer grant must still be live immediately before CONNECT-UDP HEADERS.
+/// Existing already-authorized sessions keep their normal lifetime policy.
+pub fn validate_masque_grant_expiry(expires_at_unix: u64, now_unix: u64) -> Result<()> {
+    if expires_at_unix <= now_unix { bail!("MASQUE grant expired or missing expiry"); }
+    Ok(())
+}
+
+fn now_unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
 #[derive(Debug)]
 struct MasqueServerCertVerifier {
-    expected_ed25519_pubkey: Option<[u8; 32]>,
+    expected_pin: MasqueRelayPin,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -938,18 +1004,10 @@ impl ServerCertVerifier for MasqueServerCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        if let Some(expected) = self.expected_ed25519_pubkey {
-            let Some(actual) = crate::identity::extract_ed25519_pubkey_from_cert(end_entity.as_ref())
-            else {
-                return Err(TlsError::InvalidCertificate(
-                    rustls::CertificateError::BadEncoding,
-                ));
-            };
-            if actual != expected {
-                return Err(TlsError::InvalidCertificate(
-                    rustls::CertificateError::ApplicationVerificationFailure,
-                ));
-            }
+        if !self.expected_pin.matches_certificate(end_entity) {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -995,20 +1053,34 @@ impl ServerCertVerifier for MasqueServerCertVerifier {
     }
 }
 
+/// Existing raw Ed25519 pinned API. Absence now means ordinary WebPKI, never
+/// "accept arbitrary certificate".
 pub fn masque_client_config(
     expected_ed25519_pubkey: Option<[u8; 32]>,
 ) -> Result<quinn::ClientConfig> {
+    masque_client_config_for_pin(expected_ed25519_pubkey.map(MasqueRelayPin::Ed25519))
+}
+
+fn masque_client_config_for_pin(pin: Option<MasqueRelayPin>) -> Result<quinn::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    masque_client_config_for_trust(pin, roots)
+}
+
+fn masque_client_config_for_trust(
+    pin: Option<MasqueRelayPin>, roots: rustls::RootCertStore,
+) -> Result<quinn::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(MasqueServerCertVerifier {
-        expected_ed25519_pubkey,
-        provider: provider.clone(),
-    });
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let mut tls = match pin {
+        Some(expected_pin) => builder.dangerous()
+            .with_custom_certificate_verifier(Arc::new(MasqueServerCertVerifier {
+                expected_pin, provider,
+            }))
+            .with_no_client_auth(),
+        None => builder.with_root_certificates(roots).with_no_client_auth(),
+    };
     tls.alpn_protocols = vec![ALPN_H3.to_vec()];
 
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
@@ -1058,34 +1130,46 @@ pub fn masque_server_config_with_cert(
 }
 
 pub fn masque_server_config_self_signed() -> Result<quinn::ServerConfig> {
+    let (config, _) = masque_server_config_self_signed_with_pin()?;
+    Ok(config)
+}
+
+/// Generate one identity and derive the public pin from exactly the certificate
+/// passed to Rustls, never generate a separate certificate for the pin.
+pub fn masque_server_config_self_signed_with_pin() -> Result<(quinn::ServerConfig, MasqueRelayPin)> {
     let (cert, key) = generate_masque_self_signed_cert()?;
-    masque_server_config_with_cert(cert, key)
+    let pin = MasqueRelayPin::from_certificate(&cert)?;
+    Ok((masque_server_config_with_cert(cert, key)?, pin))
 }
 
 // ============================================================================
 // Client Tunnel Handle (`MasqueRelayHandle`)
 // ============================================================================
 
-fn extract_sni_hostname(authority: &str) -> &str {
-    let trimmed = authority.trim();
-    if trimmed.is_empty() || trimmed.starts_with('[') || trimmed.parse::<IpAddr>().is_ok() {
-        return "masque.qlink.local";
+/// Validate the real grant authority as the TLS reference name. An IP literal
+/// must match an IP SAN under WebPKI; never substitute a synthetic DNS name.
+fn masque_reference_name(authority: &str) -> Result<String> {
+    let raw = authority.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#')) {
+        bail!("invalid MASQUE authority");
     }
-    let host = if trimmed.matches(':').count() == 1 {
-        trimmed.split(':').next().unwrap_or("")
-    } else if trimmed.contains(':') {
-        // Bare IPv6 or malformed multi-colon host without brackets.
-        return "masque.qlink.local";
+    let host = if let Ok(sa) = raw.parse::<SocketAddr>() {
+        if sa.port() == 0 { bail!("invalid MASQUE authority port"); }
+        sa.ip().to_string()
+    } else if let Ok(ip) = raw.parse::<IpAddr>() {
+        ip.to_string()
+    } else if let Some(bracketed) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        bracketed.parse::<IpAddr>().context("invalid MASQUE bracketed address")?.to_string()
+    } else if let Some((name, port)) = raw.rsplit_once(':') {
+        if name.contains(':') || port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
+            bail!("invalid MASQUE authority port");
+        }
+        name.to_string()
     } else {
-        trimmed
+        raw.to_string()
     };
-    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
-        return "masque.qlink.local";
-    }
-    match ServerName::try_from(host) {
-        Ok(ServerName::DnsName(_)) => host,
-        _ => "masque.qlink.local",
-    }
+    ServerName::try_from(host.clone()).map_err(|_| anyhow!("invalid MASQUE TLS reference name"))?;
+    Ok(host)
 }
 
 struct ConnectCleanupGuard {
@@ -1190,7 +1274,8 @@ impl MasqueRelayHandle {
         .await
     }
 
-    /// Same as [`Self::connect`], optionally pinning the MASQUE relay server's Ed25519 TLS key.
+    /// Same as connect, optionally pinning the MASQUE relay Ed25519 key.
+    /// No explicit pin means strict WebPKI.
     pub async fn connect_with_pinned_key(
         server_addr: SocketAddr,
         authority: &str,
@@ -1200,6 +1285,55 @@ impl MasqueRelayHandle {
         inbound_tx: Option<mpsc::Sender<Vec<u8>>>,
         expected_ed25519_pubkey: Option<[u8; 32]>,
     ) -> Result<Self> {
+        Self::connect_with_relay_pin(server_addr, authority, session_token, role,
+            connect_timeout, inbound_tx, expected_ed25519_pubkey.map(MasqueRelayPin::Ed25519)).await
+    }
+
+    /// Direct caller with an explicit trusted pin, or ordinary WebPKI when absent.
+    pub async fn connect_with_relay_pin(
+        server_addr: SocketAddr,
+        authority: &str,
+        session_token: [u8; 16],
+        role: char,
+        connect_timeout: Duration,
+        inbound_tx: Option<mpsc::Sender<Vec<u8>>>,
+        pin: Option<MasqueRelayPin>,
+    ) -> Result<Self> {
+        Self::connect_with_trust(server_addr, authority, session_token, role,
+            connect_timeout, inbound_tx, pin, None).await
+    }
+
+    /// Production grant-backed dial. Check expiry before opening a socket and
+    /// again after authenticated TLS, immediately before sending the bearer token.
+    pub async fn connect_with_grant_pin(
+        server_addr: SocketAddr,
+        authority: &str,
+        session_token: [u8; 16],
+        role: char,
+        connect_timeout: Duration,
+        inbound_tx: Option<mpsc::Sender<Vec<u8>>>,
+        pin: Option<MasqueRelayPin>,
+        expires_at_unix: u64,
+    ) -> Result<Self> {
+        Self::connect_with_trust(server_addr, authority, session_token, role,
+            connect_timeout, inbound_tx, pin, Some(expires_at_unix)).await
+    }
+
+    async fn connect_with_trust(
+        server_addr: SocketAddr,
+        authority: &str,
+        session_token: [u8; 16],
+        role: char,
+        connect_timeout: Duration,
+        inbound_tx: Option<mpsc::Sender<Vec<u8>>>,
+        pin: Option<MasqueRelayPin>,
+        expires_at_unix: Option<u64>,
+    ) -> Result<Self> {
+        if let Some(expiry) = expires_at_unix {
+            validate_masque_grant_expiry(expiry, now_unix_seconds()?)?;
+        }
+        let reference_authority = if authority.trim().is_empty() { server_addr.to_string() } else { authority.trim().to_string() };
+        let reference_name = masque_reference_name(&reference_authority)?;
         tokio::time::timeout(connect_timeout, async {
             let bind_addr: SocketAddr = if server_addr.is_ipv4() {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -1217,12 +1351,11 @@ impl MasqueRelayHandle {
                 std_sock,
                 runtime,
             )?;
-            endpoint.set_default_client_config(masque_client_config(expected_ed25519_pubkey)?);
+            endpoint.set_default_client_config(masque_client_config_for_pin(pin)?);
             let mut cleanup_guard = ConnectCleanupGuard::new(endpoint.clone());
 
-            let sni = extract_sni_hostname(authority);
             let conn = endpoint
-                .connect(server_addr, sni)
+                .connect(server_addr, &reference_name)
                 .context("start MASQUE QUIC connect")?
                 .await
                 .context("MASQUE QUIC handshake failed")?;
@@ -1271,12 +1404,18 @@ impl MasqueRelayHandle {
             } else {
                 authority.trim().to_string()
             };
+            if let Some(expiry) = expires_at_unix {
+                validate_masque_grant_expiry(expiry, now_unix_seconds()?)?;
+            }
             let req_frame = encode_connect_udp_request_frame(&ConnectUdpRequest {
                 authority: auth_hdr,
                 path: MASQUE_DEFAULT_PATH.to_string(),
                 token_hex: hex::encode(session_token),
                 role: role.to_string(),
             })?;
+            if let Some(expiry) = expires_at_unix {
+                validate_masque_grant_expiry(expiry, now_unix_seconds()?)?;
+            }
             req_send
                 .write_all(&req_frame)
                 .await
@@ -1627,8 +1766,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn masque_webpki_validates_actual_dns_or_ip_with_local_ca_and_rejects_wrong_identity() {
+        // A private *test-only* CA and an ECDSA leaf. Production keeps its normal
+        // WebPKI roots; no permissive test verifier or external network.
+        let ca_key=KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut ca_params=CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca=rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages=vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca=ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key=KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params=CertificateParams::new(vec!["masque.test".into(),"127.0.0.1".into()]).unwrap();
+        leaf_params.extended_key_usages=vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf=leaf_params.signed_by(&leaf_key,&ca,&ca_key).unwrap();
+        let server_cfg=masque_server_config_with_cert(
+            leaf.der().clone(),PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        ).unwrap();
+        let server=quinn::Endpoint::server(server_cfg,"127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr=server.local_addr().unwrap();
+        let worker=tokio::spawn(async move {
+            while let Some(incoming)=server.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn)=incoming.await {
+                        let _=conn.closed().await;
+                    }
+                });
+            }
+        });
+        let mut roots=rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let local_ca_cfg=masque_client_config_for_trust(None,roots).unwrap();
+        let mut client=quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(local_ca_cfg);
+        for authority in ["masque.test:443","127.0.0.1:443"] {
+            let name=masque_reference_name(authority).unwrap();
+            let conn=tokio::time::timeout(Duration::from_secs(3), client.connect(addr,&name).unwrap()).await.unwrap().unwrap();
+            conn.close(0u32.into(),b"fixture");
+        }
+        let mismatch=tokio::time::timeout(Duration::from_secs(3),client.connect(addr,"wrong.test").unwrap()).await.unwrap();
+        assert!(mismatch.is_err(),"trusted CA alone does not authorize a wrong hostname");
+        client.set_default_client_config(masque_client_config(None).unwrap());
+        let untrusted=tokio::time::timeout(Duration::from_secs(3),client.connect(addr,"masque.test").unwrap()).await.unwrap();
+        assert!(untrusted.is_err(),"public trust store cannot silently trust this local private CA");
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn masque_version2_spki_pin_authorizes_actual_non_ed25519_self_signed_connect_udp() {
+        let key=KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert=CertificateParams::new(vec!["masque.test".into()]).unwrap().self_signed(&key).unwrap();
+        let pin=MasqueRelayPin::from_certificate(cert.der()).unwrap();
+        assert!(matches!(pin,MasqueRelayPin::SpkiDer(_)));
+        let (version,bytes)=pin.to_grant_fields();
+        assert_eq!(version,2);
+        assert_eq!(MasqueRelayPin::from_grant_fields(version,&bytes).unwrap(),Some(pin.clone()));
+        let cfg=masque_server_config_with_cert(cert.der().clone(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))).unwrap();
+        let server=quinn::Endpoint::server(cfg,"127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr=server.local_addr().unwrap();
+        let receipts=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count=receipts.clone();
+        let server_task=tokio::spawn(async move {
+            while let Some(incoming)=server.accept().await {
+                let count=count.clone();
+                tokio::spawn(async move {
+                    let Ok(conn)=incoming.await else {return};
+                    let Ok(mut ctrl)=conn.open_uni().await else {return};
+                    if ctrl.write_all(&encode_h3_control_stream_init()).await.is_err(){return}
+                    if let Ok(cli_uni)=conn.accept_uni().await {
+                        let (tx,_rx)=oneshot::channel();
+                        tokio::spawn(process_peer_uni_stream(cli_uni,Some(Arc::new(Mutex::new(Some(tx))))));
+                    }
+                    let Ok((mut req_send,mut req_recv))=conn.accept_bi().await else {return};
+                    let Ok(Some(frame))=read_h3_frame(&mut req_recv,64*1024).await else {return};
+                    if frame.frame_type != H3_FRAME_HEADERS {return}
+                    let Ok(headers)=decode_qpack_headers(&frame.payload) else {return};
+                    let Ok(req)=decode_connect_udp_request_headers(&headers) else {return};
+                    if req.token_hex != hex::encode([0x72;16]) || req.role!="v" {return}
+                    count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    let _=req_send.write_all(&encode_connect_udp_response_frame(200).unwrap()).await;
+                    let _=conn.closed().await;
+                    drop((ctrl,req_send,req_recv));
+                });
+            }
+        });
+        let mut wrong_der=bytes.clone();
+        let last=wrong_der.len()-1;
+        wrong_der[last]^=1;
+        let wrong=MasqueRelayHandle::connect_with_relay_pin(addr,&addr.to_string(),[0x72;16],'v',
+            Duration::from_secs(3),None,Some(MasqueRelayPin::SpkiDer(wrong_der))).await;
+        assert!(wrong.is_err());
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0);
+        let expired=MasqueRelayHandle::connect_with_grant_pin(addr,&addr.to_string(),[0x72;16],'v',
+            Duration::from_secs(3),None,Some(pin.clone()),0).await;
+        assert!(expired.is_err());
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0);
+        let good=MasqueRelayHandle::connect_with_grant_pin(addr,&addr.to_string(),[0x72;16],'v',
+            Duration::from_secs(3),None,Some(pin),u64::MAX).await.unwrap();
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),1);
+        good.connection().close(0u32.into(),b"fixture");
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn masque_loopback_handshake_uni_grease_and_datagram_exchange() {
-        let server_cfg = masque_server_config_self_signed().unwrap();
+        let (server_cfg, server_pin) = masque_server_config_self_signed_with_pin().unwrap();
         let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_srv.set_nonblocking(true).unwrap();
         let server_addr = std_srv.local_addr().unwrap();
@@ -1703,13 +1944,14 @@ mod tests {
             server_ep.close(0u32.into(), b"done");
         });
 
-        let handle = MasqueRelayHandle::connect(
+        let handle = MasqueRelayHandle::connect_with_relay_pin(
             server_addr,
             &server_addr.to_string(),
             token,
             'v',
             Duration::from_secs(3),
             None,
+            Some(server_pin.clone()),
         )
         .await
         .unwrap();
@@ -1736,15 +1978,17 @@ mod tests {
     }
 
     #[test]
-    fn extract_sni_hostname_handles_ipv4_ipv6_and_dns_names() {
-        assert_eq!(extract_sni_hostname(""), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("127.0.0.1:443"), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("8.156.41.13"), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("[::1]:443"), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("[2409:8a00::1]:443"), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("2409:8a00::1"), "masque.qlink.local");
-        assert_eq!(extract_sni_hostname("edge.qlinkapp.top:443"), "edge.qlinkapp.top");
-        assert_eq!(extract_sni_hostname("masque.qlink.local"), "masque.qlink.local");
+    fn masque_reference_name_uses_real_ipv4_ipv6_or_dns_and_rejects_malformed() {
+        assert!(masque_reference_name("").is_err());
+        assert_eq!(masque_reference_name("127.0.0.1:443").unwrap(), "127.0.0.1");
+        assert_eq!(masque_reference_name("192.0.2.5").unwrap(), "192.0.2.5");
+        assert_eq!(masque_reference_name("[::1]:443").unwrap(), "::1");
+        assert_eq!(masque_reference_name("[2001:db8::1]:443").unwrap(), "2001:db8::1");
+        assert_eq!(masque_reference_name("2001:db8::1").unwrap(), "2001:db8::1");
+        assert_eq!(masque_reference_name("edge.example.invalid:443").unwrap(), "edge.example.invalid");
+        assert!(masque_reference_name("user@edge.example.invalid:443").is_err());
+        assert!(masque_reference_name("edge.example.invalid:0").is_err());
+        assert!(masque_reference_name("edge.example.invalid:443/path").is_err());
     }
 
     #[test]
@@ -1764,7 +2008,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_reject_status_403_fails_fast_and_inbound_drop_closes_conn() {
-        let server_cfg = masque_server_config_self_signed().unwrap();
+        let (server_cfg, server_pin) = masque_server_config_self_signed_with_pin().unwrap();
         let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_srv.set_nonblocking(true).unwrap();
         let server_addr = std_srv.local_addr().unwrap();
@@ -1810,13 +2054,14 @@ mod tests {
         });
 
         let t0 = std::time::Instant::now();
-        let err = MasqueRelayHandle::connect(
+        let err = MasqueRelayHandle::connect_with_relay_pin(
             server_addr,
-            &format!("[{}]:{}", server_addr.ip(), server_addr.port()),
+            &server_addr.to_string(),
             [0x11; 16],
             'v',
             Duration::from_secs(5),
             None,
+            Some(server_pin.clone()),
         )
         .await
         .unwrap_err();
@@ -1826,13 +2071,14 @@ mod tests {
         );
 
         let (in_tx, in_rx) = mpsc::channel(8);
-        let handle = MasqueRelayHandle::connect(
+        let handle = MasqueRelayHandle::connect_with_relay_pin(
             server_addr,
             &server_addr.to_string(),
             [0x22; 16],
             'h',
             Duration::from_secs(3),
             Some(in_tx),
+            Some(server_pin),
         )
         .await
         .unwrap();

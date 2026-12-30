@@ -559,6 +559,7 @@ fun authenticateSystemUnlock(
 
 class MainActivity : FragmentActivity() {
     private lateinit var nativeClient: QlinkNative
+    private var thermalObservation: AutoCloseable? = null
     internal lateinit var lanMulticastLock: LanMulticastLock
     private val audioPlayer = java.util.concurrent.atomic.AtomicReference<LowLatencyAudioPlayer?>(null)
     @Volatile
@@ -799,8 +800,9 @@ class MainActivity : FragmentActivity() {
 
         val idFile = File(filesDir, "qlink-android-identity.json")
         nativeClient = QlinkNative(idFile.absolutePath)
+        thermalObservation = CodecCapabilityProbe.observeThermalLevel(this, nativeClient::reportThermalState)
         lanMulticastLock = LanMulticastLock(this)
-        // Offload MediaCodecList hardware probing, thermal lookup, and telemetry setup off the UI thread
+        // Offload MediaCodecList hardware probing and telemetry setup off the UI thread
         // so Compose first-frame composition starts immediately with zero main-thread jank.
         lifecycleScope.launch(Dispatchers.Default) {
             runCatching { DevTelemetry.init(this@MainActivity) }
@@ -813,8 +815,6 @@ class MainActivity : FragmentActivity() {
                     probedCaps.maxFps,
                 )
             }
-            val thermal = runCatching { CodecCapabilityProbe.readThermalLevel(this@MainActivity) }.getOrDefault(0)
-            nativeClient.reportThermalState(thermal)
             withContext(Dispatchers.Main) {
                 isBootstrapReady = true
             }
@@ -849,6 +849,10 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        // Revoke original capture before asynchronous native retirement.
+        activeRemoteController?.micActive = false
+        thermalObservation?.close()
+        thermalObservation = null
         super.onDestroy()
         if (::lanMulticastLock.isInitialized) {
             lanMulticastLock.release()
@@ -1104,6 +1108,7 @@ private fun QlinkAndroidRoot(
     }
     fun persistSession(token: String, user: AccountUser) {
         if (currentUser?.id != user.id) {
+            remoteController.micActive = false
             remoteController.toolAccount.pause()
             remoteController.clearAccountTools()
             nativeClient.clearEventListener()
@@ -1134,6 +1139,7 @@ private fun QlinkAndroidRoot(
     val recentlyRemovedIds = remember { mutableMapOf<String, Long>() }
 
     fun logout() {
+        remoteController.micActive = false
         remoteController.toolAccount.pause()
         remoteController.clearAccountTools()
         nativeClient.clearEventListener()
@@ -1210,6 +1216,7 @@ private fun QlinkAndroidRoot(
     DisposableEffect(activity, nativeClient) {
         nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
         val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val networkOwner = LifecycleCallbackFence()
         var registered = false
         var initialized = false
         var pendingNetworkChange = false
@@ -1217,21 +1224,27 @@ private fun QlinkAndroidRoot(
         var fallbackJob: kotlinx.coroutines.Job? = null
 
         fun scheduleNotify(delayMs: Long = 280L) {
+            if (!networkOwner.current()) return
             notifyJob?.cancel()
             fallbackJob?.cancel()
             pendingNetworkChange = false
             notifyJob = scope.launch {
                 delay(delayMs)
-                nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
-                nativeClient.notifyNetworkChanged()
+                if (!networkOwner.current()) return@launch
+                val cellular = isCellularNetworkActive(activity)
+                networkOwner.emit {
+                    nativeClient.setCellularNetwork(cellular)
+                    nativeClient.notifyNetworkChanged()
+                }
             }
         }
 
         fun scheduleFallbackIfUnvalidated() {
+            if (!networkOwner.current()) return
             fallbackJob?.cancel()
             fallbackJob = scope.launch {
                 delay(1_500L)
-                if (pendingNetworkChange) {
+                if (networkOwner.current() && pendingNetworkChange) {
                     val activeNet = cm?.activeNetwork
                     val caps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
                     if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
@@ -1243,43 +1256,46 @@ private fun QlinkAndroidRoot(
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (!networkOwner.current()) return
                 val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
                 val isCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
                     ?: isCellularNetworkActive(activity)
-                nativeClient.setCellularNetwork(isCell)
-                if (initialized) {
-                    if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) {
-                        scheduleNotify(260L)
-                    } else {
-                        pendingNetworkChange = true
-                        scheduleFallbackIfUnvalidated()
+                val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                scope.launch {
+                    if (!networkOwner.current()) return@launch
+                    networkOwner.emit { nativeClient.setCellularNetwork(isCell) }
+                    if (initialized) {
+                        if (validated) scheduleNotify(260L)
+                        else { pendingNetworkChange = true; scheduleFallbackIfUnvalidated() }
                     }
+                    initialized = true
                 }
-                initialized = true
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (!networkOwner.current()) return
                 val isCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                nativeClient.setCellularNetwork(isCell)
-                if (initialized && pendingNetworkChange &&
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                ) {
-                    scheduleNotify(220L)
+                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                scope.launch {
+                    if (!networkOwner.current()) return@launch
+                    networkOwner.emit { nativeClient.setCellularNetwork(isCell) }
+                    if (initialized && pendingNetworkChange && validated) scheduleNotify(220L)
                 }
             }
 
             override fun onLost(network: Network) {
-                nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
-                if (!initialized) return
+                if (!networkOwner.current()) return
+                val cellular = isCellularNetworkActive(activity)
                 val activeNet = runCatching { cm?.activeNetwork }.getOrNull()
                 val activeCaps = activeNet?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
-                if (activeNet != null && activeNet != network &&
+                val replacementValidated = activeNet != null && activeNet != network &&
                     activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                ) {
-                    scheduleNotify(320L)
-                } else {
-                    pendingNetworkChange = true
-                    scheduleFallbackIfUnvalidated()
+                scope.launch {
+                    if (!networkOwner.current()) return@launch
+                    networkOwner.emit { nativeClient.setCellularNetwork(cellular) }
+                    if (!initialized) return@launch
+                    if (replacementValidated) scheduleNotify(320L)
+                    else { pendingNetworkChange = true; scheduleFallbackIfUnvalidated() }
                 }
             }
         }
@@ -1290,6 +1306,7 @@ private fun QlinkAndroidRoot(
             }.getOrDefault(false)
         }
         onDispose {
+            networkOwner.retire()
             notifyJob?.cancel()
             fallbackJob?.cancel()
             if (registered) runCatching { cm?.unregisterNetworkCallback(cb) }
@@ -1567,6 +1584,7 @@ private fun QlinkAndroidRoot(
         mainAct?.activeRemoteController = remoteController
         onDispose {
             if (mainAct?.activeRemoteController === remoteController) {
+                remoteController.micActive = false
                 mainAct.activeRemoteController = null
                 mainAct.hasLiveRemoteSession = false
                 mainAct.activeRemoteTargetIdForLifecycle = null
@@ -1740,6 +1758,7 @@ private fun QlinkAndroidRoot(
         val pendingExitToast = remoteController.inlineToast
         remoteController.inlineToast = null
         remoteController.isExiting = !immediate
+        remoteController.micActive = false
         remoteController.showKeyboard = false
         remoteController.showDrawer = false
         remoteController.authChallengeRequired = false
@@ -1801,6 +1820,24 @@ private fun QlinkAndroidRoot(
         isDormantResume: Boolean = false,
         isAssistSession: Boolean = false,
     ) {
+        // Known file-only devices are not desktop targets even when their
+        // heartbeat/file service is online. Unknown assist IDs still go
+        // through the existing authenticated native handshake.
+        val known = devices.firstOrNull { it.deviceId == targetId || it.shortId == targetId }
+        val recovering = (preserveAssistCode && activeRemoteTargetId == targetId) || isDormantResume
+        val block = desktopEntryBlock(known, targetId, localDeviceId,
+            recovery = recovering, unknownAssist = isAssistSession || !assistCode.isNullOrBlank())
+        if (block != null) {
+            showToast(when (block) {
+                DesktopEntryBlock.SELF -> "不能远程连接本机"
+                DesktopEntryBlock.FILE_ONLY -> "该设备支持文件传输，暂不支持桌面控制"
+                DesktopEntryBlock.DISABLED -> "该设备未开放远程控制"
+                DesktopEntryBlock.UNKNOWN -> "暂未确认该设备支持桌面控制"
+                DesktopEntryBlock.NOT_LIVE -> "被控端未在线"
+            })
+            return
+        }
+        if (targetId != activeRemoteTargetId) remoteController.micActive = false
         val startStamp = leaseOps.nextIntent()
         scope.launch {
             if (!isDormantResume) {

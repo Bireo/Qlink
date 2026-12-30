@@ -1,0 +1,101 @@
+"""Exercise the actual Apple release gates using synthetic Ed25519 keys only.
+No real update, URLSession, Gatekeeper, OS package launch or production key.
+Requires Swift + CryptoKit. --emit-only prepares a fixture without passing tests.
+"""
+from pathlib import Path
+import argparse
+import shutil
+import subprocess
+import tempfile
+
+
+def extract(path: Path, start: str, end: str) -> str:
+    source = path.read_text(encoding="utf-8")
+    a = source.index(start)
+    b = source.index(end, a)
+    return source[a:b].strip() + "\n"
+
+
+def main() -> None:
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--emit-only", type=Path)
+    args = cli.parse_args()
+    repo = Path(__file__).resolve().parents[3]
+    mac = extract(repo / "apps/macos/Sources/MacAppUpdater.swift", "private enum MacReleaseTrust {", "\nstruct MacUpdateInfo")
+    ios = extract(repo / "mobile/ios/QlinkViewer/AppUpdater.swift", "private enum IOSReleaseTrust {", "\nstruct UpdatePlatformAsset")
+    code = "import Foundation\nimport CryptoKit\n" + mac + ios + r"""
+private func hx(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+@main private struct Entry {
+    static func main() throws {
+        let fixtureKey = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 77, count: 32))
+        let root = hx(fixtureKey.publicKey.rawRepresentation)
+        let sha = String(repeating: "a", count: 64)
+        var passed = 0
+        func check(_ result: Bool, _ name: String) {
+            guard result else { fatalError(name) }
+            passed += 1
+        }
+        func sig(_ version: String, _ file: String, _ hash: String, _ min: String) throws -> String {
+            try hx(fixtureKey.signature(for: Data("QLINK-UPDATE-V2\n\(version)\n\(file)\n\(hash)\n\(min)".utf8)))
+        }
+"""
+    for platform, ext, gate in (("macOS", "dmg", "MacReleaseTrust"), ("iOS", "ipa", "IOSReleaseTrust")):
+        block = r"""
+        do {
+            let name = "Qlink-PLATFORM-2.4.0.EXT"
+            let url = "https://github.com/Bireo/Qlink/releases/download/v2.4.0/\(name)"
+            let latest = "https://github.com/Bireo/Qlink/releases/latest/download/\(name)"
+            let signature = try sig("2.4.0", name, sha, "2.0.0")
+            func good(version: String = "2.4.0", current: String = "2.3.2", min: String = "2.0.0", source: String? = nil, digest: String? = nil, size: Int64 = 123456, proof: String? = nil, pin: String? = nil, noRoot: Bool = false, dev: Bool = false) -> Bool {
+                GATE.verify(version: version, current: current, minimum: min, source: source ?? url,
+                    sha256: digest ?? sha, size: size, signature: proof ?? signature, root: noRoot ? nil : (pin ?? root), dev: dev) != nil
+            }
+            check(good(), "PLATFORM signed prod")
+            let authorizedLatest = GATE.verify(version: "2.4.0", current: "2.3.2", minimum: "2.0.0", source: latest, sha256: sha, size: 123456, signature: signature, root: root, dev: false)
+            check(authorizedLatest?.url.absoluteString == url, "PLATFORM signed latest normalized")
+            check(!good(noRoot: true), "PLATFORM no root")
+            check(!good(pin: String(repeating: "b", count: 64)), "PLATFORM wrong root")
+            check(!good(proof: ""), "PLATFORM missing signature")
+            check(!good(digest: ""), "PLATFORM missing hash")
+            check(!good(digest: String(repeating: "b", count: 64)), "PLATFORM tampered hash")
+            check(!good(size: 0), "PLATFORM empty length")
+            check(!good(size: 9 * 1024 * 1024 * 1024), "PLATFORM excessive length")
+            check(!good(current: "2.4.0"), "PLATFORM same release")
+            check(!good(current: "2.5.0"), "PLATFORM downgrade")
+            check(!good(min: "2.4.0"), "PLATFORM incompatible minimum")
+            check(!good(current: "2.3.2-dev", dev: true), "PLATFORM prod-to-dev blocked")
+            check(!good(source: url.replacingOccurrences(of: "/Bireo/", with: "/Other/")), "PLATFORM foreign repo")
+            check(!good(source: url.replacingOccurrences(of: name, with: "Qlink-OTHER-2.4.0.bin")), "PLATFORM cross asset")
+            check(!good(version: "2.4.0-unknown"), "PLATFORM unknown version")
+            let devName = "Qlink-Dev-PLATFORM-2.4.0-dev2.EXT"
+            let devSig = try sig("2.4.0-dev2", devName, sha, "2.0.0")
+            let devUrl = "https://github.com/Bireo/Qlink/releases/download/v2.4.0-dev2/\(devName)"
+            check(good(version: "2.4.0-dev2", current: "2.4.0-dev", source: devUrl, proof: devSig, dev: true), "PLATFORM signed dev")
+            check(GATE.allowedTransport(URL(string: url)), "PLATFORM official transport")
+            check(GATE.allowedTransport(URL(string: "https://release-assets.githubusercontent.com/fixture")), "PLATFORM GitHub CDN")
+            check(GATE.allowedTransport(URL(string: "https://ghproxy.net/\(url)")), "PLATFORM approved mirror")
+            check(!GATE.allowedTransport(URL(string: "http://github.com/Bireo/Qlink/releases/latest")), "PLATFORM HTTP rejected")
+            check(!GATE.allowedTransport(URL(string: "https://github.com/Other/Qlink/releases/latest")), "PLATFORM other repo rejected")
+            check(!GATE.allowedTransport(URL(string: "https://evil.example/\(url)")), "PLATFORM untrusted redirect rejected")
+        }
+"""
+        code += block.replace("PLATFORM", platform).replace("EXT", ext).replace("GATE", gate)
+    code += '        print("passed", passed, "synthetic CryptoKit release-gate assertions")\n        precondition(passed == 46)\n    }\n}\n'
+    if args.emit_only is not None:
+        args.emit_only.write_text(code, encoding="utf-8")
+        print("Generated 46 synthetic Swift assertions; zero executed")
+        return
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        raise SystemExit("swiftc unavailable; no passing tests")
+    with tempfile.TemporaryDirectory(prefix="qlink-update-trust-") as temp:
+        fixture = Path(temp) / "TrustSuite.swift"
+        output = Path(temp) / "run"
+        fixture.write_text(code, encoding="utf-8")
+        subprocess.run([swiftc, "-swift-version", "5", "-parse-as-library", str(fixture),
+                        "-module-cache-path", str(Path(temp) / "cache"), "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)
+
+
+if __name__ == "__main__":
+    main()

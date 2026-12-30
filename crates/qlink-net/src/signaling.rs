@@ -32,6 +32,7 @@ pub struct SignalSender {
     tx: mpsc::Sender<Bytes>,
     out_cap: usize,
     last_rx_ms: Arc<AtomicU64>,
+    relay_grants_trusted: bool,
 }
 
 impl SignalSender {
@@ -41,6 +42,7 @@ impl SignalSender {
             tx,
             out_cap,
             last_rx_ms: Arc::new(AtomicU64::new(0)),
+            relay_grants_trusted: false,
         }
     }
 
@@ -61,8 +63,13 @@ impl SignalSender {
             tx: btx,
             out_cap,
             last_rx_ms: Arc::new(AtomicU64::new(0)),
+            relay_grants_trusted: false,
         }
     }
+
+    /// Only successfully authenticated WSS transport, or an explicitly local
+    /// plain loopback connection, can supply a trusted MASQUE bearer grant.
+    pub fn relay_grants_trusted(&self) -> bool { self.relay_grants_trusted }
 
     /// Monotonic ms offset of the most recently received frame from the signaling server.
     pub fn last_rx_ms(&self) -> u64 {
@@ -420,6 +427,48 @@ async fn open_physical_bypass_tcp(
     Err(last_err)
 }
 
+fn signal_loopback_ip(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || matches!(ip, IpAddr::V6(v) if v.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+}
+
+fn authenticated_local_plain_signal(ws_url: &str, peer: Option<SocketAddr>, proxied: bool) -> bool {
+    if proxied || !peer.is_some_and(|a| signal_loopback_ip(a.ip())) {
+        return false;
+    }
+    let Ok(uri) = ws_url.parse::<tokio_tungstenite::tungstenite::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("ws")
+        || uri.authority().is_some_and(|a| a.as_str().contains('@'))
+    {
+        return false;
+    }
+    uri.host().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(signal_loopback_ip)
+    })
+}
+
+fn signal_stream_grant_trusted(
+    ws_url: &str,
+    stream: &tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    proxied: bool,
+) -> bool {
+    // Production constructs the TLS stream only via the default WebPKI client.
+    match stream {
+        tokio_tungstenite::MaybeTlsStream::Rustls(_) => ws_url
+            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+            .ok()
+            .is_some_and(|u| u.scheme_str() == Some("wss")),
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => {
+            authenticated_local_plain_signal(ws_url, tcp.peer_addr().ok(), proxied)
+        }
+        _ => false,
+    }
+}
+
 pub async fn connect_signaling(
     ws_url: &str,
 ) -> Result<(SignalSender, mpsc::Receiver<SignalClientEvent>)> {
@@ -513,6 +562,10 @@ pub async fn connect_signaling(
         }
     };
 
+    // Inspect the connection actually established, not a hostname substring or
+    // user-supplied "trusted" flag. The default rustls client validates WebPKI.
+    let relay_grants_trusted =
+        signal_stream_grant_trusted(ws_url, ws_stream.get_ref(), explicit_proxy.is_some());
     let (mut write, mut read) = ws_stream.split();
     let (tx_out, mut rx_out) = mpsc::channel::<Bytes>(WS_OUT_CHANNEL_CAP);
     let (tx_evt, rx_evt) = mpsc::channel::<SignalClientEvent>(512);
@@ -641,6 +694,7 @@ pub async fn connect_signaling(
             tx: tx_out,
             out_cap: WS_OUT_CHANNEL_CAP,
             last_rx_ms,
+            relay_grants_trusted,
         },
         rx_evt,
     ))
@@ -649,6 +703,89 @@ pub async fn connect_signaling(
 #[cfg(test)]
 mod tests {
     use super::{parse_proxy_url_str, parse_ws_host_port};
+
+    #[test]
+    fn masque_grant_plain_signal_requires_real_local_peer_and_local_authority_without_proxy() {
+        let local = Some("127.0.0.1:54321".parse().unwrap());
+        let remote = Some("192.0.2.10:80".parse().unwrap());
+        assert!(super::authenticated_local_plain_signal("ws://127.0.0.1:8330/ws",local,false));
+        assert!(super::authenticated_local_plain_signal("ws://[::1]:8330/ws",Some("[::1]:8330".parse().unwrap()),false));
+        assert!(!super::authenticated_local_plain_signal("ws://127.0.0.1:8330/ws",remote,false));
+        assert!(!super::authenticated_local_plain_signal("ws://example.invalid/ws?host=127.0.0.1",local,false));
+        assert!(!super::authenticated_local_plain_signal("ws://localhost.example.invalid/ws",local,false));
+        assert!(!super::authenticated_local_plain_signal("ws://127.0.0.1:8330/ws",local,true));
+        assert!(!super::authenticated_local_plain_signal("wss://127.0.0.1:8330/ws",local,false));
+        let mapped_local = Some("[::ffff:127.0.0.1]:54321".parse().unwrap());
+        assert!(super::authenticated_local_plain_signal("ws://[::ffff:127.0.0.1]:8330/ws",mapped_local,false));
+        assert!(!super::authenticated_local_plain_signal("ws://[::ffff:192.0.2.10]:8330/ws",mapped_local,false));
+    }
+
+    #[tokio::test]
+    async fn masque_grant_trust_uses_established_verified_wss_stream() {
+        use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut leaf_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = leaf_params.signed_by(&key, &ca, &ca_key).unwrap();
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acceptor.accept(tcp).await {
+                        if let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await {
+                            use futures_util::StreamExt;
+                            let _ = ws.next().await;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("wss://localhost:{}/ws", addr.port());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (ws, _) = tokio::time::timeout(std::time::Duration::from_secs(3),
+            tokio_tungstenite::client_async_tls_with_config(
+                url.as_str(), tcp, None,
+                Some(tokio_tungstenite::Connector::Rustls(Arc::new(client))),
+            )
+        ).await.unwrap().unwrap();
+        assert!(super::signal_stream_grant_trusted(&url, ws.get_ref(), false));
+        assert!(!super::signal_stream_grant_trusted(
+            &format!("ws://localhost:{}/ws", addr.port()), ws.get_ref(), false));
+        drop(ws);
+
+        // Default production WebPKI does not trust the fixture CA. It cannot
+        // yield an established WSS stream or a trusted relay grant.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let untrusted = tokio::time::timeout(std::time::Duration::from_secs(3),
+            tokio_tungstenite::client_async_tls_with_config(url.as_str(), tcp, None, None)
+        ).await.unwrap();
+        assert!(untrusted.is_err());
+        task.abort();
+    }
 
     #[test]
     fn red_team_proxy_parser_decodes_credentials_and_blocks_loopback_query_bypass() {

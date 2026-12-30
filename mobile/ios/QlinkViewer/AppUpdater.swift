@@ -2,25 +2,124 @@ import CryptoKit
 import Foundation
 import UIKit
 
+// Existing release-root Ed25519 metadata format; a signed app bundle must
+// provision this public key. Missing/unsupported trust stays manual-only.
+private enum IOSReleaseTrust {
+    static let manual = "更新未通过可信发布校验，已保留当前版本和数据。请从 GitHub 官方 Releases 人工核验。"
+    static let minBytes: Int64 = 100_000
+    static let maxBytes: Int64 = 8 * 1024 * 1024 * 1024
+    struct Version {
+        let core: [UInt32]
+        let rank: UInt64
+        let dev: Bool
+        let normalized: String
+    }
+    struct Proof: Sendable {
+        let version: String
+        let fileName: String
+        let url: URL
+        let sha256: String
+        let size: Int64
+    }
+    static func parse(_ input: String) -> Version? {
+        var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.first == "v" || raw.first == "V" { raw.removeFirst() }
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return nil }
+        func number(_ s: Substring) -> UInt32? {
+            guard !s.isEmpty, s.count <= 9, !(s.count > 1 && s.first == "0"),
+                  s.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
+            return UInt32(s)
+        }
+        let components = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 3 else { return nil }
+        let core = components.compactMap { number($0) }
+        guard core.count == 3 else { return nil }
+        if parts.count == 1 { return Version(core: core, rank: UInt64.max, dev: false, normalized: raw) }
+        let pre = parts[1]
+        guard pre.hasPrefix("dev") else { return nil }
+        let tail = pre.dropFirst(3)
+        if tail.isEmpty { return Version(core: core, rank: 0, dev: true, normalized: raw) }
+        guard let n = number(tail), n > 0 else { return nil }
+        return Version(core: core, rank: UInt64(n), dev: true, normalized: raw)
+    }
+    static func compare(_ a: Version, _ b: Version) -> Int {
+        for i in 0..<3 where a.core[i] != b.core[i] { return a.core[i] < b.core[i] ? -1 : 1 }
+        return a.rank == b.rank ? 0 : (a.rank < b.rank ? -1 : 1)
+    }
+    static func hex(_ raw: String, bytes: Int) -> Data? {
+        let letters = Array(raw.utf8)
+        guard letters.count == bytes * 2 else { return nil }
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var data = Data(capacity: bytes)
+        for i in stride(from: 0, to: letters.count, by: 2) {
+            guard let a = nibble(letters[i]), let b = nibble(letters[i+1]) else { return nil }
+            data.append(a * 16 + b)
+        }
+        return data
+    }
+    static func verify(version: String, current: String, minimum: String, source: String, sha256: String,
+                       size: Int64, signature: String, root: String?, dev: Bool) -> Proof? {
+        guard let target = parse(version), let installed = parse(current), let floor = parse(minimum),
+              target.dev == dev, installed.dev == dev, compare(target, installed) > 0,
+              compare(installed, floor) >= 0, compare(target, floor) >= 0,
+              (minBytes...maxBytes).contains(size), hex(sha256, bytes: 32) != nil,
+              let sig = hex(signature, bytes: 64), let root, let key = hex(root, bytes: 32),
+              let verifier = try? Curve25519.Signing.PublicKey(rawRepresentation: key) else { return nil }
+        let prefix = dev ? "Qlink-Dev" : "Qlink"
+        let name = "\(prefix)-iOS-\(target.normalized).ipa"
+        let canonical = "https://github.com/Bireo/Qlink/releases/download/v\(target.normalized)/\(name)"
+        let latest = "https://github.com/Bireo/Qlink/releases/latest/download/\(name)"
+        guard source == canonical || (!dev && source == latest), let url = URL(string: canonical) else { return nil }
+        let digest = sha256.lowercased()
+        let msg = "QLINK-UPDATE-V2\n\(version.trimmingCharacters(in: .whitespacesAndNewlines))\n\(name)\n\(digest)\n\(minimum.trimmingCharacters(in: .whitespacesAndNewlines))"
+        guard verifier.isValidSignature(sig, for: Data(msg.utf8)) else { return nil }
+        return Proof(version: target.normalized, fileName: name, url: url, sha256: digest, size: size)
+    }
+    static func allowedTransport(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, let host = url.host?.lowercased() else { return false }
+        if host == "github.com" { return url.path.hasPrefix("/Bireo/Qlink/releases/") && !url.path.contains("..") }
+        return ["objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com",
+                "edgeone.gh-proxy.org", "ghproxy.net", "gh-proxy.org", "v6.gh-proxy.org", "gh-proxy.com", "hk.gh-proxy.org"].contains(host)
+    }
+    static func root() -> String? { Bundle.main.object(forInfoDictionaryKey: "QlinkUpdateRootPublicKey") as? String }
+    static func current(dev: Bool) -> String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "QlinkFullVersion") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        return dev && !raw.contains("-dev") ? raw + "-dev" : raw
+    }
+}
+
 struct UpdatePlatformAsset: Codable, Equatable, Sendable {
     let version: String?
     let url: String?
     let sha256: String?
     let size: Int64?
     let altstore_source_url: String?
+    let ed25519_sig: String?
 
     init(
         version: String? = nil,
         url: String?,
         sha256: String?,
         size: Int64?,
-        altstore_source_url: String?
+        altstore_source_url: String?,
+        ed25519_sig: String? = nil
     ) {
         self.version = version
         self.url = url
         self.sha256 = sha256
         self.size = size
         self.altstore_source_url = altstore_source_url
+        self.ed25519_sig = ed25519_sig
     }
 }
 
@@ -48,6 +147,8 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
     let ios: UpdatePlatformAsset?
     let windows: UpdatePlatformAsset?
     let platforms: UpdateManifestPlatforms?
+    let min_version: String?
+    let ed25519_sig: String?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -56,6 +157,8 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
         case ios
         case windows
         case platforms
+        case min_version
+        case ed25519_sig
     }
 
     init(
@@ -64,7 +167,9 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
         mandatory: Bool?,
         ios: UpdatePlatformAsset?,
         windows: UpdatePlatformAsset? = nil,
-        platforms: UpdateManifestPlatforms? = nil
+        platforms: UpdateManifestPlatforms? = nil,
+        min_version: String? = nil,
+        ed25519_sig: String? = nil
     ) {
         self.version = version
         self.notes = notes
@@ -72,6 +177,8 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
         self.ios = ios
         self.windows = windows
         self.platforms = platforms
+        self.min_version = min_version
+        self.ed25519_sig = ed25519_sig
     }
 
     init(from decoder: Decoder) throws {
@@ -92,10 +199,12 @@ struct UpdateManifest: Codable, Equatable, Identifiable, Sendable {
         ios = try container.decodeIfPresent(UpdatePlatformAsset.self, forKey: .ios)
         windows = try container.decodeIfPresent(UpdatePlatformAsset.self, forKey: .windows)
         platforms = try container.decodeIfPresent(UpdateManifestPlatforms.self, forKey: .platforms)
+        min_version = try container.decodeIfPresent(String.self, forKey: .min_version)
+        ed25519_sig = try container.decodeIfPresent(String.self, forKey: .ed25519_sig)
     }
 
     var id: String { version }
-    var isMandatory: Bool { mandatory ?? false }
+    var isMandatory: Bool { false } // Legacy signed tuple does not sign mandatory/notes metadata.
     var displayNotes: String {
         let trimmed = (notes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "性能优化与体验升级" : trimmed
@@ -461,8 +570,16 @@ private struct RouteProbeOutcome: Sendable {
     let fastestMirrorPrefix: String?
 }
 
+private final class IOSReleaseRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(IOSReleaseTrust.allowedTransport(request.url) ? request : nil)
+    }
+}
+
 private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let hasFallback: Bool
+    private let expectedBytes: Int64
     private let onProgress: @Sendable (Int64, Int64) -> Void
     private let onComplete: @Sendable (Result<URL, Error>) -> Void
     private let lock = NSLock()
@@ -481,11 +598,13 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @
 
     init(
         hasFallback: Bool,
+        expectedBytes: Int64,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void,
         onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
         let now = CFAbsoluteTimeGetCurrent()
         self.hasFallback = hasFallback
+        self.expectedBytes = expectedBytes
         self.onProgress = onProgress
         self.onComplete = onComplete
         self.startedAt = now
@@ -596,6 +715,11 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         return nil
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(IOSReleaseTrust.allowedTransport(request.url) ? request : nil)
+    }
+
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -603,6 +727,11 @@ private final class IPADownloadDelegate: NSObject, URLSessionDownloadDelegate, @
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if totalBytesWritten > expectedBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite != expectedBytes) {
+            finishOnce(.failure(NSError(domain: "QlinkUpdater", code: -9, userInfo: [NSLocalizedDescriptionKey: IOSReleaseTrust.manual])))
+            downloadTask.cancel()
+            return
+        }
         if let responseError = validateHTTPResponse(downloadTask.response) {
             finishOnce(.failure(responseError))
             downloadTask.cancel()
@@ -808,11 +937,7 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func resolvedAltStoreSourceURLString(for manifest: UpdateManifest? = nil, hubHttp: String? = nil) -> String {
-        let raw = (manifest?.ios?.altstore_source_url ?? pendingManifest?.ios?.altstore_source_url ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if (raw.hasPrefix("http://") || raw.hasPrefix("https://")), !raw.contains("/api/update/") {
-            return raw
-        }
+        // Never let fetched metadata replace the official signing-source address.
         return "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json"
     }
 
@@ -875,55 +1000,49 @@ final class AppUpdateManager: ObservableObject {
         downloadPhase = .idle
     }
 
+    private nonisolated static func verifiedIpa(_ manifest: UpdateManifest, current: String, dev: Bool, root: String?) -> IOSReleaseTrust.Proof? {
+        guard let asset = manifest.platforms?.ios ?? manifest.ios, let source = asset.url, let sha = asset.sha256,
+              let size = asset.size, let minimum = manifest.min_version else { return nil }
+        if let declared = asset.version, IOSReleaseTrust.parse(declared)?.normalized != IOSReleaseTrust.parse(manifest.version)?.normalized { return nil }
+        return IOSReleaseTrust.verify(version: manifest.version, current: current, minimum: minimum, source: source,
+            sha256: sha, size: size, signature: asset.ed25519_sig ?? manifest.ed25519_sig ?? "", root: root, dev: dev)
+    }
+
     func downloadAndPrepareIpa() {
         guard let manifest = pendingManifest else { return }
-        guard let downloadURL = resolvedIpaURL(for: manifest) else {
-            downloadPhase = .failed("未配置有效的 iOS IPA 下载地址")
+        let dev = DevTelemetry.isDevChannel
+        guard let proof = Self.verifiedIpa(manifest, current: IOSReleaseTrust.current(dev: dev), dev: dev, root: IOSReleaseTrust.root()) else {
+            downloadPhase = .failed(IOSReleaseTrust.manual)
+            shareFileURL = nil
             return
         }
-
-        let safeVer = manifest.version.replacingOccurrences(
-            of: "[^0-9A-Za-z._-]",
-            with: "_",
-            options: .regularExpression
-        )
+        cancelDownload()
+        shareFileURL = nil
+        let generation = downloadGeneration
         let cacheDir = Self.updatesDirectory()
-        let finalFile = cacheDir.appendingPathComponent("Qlink-iOS-\(safeVer).ipa")
-        let expectedSha = (manifest.ios?.sha256 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let declaredSize = max(0, manifest.ios?.size ?? 0)
-
-        // Reuse cached IPA when SHA-256 matches
-        if !expectedSha.isEmpty, FileManager.default.fileExists(atPath: finalFile.path) {
+        let cacheName = String(proof.fileName.dropLast(4)) + "-" + proof.sha256 + ".ipa"
+        let finalFile = cacheDir.appendingPathComponent(cacheName)
+        if FileManager.default.fileExists(atPath: finalFile.path) {
             downloadPhase = .verifying
             Task.detached(priority: .userInitiated) { [weak self] in
+                let size = (try? FileManager.default.attributesOfItem(atPath: finalFile.path)[.size] as? NSNumber)?.int64Value ?? 0
                 let actual = Self.computeSha256Hex(fileURL: finalFile)
                 await MainActor.run {
-                    guard let self else { return }
-                    if let actual, actual.caseInsensitiveCompare(expectedSha) == .orderedSame {
+                    guard let self, self.downloadGeneration == generation else { return }
+                    if size == proof.size, let actual, actual.caseInsensitiveCompare(proof.sha256) == .orderedSame {
                         self.downloadPhase = .ready(finalFile)
                         self.shareFileURL = finalFile
                     } else {
                         try? FileManager.default.removeItem(at: finalFile)
-                        self.startFreshDownload(
-                            url: downloadURL,
-                            finalFile: finalFile,
-                            expectedSha: expectedSha,
-                            declaredSize: declaredSize,
-                            safeVer: safeVer
-                        )
+                        self.startFreshDownload(url: proof.url, finalFile: finalFile, expectedSha: proof.sha256,
+                            declaredSize: proof.size, safeVer: proof.version)
                     }
                 }
             }
             return
         }
-
-        startFreshDownload(
-            url: downloadURL,
-            finalFile: finalFile,
-            expectedSha: expectedSha,
-            declaredSize: declaredSize,
-            safeVer: safeVer
-        )
+        startFreshDownload(url: proof.url, finalFile: finalFile, expectedSha: proof.sha256,
+            declaredSize: proof.size, safeVer: proof.version)
     }
 
     private func startFreshDownload(
@@ -935,7 +1054,8 @@ final class AppUpdateManager: ObservableObject {
     ) {
         cancelDownload()
         let generation = downloadGeneration
-        Self.cleanOldCachedIpas(keepingPrefix: "Qlink-iOS-\(safeVer)")
+        // Digest-specific cache files keep a prior user handoff intact.
+        let _ = safeVer
         downloadPhase = .downloading(downloaded: 0, total: declaredSize)
 
         if !DevTelemetry.isDevChannel && Self.isCanonicalGitHubURL(url.absoluteString) {
@@ -989,6 +1109,7 @@ final class AppUpdateManager: ObservableObject {
 
         let delegate = IPADownloadDelegate(
             hasFallback: hasFallback,
+            expectedBytes: declaredSize,
             onProgress: { [weak self] downloaded, expected in
                 let total = expected > 0 ? expected : declaredSize
                 Task { @MainActor [weak self] in
@@ -1044,6 +1165,10 @@ final class AppUpdateManager: ObservableObject {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 600
+        guard IOSReleaseTrust.allowedTransport(url) else { downloadPhase = .failed(IOSReleaseTrust.manual); return }
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1078,7 +1203,7 @@ final class AppUpdateManager: ObservableObject {
             }
             let attrs = try? fm.attributesOfItem(atPath: partFile.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard fileSize > 0 else {
+            guard fileSize == declaredSize, IOSReleaseTrust.hex(expectedSha, bytes: 32) != nil else {
                 await MainActor.run {
                     guard let self, self.downloadGeneration == generation else { return }
                     if hasFallback {
@@ -1096,7 +1221,7 @@ final class AppUpdateManager: ObservableObject {
                 }
                 return
             }
-            if !expectedSha.isEmpty {
+            do {
                 guard let actualSha = Self.computeSha256Hex(fileURL: partFile),
                       actualSha.caseInsensitiveCompare(expectedSha) == .orderedSame else {
                     await MainActor.run {
@@ -1122,6 +1247,11 @@ final class AppUpdateManager: ObservableObject {
                     try fm.removeItem(at: finalFile)
                 }
                 try fm.moveItem(at: partFile, to: finalFile)
+                guard (try? fm.attributesOfItem(atPath: finalFile.path)[.size] as? NSNumber)?.int64Value == declaredSize,
+                      Self.computeSha256Hex(fileURL: finalFile)?.lowercased() == expectedSha.lowercased() else {
+                    await MainActor.run { guard let self, self.downloadGeneration == generation else { return }; self.downloadPhase = .failed(IOSReleaseTrust.manual) }
+                    return
+                }
                 await MainActor.run {
                     guard let self, self.downloadGeneration == generation else { return }
                     self.cachedFastMirrorPrefix = Self.mirrorPrefix(for: currentURL)
@@ -1151,7 +1281,10 @@ final class AppUpdateManager: ObservableObject {
         probeConfig.timeoutIntervalForRequest = 2.5
         probeConfig.timeoutIntervalForResource = 2.5
         probeConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let probeSession = URLSession(configuration: probeConfig)
+        probeConfig.httpShouldSetCookies = false
+        probeConfig.httpCookieStorage = nil
+        probeConfig.urlCredentialStorage = nil
+        let probeSession = URLSession(configuration: probeConfig, delegate: IOSReleaseRedirectGuard(), delegateQueue: nil)
         defer { probeSession.invalidateAndCancel() }
 
         let hits: [RouteProbeHit] = await withTaskGroup(of: RouteProbeEvent.self) { group in
@@ -1287,39 +1420,34 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func openInSignerStore(scheme: String, hubHttp: String? = nil, onToast: @escaping (String) -> Void) {
-        let sourceURL = resolvedAltStoreSourceURLString(hubHttp: hubHttp)
-        let encoded = sourceURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sourceURL
-        if let deepLink = URL(string: "\(scheme)://source?url=\(encoded)"),
-           UIApplication.shared.canOpenURL(deepLink) {
-            UIApplication.shared.open(deepLink)
+        guard scheme == "sidestore" || scheme == "altstore" else { return }
+        let dev = DevTelemetry.isDevChannel
+        guard let manifest = pendingManifest, Self.verifiedIpa(manifest, current: IOSReleaseTrust.current(dev: dev), dev: dev, root: IOSReleaseTrust.root()) != nil else {
+            onToast(IOSReleaseTrust.manual)
+            if let page = URL(string: "https://github.com/Bireo/Qlink/releases") { UIApplication.shared.open(page) }
             return
         }
+        // The legacy signature authenticates the IPA, not the separate source JSON.
+        // Do not auto-import a network source; retain the official address for explicit verification.
+        let sourceURL = resolvedAltStoreSourceURLString(hubHttp: hubHttp)
         UIPasteboard.general.string = sourceURL
         let label = scheme == "sidestore" ? "SideStore" : "AltStore"
-        onToast("未检测到 \(label)，已复制更新源地址，可直接粘贴到自签工具")
+        if let deepLink = URL(string: "\(scheme)://"), UIApplication.shared.canOpenURL(deepLink) {
+            UIApplication.shared.open(deepLink)
+        }
+        onToast("已复制官方 \(label) 来源，请在签名工具中人工核验；也可分享已校验的 IPA。")
     }
 
     func copyAltStoreSource(hubHttp: String? = nil, onToast: @escaping (String) -> Void) {
         let sourceURL = resolvedAltStoreSourceURLString(hubHttp: hubHttp)
         UIPasteboard.general.string = sourceURL
-        onToast("已复制 AltStore / SideStore 自动更新源地址")
+        onToast("已复制官方来源，请在签名工具中人工核验")
     }
 
     func openIpaInSafari(hubHttp: String? = nil, onToast: @escaping (String) -> Void) {
-        guard let canonicalURL = resolvedIpaURL(hubHttp: hubHttp) else {
-            onToast("未配置有效的 IPA 下载链接")
-            return
-        }
-        let targetURL: URL
-        if !DevTelemetry.isDevChannel,
-           let prefix = cachedFastMirrorPrefix,
-           Self.isCanonicalGitHubURL(canonicalURL.absoluteString),
-           let mirrored = URL(string: "\(prefix)\(canonicalURL.absoluteString)") {
-            targetURL = mirrored
-        } else {
-            targetURL = canonicalURL
-        }
-        UIApplication.shared.open(targetURL)
+        guard let page = URL(string: "https://github.com/Bireo/Qlink/releases") else { return }
+        UIApplication.shared.open(page)
+        onToast("已打开官方 Releases，请核验后下载")
     }
 
     private func fetchLatestManifest(hubHttp: String) async throws -> UpdateManifest {
@@ -1352,6 +1480,8 @@ final class AppUpdateManager: ObservableObject {
         let raceSession = URLSession(configuration: cfg)
         defer { raceSession.invalidateAndCancel() }
 
+        let trustedCurrent = IOSReleaseTrust.current(dev: false)
+        let rootPin = IOSReleaseTrust.root()
         let winner: UpdateManifest? = await withTaskGroup(of: UpdateManifest?.self) { group in
             for url in candidateURLs {
                 group.addTask {
@@ -1373,13 +1503,17 @@ final class AppUpdateManager: ObservableObject {
                     return decoded
                 }
             }
+            var informational: UpdateManifest? = nil
             for await result in group {
                 if let manifest = result {
-                    group.cancelAll()
-                    return manifest
+                    if Self.verifiedIpa(manifest, current: trustedCurrent, dev: false, root: rootPin) != nil {
+                        group.cancelAll()
+                        return manifest
+                    }
+                    if informational == nil { informational = manifest }
                 }
             }
-            return nil
+            return informational
         }
 
         if let winner {

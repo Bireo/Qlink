@@ -89,6 +89,15 @@ pub struct RelayGrant {
     #[prost(string, tag = "7")]
     #[serde(default)]
     pub relay_masque_addr: String,
+    /// Version 0 means no supplied pin (strict WebPKI only). Version 1 is the
+    /// raw 32-byte Ed25519 public key, version 2 the parsed SPKI DER for other
+    /// certificate key types. Both fields are scoped to this grant endpoint.
+    #[prost(uint32, tag = "8")]
+    #[serde(default)]
+    pub relay_masque_pin_version: u32,
+    #[prost(bytes = "vec", tag = "9")]
+    #[serde(default)]
+    pub relay_masque_pin: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -270,5 +279,41 @@ mod tests {
             }
             other => panic!("expected RemotePower, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod masque_grant_compat_tests {
+    use super::*;
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyRelayGrant {
+        #[prost(string, tag="1")]
+        relay_udp_addr: String,
+        #[prost(string, tag="2")]
+        relay_tls_addr: String,
+        #[prost(bytes="vec", tag="3")]
+        session_token: Vec<u8>,
+        #[prost(uint64, tag="4")]
+        expires_at_unix: u64,
+        #[prost(bool, tag="5")]
+        assist_only: bool,
+        #[prost(string, tag="6")]
+        stun_secondary_addr: String,
+        #[prost(string, tag="7")]
+        relay_masque_addr: String,
+    }
+
+    #[test]
+    fn optional_masque_pin_wire_tags_preserve_legacy_relay_grant_and_default_absent_pin() {
+        let old=LegacyRelayGrant{relay_udp_addr:"127.0.0.1:3479".into(),
+            relay_tls_addr:String::new(),session_token:vec![9;16],expires_at_unix:12345,
+            assist_only:false,stun_secondary_addr:String::new(),relay_masque_addr:"127.0.0.1:443".into()};
+        let mut current=RelayGrant::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(current.relay_masque_pin_version,0);
+        assert!(current.relay_masque_pin.is_empty());
+        current.relay_masque_pin_version=1;
+        current.relay_masque_pin=vec![7;32];
+        let restored=LegacyRelayGrant::decode(current.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored,old);
     }
 }

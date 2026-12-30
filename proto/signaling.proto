@@ -24,6 +24,12 @@ message RelayGrant {
   string relay_tls_addr = 2;  // 备用 TLS 443 中转地址（企业禁 UDP 兜底）
   bytes session_token = 3;    // 16 字节中转路由令牌（仅路由，无法解密 E2EE QUIC）
   uint64 expires_at_unix = 4;
+  bool assist_only = 5;
+  string stun_secondary_addr = 6;
+  string relay_masque_addr = 7;  // RFC 9298 CONNECT-UDP endpoint
+  // Pin version 0: absent, require WebPKI. 1: raw Ed25519 key. 2: SPKI DER.
+  uint32 relay_masque_pin_version = 8;
+  bytes relay_masque_pin = 9;    // Scoped to endpoint + token + expiry in this grant.
 }
 
 message RegisterHost {

@@ -26,8 +26,10 @@ internal class NativeHandleLifetime {
     }
     fun close(handle: Long, cancel: () -> Unit, enqueue: (() -> Unit) -> Unit, destroy: (Long) -> Unit) {
         if (!closing.compareAndSet(false, true)) return
-        try { cancel() } finally {
-            if (handle != 0L) enqueue {
+        if (handle != 0L) enqueue {
+            // The UI only seals admission. Even synchronous native callback
+            // cancellation is done on this reaper, before draining readers.
+            try { cancel() } finally {
                 val write = readers.writeLock(); write.lock()
                 try { destroy(handle) } finally { write.unlock() }
             }
@@ -170,9 +172,7 @@ class QlinkNative(identityPath: String?) {
     fun isReady(): Boolean = nativeLoaded && handle != 0L && !feedbackLifetime.isClosing
 
     // Never hold nativeLock inside a foreign event callback; UI invokes this after dispatch.
-    fun connectionEpoch(): Long = synchronized(nativeLock) {
-        if (isReady()) nativeConnectionEpoch(handle) else 0L
-    }
+    fun connectionEpoch(): Long = withFeedbackHandle { nativeConnectionEpoch(it) } ?: 0L
 
     fun clearEventListener() {
         synchronized(nativeLock) {
@@ -193,7 +193,7 @@ class QlinkNative(identityPath: String?) {
         }
     }
 
-    fun deviceId(): String = if (isReady()) runCatching { nativeDeviceId(handle) }.getOrDefault("") else ""
+    fun deviceId(): String = if (isReady()) runCatching { withFeedbackHandle { h -> nativeDeviceId(h) }.orEmpty() }.getOrDefault("") else ""
 
     data class BindPopProof(
         val publicKeyHex: String,
@@ -203,7 +203,7 @@ class QlinkNative(identityPath: String?) {
 
     fun signBindPop(accountId: String): BindPopProof? {
         if (!isReady() || accountId.isBlank()) return null
-        val raw = runCatching { nativeSignBindPop(handle, accountId.trim()) }.getOrNull() ?: return null
+        val raw = runCatching { withFeedbackHandle { h -> nativeSignBindPop(h, accountId.trim()) } }.getOrNull() ?: return null
         return runCatching {
             val obj = org.json.JSONObject(raw)
             val pk = obj.optString("public_key_hex", "")
@@ -214,28 +214,28 @@ class QlinkNative(identityPath: String?) {
     }
 
     fun setAssistCode(code: String?) {
-        if (isReady()) runCatching { nativeSetAssistCode(handle, code?.trim()?.takeIf { it.isNotEmpty() }) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeSetAssistCode(h, code?.trim()?.takeIf { it.isNotEmpty() }) } }
     }
 
     fun setAllowPureRelay(allow: Boolean) {
-        if (isReady()) runCatching { nativeSetAllowPureRelay(handle, allow) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeSetAllowPureRelay(h, allow) } }
     }
 
     fun setAllowCfRelay(allow: Boolean) {
-        if (isReady()) runCatching { nativeSetAllowCfRelay(handle, allow) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeSetAllowCfRelay(h, allow) } }
     }
 
     fun setCellularNetwork(isCellular: Boolean) {
-        if (isReady()) runCatching { nativeSetCellularNetwork(handle, isCellular) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeSetCellularNetwork(h, isCellular) } }
     }
 
     fun setForceTakeover(enable: Boolean) {
-        if (isReady()) runCatching { nativeSetForceTakeover(handle, enable) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeSetForceTakeover(h, enable) } }
     }
 
     fun setSenderName(name: String) {
         val trimmed = name.trim()
-        if (isReady() && trimmed.isNotEmpty()) runCatching { nativeSetSenderName(handle, trimmed) }
+        if (isReady() && trimmed.isNotEmpty()) runCatching { withFeedbackHandle { h -> nativeSetSenderName(h, trimmed) } }
     }
 
     internal fun submitAssistCode(code: String, t: AssistTicket): Int =
@@ -274,20 +274,20 @@ class QlinkNative(identityPath: String?) {
         }
     }
 
-    fun sendMouseAbs(x: Float, y: Float) { if (isReady()) nativeSendMouseAbs(handle, x, y) }
-    fun sendMouseRel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseRel(handle, dx, dy) }
-    fun sendMouseButton(button: Int, pressed: Boolean) { if (isReady()) nativeSendMouseButton(handle, button, pressed) }
-    fun sendMouseButtonAt(x: Float, y: Float, button: Int, pressed: Boolean) { if (isReady()) nativeSendMouseButtonAt(handle, x, y, button, pressed) }
-    fun sendMouseWheel(dx: Int, dy: Int) { if (isReady()) nativeSendMouseWheel(handle, dx, dy) }
+    fun sendMouseAbs(x: Float, y: Float) { if (isReady()) withFeedbackHandle { h -> nativeSendMouseAbs(h, x, y) } }
+    fun sendMouseRel(dx: Int, dy: Int) { if (isReady()) withFeedbackHandle { h -> nativeSendMouseRel(h, dx, dy) } }
+    fun sendMouseButton(button: Int, pressed: Boolean) { if (isReady()) withFeedbackHandle { h -> nativeSendMouseButton(h, button, pressed) } }
+    fun sendMouseButtonAt(x: Float, y: Float, button: Int, pressed: Boolean) { if (isReady()) withFeedbackHandle { h -> nativeSendMouseButtonAt(h, x, y, button, pressed) } }
+    fun sendMouseWheel(dx: Int, dy: Int) { if (isReady()) withFeedbackHandle { h -> nativeSendMouseWheel(h, dx, dy) } }
     fun sendTouchFrame(ids: IntArray, phases: ByteArray, xs: FloatArray, ys: FloatArray) {
-        if (isReady() && ids.isNotEmpty()) nativeSendTouchFrame(handle, ids, phases, xs, ys)
+        if (isReady() && ids.isNotEmpty()) withFeedbackHandle { h -> nativeSendTouchFrame(h, ids, phases, xs, ys) }
     }
-    fun setVideoPaused(paused: Boolean) { if (isReady()) nativeSetVideoPaused(handle, paused) }
-    fun sendKey(vk: Int, scan: Int, pressed: Boolean) { if (isReady()) nativeSendKey(handle, vk, scan, pressed) }
+    fun setVideoPaused(paused: Boolean) { if (isReady()) withFeedbackHandle { h -> nativeSetVideoPaused(h, paused) } }
+    fun sendKey(vk: Int, scan: Int, pressed: Boolean) { if (isReady()) withFeedbackHandle { h -> nativeSendKey(h, vk, scan, pressed) } }
     fun sendText(text: String): Int {
         if (!isReady() || text.isEmpty() || '\u0000' in text) return 0
         if (text.length > 128 * 1024) return -1
-        return nativeSendText(handle, text.encodeToByteArray())
+        return withFeedbackHandle { h -> nativeSendText(h, text.encodeToByteArray()) } ?: -1
     }
     fun sendGamepad(
         slot: Int,
@@ -299,39 +299,44 @@ class QlinkNative(identityPath: String?) {
         rightX: Int,
         rightY: Int,
     ) {
-        if (isReady()) nativeSendGamepad(handle, slot, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY)
+        if (isReady()) withFeedbackHandle { h -> nativeSendGamepad(h, slot, buttons, leftTrigger, rightTrigger, leftX, leftY, rightX, rightY) }
     }
     fun sendClipboard(text: String) {
-        if (isReady() && '\u0000' !in text) nativeSendClipboard(handle, text.encodeToByteArray())
+        if (isReady() && '\u0000' !in text) withFeedbackHandle { h -> nativeSendClipboard(h, text.encodeToByteArray()) }
     }
-    fun sendMicPcm(pcm: ShortArray) { if (isReady()) nativeSendMicPcm(handle, pcm) }
-    fun requestIdr() { if (isReady()) nativeRequestIdr(handle) }
+    internal fun setMicGeneration(stamp: DecoderTransport, generation: Long, enabled: Boolean): Int =
+        runCatching { withFeedbackHandle { nativeSetMicGenerationForTransport(it, stamp.epoch, stamp.attempt, generation, enabled) } ?: 1 }.getOrDefault(-1)
+    internal fun sendMicPcm(stamp: DecoderTransport, generation: Long, pcm: ShortArray): Int =
+        runCatching { withFeedbackHandle { nativeSendMicPcmForTransportGeneration(it, pcm, stamp.epoch, stamp.attempt, generation) } ?: 1 }.getOrDefault(-1)
+    fun requestIdr() { if (isReady()) withFeedbackHandle { h -> nativeRequestIdr(h) } }
     fun setVideoCaps(codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int) {
-        if (isReady()) nativeSetVideoCaps(handle, codecMask, maxWidth, maxHeight, maxFps)
+        if (isReady()) withFeedbackHandle { h -> nativeSetVideoCaps(h, codecMask, maxWidth, maxHeight, maxFps) }
     }
     fun setQualityIntent(mode: Int, manualBitrateKbps: Int = 0, maxFps: Int = 60, manualScalePct: Int = 100, allow444: Boolean = false) {
-        if (isReady()) nativeSetQualityIntent(handle, mode, manualBitrateKbps, maxFps, manualScalePct, allow444)
+        if (isReady()) withFeedbackHandle { h -> nativeSetQualityIntent(h, mode, manualBitrateKbps, maxFps, manualScalePct, allow444) }
     }
     fun reportThermalState(level: Int) {
-        if (isReady()) nativeReportThermalState(handle, level)
+        if (isReady()) withFeedbackHandle { h -> nativeReportThermalState(h, level) }
     }
     fun notifyNetworkChanged() {
-        runCatching { nativeNotifyNetworkChanged() }
+        // Although this ABI has no handle argument, it changes process-global
+        // route state. An already retired Activity must not broadcast it.
+        runCatching { withFeedbackHandle { nativeNotifyNetworkChanged() } }
     }
     fun requestCodecFallback(fromCodec: Int, toCodec: Int, reason: String) {
-        if (isReady()) nativeRequestCodecFallback(handle, fromCodec, toCodec, reason)
+        if (isReady()) withFeedbackHandle { h -> nativeRequestCodecFallback(h, fromCodec, toCodec, reason) }
     }
     fun sendHostCommand(action: Int, enabled: Boolean, arg: String = "") {
         DevTelemetry.log("INFO", "ffi.host_cmd", "cmd_$action", "ok", phase = "CONNECTED", data = mapOf("enabled" to enabled, "arg_len" to arg.length))
-        if (isReady()) nativeSendHostCommand(handle, action, enabled, arg)
+        if (isReady()) withFeedbackHandle { h -> nativeSendHostCommand(h, action, enabled, arg) }
     }
     fun sendAnnotationStroke(strokeId: Long, colorArgb: Int, thickness: Float, pointsXy: FloatArray) {
         if (isReady() && pointsXy.size >= 2) {
-            nativeSendAnnotationStroke(handle, strokeId, colorArgb, thickness, pointsXy)
+            withFeedbackHandle { h -> nativeSendAnnotationStroke(h, strokeId, colorArgb, thickness, pointsXy) }
         }
     }
     fun clearAnnotations() {
-        if (isReady()) nativeClearAnnotations(handle)
+        if (isReady()) withFeedbackHandle { h -> nativeClearAnnotations(h) }
     }
 
     internal fun toolsGeneration(): Long = withFeedbackHandle { nativeToolsGeneration(it) } ?: -1L
@@ -454,23 +459,23 @@ class QlinkNative(identityPath: String?) {
 
     fun startAutoTest(): Int {
         if (!isReady()) return -1
-        return runCatching { nativeStartAutoTest(handle) }.getOrDefault(-1)
+        return runCatching { withFeedbackHandle { h -> nativeStartAutoTest(h) } ?: -1 }.getOrDefault(-1)
     }
 
     fun stopAutoTest() {
-        if (isReady()) runCatching { nativeStopAutoTest(handle) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeStopAutoTest(h) } }
     }
 
     fun autoTestStatusJson(): String {
         if (!isReady()) return "{}"
-        return runCatching { nativeAutoTestStatus(handle) }.getOrDefault("{}")
+        return runCatching { withFeedbackHandle { h -> nativeAutoTestStatus(h) } ?: "{}" }.getOrDefault("{}")
     }
 
     fun recordOutput(event: Int, ageNs: Long) {
-        if (isReady()) nativeRecordOutput(handle, event, ageNs)
+        if (isReady()) withFeedbackHandle { h -> nativeRecordOutput(h, event, ageNs) }
     }
     fun recordDecodePresent(decMs: Float, presentMs: Float) {
-        if (isReady()) runCatching { nativeRecordDecodePresent(handle, decMs, presentMs) }
+        if (isReady()) runCatching { withFeedbackHandle { h -> nativeRecordDecodePresent(h, decMs, presentMs) } }
     }
 
     private fun disconnectLocked(desktopOnly: Boolean = false, allowClosing: Boolean = false) {
@@ -498,9 +503,12 @@ class QlinkNative(identityPath: String?) {
     }
 
     fun destroy() {
-        synchronized(nativeLock) {
-            val original = handle
-            feedbackLifetime.close(original, cancel = {
+        // The close CAS is outside nativeLock: a slow in-flight connect or
+        // callback drain cannot block Activity.onDestroy(). Original handle is
+        // owned by this object and cannot be replaced by another Activity.
+        val original = handle
+        feedbackLifetime.close(original, cancel = {
+            synchronized(nativeLock) {
                 try {
                     disconnectLocked(allowClosing = true)
                 } finally {
@@ -511,10 +519,10 @@ class QlinkNative(identityPath: String?) {
                     }
                     handle = 0L
                 }
-            }, enqueue = { cleanup ->
-                Thread(cleanup, "qlink-native-retire").apply { isDaemon = true }.start()
-            }, destroy = { old -> runCatching { nativeDestroy(old) } })
-        }
+            }
+        }, enqueue = { cleanup ->
+            Thread(cleanup, "qlink-native-retire").apply { isDaemon = true }.start()
+        }, destroy = { old -> runCatching { nativeDestroy(old) } })
     }
 
     private external fun nativeDisconnectDesktop(handle: Long, ctx: Long)
@@ -548,6 +556,9 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeSendText(handle: Long, text: ByteArray): Int
     private external fun nativeSendGamepad(handle: Long, slot: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int)
     private external fun nativeSendClipboard(handle: Long, text: ByteArray)
+    private external fun nativeSetMicGenerationForTransport(handle: Long, epoch: Long, attempt: Long, generation: Long, enabled: Boolean): Int
+    private external fun nativeSendMicPcmForTransportGeneration(handle: Long, pcm: ShortArray, epoch: Long, attempt: Long, generation: Long): Int
+    private external fun nativeSendMicPcmForTransport(handle: Long, pcm: ShortArray, epoch: Long, attempt: Long): Int
     private external fun nativeSendMicPcm(handle: Long, pcm: ShortArray)
     private external fun nativeRequestIdr(handle: Long)
     private external fun nativeSetVideoCaps(handle: Long, codecMask: Int, maxWidth: Int, maxHeight: Int, maxFps: Int)

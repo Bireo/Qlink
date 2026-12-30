@@ -391,6 +391,7 @@ mod tests {
             public_stun_secondary_addr: String::new(),
             public_relay_udp_addr: String::new(),
             public_masque_addr: String::new(),
+            public_masque_pin: None,
             cf_relay_ws_url: String::new(),
             cf_relay_hmac_secret: String::new(),
             telemetry: ConnectTelemetryStore::new(None),

@@ -4,6 +4,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import CoreMedia
+import CoreFoundation
 import Foundation
 import QlinkCore
 import ScreenCaptureKit
@@ -64,6 +65,214 @@ struct PendingIncomingRequest: Identifiable, Equatable {
     var id: String { sessionId }
 }
 
+// Pure media contracts: an old capture or compression callback is never a receipt for a new generation.
+final class MacCaptureReceipt: @unchecked Sendable {
+    let generation: UInt64 // Local SCStream/capture request.
+    let hostMediaGeneration: UInt64 // Immutable native authorized session; never reacquired by callbacks.
+    private let lock = NSLock()
+    private var active = true
+
+    init(generation: UInt64, hostMediaGeneration: UInt64) {
+        self.generation = generation
+        self.hostMediaGeneration = hostMediaGeneration
+    }
+
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
+    func revoke() { lock.lock(); active = false; lock.unlock() }
+    func withActive<T>(_ operation: () -> T) -> T? {
+        lock.lock(); defer { lock.unlock() }
+        guard active else { return nil }
+        return operation()
+    }
+}
+
+/// Binds a native session_started receipt to exactly the installed Host media generation.
+/// The native getter is used only as an independent equality witness for this event, not a capability.
+struct MacHostMediaEventFence {
+    private(set) var latestGeneration: UInt64 = 0
+    private(set) var activeGeneration: UInt64?
+    private(set) var sessionId: String?
+    private(set) var audioAllowed = false
+    init() {}
+
+    static func readGeneration(_ event: [String: Any]) -> UInt64? {
+        guard let n = event["host_media_generation"] as? NSNumber,
+              CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let value = UInt64(n.stringValue), value > 0 else { return nil }
+        return value
+    }
+
+    mutating func acceptStarted(sessionId: String?, eventGeneration: UInt64?, nativeGeneration: UInt64, viewAllowed: Bool, audioAllowed: Bool) -> Bool {
+        guard viewAllowed, let sessionId, !sessionId.isEmpty, let eventGeneration,
+              eventGeneration > latestGeneration, nativeGeneration == eventGeneration else { return false }
+        latestGeneration = eventGeneration
+        activeGeneration = eventGeneration
+        self.sessionId = sessionId
+        self.audioAllowed = audioAllowed
+        return true
+    }
+
+    func matches(sessionId: String?, generation: UInt64?) -> Bool {
+        guard let sessionId, let generation, let activeGeneration else { return false }
+        return sessionId == self.sessionId && generation == activeGeneration
+    }
+
+    mutating func end(sessionId: String?, generation: UInt64?) -> Bool {
+        guard matches(sessionId: sessionId, generation: generation) else { return false }
+        clear()
+        return true
+    }
+
+    mutating func clear() { activeGeneration = nil; sessionId = nil; audioAllowed = false }
+}
+
+struct MacCaptureRequestFence {
+    private(set) var generation: UInt64 = 0
+    init() {}
+    mutating func advance() -> UInt64 { generation &+= 1; return generation }
+    func accepts(_ ticket: UInt64) -> Bool { ticket == generation && ticket != 0 }
+}
+
+struct MacHostMediaTimeline {
+    private var origin: UInt64?
+    private var last: UInt64?
+    init() {}
+
+    static func ticks(_ hostSeconds: Double) -> UInt64? {
+        guard hostSeconds.isFinite, hostSeconds >= 0,
+              hostSeconds < Double(Int64.max) / 90_000 else { return nil }
+        return UInt64((hostSeconds * 90_000).rounded(.down))
+    }
+
+    // Both input and receipt clock values are CMClock host time. Do not re-anchor to a late frame.
+    mutating func admit(pts: UInt64, hostNow: UInt64) -> UInt64? {
+        // Reject foreign clock domains, invalid/catatonic capture, and unreasonably future samples.
+        guard (pts <= hostNow ? hostNow - pts <= 180_000 : pts - hostNow <= 4_500),
+              last.map({ pts > $0 }) ?? true else { return nil }
+        if origin == nil { origin = pts }
+        guard let origin, pts >= origin else { return nil }
+        last = pts
+        return pts - origin
+    }
+}
+
+struct MacEncodeReceipt: Equatable {
+    let generation: UInt64
+    let sequence: UInt64
+    let forced: Bool
+    let pts90k: UInt64
+    var rtp90k: UInt32 { UInt32(truncatingIfNeeded: pts90k) }
+}
+
+/// A forced frame is acknowledged only by a complete, independently decodable packet accepted by native.
+struct MacKeyframeDeliveryGate {
+    private(set) var generation: UInt64 = 0
+    private var sequence: UInt64 = 0
+    private var lastCompleted: UInt64 = 0
+    private var forcedInFlight: UInt64?
+    private var lastIndependentAcceptedAt: TimeInterval?
+    private var retryNotBefore: TimeInterval = 0
+    private(set) var pending = true
+    init() {}
+
+    mutating func resetEncoder() {
+        generation &+= 1
+        lastCompleted = sequence
+        forcedInFlight = nil
+        lastIndependentAcceptedAt = nil
+        retryNotBefore = 0
+        pending = true
+    }
+
+    mutating func request(now: TimeInterval, retriggerIfPending: Bool = false) -> Bool {
+        if pending { return retriggerIfPending && forcedInFlight == nil }
+        if let lastIndependentAcceptedAt, now >= lastIndependentAcceptedAt,
+           now - lastIndependentAcceptedAt < 0.45 { return false }
+        pending = true
+        return true
+    }
+
+    mutating func begin(pts90k: UInt64, now: TimeInterval) -> MacEncodeReceipt? {
+        // During recovery, do not encode more dependent pictures behind an unconfirmed IDR.
+        // A failed output may mean native privacy/no audience: never spam forced frames at 120Hz.
+        guard !pending || (forcedInFlight == nil && now >= retryNotBefore) else { return nil }
+        sequence &+= 1
+        let needsForce = pending
+        if needsForce { forcedInFlight = sequence }
+        return MacEncodeReceipt(generation: generation, sequence: sequence, forced: needsForce, pts90k: pts90k)
+    }
+
+    mutating func mayDeliver(_ receipt: MacEncodeReceipt) -> Bool {
+        guard receipt.generation == generation, receipt.sequence > lastCompleted else { return false }
+        if pending {
+            // Older P callbacks may still be in flight when the user requests recovery.
+            return receipt.forced && forcedInFlight == receipt.sequence
+        }
+        guard receipt.sequence == lastCompleted &+ 1 else {
+            // No dependent picture can cross an out-of-order or missing encoded reference.
+            lastCompleted = receipt.sequence
+            pending = true
+            return false
+        }
+        return true
+    }
+
+    mutating func complete(_ receipt: MacEncodeReceipt, independent: Bool, accepted: Bool, now: TimeInterval) {
+        guard receipt.generation == generation, receipt.sequence > lastCompleted else { return }
+        lastCompleted = receipt.sequence
+        if receipt.forced {
+            guard forcedInFlight == receipt.sequence else { return }
+            forcedInFlight = nil
+            pending = !(independent && accepted)
+        } else if !accepted {
+            // An encoded reference was not delivered. Re-establish the dependency chain.
+            pending = true
+        }
+        if independent && accepted { lastIndependentAcceptedAt = now }
+        if pending && !accepted { retryNotBefore = now + 0.05 }
+    }
+}
+
+struct MacEncodedNALClassifier {
+    let hevc: Bool
+    init(hevc: Bool) { self.hevc = hevc }
+    private(set) var hasVcl = false
+    private var onlyIndependent = true
+    var independent: Bool { hasVcl && onlyIndependent }
+    mutating func observe(first: UInt8, length: Int) -> Bool {
+        guard length >= (hevc ? 2 : 1), first & 0x80 == 0 else { return false }
+        let type = hevc ? (first >> 1) & 0x3f : first & 0x1f
+        if hevc ? type <= 31 : (type >= 1 && type <= 5) {
+            hasVcl = true
+            onlyIndependent = onlyIndependent && (hevc ? (type >= 16 && type <= 21) : type == 5)
+        }
+        return true
+    }
+
+    static func annexBPicture(_ bytes: UnsafeBufferPointer<UInt8>, lengthBytes: Int,
+                              hevc: Bool) -> (data: Data, independent: Bool)? {
+        guard (1...4).contains(lengthBytes), bytes.count > lengthBytes,
+              let base = bytes.baseAddress else { return nil }
+        var picture = Data()
+        var classifier = MacEncodedNALClassifier(hevc: hevc)
+        let startCode: [UInt8] = [0, 0, 0, 1]
+        var offset = 0
+        while offset < bytes.count {
+            guard bytes.count - offset >= lengthBytes else { return nil }
+            var nalLen = 0
+            for i in 0..<lengthBytes { nalLen = (nalLen << 8) | Int(bytes[offset + i]) }
+            offset += lengthBytes
+            guard nalLen > 0, nalLen <= bytes.count - offset,
+                  classifier.observe(first: bytes[offset], length: nalLen) else { return nil }
+            picture.append(contentsOf: startCode)
+            picture.append(base + offset, count: nalLen)
+            offset += nalLen
+        }
+        guard classifier.hasVcl, !picture.isEmpty else { return nil }
+        return (picture, classifier.independent)
+    }
+}
+
 /// Hardware VideoToolbox real-time low-latency H.264 / HEVC encoder producing Annex-B byte streams
 /// ready for `qlink_host_push_video_nalu_v2`.
 final class MacVideoToolboxEncoder {
@@ -74,18 +283,23 @@ final class MacVideoToolboxEncoder {
     private var bitrateKbps: UInt32 = 12_000
     private var fps: UInt32 = 60
     private var preferSoftwareEncoder: Bool = false
-    private var forceNextKeyframe: Bool = true
-    private var lastIdrEmittedAt: CFAbsoluteTime = 0
     private let lock = NSLock()
+    // Separate callback state from session lock: VTCompleteFrames may synchronously drain callbacks.
+    private let deliveryLock = NSLock()
+    private var outputScope: MacCaptureReceipt?
+    private var timeline = MacHostMediaTimeline()
+    private var keyframeGate = MacKeyframeDeliveryGate()
     private let onEncodedFrame: (
         _ codec: UInt8,
         _ keyframe: Bool,
         _ rtpTs90k: UInt32,
         _ capDelta10us: UInt16,
         _ encDelta10us: UInt16,
-        _ annexB: Data
-    ) -> Void
-    var onActiveCodecChanged: ((String) -> Void)?
+        _ annexB: Data,
+        _ hostMediaGeneration: UInt64
+    ) -> Bool
+    var onActiveCodecChanged: ((String, MacCaptureReceipt, UInt64) -> Void)?
+    private var lastPublishedCodecGeneration: UInt64?
 
     init(
         onEncodedFrame: @escaping (
@@ -94,8 +308,9 @@ final class MacVideoToolboxEncoder {
             _ rtpTs90k: UInt32,
             _ capDelta10us: UInt16,
             _ encDelta10us: UInt16,
-            _ annexB: Data
-        ) -> Void
+            _ annexB: Data,
+            _ hostMediaGeneration: UInt64
+        ) -> Bool
     ) {
         self.onEncodedFrame = onEncodedFrame
     }
@@ -129,26 +344,48 @@ final class MacVideoToolboxEncoder {
     }
 
     var isKeyframePending: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return forceNextKeyframe
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        return keyframeGate.pending
     }
 
-    /// Coalesces IDR requests: returns false when an IDR is already pending (unless `retriggerIfPending`
-    /// is true to re-encode a static frame) or one was just emitted (<450ms ago), preventing IDR storms.
     @discardableResult
     func requestKeyframe(retriggerIfPending: Bool = false) -> Bool {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        guard outputScope?.isActive == true else { return false }
+        return keyframeGate.request(now: ProcessInfo.processInfo.systemUptime, retriggerIfPending: retriggerIfPending)
+    }
+
+    func activateCapture(_ scope: MacCaptureReceipt) {
         lock.lock()
-        defer { lock.unlock() }
-        let now = CFAbsoluteTimeGetCurrent()
-        if lastIdrEmittedAt > 0 && now - lastIdrEmittedAt < 0.45 { return false }
-        if forceNextKeyframe { return retriggerIfPending }
-        forceNextKeyframe = true
-        return true
+        tearDownLocked()
+        deliveryLock.lock()
+        outputScope = scope
+        deliveryLock.unlock()
+        lock.unlock()
+    }
+
+    // Logical revocation is synchronous and cheap. Draining VT on a UI or capture-state lock
+    // could wait on an entire encoder queue and stall input during a display/session switch.
+    func revokeCapture(_ scope: MacCaptureReceipt) {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        guard outputScope === scope else { return }
+        outputScope = nil
+        keyframeGate.resetEncoder()
+    }
+
+    func releaseRevokedSession() {
+        lock.lock(); defer { lock.unlock() }
+        deliveryLock.lock()
+        let revoked = outputScope == nil
+        deliveryLock.unlock()
+        if revoked { tearDownLocked() }
     }
 
     func invalidate() {
         lock.lock()
+        deliveryLock.lock()
+        outputScope = nil
+        deliveryLock.unlock()
         tearDownLocked()
         lock.unlock()
     }
@@ -163,58 +400,95 @@ final class MacVideoToolboxEncoder {
         lock.unlock()
     }
 
-    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, capDelta10us: UInt16 = 0) {
+    func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, capDelta10us: UInt16 = 0, scope: MacCaptureReceipt) {
         let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
-        guard w >= 64, h >= 64 else { return }
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        guard w >= 64, h >= 64, pts.isNumeric, now.isNumeric,
+              let ptsTicks = MacHostMediaTimeline.ticks(CMTimeGetSeconds(pts)),
+              let nowTicks = MacHostMediaTimeline.ticks(CMTimeGetSeconds(now)), scope.isActive else { return }
 
-        lock.lock()
+        lock.lock(); defer { lock.unlock() }
+        deliveryLock.lock()
+        let currentScope = outputScope === scope
+        deliveryLock.unlock()
+        guard currentScope else { return }
         if session == nil || width != w || height != h {
             rebuildSessionLocked(width: w, height: h)
         }
-        guard let s = session else {
-            lock.unlock()
+        guard let s = session else { return }
+        deliveryLock.lock()
+        guard outputScope === scope, scope.isActive,
+              let relative = timeline.admit(pts: ptsTicks, hostNow: nowTicks),
+              let receipt = keyframeGate.begin(pts90k: relative, now: ProcessInfo.processInfo.systemUptime) else {
+            deliveryLock.unlock()
             return
         }
-        let needIdr = forceNextKeyframe
-        forceNextKeyframe = false
-        if needIdr { lastIdrEmittedAt = CFAbsoluteTimeGetCurrent() }
-        let curFps = fps
-        lock.unlock()
+        deliveryLock.unlock()
 
-        var frameProps: CFDictionary?
-        if needIdr {
-            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-        }
-        let duration = CMTime(value: 1, timescale: Int32(max(15, curFps)))
+        let frameProps: CFDictionary? = receipt.forced ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let duration = CMTime(value: 1, timescale: Int32(max(15, fps)))
+        let encoderPts = CMTime(value: Int64(receipt.pts90k), timescale: 90_000)
         let encodeStartNs = DispatchTime.now().uptimeNanoseconds
+        // Keep session lifetime stable through the native call. The callback uses deliveryLock, not lock.
+        var infoFlags: VTEncodeInfoFlags = []
         let status = VTCompressionSessionEncodeFrame(
             s,
             imageBuffer: pixelBuffer,
-            presentationTimeStamp: pts,
+            presentationTimeStamp: encoderPts,
             duration: duration,
             frameProperties: frameProps,
-            infoFlagsOut: nil
-        ) { [weak self] status, _, sampleBuffer in
-            guard status == noErr, let self, let sampleBuffer else {
-                if status != noErr {
-                    MacHostDiagLog.write("VTCompressionSessionEncodeFrame async err=\(status)")
-                }
+            infoFlagsOut: &infoFlags
+        ) { [weak self] status, flags, sampleBuffer in
+            guard let self else { return }
+            guard status == noErr, !flags.contains(.frameDropped), let sampleBuffer else {
+                if status != noErr { MacHostDiagLog.write("VTCompressionSessionEncodeFrame async err=\(status)") }
+                self.finishEncoded(receipt: receipt, scope: scope, packet: nil, capDelta10us: 0, encDelta10us: 0)
                 return
             }
             let doneNs = DispatchTime.now().uptimeNanoseconds
             let enc10us = UInt16(min(65_535, doneNs >= encodeStartNs ? (doneNs - encodeStartNs) / 10_000 : 0))
-            self.handleEncodedSampleBuffer(sampleBuffer, capDelta10us: capDelta10us, encDelta10us: enc10us)
+            self.finishEncoded(receipt: receipt, scope: scope, packet: self.encodedPacket(sampleBuffer),
+                               capDelta10us: capDelta10us, encDelta10us: enc10us)
         }
-        if status != noErr {
-            MacHostDiagLog.write("VTCompressionSessionEncodeFrame sync err=\(status)")
-            lock.lock()
-            forceNextKeyframe = true
-            lock.unlock()
+        if status != noErr || infoFlags.contains(.frameDropped) {
+            if status != noErr { MacHostDiagLog.write("VTCompressionSessionEncodeFrame sync err=\(status)") }
+            finishEncoded(receipt: receipt, scope: scope, packet: nil, capDelta10us: 0, encDelta10us: 0)
         }
     }
 
+    private func finishEncoded(receipt: MacEncodeReceipt, scope: MacCaptureReceipt,
+                               packet: (codec: UInt8, independent: Bool, data: Data)?,
+                               capDelta10us: UInt16, encDelta10us: UInt16) {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        guard outputScope === scope, keyframeGate.mayDeliver(receipt) else { return }
+        let accepted = scope.withActive {
+            guard let packet, !receipt.forced || packet.independent else { return false }
+            return onEncodedFrame(packet.codec, packet.independent, receipt.rtp90k, capDelta10us, encDelta10us, packet.data, scope.hostMediaGeneration)
+        } ?? false
+        keyframeGate.complete(receipt, independent: packet?.independent == true, accepted: accepted,
+                              now: ProcessInfo.processInfo.systemUptime)
+        if accepted, let packet, lastPublishedCodecGeneration != receipt.generation {
+            lastPublishedCodecGeneration = receipt.generation
+            let codecName = packet.codec == 2 ? "hevc" : "h264"
+            let generation = receipt.generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentEncoder(scope: scope, generation: generation) else { return }
+                self.onActiveCodecChanged?(codecName, scope, generation)
+            }
+        }
+    }
+
+    func isCurrentEncoder(scope: MacCaptureReceipt, generation: UInt64) -> Bool {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        return outputScope === scope && keyframeGate.generation == generation && scope.isActive
+    }
+
     private func tearDownLocked() {
+        // Invalidate first, then drain; old callbacks cannot publish or rearm a replacement encoder.
+        deliveryLock.lock()
+        keyframeGate.resetEncoder()
+        deliveryLock.unlock()
         if let s = session {
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
@@ -222,7 +496,6 @@ final class MacVideoToolboxEncoder {
         }
         width = 0
         height = 0
-        forceNextKeyframe = true
     }
 
     private func rebuildSessionLocked(width: Int32, height: Int32) {
@@ -318,12 +591,8 @@ final class MacVideoToolboxEncoder {
         self.session = s
         self.width = width
         self.height = height
-        self.forceNextKeyframe = true
         let codecName = activeCodec == kCMVideoCodecType_HEVC ? "hevc" : "h264"
         MacHostDiagLog.write("VT session ready \(width)x\(height) codec=\(codecName) br=\(bitrateKbps)kbps fps=\(fps) sw=\(preferSoftwareEncoder)")
-        if let cb = onActiveCodecChanged {
-            DispatchQueue.main.async { cb(codecName) }
-        }
     }
 
     private func applyDynamicRatesLocked(_ s: VTCompressionSession) {
@@ -336,92 +605,72 @@ final class MacVideoToolboxEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int(fps) * 4))
     }
 
-    private func handleEncodedSampleBuffer(
-        _ sampleBuffer: CMSampleBuffer,
-        capDelta10us: UInt16,
-        encDelta10us: UInt16
-    ) {
-        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-        var isKeyframe = false
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
-           let first = attachments.first {
-            let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
-            isKeyframe = !notSync
-        }
-
-        let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
-        let subType = fmtDesc.map { CMFormatDescriptionGetMediaSubType($0) } ?? kCMVideoCodecType_H264
-        let isHevc = (subType == kCMVideoCodecType_HEVC)
+    private func encodedPacket(_ sampleBuffer: CMSampleBuffer) -> (codec: UInt8, independent: Bool, data: Data)? {
+        guard CMSampleBufferIsValid(sampleBuffer),
+              let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer),
+              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return nil }
+        let subType = CMFormatDescriptionGetMediaSubType(fmtDesc)
+        guard subType == kCMVideoCodecType_HEVC || subType == kCMVideoCodecType_H264 else { return nil }
+        let isHevc = subType == kCMVideoCodecType_HEVC
         let codecId: UInt8 = isHevc ? 2 : 1
-
-        var annexB = Data()
-        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
-
-        if isKeyframe, let fmtDesc {
-            if isHevc {
-                var paramCount: Int = 0
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                    fmtDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
-                    parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil
-                )
-                for idx in 0..<paramCount {
-                    var ptr: UnsafePointer<UInt8>?
-                    var size: Int = 0
-                    if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                        fmtDesc, parameterSetIndex: idx, parameterSetPointerOut: &ptr,
-                        parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
-                    ) == noErr, let ptr, size > 0 {
-                        annexB.append(contentsOf: startCode)
-                        annexB.append(ptr, count: size)
-                    }
-                }
-            } else {
-                var paramCount: Int = 0
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    fmtDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
-                    parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil
-                )
-                for idx in 0..<paramCount {
-                    var ptr: UnsafePointer<UInt8>?
-                    var size: Int = 0
-                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                        fmtDesc, parameterSetIndex: idx, parameterSetPointerOut: &ptr,
-                        parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
-                    ) == noErr, let ptr, size > 0 {
-                        annexB.append(contentsOf: startCode)
-                        annexB.append(ptr, count: size)
-                    }
-                }
+        var paramCount = 0
+        var headerLength: Int32 = 0
+        let paramResult = isHevc
+            ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmtDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &headerLength)
+            : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmtDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                    parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &headerLength)
+        guard paramResult == noErr, (1...4).contains(headerLength) else { return nil }
+        let lengthBytes = Int(headerLength)
+        let totalLength = CMBlockBufferGetDataLength(dataBuffer)
+        guard totalLength > lengthBytes, totalLength <= 64 * 1024 * 1024 else { return nil }
+        var contiguousLength = 0
+        var rawPtr: UnsafeMutablePointer<Int8>?
+        let pointerStatus = CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: &contiguousLength,
+                totalLengthOut: nil, dataPointerOut: &rawPtr)
+        let parsed: (data: Data, independent: Bool)?
+        if pointerStatus == kCMBlockBufferNoErr, let rawPtr, contiguousLength == totalLength {
+            let base = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+            parsed = MacEncodedNALClassifier.annexBPicture(UnsafeBufferPointer(start: base, count: totalLength),
+                                                         lengthBytes: lengthBytes, hevc: isHevc)
+        } else {
+            // A fragmented CMBlockBuffer does not expose totalLength bytes through its first pointer.
+            var merged = Data(count: totalLength)
+            let copyStatus = merged.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLength, destination: base)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { return nil }
+            parsed = merged.withUnsafeBytes { raw in
+                MacEncodedNALClassifier.annexBPicture(raw.bindMemory(to: UInt8.self), lengthBytes: lengthBytes, hevc: isHevc)
             }
         }
+        guard let parsed else { return nil }
+        if !parsed.independent { return (codecId, false, parsed.data) }
+        let startCode: [UInt8] = [0, 0, 0, 1]
 
-        var totalLength: Int = 0
-        var rawPtr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(
-            dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength, dataPointerOut: &rawPtr
-        ) == kCMBlockBufferNoErr, let rawPtr, totalLength > 4 else { return }
-
-        let u8Ptr = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
-        var offset = 0
-        while offset + 4 <= totalLength {
-            let nalLen = (Int(u8Ptr[offset]) << 24)
-                | (Int(u8Ptr[offset + 1]) << 16)
-                | (Int(u8Ptr[offset + 2]) << 8)
-                | Int(u8Ptr[offset + 3])
-            offset += 4
-            guard nalLen > 0, offset + nalLen <= totalLength else { break }
+        // The sync attachment alone is insufficient. Include real parameter sets with independent VCL.
+        var annexB = Data()
+        var seen = Set<UInt8>()
+        for idx in 0..<paramCount {
+            var ptr: UnsafePointer<UInt8>?
+            var size = 0
+            let result = isHevc
+                ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmtDesc, parameterSetIndex: idx, parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmtDesc, parameterSetIndex: idx, parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+            guard result == noErr, let ptr, size >= (isHevc ? 2 : 1) else { return nil }
+            seen.insert(isHevc ? (ptr[0] >> 1) & 0x3f : ptr[0] & 0x1f)
             annexB.append(contentsOf: startCode)
-            annexB.append(u8Ptr + offset, count: nalLen)
-            offset += nalLen
+            annexB.append(ptr, count: size)
         }
-        guard !annexB.isEmpty else { return }
-
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let seconds = pts.isNumeric ? max(0.0, CMTimeGetSeconds(pts)) : CFAbsoluteTimeGetCurrent()
-        let rtpTs = UInt32((UInt64(seconds * 90_000.0)) & 0xFFFF_FFFF)
-        onEncodedFrame(codecId, isKeyframe, rtpTs, capDelta10us, encDelta10us, annexB)
+        let required: Set<UInt8> = isHevc ? [32, 33, 34] : [7, 8]
+        guard required.isSubset(of: seen) else { return nil }
+        annexB.append(parsed.data)
+        return (codecId, true, annexB)
     }
+
 }
 
 /// CoreGraphics native mouse/keyboard/wheel/text injector for macOS Host.
@@ -678,8 +927,11 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private let videoQueue = DispatchQueue(label: "io.qlink.macos.host.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "io.qlink.macos.host.audio", qos: .userInitiated)
     private var stream: SCStream?
+    private var captureScope: MacCaptureReceipt?
+    private var captureRequests = MacCaptureRequestFence()
     private let encoder: MacVideoToolboxEncoder
-    private let onAudioPcm: (_ samples: [Int16]) -> Void
+    let hostMediaGeneration: UInt64
+    private let onAudioPcm: (_ samples: [Int16], _ hostMediaGeneration: UInt64) -> Void
     // 使用同一把 stateLock 保护 _targetFps 与 _scalePct，消除 configureEncoder 与 updateLiveStreamConfig 并发读写竞态
     private var _targetFps: UInt32 = 60
     private var targetFps: UInt32 {
@@ -715,7 +967,9 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private var excludedWindowIDs: Set<CGWindowID> = []
     private var audioScratch: [Int16] = []
     private var lastPixelBuffer: CVPixelBuffer? = nil
-    private var lastFrameAt: CFAbsoluteTime = 0
+    private var pixelScope: MacCaptureReceipt? // videoQueue-owned
+    private var lastCapturedTicks: UInt64? = nil
+    private var lastFrameAt: TimeInterval = 0
     private var idleRefreshTimer: DispatchSourceTimer? = nil
     private var receivedScreenFrames: UInt64 = 0
     private var isCaptureDesired: Bool = false
@@ -727,25 +981,42 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
     private var autoRestartCount: Int = 0
     private var autoRestartTask: Task<Void, Never>? = nil
 
-    var onCaptureDimensionsChanged: ((_ width: UInt32, _ height: UInt32, _ displayID: CGDirectDisplayID) -> Void)?
-    var onStreamError: ((String) -> Void)?
-    var onStreamRecovered: (([MacDisplayDescriptor]) -> Void)?
-    var onActiveCodecChanged: ((String) -> Void)? {
+    var onCaptureDimensionsChanged: ((_ width: UInt32, _ height: UInt32, _ displayID: CGDirectDisplayID, _ scope: MacCaptureReceipt) -> Void)?
+    var onStreamError: ((String, UInt64) -> Void)?
+    var onStreamRecovered: (([MacDisplayDescriptor], MacCaptureReceipt) -> Void)?
+    var onActiveCodecChanged: ((String, MacCaptureReceipt, UInt64) -> Void)? {
         get { encoder.onActiveCodecChanged }
         set { encoder.onActiveCodecChanged = newValue }
     }
 
+    func isCurrentCapture(_ scope: MacCaptureReceipt) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return captureScope === scope && scope.isActive
+    }
+
+    func isCurrentCaptureRequest(_ request: UInt64) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return captureRequests.accepts(request) && isCaptureDesired
+    }
+
+    func isCurrentEncoder(scope: MacCaptureReceipt, generation: UInt64) -> Bool {
+        encoder.isCurrentEncoder(scope: scope, generation: generation)
+    }
+
     init(
+        hostMediaGeneration: UInt64,
         onEncodedFrame: @escaping (
             _ codec: UInt8,
             _ keyframe: Bool,
             _ rtpTs90k: UInt32,
             _ capDelta10us: UInt16,
             _ encDelta10us: UInt16,
-            _ annexB: Data
-        ) -> Void,
-        onAudioPcm: @escaping (_ samples: [Int16]) -> Void
+            _ annexB: Data,
+            _ hostMediaGeneration: UInt64
+        ) -> Bool,
+        onAudioPcm: @escaping (_ samples: [Int16], _ hostMediaGeneration: UInt64) -> Void
     ) {
+        self.hostMediaGeneration = hostMediaGeneration
         self.encoder = MacVideoToolboxEncoder(onEncodedFrame: onEncodedFrame)
         self.onAudioPcm = onAudioPcm
         super.init()
@@ -806,23 +1077,25 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
     }
 
-    func requestKeyframe(retriggerIfPending: Bool = false) {
-        guard encoder.requestKeyframe(retriggerIfPending: retriggerIfPending) else { return }
+    func requestKeyframe(retriggerIfPending: Bool = false, expectedScope: MacCaptureReceipt? = nil) {
+        stateLock.lock()
+        if let expectedScope, captureScope !== expectedScope { stateLock.unlock(); return }
+        let scope = captureScope
+        let accepted = scope != nil && encoder.requestKeyframe(retriggerIfPending: retriggerIfPending)
+        stateLock.unlock()
+        guard accepted, let scope else { return }
         videoQueue.async { [weak self] in
-            guard let self, let pb = self.lastPixelBuffer else { return }
-            guard self.encoder.isKeyframePending else { return }
+            guard let self, self.pixelScope === scope, let pb = self.lastPixelBuffer,
+                  scope.isActive, self.encoder.isKeyframePending else { return }
             self.stateLock.lock()
+            let current = self.captureScope === scope
             let expectedW = Int(self.currentWidth)
             let expectedH = Int(self.currentHeight)
             self.stateLock.unlock()
-            guard CVPixelBufferGetWidth(pb) == expectedW,
-                  CVPixelBufferGetHeight(pb) == expectedH else {
-                // SCStream has not yet delivered a buffer at the resized dimensions;
-                // keep `forceNextKeyframe` armed for the upcoming resized frame.
-                return
-            }
-            let now = CMTime(seconds: CFAbsoluteTimeGetCurrent(), preferredTimescale: 90_000)
-            self.encoder.encode(pixelBuffer: pb, pts: now, capDelta10us: 0)
+            guard current, CVPixelBufferGetWidth(pb) == expectedW,
+                  CVPixelBufferGetHeight(pb) == expectedH else { return }
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            self.encoder.encode(pixelBuffer: pb, pts: now, scope: scope)
         }
     }
 
@@ -849,323 +1122,336 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         viewerMaxWidth: Int = 0,
         viewerMaxHeight: Int = 0,
         scalePct: UInt32 = 100,
-        cancelRecovery: Bool = true
+        cancelRecovery: Bool = true,
+        recoveryExpected: UInt64? = nil
     ) async throws -> [MacDisplayDescriptor] {
-        if cancelRecovery {
-            stateLock.lock()
-            let prevTask = autoRestartTask
-            autoRestartTask = nil
-            stateLock.unlock()
-            prevTask?.cancel()
-        }
-        await stopActiveStreamOnly()
         let clampedFps = max(15, min(144, fps))
         stateLock.lock()
+        if Task.isCancelled || (recoveryExpected.map { !captureRequests.accepts($0) } ?? false) {
+            stateLock.unlock()
+            throw CancellationError()
+        }
+        let request = captureRequests.advance()
+        let prevTask = cancelRecovery ? autoRestartTask : nil
+        if cancelRecovery { autoRestartTask = nil }
         isCaptureDesired = true
+        let previous = detachCaptureLocked()
         lastUseHevc = useHevc
         lastBitrateKbps = bitrateKbps
         lastPreferSoftware = preferSoftware
         lastCaptureAudio = captureAudio
-        stateLock.unlock()
-        self.activeDisplayIndex = max(0, displayIndex)
-        self.targetFps = clampedFps
+        activeDisplayIndex = max(0, displayIndex)
+        _targetFps = clampedFps
         self.captureAudio = captureAudio
-        self.showsCursor = showsCursor
+        _showsCursor = showsCursor
         self.viewerMaxWidth = viewerMaxWidth
         self.viewerMaxHeight = viewerMaxHeight
-        self.scalePct = max(25, min(100, scalePct))
-        if let excludedWindowIDs {
-            self.excludedWindowIDs = excludedWindowIDs
-        }
+        _scalePct = max(25, min(100, scalePct))
+        if let excludedWindowIDs { self.excludedWindowIDs = excludedWindowIDs }
+        stateLock.unlock()
+        prevTask?.cancel()
+        if let previous { try? await previous.stopCapture() }
+        try ensureCaptureRequest(request)
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try ensureCaptureRequest(request)
         guard !content.displays.isEmpty else {
             throw NSError(domain: "QlinkMacHost", code: -1, userInfo: [NSLocalizedDescriptionKey: "未检测到可捕获的显示器，请检查屏幕录制权限"])
         }
-
         let descriptors = Self.buildDisplayDescriptors(from: content.displays)
-        let chosenIdx = min(self.activeDisplayIndex, content.displays.count - 1)
+        // Compute geometry from this invocation's target, not a later concurrent start's selection.
+        let chosenIdx = min(max(0, displayIndex), content.displays.count - 1)
         let targetDisplay = content.displays[chosenIdx]
-        self.currentDisplayID = targetDisplay.displayID
         let (pixelW, pixelH) = Self.backingPixelSize(for: targetDisplay)
-        self.baseDisplayWidth = pixelW
-        self.baseDisplayHeight = pixelH
-
+        stateLock.lock()
+        guard captureRequests.accepts(request), isCaptureDesired else { stateLock.unlock(); throw CancellationError() }
+        currentDisplayID = targetDisplay.displayID
+        baseDisplayWidth = pixelW
+        baseDisplayHeight = pixelH
+        let exclusions = self.excludedWindowIDs
+        stateLock.unlock()
         let (evenW, evenH) = computeEffectiveCaptureSize()
-        self.currentWidth = UInt32(evenW)
-        self.currentHeight = UInt32(evenH)
-
-        encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
-        encoder.prepare(width: Int32(evenW), height: Int32(evenH))
-        onCaptureDimensionsChanged?(currentWidth, currentHeight, targetDisplay.displayID)
-
-        let excludedSCWindows = content.windows.filter { self.excludedWindowIDs.contains($0.windowID) }
+        let excludedSCWindows = content.windows.filter { exclusions.contains($0.windowID) }
         let filter = SCContentFilter(display: targetDisplay, excludingWindows: excludedSCWindows)
-        // Re-read latest showsCursor & targetFps in case commands arrived while awaiting SCShareableContent!
         let cursorSnapshot = self.showsCursor
         let fpsSnapshot = self.targetFps
-        let cfg = makeStreamConfiguration(width: evenW, height: evenH)
 
-        let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
-        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        func startOne(withAudio: Bool) async throws -> MacCaptureReceipt {
+            try ensureCaptureRequest(request)
+            stateLock.lock()
+            guard captureRequests.accepts(request), isCaptureDesired else { stateLock.unlock(); throw CancellationError() }
+            self.captureAudio = withAudio
+            stateLock.unlock()
+            let cfg = makeStreamConfiguration(width: evenW, height: evenH)
+            let candidate = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try candidate.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            if withAudio { try candidate.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
+            let scope = MacCaptureReceipt(generation: request, hostMediaGeneration: hostMediaGeneration)
+            stateLock.lock()
+            guard captureRequests.accepts(request), isCaptureDesired, stream == nil else {
+                stateLock.unlock(); throw CancellationError()
+            }
+            // Arm identity before startCapture so a lawful first callback during await is admitted.
+            stream = candidate
+            captureScope = scope
+            currentWidth = UInt32(evenW)
+            currentHeight = UInt32(evenH)
+            encoder.activateCapture(scope)
+            encoder.configure(useHevc: useHevc, bitrateKbps: bitrateKbps, fps: clampedFps, preferSoftware: preferSoftware)
+            encoder.prepare(width: Int32(evenW), height: Int32(evenH))
+            stateLock.unlock()
+            do {
+                try await candidate.startCapture()
+            } catch {
+                stateLock.lock()
+                if captureScope === scope { _ = detachCaptureLocked() }
+                stateLock.unlock()
+                try? await candidate.stopCapture()
+                throw error
+            }
+            stateLock.lock()
+            guard captureScope === scope, captureRequests.accepts(request), isCaptureDesired else {
+                stateLock.unlock()
+                try? await candidate.stopCapture()
+                throw CancellationError()
+            }
+            appliedStreamFps = fpsSnapshot
+            appliedStreamWidth = UInt32(evenW)
+            appliedStreamHeight = UInt32(evenH)
+            appliedStreamCursor = cursorSnapshot
+            stateLock.unlock()
+            startIdleKeepaliveTimer(scope: scope)
+            return scope
+        }
+
+        let scope: MacCaptureReceipt
         if captureAudio {
             do {
-                try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-                try await newStream.startCapture()
-                stateLock.lock()
-                self.stream = newStream
-                self.appliedStreamFps = fpsSnapshot
-                self.appliedStreamWidth = UInt32(evenW)
-                self.appliedStreamHeight = UInt32(evenH)
-                self.appliedStreamCursor = cursorSnapshot
-                stateLock.unlock()
-                self.startIdleKeepaliveTimer()
-                let latestCursor = self.showsCursor
-                let latestFps = self.targetFps
-                let latestScale = self.scalePct
-                if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
-                    await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
-                }
-                MacHostDiagLog.write("SCStream started (video+audio) \(evenW)x\(evenH) fps=\(latestFps) cursor=\(latestCursor) sw=\(preferSoftware)")
-                return descriptors
+                scope = try await startOne(withAudio: true)
             } catch {
+                try ensureCaptureRequest(request)
+                if error is CancellationError { throw error }
                 MacHostDiagLog.write("SCStream audio start failed (\(error.localizedDescription)), falling back to video-only")
-                // Fallback gracefully to video-only if macOS audio capture fails
-                self.captureAudio = false
-                let videoOnlyCfg = makeStreamConfiguration(width: evenW, height: evenH)
-                let fallbackStream = SCStream(filter: filter, configuration: videoOnlyCfg, delegate: self)
-                try fallbackStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-                try await fallbackStream.startCapture()
-                stateLock.lock()
-                self.stream = fallbackStream
-                self.appliedStreamFps = fpsSnapshot
-                self.appliedStreamWidth = UInt32(evenW)
-                self.appliedStreamHeight = UInt32(evenH)
-                self.appliedStreamCursor = cursorSnapshot
-                stateLock.unlock()
-                self.startIdleKeepaliveTimer()
-                let latestCursor = self.showsCursor
-                let latestFps = self.targetFps
-                let latestScale = self.scalePct
-                if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
-                    await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
-                }
-                MacHostDiagLog.write("SCStream started (video-only fallback) \(evenW)x\(evenH) cursor=\(latestCursor)")
-                return descriptors
+                scope = try await startOne(withAudio: false)
             }
+        } else {
+            scope = try await startOne(withAudio: false)
         }
-        try await newStream.startCapture()
-        stateLock.lock()
-        self.stream = newStream
-        self.appliedStreamFps = fpsSnapshot
-        self.appliedStreamWidth = UInt32(evenW)
-        self.appliedStreamHeight = UInt32(evenH)
-        self.appliedStreamCursor = cursorSnapshot
-        stateLock.unlock()
-        self.startIdleKeepaliveTimer()
+        try ensureCaptureRequest(request)
+        guard scope.isActive else { throw CancellationError() }
+        onCaptureDimensionsChanged?(UInt32(evenW), UInt32(evenH), targetDisplay.displayID, scope)
         let latestCursor = self.showsCursor
         let latestFps = self.targetFps
         let latestScale = self.scalePct
         if latestCursor != cursorSnapshot || latestFps != fpsSnapshot {
             await updateLiveStreamConfig(fps: latestFps, scalePct: latestScale, showsCursor: latestCursor)
         }
-        MacHostDiagLog.write("SCStream started (video-only) \(evenW)x\(evenH) cursor=\(latestCursor)")
+        try ensureCaptureRequest(request)
+        guard scope.isActive else { throw CancellationError() }
+        MacHostDiagLog.write("SCStream started \(evenW)x\(evenH) fps=\(latestFps) cursor=\(latestCursor) sw=\(preferSoftware)")
         return descriptors
     }
 
+    private func ensureCaptureRequest(_ request: UInt64) throws {
+        stateLock.lock()
+        let valid = captureRequests.accepts(request) && isCaptureDesired
+        stateLock.unlock()
+        guard valid, !Task.isCancelled else { throw CancellationError() }
+    }
+
     func updateExcludedWindows(_ windowIDs: Set<CGWindowID>) async {
+        stateLock.lock()
         excludedWindowIDs = windowIDs
-        guard let activeStream = stream else { return }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let disp = content.displays.first(where: { $0.displayID == currentDisplayID }) ?? content.displays.first else {
-            return
-        }
+        let activeStream = stream
+        let scope = captureScope
+        let displayID = currentDisplayID
+        stateLock.unlock()
+        guard let activeStream, let scope,
+              let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let disp = content.displays.first(where: { $0.displayID == displayID }),
+              isCurrentCapture(scope) else { return }
         let excludedSCWindows = content.windows.filter { windowIDs.contains($0.windowID) }
         let filter = SCContentFilter(display: disp, excludingWindows: excludedSCWindows)
-        try? await activeStream.updateContentFilter(filter)
-        encoder.requestKeyframe()
+        do { try await activeStream.updateContentFilter(filter) } catch { return }
+        requestKeyframe(expectedScope: scope)
     }
 
     func updateCursorVisibility(_ visible: Bool) async {
         await updateLiveStreamConfig(fps: nil, scalePct: nil, showsCursor: visible)
     }
 
-    /// Reconfigures active `SCStream` FPS (`minimumFrameInterval`), GPU resolution scaling (`scalePct`),
-    /// and/or cursor visibility IN PLACE without tearing down the capture session.
+    /// Reconfigures active capture without tearing down the stream; a late old result is not usable.
     func updateLiveStreamConfig(fps: UInt32?, scalePct: UInt32?, showsCursor: Bool?) async {
-        // 在同一把 stateLock 下原子更新并读取快照，避免竞态，且不持锁调用 computeEffectiveCaptureSize 防止重入死锁
         stateLock.lock()
-        if let showsCursor {
-            _showsCursor = showsCursor
-        }
-        if let fps {
-            _targetFps = max(15, min(144, fps))
-        }
-        if let scalePct {
-            _scalePct = max(25, min(100, scalePct))
-        }
+        if let showsCursor { _showsCursor = showsCursor }
+        if let fps { _targetFps = max(15, min(144, fps)) }
+        if let scalePct { _scalePct = max(25, min(100, scalePct)) }
         let nextFps = _targetFps
         let nextScale = _scalePct
         let nextCursor = _showsCursor
+        let activeStream = stream
+        let scope = captureScope
+        let displayID = currentDisplayID
         stateLock.unlock()
-
+        guard let activeStream, let scope else { return }
         let (evenW, evenH) = computeEffectiveCaptureSize()
-        let nextW = UInt32(evenW)
-        let nextH = UInt32(evenH)
-
+        let nextW = UInt32(evenW), nextH = UInt32(evenH)
         stateLock.lock()
-        let activeStream = self.stream
-        let sizeChanged = (nextW != appliedStreamWidth || nextH != appliedStreamHeight)
-        let needsConfigUpdate = sizeChanged
-            || (nextFps != appliedStreamFps)
-            || (nextCursor != appliedStreamCursor)
-        currentWidth = nextW
-        currentHeight = nextH
+        guard captureScope === scope else { stateLock.unlock(); return }
+        let sizeChanged = nextW != appliedStreamWidth || nextH != appliedStreamHeight
+        let needsConfigUpdate = sizeChanged || nextFps != appliedStreamFps || nextCursor != appliedStreamCursor
         stateLock.unlock()
-
-        guard needsConfigUpdate, let activeStream else { return }
-        let cfg = makeStreamConfiguration(width: Int(nextW), height: Int(nextH))
+        guard needsConfigUpdate else { return }
+        let cfg = makeStreamConfiguration(width: evenW, height: evenH)
         do {
             try await activeStream.updateConfiguration(cfg)
             stateLock.lock()
+            guard captureScope === scope else { stateLock.unlock(); return }
             appliedStreamFps = nextFps
             appliedStreamWidth = nextW
             appliedStreamHeight = nextH
             appliedStreamCursor = nextCursor
+            currentWidth = nextW
+            currentHeight = nextH
             stateLock.unlock()
             MacHostDiagLog.write("SCStream live config updated \(nextW)x\(nextH) fps=\(nextFps) scale=\(nextScale)% cursor=\(nextCursor)")
+            if sizeChanged && isCurrentCapture(scope) {
+                onCaptureDimensionsChanged?(nextW, nextH, displayID, scope)
+                requestKeyframe(expectedScope: scope)
+            }
         } catch {
             MacHostDiagLog.write("SCStream updateConfiguration err=\(error.localizedDescription)")
-        }
-        if sizeChanged {
-            onCaptureDimensionsChanged?(nextW, nextH, currentDisplayID)
-            encoder.requestKeyframe()
         }
     }
 
     func updateCaptureResolution(width: Int?, height: Int?, fps: UInt32? = nil) async {
-        if let fps {
-            targetFps = max(15, min(144, fps))
-        }
-        if let width, let height, width >= 640, height >= 480 {
-            customCaptureSize = (width, height)
-        } else {
-            customCaptureSize = nil
-        }
-        guard let activeStream = stream else { return }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let disp = content.displays.first(where: { $0.displayID == currentDisplayID }) ?? content.displays.first else {
-            return
-        }
+        stateLock.lock()
+        if let fps { _targetFps = max(15, min(144, fps)) }
+        if let width, let height, width >= 640, height >= 480 { customCaptureSize = (width, height) }
+        else { customCaptureSize = nil }
+        let activeStream = stream
+        let scope = captureScope
+        let displayID = currentDisplayID
+        stateLock.unlock()
+        guard let activeStream, let scope,
+              let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              let disp = content.displays.first(where: { $0.displayID == displayID }) else { return }
         let (pixelW, pixelH) = Self.backingPixelSize(for: disp)
+        stateLock.lock()
+        guard captureScope === scope else { stateLock.unlock(); return }
         baseDisplayWidth = pixelW
         baseDisplayHeight = pixelH
+        stateLock.unlock()
         let (evenW, evenH) = computeEffectiveCaptureSize()
+        guard isCurrentCapture(scope) else { return }
+        let cfg = makeStreamConfiguration(width: evenW, height: evenH)
+        do { try await activeStream.updateConfiguration(cfg) } catch { return }
         stateLock.lock()
+        guard captureScope === scope else { stateLock.unlock(); return }
         currentWidth = UInt32(evenW)
         currentHeight = UInt32(evenH)
-        stateLock.unlock()
-        let cfg = makeStreamConfiguration(width: evenW, height: evenH)
-        try? await activeStream.updateConfiguration(cfg)
-        stateLock.lock()
         appliedStreamFps = _targetFps
         appliedStreamWidth = UInt32(evenW)
         appliedStreamHeight = UInt32(evenH)
         stateLock.unlock()
-        onCaptureDimensionsChanged?(UInt32(evenW), UInt32(evenH), disp.displayID)
-        requestKeyframe(retriggerIfPending: true)
+        onCaptureDimensionsChanged?(UInt32(evenW), UInt32(evenH), displayID, scope)
+        requestKeyframe(retriggerIfPending: true, expectedScope: scope)
     }
 
-    func stop() async {
+    func revokeCaptureForStop() -> SCStream? {
         stateLock.lock()
+        _ = captureRequests.advance()
         isCaptureDesired = false
         autoRestartCount = 0
         let pendingTask = autoRestartTask
         autoRestartTask = nil
+        let previous = detachCaptureLocked()
         stateLock.unlock()
         pendingTask?.cancel()
-        await stopActiveStreamOnly()
+        return previous
     }
 
-    private func stopActiveStreamOnly() async {
-        stopIdleKeepaliveTimer()
-        videoQueue.sync {
-            self.lastPixelBuffer = nil
-            self.receivedScreenFrames = 0
-        }
-        stateLock.lock()
-        let active = stream
+    func stop() async {
+        if let previous = revokeCaptureForStop() { try? await previous.stopCapture() }
+    }
+
+    // Called under stateLock. Revocation precedes all asynchronous cleanup / replacement.
+    private func detachCaptureLocked() -> SCStream? {
+        let previous = stream
+        let oldScope = captureScope
+        oldScope?.revoke()
+        captureScope = nil
         stream = nil
+        idleRefreshTimer?.cancel()
+        idleRefreshTimer = nil
         appliedStreamFps = 0
         appliedStreamWidth = 0
         appliedStreamHeight = 0
-        stateLock.unlock()
-        if let s = active {
-            try? await s.stopCapture()
+        if let oldScope { encoder.revokeCapture(oldScope) }
+        // Hold the encoder itself until heavy native cleanup completes, but never destroy a new session.
+        let currentEncoder = encoder
+        videoQueue.async { [weak self] in
+            currentEncoder.releaseRevokedSession()
+            guard let self, let oldScope, self.pixelScope === oldScope else { return }
+            self.pixelScope = nil
+            self.lastPixelBuffer = nil
+            self.lastCapturedTicks = nil
+            self.receivedScreenFrames = 0
+            self.lastFrameAt = 0
         }
-        encoder.invalidate()
+        return previous
     }
 
-    private func startIdleKeepaliveTimer() {
-        stopIdleKeepaliveTimer()
+    private func startIdleKeepaliveTimer(scope: MacCaptureReceipt) {
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.75)
         timer.setEventHandler { [weak self] in
-            guard let self, let pb = self.lastPixelBuffer else { return }
+            guard let self, scope.isActive, self.pixelScope === scope, let pb = self.lastPixelBuffer else { return }
             self.stateLock.lock()
+            let current = self.captureScope === scope
             let expectedW = Int(self.currentWidth)
             let expectedH = Int(self.currentHeight)
             self.stateLock.unlock()
-            guard CVPixelBufferGetWidth(pb) == expectedW,
+            guard current, CVPixelBufferGetWidth(pb) == expectedW,
                   CVPixelBufferGetHeight(pb) == expectedH else { return }
-            let now = CFAbsoluteTimeGetCurrent()
+            let now = ProcessInfo.processInfo.systemUptime
             if now - self.lastFrameAt >= 0.7 {
                 self.lastFrameAt = now
-                let pts = CMTime(seconds: now, preferredTimescale: 90_000)
-                self.encoder.encode(pixelBuffer: pb, pts: pts)
+                self.encoder.encode(pixelBuffer: pb, pts: CMClockGetTime(CMClockGetHostTimeClock()), scope: scope)
             }
         }
         stateLock.lock()
-        let prev = idleRefreshTimer
-        idleRefreshTimer = timer
+        if captureScope === scope && scope.isActive {
+            idleRefreshTimer?.cancel()
+            idleRefreshTimer = timer
+            timer.resume()
+        } else {
+            // A DispatchSource must be resumed before destruction even when canceled before start.
+            timer.cancel()
+            timer.resume()
+        }
         stateLock.unlock()
-        prev?.cancel()
-        timer.resume()
-    }
-
-    private func stopIdleKeepaliveTimer() {
-        stateLock.lock()
-        let prev = idleRefreshTimer
-        idleRefreshTimer = nil
-        stateLock.unlock()
-        prev?.cancel()
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         stateLock.lock()
-        let isCurrent = (self.stream === stream)
-        if isCurrent {
-            self.stream = nil
-        }
-        let shouldRecover = isCurrent && isCaptureDesired
+        guard self.stream === stream, let scope = captureScope else { stateLock.unlock(); return }
+        let request = scope.generation
+        _ = detachCaptureLocked()
+        let shouldRecover = isCaptureDesired && captureRequests.accepts(request)
         stateLock.unlock()
-        guard isCurrent else { return }
-
-        stopIdleKeepaliveTimer()
         MacHostDiagLog.write("SCStream didStopWithError: \(error.localizedDescription)")
-        onStreamError?(error.localizedDescription)
-        if shouldRecover {
-            scheduleAutoRestart(reason: error.localizedDescription)
-        }
+        onStreamError?(error.localizedDescription, request)
+        if shouldRecover { scheduleAutoRestart(reason: error.localizedDescription, expected: request) }
     }
 
-    private func scheduleAutoRestart(reason: String) {
+    private func scheduleAutoRestart(reason: String, expected: UInt64) {
         stateLock.lock()
-        guard isCaptureDesired else {
+        guard isCaptureDesired, captureRequests.accepts(expected), stream == nil else {
             stateLock.unlock()
             return
         }
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = ProcessInfo.processInfo.systemUptime
         if now - lastAutoRestartAt > 30.0 {
             autoRestartCount = 0
         }
@@ -1183,7 +1469,7 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.stateLock.lock()
-            let stillDesired = self.isCaptureDesired
+            let stillDesired = self.isCaptureDesired && self.captureRequests.accepts(expected)
             let alreadyRunning = (self.stream != nil)
             let fps = self._targetFps
             let bitrate = self.lastBitrateKbps
@@ -1213,15 +1499,21 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
                     viewerMaxWidth: vMaxW,
                     viewerMaxHeight: vMaxH,
                     scalePct: scale,
-                    cancelRecovery: false
+                    cancelRecovery: false,
+                    recoveryExpected: expected
                 )
                 MacHostDiagLog.write("SCStream auto-restart succeeded on attempt #\(attempt)")
-                self.onStreamRecovered?(descs)
-                self.requestKeyframe(retriggerIfPending: true)
+                self.stateLock.lock()
+                let recoveredScope = self.captureRequests.accepts(expected &+ 1) ? self.captureScope : nil
+                self.stateLock.unlock()
+                if let recoveredScope, recoveredScope.isActive {
+                    self.onStreamRecovered?(descs, recoveredScope)
+                    self.requestKeyframe(retriggerIfPending: true, expectedScope: recoveredScope)
+                }
             } catch {
                 MacHostDiagLog.write("SCStream auto-restart attempt #\(attempt) failed: \(error.localizedDescription)")
-                if !Task.isCancelled {
-                    self.scheduleAutoRestart(reason: error.localizedDescription)
+                if !Task.isCancelled && !(error is CancellationError) {
+                    self.scheduleAutoRestart(reason: error.localizedDescription, expected: expected &+ 1)
                 }
             }
         }
@@ -1301,33 +1593,50 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard CMSampleBufferIsValid(sampleBuffer) else { return }
+        stateLock.lock()
+        let scope = self.stream === stream ? captureScope : nil
+        stateLock.unlock()
+        guard let scope, scope.isActive else { return }
         switch type {
         case .screen:
+            // Apple may report idle, blank, suspended or stopped without a new usable image.
+            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                  let rawStatus = attachments.first?[.status] as? Int,
+                  let status = SCFrameStatus(rawValue: rawStatus) else { return }
+            guard status == .complete else {
+                // Idle can retain the previous valid image; blank/suspended/stopped must not resurrect it.
+                if status != .idle, pixelScope === scope { lastPixelBuffer = nil }
+                return
+            }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+            guard pts.isNumeric, hostNow.isNumeric,
+                  let ptsTicks = MacHostMediaTimeline.ticks(CMTimeGetSeconds(pts)),
+                  let nowTicks = MacHostMediaTimeline.ticks(CMTimeGetSeconds(hostNow)),
+                  (ptsTicks <= nowTicks ? nowTicks - ptsTicks <= 180_000 : ptsTicks - nowTicks <= 4_500),
+                  scope.isActive else { return }
+            // Same videoQueue for the stream. A replacement has its own cached image and counter.
+            if pixelScope !== scope { pixelScope = scope; receivedScreenFrames = 0; lastCapturedTicks = nil }
+            guard lastCapturedTicks.map({ ptsTicks > $0 }) ?? true else { return }
+            lastCapturedTicks = ptsTicks
             lastPixelBuffer = pixelBuffer
-            lastFrameAt = CFAbsoluteTimeGetCurrent()
+            lastFrameAt = ProcessInfo.processInfo.systemUptime
             receivedScreenFrames &+= 1
             if receivedScreenFrames <= 3 {
                 MacHostDiagLog.write("SCStream video frame #\(receivedScreenFrames) \(CVPixelBufferGetWidth(pixelBuffer))x\(CVPixelBufferGetHeight(pixelBuffer))")
             }
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            var cap10us: UInt16 = 0
-            if pts.isNumeric {
-                let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
-                let deltaSec = CMTimeGetSeconds(CMTimeSubtract(hostNow, pts))
-                if deltaSec > 0 && deltaSec < 0.25 {
-                    cap10us = UInt16(min(65_535, Int((deltaSec * 100_000.0).rounded())))
-                }
-            }
-            encoder.encode(pixelBuffer: pixelBuffer, pts: pts, capDelta10us: cap10us)
+            let deltaSec = CMTimeGetSeconds(CMTimeSubtract(hostNow, pts))
+            let cap10us = deltaSec > 0 && deltaSec < 0.25 ? UInt16(min(65_535, Int((deltaSec * 100_000.0).rounded()))) : 0
+            encoder.encode(pixelBuffer: pixelBuffer, pts: pts, capDelta10us: cap10us, scope: scope)
         case .audio:
-            processCapturedAudio(sampleBuffer)
+            processCapturedAudio(sampleBuffer, scope: scope)
         default:
             break
         }
     }
 
-    private func processCapturedAudio(_ sampleBuffer: CMSampleBuffer) {
+    private func processCapturedAudio(_ sampleBuffer: CMSampleBuffer, scope: MacCaptureReceipt) {
         guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return }
         let asbd = asbdPtr.pointee
@@ -1394,7 +1703,8 @@ final class MacScreenCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate
         var offset = 0
         while offset < audioScratch.count {
             let end = min(offset + chunkSamples, audioScratch.count)
-            onAudioPcm(Array(audioScratch[offset..<end]))
+            let chunk = Array(audioScratch[offset..<end])
+            guard scope.withActive({ onAudioPcm(chunk, scope.hostMediaGeneration); return true }) == true else { return }
             offset = end
         }
     }
@@ -1465,6 +1775,7 @@ final class MacHostManager: ObservableObject {
     private var capturePipeline: MacScreenCapturePipeline?
     private var captureStartTask: Task<Void, Never>? = nil
     private var activeSessionId: String? = nil
+    private var hostMediaFence = MacHostMediaEventFence()
     private let viewerAudioEngine = LowLatencyAudioEngine()
     private var clipboardTimer: Timer?
     private var lastClipboardChangeCount: Int = NSPasteboard.general.changeCount
@@ -1915,27 +2226,9 @@ final class MacHostManager: ObservableObject {
             let samples = Array(UnsafeBufferPointer(start: pcmPtr, count: count))
             mgr.viewerAudioEngine.writePcm(sampleRate: sr, channels: ch, samples: samples)
         }
-        cbs.on_encoder_config = { userData, bitrateKbps, fps, reqIdr in
-            guard let userData else { return }
-            let mgr = Unmanaged<MacHostManager>.fromOpaque(userData).takeUnretainedValue()
-            Task { @MainActor in
-                let fpsChanged = (mgr.targetFps != fps)
-                mgr.targetBitrateKbps = bitrateKbps
-                mgr.targetFps = fps
-                mgr.capturePipeline?.configureEncoder(
-                    useHevc: mgr.effectiveUseHevc,
-                    bitrateKbps: bitrateKbps,
-                    fps: fps,
-                    preferSoftware: mgr.useSoftwareEncoder
-                )
-                if fpsChanged {
-                    await mgr.capturePipeline?.updateLiveStreamConfig(fps: fps, scalePct: nil, showsCursor: nil)
-                }
-                if reqIdr {
-                    mgr.capturePipeline?.requestKeyframe(retriggerIfPending: true)
-                }
-            }
-        }
+        // The legacy callback carries no authorization generation. All current native encoder
+        // controls are delivered through the scoped session-event JSON for this client.
+        cbs.on_encoder_config = nil
 
         let caps = UInt32(QLINK_MOBILE_CAP_TOUCH_INJECT) | UInt32(QLINK_MOBILE_CAP_AUDIO_CAPTURE)
         let rc = wsUrl.withCString { cHub in
@@ -1963,13 +2256,10 @@ final class MacHostManager: ObservableObject {
         viewerAudioEngine.stop()
         performSessionCleanup(applyExitSecurityActions: false)
 
-        if let h = hostHandle {
-            qlink_host_stop(h)
-        }
-        Task {
-            await capturePipeline?.stop()
-            capturePipeline = nil
-        }
+        hostMediaFence.clear()
+        activeSessionId = nil
+        stopScreenCaptureOnly()
+        if let h = hostHandle { qlink_host_stop(h) }
     }
 
     func respondIncomingRequest(accept: Bool, allowControl: Bool) {
@@ -2000,10 +2290,12 @@ final class MacHostManager: ObservableObject {
         case QLINK_HOST_STATE_STARTING:
             hostStateText = "连接信令中..."
         case QLINK_HOST_STATE_READY:
+            // Generic state has no session ID. The typed session_ended event owns an active capture.
+            guard activeSessionId == nil else { return }
             hostStateText = "在线待机，等待连接"
             activeViewerName = nil
             activeRoute = "-"
-            Task { await stopScreenCaptureOnly() }
+            stopScreenCaptureOnly()
         case QLINK_HOST_STATE_IN_SESSION:
             hostStateText = "远控会话中"
             activeViewerName = detail.isEmpty ? "远程设备" : detail
@@ -2013,7 +2305,7 @@ final class MacHostManager: ObservableObject {
         default:
             hostStateText = "已停止"
             activeViewerName = nil
-            Task { await stopScreenCaptureOnly() }
+            stopScreenCaptureOnly()
         }
     }
 
@@ -2022,8 +2314,27 @@ final class MacHostManager: ObservableObject {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return }
         let sid = obj["session_id"] as? String
+        let eventGeneration = MacHostMediaEventFence.readGeneration(obj)
         MacHostDiagLog.write("onSessionEvent type=\(type) sid=\(sid ?? "-") active=\(activeSessionId ?? "-")")
         if type == "session_started" {
+            guard isHosting, let h = hostHandle else { return }
+            let nativeGeneration = qlink_host_media_generation(h)
+            let viewAllowed = (obj["host_media_view_allowed"] as? Bool) == true
+            let audioAllowed = (obj["host_media_audio_allowed"] as? Bool) == true
+            if !viewAllowed || nativeGeneration == 0 {
+                // No current authorized screen audience: revoke only local capture. Do not touch tools.
+                // A delayed file-only event must not stop an actually authorized replacement generation.
+                if nativeGeneration == 0 {
+                    hostMediaFence.clear()
+                    activeSessionId = nil
+                    stopScreenCaptureOnly()
+                }
+                return
+            }
+            guard hostMediaFence.acceptStarted(sessionId: sid, eventGeneration: eventGeneration,
+                                               nativeGeneration: nativeGeneration, viewAllowed: viewAllowed, audioAllowed: audioAllowed) else { return }
+            // A new native media generation is a new authorization even when the text SID repeats.
+            stopScreenCaptureOnly()
             activeSessionId = sid
             activeViewerName = (obj["viewer_name"] as? String) ?? activeViewerName
             activeViewerPlatform = (obj["viewer_platform"] as? String) ?? "windows"
@@ -2068,10 +2379,34 @@ final class MacHostManager: ObservableObject {
             hostMuted = preSessionMuteState ?? false
             MacHostDiagLog.write("session_started plat=\(activeViewerPlatform) route=\(activeRoute) codec=\(effectiveUseHevc ? "hevc" : "h264") rlnc=\(slidingRlncEnabled) br=\(targetBitrateKbps)kbps fps=\(targetFps) cursor=\(captureShowsCursor) axTrusted=\(sys.isAccessibilityGranted())")
             startScreenCaptureIfNeeded()
-        } else if type == "qos_budget" {
-            if let sid, let cur = activeSessionId, sid != cur {
-                return
+        } else if type == "encoder_config" {
+            guard hostMediaFence.matches(sessionId: sid, generation: eventGeneration),
+                  let rawBr = obj["bitrate_kbps"] as? NSNumber,
+                  let rawFps = obj["fps"] as? NSNumber else { return }
+            let bitrateKbps = max(800, min(60_000, rawBr.uint32Value))
+            let fps = max(15, min(144, rawFps.uint32Value))
+            let reqIdr = (obj["request_idr"] as? Bool) == true
+            let fpsChanged = targetFps != fps
+            targetBitrateKbps = bitrateKbps
+            targetFps = fps
+            if let pipeline = capturePipeline {
+                pipeline.configureEncoder(useHevc: effectiveUseHevc, bitrateKbps: bitrateKbps,
+                                          fps: fps, preferSoftware: useSoftwareEncoder)
+                if fpsChanged {
+                    Task { [weak self, weak pipeline] in
+                        guard let self, let pipeline, self.capturePipeline === pipeline,
+                              self.hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
+                        await pipeline.updateLiveStreamConfig(fps: fps, scalePct: nil, showsCursor: nil)
+                        guard self.capturePipeline === pipeline,
+                              self.hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
+                        if reqIdr { pipeline.requestKeyframe(retriggerIfPending: true) }
+                    }
+                } else if reqIdr {
+                    pipeline.requestKeyframe(retriggerIfPending: true)
+                }
             }
+        } else if type == "qos_budget" {
+            guard hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
             if let rlnc = obj["sliding_rlnc_enabled"] as? Bool {
                 slidingRlncEnabled = rlnc
             }
@@ -2094,12 +2429,17 @@ final class MacHostManager: ObservableObject {
                 )
                 if fpsChanged {
                     let fpsSnap = clampedFps
-                    Task { [weak self] in
-                        await self?.capturePipeline?.updateLiveStreamConfig(fps: fpsSnap, scalePct: nil, showsCursor: nil)
+                    if let pipeline = capturePipeline {
+                        Task { [weak self, weak pipeline] in
+                            guard let self, let pipeline, self.capturePipeline === pipeline,
+                                  self.hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
+                            await pipeline.updateLiveStreamConfig(fps: fpsSnap, scalePct: nil, showsCursor: nil)
+                        }
                     }
                 }
             }
         } else if type == "quality_intent" {
+            guard hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
             let nextBr = (obj["bitrate_kbps"] as? NSNumber)?.uint32Value ?? targetBitrateKbps
             let nextFps = (obj["fps"] as? NSNumber)?.uint32Value ?? targetFps
             let nextScale = (obj["scale_pct"] as? NSNumber)?.uint32Value ?? activeScalePct
@@ -2115,12 +2455,19 @@ final class MacHostManager: ObservableObject {
             )
             let fpsSnap = targetFps
             let scaleSnap = activeScalePct
-            Task { [weak self] in
-                await self?.capturePipeline?.updateLiveStreamConfig(fps: fpsSnap, scalePct: scaleSnap, showsCursor: nil)
-                self?.capturePipeline?.requestKeyframe(retriggerIfPending: true)
+            if let pipeline = capturePipeline {
+                Task { [weak self, weak pipeline] in
+                    guard let self, let pipeline, self.capturePipeline === pipeline,
+                          self.hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
+                    await pipeline.updateLiveStreamConfig(fps: fpsSnap, scalePct: scaleSnap, showsCursor: nil)
+                    guard self.capturePipeline === pipeline,
+                          self.hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
+                    pipeline.requestKeyframe(retriggerIfPending: true)
+                }
             }
             pushHostStatusSnapshot(width: activeWidth, height: activeHeight, privacyPaused: false)
         } else if type == "codec_switch" {
+            guard hostMediaFence.matches(sessionId: sid, generation: eventGeneration) else { return }
             let nextCodec = (obj["codec"] as? String)?.lowercased() ?? "h264"
             let reason = (obj["reason"] as? String) ?? ""
             if nextCodec == "hevc" {
@@ -2143,10 +2490,9 @@ final class MacHostManager: ObservableObject {
             capturePipeline?.requestKeyframe(retriggerIfPending: true)
             pushHostStatusSnapshot(width: activeWidth, height: activeHeight, privacyPaused: false)
         } else if type == "session_ended" {
-            if let sid, let cur = activeSessionId, sid != cur {
-                MacHostDiagLog.write("Ignoring stale session_ended for preempted sid=\(sid) (active=\(cur))")
-                return
-            }
+            guard hostMediaFence.end(sessionId: sid, generation: eventGeneration) else { return }
+            // Stop local producers before any potentially slow cleanup/security actions.
+            stopScreenCaptureOnly()
             activeSessionId = nil
             explicitCursorVisibilityForSession = nil
             negotiatedUseHevc = false
@@ -2158,7 +2504,6 @@ final class MacHostManager: ObservableObject {
             activeRoute = "-"
             viewerAudioEngine.resetForNewSession()
             performSessionCleanup(applyExitSecurityActions: true)
-            Task { await stopScreenCaptureOnly() }
         }
     }
 
@@ -2182,15 +2527,17 @@ final class MacHostManager: ObservableObject {
     }
 
     private func startScreenCaptureIfNeeded() {
-        guard let h = hostHandle else { return }
+        guard isHosting, let h = hostHandle, let hostGeneration = hostMediaFence.activeGeneration else { return }
+        if let old = capturePipeline, old.hostMediaGeneration != hostGeneration { stopScreenCaptureOnly() }
         let pipeline = capturePipeline ?? MacScreenCapturePipeline(
-            onEncodedFrame: { [weak self] codec, keyframe, rtpTs, capDelta10us, encDelta10us, data in
-                guard let self, let rawHost = self.hostHandle else { return }
-                var rc: Int32 = 0
+            hostMediaGeneration: hostGeneration,
+            onEncodedFrame: { [weak self] codec, keyframe, rtpTs, capDelta10us, encDelta10us, data, receiptGeneration in
+                guard let self, receiptGeneration == hostGeneration else { return false }
+                var rc: Int32 = -1
                 data.withUnsafeBytes { rawBuf in
                     guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-                    rc = qlink_host_push_video_nalu_v2(
-                        rawHost,
+                    rc = qlink_host_push_video_nalu_v2_for_generation(
+                        h,
                         codec,
                         keyframe,
                         rtpTs,
@@ -2199,15 +2546,12 @@ final class MacHostManager: ObservableObject {
                         encDelta10us,
                         0,
                         base,
-                        data.count
+                        data.count,
+                        receiptGeneration
                     )
                 }
-                if rc == 2 {
-                    // Queue overflowed into dropping mode: emit one clean IDR to restore chain cleanly.
-                    Task { @MainActor [weak self] in
-                        self?.capturePipeline?.requestKeyframe()
-                    }
-                }
+                // rc=2 (overflow), rc=0 (no audience/privacy), and errors do not acknowledge this IDR.
+                guard rc == 1 else { return false }
                 let now = CFAbsoluteTimeGetCurrent()
                 self.frameCounterLock.lock()
                 self.internalPushedFrames &+= 1
@@ -2220,21 +2564,28 @@ final class MacHostManager: ObservableObject {
                 }
                 if shouldPublish {
                     Task { @MainActor [weak self] in
-                        self?.pushedVideoFrames = count
+                        guard let self, self.hostMediaFence.activeGeneration == receiptGeneration else { return }
+                        self.pushedVideoFrames = count
                     }
                 }
+                return true
             },
-            onAudioPcm: { [weak self] samples in
-                guard let self, let rawHost = self.hostHandle else { return }
-                samples.withUnsafeBufferPointer { buf in
-                    guard let base = buf.baseAddress else { return }
-                    _ = qlink_host_push_audio_pcm(rawHost, 48_000, 2, base, samples.count)
+            onAudioPcm: { [weak self] samples, receiptGeneration in
+                guard let self, receiptGeneration == hostGeneration else { return }
+                withExtendedLifetime(self) {
+                    samples.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return }
+                        _ = qlink_host_push_audio_pcm_for_generation(h, 48_000, 2, base, samples.count, receiptGeneration)
+                    }
                 }
             }
         )
-        pipeline.onActiveCodecChanged = { [weak self] actualCodec in
-            Task { @MainActor [weak self] in
-                guard let self, let rawHost = self.hostHandle else { return }
+        pipeline.onActiveCodecChanged = { [weak self, weak pipeline] actualCodec, scope, generation in
+            Task { @MainActor [weak self, weak pipeline] in
+                guard let self, let pipeline, self.capturePipeline === pipeline,
+                      self.hostMediaFence.activeGeneration == scope.hostMediaGeneration,
+                      pipeline.isCurrentEncoder(scope: scope, generation: generation),
+                      let rawHost = self.hostHandle else { return }
                 if actualCodec == "h264" && self.effectiveUseHevc {
                     self.sessionCodecLockedToH264 = true
                     self.negotiatedUseHevc = false
@@ -2243,14 +2594,19 @@ final class MacHostManager: ObservableObject {
                 self.pushHostStatusSnapshot(width: self.activeWidth, height: self.activeHeight, privacyPaused: false)
             }
         }
-        pipeline.onStreamError = { [weak self] errMsg in
-            Task { @MainActor [weak self] in
-                self?.lastError = "屏幕捕获中断（正在自动恢复）：\(errMsg)"
+        pipeline.onStreamError = { [weak self, weak pipeline] errMsg, request in
+            Task { @MainActor [weak self, weak pipeline] in
+                guard let self, let pipeline, self.capturePipeline === pipeline,
+                      self.hostMediaFence.activeGeneration == pipeline.hostMediaGeneration,
+                      pipeline.isCurrentCaptureRequest(request) else { return }
+                self.lastError = "屏幕捕获中断（正在自动恢复）：\(errMsg)"
             }
         }
-        pipeline.onStreamRecovered = { [weak self] descs in
-            Task { @MainActor [weak self] in
-                guard let self, let rawHost = self.hostHandle else { return }
+        pipeline.onStreamRecovered = { [weak self, weak pipeline] descs, scope in
+            Task { @MainActor [weak self, weak pipeline] in
+                guard let self, let pipeline, self.capturePipeline === pipeline,
+                      self.hostMediaFence.activeGeneration == scope.hostMediaGeneration,
+                      pipeline.isCurrentCapture(scope), let rawHost = self.hostHandle else { return }
                 self.displays = descs
                 self.lastError = nil
                 if let jsonData = try? JSONEncoder().encode(descs),
@@ -2263,13 +2619,16 @@ final class MacHostManager: ObservableObject {
                         )
                     }
                 }
-                self.capturePipeline?.requestKeyframe(retriggerIfPending: true)
+                pipeline.requestKeyframe(retriggerIfPending: true, expectedScope: scope)
             }
         }
-        pipeline.onCaptureDimensionsChanged = { [weak self] w, hPx, dispId in
-            guard let self else { return }
-            self.injector.updateDisplayBounds(displayID: dispId)
-            Task { @MainActor in
+        pipeline.onCaptureDimensionsChanged = { [weak self, weak pipeline] w, hPx, dispId, scope in
+            guard let self, let pipeline, pipeline.isCurrentCapture(scope) else { return }
+            _ = scope.withActive { self.injector.updateDisplayBounds(displayID: dispId) }
+            Task { @MainActor [weak self, weak pipeline] in
+                guard let self, let pipeline, self.capturePipeline === pipeline,
+                      self.hostMediaFence.activeGeneration == scope.hostMediaGeneration,
+                      pipeline.isCurrentCapture(scope) else { return }
                 self.activeWidth = w
                 self.activeHeight = hPx
                 self.pushHostStatusSnapshot(width: w, height: hPx, privacyPaused: false)
@@ -2282,7 +2641,7 @@ final class MacHostManager: ObservableObject {
         let br = targetBitrateKbps
         let hevc = effectiveUseHevc
         let swEnc = useSoftwareEncoder
-        let audio = captureSystemAudio
+        let audio = captureSystemAudio && hostMediaFence.audioAllowed
         let excludedIDs = Set(privacyCurtain.windowNumbers)
         let cursorVis = captureShowsCursor
         let vMaxW = activeViewerMaxWidth
@@ -2291,6 +2650,8 @@ final class MacHostManager: ObservableObject {
 
         captureStartTask?.cancel()
         captureStartTask = Task {
+            guard !Task.isCancelled, self.capturePipeline === pipeline,
+                  self.hostMediaFence.activeGeneration == hostGeneration else { return }
             do {
                 let descs = try await pipeline.start(
                     displayIndex: idx,
@@ -2307,6 +2668,8 @@ final class MacHostManager: ObservableObject {
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.capturePipeline === pipeline, self.hostHandle == h,
+                          self.hostMediaFence.activeGeneration == hostGeneration else { return }
                     self.displays = descs
                     self.lastError = nil
                     if let jsonData = try? JSONEncoder().encode(descs),
@@ -2323,7 +2686,7 @@ final class MacHostManager: ObservableObject {
                     pipeline.requestKeyframe()
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !(error is CancellationError), self.capturePipeline === pipeline else { return }
                 MacHostDiagLog.write("startScreenCaptureIfNeeded FAILED: \(error)")
                 await MainActor.run {
                     self.lastError = "屏幕捕获失败：\(error.localizedDescription)"
@@ -2334,10 +2697,17 @@ final class MacHostManager: ObservableObject {
         }
     }
 
-    private func stopScreenCaptureOnly() async {
+    private func stopScreenCaptureOnly() {
         captureStartTask?.cancel()
         captureStartTask = nil
-        await capturePipeline?.stop()
+        let previous = capturePipeline
+        capturePipeline = nil
+        if let previous, let oldStream = previous.revokeCaptureForStop() {
+            Task {
+                try? await oldStream.stopCapture()
+                withExtendedLifetime(previous) {}
+            }
+        }
     }
 
     private func pushHostStatusSnapshot(width: UInt32, height: UInt32, privacyPaused: Bool) {

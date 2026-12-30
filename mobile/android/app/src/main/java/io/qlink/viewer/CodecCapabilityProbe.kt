@@ -140,18 +140,51 @@ object CodecCapabilityProbe {
         }.getOrNull()
     }
 
+    internal fun thermalLevel(status: Int): Int = when (status) {
+        // Android's public THERMAL_STATUS_* values: 0 none, 1 light,
+        // 2 moderate, 3 severe, 4 critical, 5 emergency, 6 shutdown.
+        PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> 0
+        PowerManager.THERMAL_STATUS_MODERATE -> 1
+        PowerManager.THERMAL_STATUS_SEVERE -> 2
+        else -> if (status >= PowerManager.THERMAL_STATUS_CRITICAL) 3 else 0
+    }
+
     fun readThermalLevel(context: Context): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
         return runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return 0
-            when (pm.currentThermalStatus) {
-                PowerManager.THERMAL_STATUS_NONE,
-                PowerManager.THERMAL_STATUS_LIGHT -> 0
-                PowerManager.THERMAL_STATUS_MODERATE -> 1
-                PowerManager.THERMAL_STATUS_SEVERE -> 2
-                else -> 3 // CRITICAL / EMERGENCY / SHUTDOWN
-            }
+            thermalLevel(pm.currentThermalStatus)
         }.getOrDefault(0)
+    }
+
+    /** Observe the device's actual thermal state, not just a cold-start sample.
+     * Existing native adaptation policy remains responsible for quality choices. */
+    fun observeThermalLevel(context: Context, report: (Int) -> Unit): AutoCloseable? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) { report(0); return null }
+        return runCatching { observeThermalLevelQ(context, report) }.getOrElse {
+            report(readThermalLevel(context)); null
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private fun observeThermalLevelQ(context: Context, report: (Int) -> Unit): AutoCloseable {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val owner = LifecycleCallbackFence()
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            owner.emit { report(thermalLevel(status)) }
+        }
+        pm.addThermalStatusListener(context.mainExecutor, listener)
+        try {
+            listener.onThermalStatusChanged(pm.currentThermalStatus)
+        } catch (failure: Exception) {
+            owner.retire()
+            runCatching { pm.removeThermalStatusListener(listener) }
+            throw failure
+        }
+        return AutoCloseable {
+            owner.retire()
+            runCatching { pm.removeThermalStatusListener(listener) }
+        }
     }
 
     @Suppress("DEPRECATION")

@@ -225,13 +225,19 @@ fun RemoteWorkspaceShell(
     var showMicPermissionSettingsDialog by remember { mutableStateOf(false) }
     var notifPromptedThisSession by remember { mutableStateOf(false) }
 
+    var micPermissionRequestStamp by remember { mutableStateOf<io.qlink.viewer.DecoderTransport?>(null) }
     val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val requested = micPermissionRequestStamp
+        micPermissionRequestStamp = null
         val nextState = permController.onPermissionResult(
             activity = activity,
             permission = Manifest.permission.RECORD_AUDIO,
             granted = granted,
             controller = controller,
         )
+        // The global Android grant is still recorded, but a stale result
+        // may not alter the new connection's microphone controls.
+        if (requested == null || requested != controller.decoderTransport) return@rememberLauncherForActivityResult
         if (!granted) {
             controller.micActive = false
             if (nextState == PermissionState.PERMANENTLY_DENIED) {
@@ -348,8 +354,11 @@ fun RemoteWorkspaceShell(
     }
 
     // On-demand Foreground Service keep-alive for connected remote session & active microphone streaming
-    LaunchedEffect(isConnected, controller.micActive, controller.viewOnly, micPermissionGranted, targetName) {
-        val activeMic = isConnected && controller.micActive && !controller.viewOnly && micPermissionGranted
+    val micStamp = controller.decoderTransport
+    val micWanted = isConnected && micStamp != null && controller.micActive && !controller.viewOnly &&
+        !controller.authChallengeRequired && !controller.isExiting && !isDormantSuspended
+    LaunchedEffect(isConnected, micWanted, micPermissionGranted, targetName) {
+        val activeMic = micWanted && micPermissionGranted
         if (isConnected) {
             QlinkKeepAliveService.syncSessionState(
                 context = context,
@@ -377,108 +386,148 @@ fun RemoteWorkspaceShell(
     }
 
     // Real 48kHz Stereo (with Mono-HAL auto-upmix fallback) Microphone Streaming -> `sendMicPcm`
-    LaunchedEffect(isConnected, controller.micActive, controller.viewOnly, micPermissionGranted) {
-        if (!isConnected || !controller.micActive || controller.viewOnly) return@LaunchedEffect
+    LaunchedEffect(micStamp, micWanted, micPermissionGranted) {
+        val original = micStamp ?: return@LaunchedEffect
+        if (!micWanted) return@LaunchedEffect
         if (!micPermissionGranted) {
-            permController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO, controller)
-            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            if (micPermissionRequestStamp == null) {
+                micPermissionRequestStamp = original
+                permController.preparePermissionRequest(Manifest.permission.RECORD_AUDIO, controller)
+                runCatching { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) }.onFailure {
+                    micPermissionRequestStamp = null
+                    controller.micActive = false
+                    controller.inlineToast = "无法请求麦克风权限"
+                }
+            }
             return@LaunchedEffect
         }
-        maybeRequestNotificationPermission()
-        withContext(Dispatchers.IO) {
-            val sampleRate = 48_000
-            var isStereo = true
-            var minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-            var record: AudioRecord? = if (minBuf > 0) {
-                runCatching {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_STEREO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        maxOf(minBuf * 2, 7680),
-                    )
-                }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
-            } else null
-
-            if (record == null) {
-                isStereo = false
-                minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                if (minBuf > 0) {
-                    record = runCatching {
+        if (micPermissionRequestStamp != null && micPermissionRequestStamp != original) return@LaunchedEffect
+        if (androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            controller.micActive = false
+            return@LaunchedEffect
+        }
+        val gate = controller.micCaptureGate
+        val lease = gate.begin(original)
+        if (lease == null) {
+            if (controller.decoderTransport == original) {
+                controller.micActive = false
+                controller.inlineToast = "语音通道未就绪，请重新开启"
+            }
+            return@LaunchedEffect
+        }
+        try {
+            maybeRequestNotificationPermission()
+            withContext(Dispatchers.IO) {
+                val permission = io.qlink.viewer.MicPermissionPolling(
+                    nowMs = android.os.SystemClock::elapsedRealtime,
+                    check = {
+                        androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                            android.content.pm.PackageManager.PERMISSION_GRANTED
+                    },
+                )
+                fun ownerCurrent(): Boolean = isActive && gate.current(lease)
+                // A retired owner never waits for the OS check or gets reused.
+                fun allowedNow(): Boolean = ownerCurrent() && permission.beforeRead()
+                suspend fun failCurrent(message: String) {
+                    withContext(Dispatchers.Main) {
+                        if (gate.current(lease) && controller.decoderTransport == original) {
+                            controller.micActive = false
+                            controller.inlineToast = message
+                        }
+                    }
+                }
+                if (!allowedNow()) {
+                    if (gate.current(lease) && isActive) failCurrent("麦克风权限已变更，已关闭")
+                    return@withContext
+                }
+                val sampleRate = 48_000
+                var isStereo = true
+                var minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+                var record: AudioRecord? = if (minBuf > 0) {
+                    runCatching {
                         AudioRecord(
                             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                             sampleRate,
-                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.CHANNEL_IN_STEREO,
                             AudioFormat.ENCODING_PCM_16BIT,
-                            maxOf(minBuf * 2, 3840),
+                            maxOf(minBuf * 2, 7680),
                         )
-                    }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
-                }
-            }
-
-            val rec = record
-            if (rec == null) {
-                withContext(Dispatchers.Main) {
-                    controller.micActive = false
-                    controller.inlineToast = "麦克风初始化失败，请检查录音权限或占用情况"
-                }
-                return@withContext
-            }
-            var startedOk = false
-            try {
-                rec.startRecording()
-                startedOk = rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                if (!startedOk) {
-                    withContext(Dispatchers.Main) {
-                        controller.micActive = false
-                        controller.inlineToast = "麦克风启动失败，可能已被其他应用占用"
+                    }.getOrNull()?.let { candidate ->
+                        if (candidate.state == AudioRecord.STATE_INITIALIZED) candidate
+                        else { runCatching { candidate.release() }; null }
                     }
+                } else null
+
+                if (record == null) {
+                    isStereo = false
+                    minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                    if (minBuf > 0) {
+                        record = runCatching {
+                            AudioRecord(
+                                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                                sampleRate,
+                                AudioFormat.CHANNEL_IN_MONO,
+                                AudioFormat.ENCODING_PCM_16BIT,
+                                maxOf(minBuf * 2, 3840),
+                            )
+                        }.getOrNull()?.let { candidate ->
+                        if (candidate.state == AudioRecord.STATE_INITIALIZED) candidate
+                        else { runCatching { candidate.release() }; null }
+                    }
+                    }
+                }
+
+                val rec = record
+                if (rec == null) {
+                    failCurrent("麦克风初始化失败，请检查录音权限或占用情况")
                     return@withContext
                 }
-                if (isStereo) {
-                    val buf = ShortArray(1920) // 20ms @ 48kHz stereo
-                    while (isActive) {
-                        val n = rec.read(buf, 0, buf.size)
-                        if (n > 0) {
-                            controller.nativeClient.sendMicPcm(if (n == buf.size) buf else buf.copyOf(n))
-                        } else if (n < 0) {
-                            withContext(Dispatchers.Main) {
-                                controller.micActive = false
-                                controller.inlineToast = "麦克风采集异常，已自动关闭"
-                            }
-                            break
-                        }
+                var startedOk = false
+                try {
+                    if (!allowedNow()) return@withContext
+                    rec.startRecording()
+                    startedOk = rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    if (!startedOk) {
+                        failCurrent("麦克风启动失败，可能已被其他应用占用")
+                        return@withContext
                     }
-                } else {
-                    val mono = ShortArray(960)
-                    val stereo = ShortArray(1920)
-                    while (isActive) {
-                        val n = rec.read(mono, 0, mono.size)
-                        if (n > 0) {
-                            for (i in 0 until n) {
-                                stereo[i * 2] = mono[i]
-                                stereo[i * 2 + 1] = mono[i]
-                            }
-                            controller.nativeClient.sendMicPcm(if (n == mono.size) stereo else stereo.copyOf(n * 2))
-                        } else if (n < 0) {
-                            withContext(Dispatchers.Main) {
-                                controller.micActive = false
-                                controller.inlineToast = "麦克风采集异常，已自动关闭"
-                            }
-                            break
+                    when (io.qlink.viewer.pumpMicPcm(
+                        inputChannels = if (isStereo) 2 else 1,
+                        allowed = ::allowedNow,
+                        read = { dst, offset, size -> rec.read(dst, offset, size, AudioRecord.READ_NON_BLOCKING) },
+                        waitForData = { delay(4L) },
+                            submit = { pcm ->
+                                // Fresh permission on every complete 20ms packet;
+                                // no Binder permission lookup under the local revoke lock.
+                                if (!ownerCurrent() || !permission.beforeSubmit()) 1
+                                else gate.send(lease, ::ownerCurrent, pcm, controller.nativeClient::sendMicPcm)
+                            },
+                    )) {
+                        io.qlink.viewer.MicPumpExit.REVOKED -> Unit
+                        io.qlink.viewer.MicPumpExit.READ_FAILED -> failCurrent("麦克风采集异常，已自动关闭")
+                        io.qlink.viewer.MicPumpExit.TRANSPORT_CHANGED -> {
+                            if (ownerCurrent() && !permission.beforeSubmit()) failCurrent("麦克风权限已变更，已关闭")
+                            else failCurrent("语音通道已失效，请重新开启")
                         }
+                        io.qlink.viewer.MicPumpExit.SEND_FAILED -> failCurrent("语音发送失败，已自动关闭")
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    failCurrent("麦克风采集失败，已自动关闭")
+                } finally {
+                    if (startedOk) runCatching { rec.stop() }
+                    runCatching { rec.release() }
                 }
-            } catch (_: Throwable) {
-                withContext(Dispatchers.Main) {
-                    controller.micActive = false
-                    controller.inlineToast = "麦克风采集失败，已自动关闭"
+                // A revoked system permission may cause a quiet zero-byte read.
+                // Only the same recorder may publish the failure and switch off.
+                if (gate.current(lease) && !allowedNow() && isActive) {
+                    failCurrent("麦克风权限已变更，已关闭")
                 }
-            } finally {
-                if (startedOk) runCatching { rec.stop() }
-                runCatching { rec.release() }
             }
+        } finally {
+            gate.end(lease)
         }
     }
 

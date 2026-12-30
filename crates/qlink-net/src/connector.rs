@@ -7,7 +7,7 @@
 //!   Tier 3: Backup Relay (qlink-hub UDP Relay -> Cloudflare Hub WS Relay, ONLY if Tier 0..2 fail)
 
 use crate::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
-use crate::masque_relay::{relay_mode_from_env, MasqueRelayHandle, RelayMode};
+use crate::masque_relay::{relay_mode_from_env, validate_masque_grant_expiry, MasqueRelayHandle, MasqueRelayPin, RelayMode};
 use crate::mux::{
     bind_aux_udp_socket_on, normalize_target, unwrap_v4_mapped, DemuxPacket, MasqueRelayRoute,
     MuxHandle, RelayRoute, WsRelayRoute, MAGIC_PROBE, RELAY_VIRTUAL_PEER_V4,
@@ -501,6 +501,21 @@ pub fn is_mtu_safe_probe(data: &[u8]) -> bool {
     data.len() >= PROBE_MTU_LEN
 }
 
+type ProbePending = HashMap<[u8; 8], (CandidateKind, SocketAddr, Instant)>;
+
+fn take_mtu_verified_reply(
+    pending: &mut ProbePending, mtu_pending: &mut ProbePending,
+    already_verified: &HashSet<SocketAddr>, packet: &[u8], nonce: [u8; 8], from: SocketAddr,
+) -> Option<(CandidateKind, SocketAddr, Instant)> {
+    if is_mtu_safe_probe(packet) {
+        mtu_pending.remove(&nonce).or_else(|| pending.remove(&nonce))
+    } else if already_verified.contains(&from) {
+        pending.remove(&nonce)
+    } else {
+        None
+    }
+}
+
 /// Verifies an incoming P2P Probe packet (26B compact or 1200B MTU-safe) and returns `(kind, nonce)`.
 pub fn verify_probe(data: &[u8], probe_key: &[u8; 32]) -> Option<(u8, [u8; 8])> {
     if (data.len() != PROBE_LEN && data.len() != PROBE_MTU_LEN) || data[0] != MAGIC_PROBE {
@@ -829,7 +844,10 @@ pub fn classify_nat_type(local_ips: &[IpAddr], observations: &[StunObservation])
     }
 
     if by_server_ip.is_empty() {
-        return NatType::UdpBlocked;
+        // This classifier describes IPv4 mapping behavior, not overall UDP reachability.
+        // A valid IPv6-only STUN response proves UDP is working on that family, but
+        // supplies no evidence of the IPv4 NAT type.
+        return if observations.is_empty() { NatType::UdpBlocked } else { NatType::Unknown };
     }
 
     let first_mapped = by_server_ip[0].1;
@@ -874,6 +892,20 @@ pub fn classify_nat_type(local_ips: &[IpAddr], observations: &[StunObservation])
     }
 
     NatType::Symmetric { stride: None }
+}
+
+/// A reply must correspond to an already-sent transaction from the expected
+/// endpoint. IPv4-mapped send/receive representations are canonicalized.
+fn matches_stun_reply(
+    transaction: &([u8; 12], SocketAddr, Instant, bool),
+    reply_id: [u8; 12], from: SocketAddr, mapped: SocketAddr,
+    replied: &HashSet<SocketAddr>,
+) -> bool {
+    let (id, server, _, sent) = transaction;
+    *id == reply_id && *sent
+        && crate::mux::unwrap_v4_mapped(*server) == crate::mux::unwrap_v4_mapped(from)
+        && !replied.contains(server)
+        && is_sane_probe_target(&mapped)
 }
 
 /// Discovers our NAT-mapped public addresses AND classifies NAT type by blasting STUN Binding Requests
@@ -980,7 +1012,7 @@ pub async fn stun_discover_detailed(
             pkt = stun_rx.recv() => {
                 let Some(pkt) = pkt else { break };
                 if let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) {
-                    if let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|(t, _, _, _)| *t == resp_tx) {
+                    if let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|t| matches_stun_reply(t, resp_tx, pkt.from, mapped, &replied_endpoints)) {
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
                         record_stun_rtt(*srv, rtt_ms);
                         replied_endpoints.insert(*srv);
@@ -1208,7 +1240,7 @@ pub fn spawn_trickle_gatherer_with_extras(
                         let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) else {
                             continue;
                         };
-                        let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|(t, _, _, _)| *t == resp_tx) else {
+                        let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|t| matches_stun_reply(t, resp_tx, pkt.from, mapped, &replied_endpoints)) else {
                             continue;
                         };
                         let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
@@ -1660,6 +1692,17 @@ impl PreparedRelayRace {
     }
 }
 
+/// Validate the trust origin, grant lifetime, token shape and explicit pin
+/// before DNS or MASQUE handshake. No-pin means WebPKI, not unverified TLS.
+fn masque_grant_pin_at(grant: &RelayGrant, trusted_signal: bool, now_unix: u64) -> Result<Option<MasqueRelayPin>> {
+    if !trusted_signal { return Err(anyhow!("MASQUE grant came from unauthenticated signaling")); }
+    if grant.assist_only || grant.relay_masque_addr.trim().is_empty() || grant.session_token.len() != 16 {
+        return Err(anyhow!("MASQUE relay grant is unavailable or not permitted"));
+    }
+    validate_masque_grant_expiry(grant.expires_at_unix, now_unix)?;
+    MasqueRelayPin::from_grant_fields(grant.relay_masque_pin_version, &grant.relay_masque_pin)
+}
+
 /// C3: Executes the `500 ms` parallel relay race between self-hosted HTTP/3 MASQUE
 /// (`RelayGrant.relay_masque_addr`) and independent CF WebSocket relay (`RelayGrant.relay_tls_addr`),
 /// respecting the real-time `QLINK_RELAY_MODE` kill-switch (`auto` / `ws_only` / `udp_legacy`).
@@ -1669,6 +1712,7 @@ pub async fn prepare_relay_race(
     session_id_16: Option<[u8; 16]>,
     role: char,
     allow_pure_relay: bool,
+    trusted_signal: bool,
 ) -> PreparedRelayRace {
     let mode = relay_mode_from_env();
     let has_edge_free = relay_grant.is_some_and(|g| !g.relay_tls_addr.trim().is_empty());
@@ -1765,24 +1809,37 @@ pub async fn prepare_relay_race(
     // zero-Aliyun CF-only sessions never dial Aliyun MASQUE while still dialing CF WS.
     let masque_spec = grant.relay_masque_addr.trim().to_string();
     let token_opt = <[u8; 16]>::try_from(grant.session_token.as_slice()).ok();
-    let want_masque =
-        allow_pure_relay && !grant.assist_only && !masque_spec.is_empty() && token_opt.is_some();
+    let masque_pin = if allow_pure_relay && !grant.assist_only && !masque_spec.is_empty() && token_opt.is_some() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        match now.map_err(anyhow::Error::from).and_then(|d| masque_grant_pin_at(grant, trusted_signal, d.as_secs())) {
+            Ok(pin) => Some(pin),
+            Err(e) => {
+                tracing::warn!(reason = %e, "MASQUE authorization/trust rejected; retaining permitted alternative routes");
+                None
+            }
+        }
+    } else { None };
+    let want_masque = masque_pin.is_some();
+    let grant_expiry = grant.expires_at_unix;
 
     let masque_in_tx = mux.masque_inbound_sender();
     let masque_fut = async move {
         let token = token_opt?;
+        let pin = masque_pin?;
         let auth = masque_spec.clone();
         let res = tokio::time::timeout(MASQUE_RACE_TIMEOUT, async {
             let server_addr = resolve_relay_addr(&masque_spec)
                 .await
                 .ok_or_else(|| anyhow!("unresolvable relay_masque_addr: {masque_spec}"))?;
-            MasqueRelayHandle::connect(
+            MasqueRelayHandle::connect_with_grant_pin(
                 server_addr,
                 &auth,
                 token,
                 role,
                 MASQUE_RACE_TIMEOUT,
                 Some(masque_in_tx),
+                pin,
+                grant_expiry,
             )
             .await
         })
@@ -2755,13 +2812,12 @@ pub async fn race_free_first_with_trickle(
                             pending.insert(rev_nonce, (prflx_kind, pkt.from, Instant::now()));
                         }
                     } else if kind == PROBE_PONG {
-                        let verified_hit = mtu_pending.remove(&nonce).or_else(|| {
-                            if mtu_verified_addrs.contains(&pkt.from) || is_mtu_safe_probe(&pkt.data) {
-                                pending.remove(&nonce)
-                            } else {
-                                None
-                            }
-                        });
+                        // A compact PONG to a padded challenge cannot demonstrate the
+                        // reverse 1200-byte path. Legacy peers retain the compact,
+                        // unverified fallback; only a padded reply proves this direction.
+                        let verified_hit = take_mtu_verified_reply(
+                            &mut pending, &mut mtu_pending, &mtu_verified_addrs, &pkt.data, nonce, pkt.from,
+                        );
                         if let Some((cand_kind, _sent_to, sent_at)) = verified_hit {
                             mtu_verified_addrs.insert(pkt.from);
                             unverified_fallback_deadline = None;
@@ -3234,6 +3290,53 @@ mod tests {
             mapped: mapped.parse().unwrap(),
             rtt_ms: 15.0,
         }
+    }
+
+    #[test]
+    fn stun_reply_must_match_sent_transaction_source_and_not_duplicate() {
+        let server:SocketAddr="192.0.2.1:3478".parse().unwrap();
+        let same_mapped:SocketAddr="[::ffff:192.0.2.1]:3478".parse().unwrap();
+        let other:SocketAddr="192.0.2.2:3478".parse().unwrap();
+        let mapped:SocketAddr="192.0.2.55:40000".parse().unwrap();
+        let id=[4;12];
+        let mut replied=HashSet::new();
+        let mut pending=(id,server,Instant::now(),false);
+        assert!(!matches_stun_reply(&pending,id,server,mapped,&replied));
+        pending.3=true;
+        assert!(!matches_stun_reply(&pending,id,other,mapped,&replied));
+        assert!(!matches_stun_reply(&pending,[5;12],server,mapped,&replied));
+        assert!(!matches_stun_reply(&pending,id,server,"0.0.0.0:0".parse().unwrap(),&replied));
+        assert!(matches_stun_reply(&pending,id,server,mapped,&replied));
+        assert!(matches_stun_reply(&pending,id,same_mapped,mapped,&replied));
+        replied.insert(server);
+        assert!(!matches_stun_reply(&pending,id,server,mapped,&replied));
+    }
+
+    #[test]
+    fn valid_ipv6_only_observation_is_not_udp_blocked_ipv4_nat_remains_unknown() {
+        let local:IpAddr="2001:db8::1".parse().unwrap();
+        let result=classify_nat_type(&[local],&[obs("[2001:db8::2]:3478","[2001:db8::1]:40000")]);
+        assert_eq!(result,NatType::Unknown);
+        assert_eq!(classify_nat_type(&[local],&[]),NatType::UdpBlocked);
+        assert_eq!(classify_nat_type(&["192.0.2.55".parse().unwrap()],
+            &[obs("192.0.2.1:3478","192.0.2.55:40000")]),NatType::OpenInternet);
+    }
+
+    #[test]
+    fn compact_reply_cannot_promote_padded_mtu_challenge_to_verified() {
+        let nonce=[0x11;8];
+        let peer="192.0.2.22:34000".parse().unwrap();
+        let mut pending=ProbePending::new();
+        let mut mtu_pending=ProbePending::new();
+        let known=HashSet::new();
+        mtu_pending.insert(nonce,(CandidateKind::SrflxV4,peer,Instant::now()));
+        let compact=build_probe(PROBE_PONG,nonce,&[2;32]);
+        let padded=build_padded_probe(PROBE_PONG,nonce,&[2;32]);
+        assert!(take_mtu_verified_reply(&mut pending,&mut mtu_pending,&known,&compact,nonce,peer).is_none());
+        assert!(mtu_pending.contains_key(&nonce),"wait for an actual padded response");
+        assert!(take_mtu_verified_reply(&mut pending,&mut mtu_pending,&known,&padded,nonce,peer).is_some());
+        assert!(!mtu_pending.contains_key(&nonce));
+        assert!(take_mtu_verified_reply(&mut pending,&mut mtu_pending,&known,&padded,nonce,peer).is_none());
     }
 
     #[test]
@@ -3899,14 +4002,17 @@ mod tests {
         }
     }
 
-    fn spawn_loopback_masque_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    fn spawn_loopback_masque_server() -> (
+        SocketAddr, MasqueRelayPin, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>,
+    ) {
         use crate::masque_relay::{
             decode_connect_udp_request_headers, decode_qpack_headers,
             encode_connect_udp_response_frame, encode_h3_control_stream_init, masque_endpoint_config,
-            masque_server_config_self_signed, process_peer_uni_stream, read_h3_frame,
+            masque_server_config_self_signed_with_pin, process_peer_uni_stream, read_h3_frame,
             H3_FRAME_HEADERS,
         };
-        let server_cfg = masque_server_config_self_signed().unwrap();
+        let (server_cfg, pin) = masque_server_config_self_signed_with_pin().unwrap();
+        let receipts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let std_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_srv.set_nonblocking(true).unwrap();
         let addr = std_srv.local_addr().unwrap();
@@ -3918,8 +4024,10 @@ mod tests {
             runtime,
         )
         .unwrap();
+        let task_receipts = receipts.clone();
         let task = tokio::spawn(async move {
             while let Some(inc) = ep.accept().await {
+                let conn_receipts = task_receipts.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = inc.await else { return };
                     let Ok(mut srv_ctrl) = conn.open_uni().await else { return };
@@ -3933,7 +4041,9 @@ mod tests {
                     if let Ok(Some(frame)) = read_h3_frame(&mut req_recv, 64 * 1024).await {
                         if frame.frame_type == H3_FRAME_HEADERS {
                             if let Ok(hdrs) = decode_qpack_headers(&frame.payload) {
-                                let _ = decode_connect_udp_request_headers(&hdrs);
+                                if decode_connect_udp_request_headers(&hdrs).is_ok() {
+                                    conn_receipts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -3945,7 +4055,7 @@ mod tests {
                 });
             }
         });
-        (addr, task)
+        (addr, pin, receipts, task)
     }
 
     async fn spawn_loopback_ws_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -3962,6 +4072,96 @@ mod tests {
         (format!("ws://{addr}/ws-relay?sid=0123456789abcdef&exp=9999999999&sig=00"), task)
     }
 
+    #[test]
+    fn masque_grant_legacy_json_defaults_absent_pin_without_changing_token() {
+        let mut current=RelayGrant{relay_masque_addr:"127.0.0.1:443".into(),session_token:vec![9;16],
+            expires_at_unix:12345,relay_masque_pin_version:1,relay_masque_pin:vec![7;32],..Default::default()};
+        let mut json=serde_json::to_value(&current).unwrap();
+        json.as_object_mut().unwrap().remove("relay_masque_pin_version");
+        json.as_object_mut().unwrap().remove("relay_masque_pin");
+        let old:RelayGrant=serde_json::from_value(json).unwrap();
+        current.relay_masque_pin_version=0;
+        current.relay_masque_pin.clear();
+        assert_eq!(old,current);
+    }
+
+    #[test]
+    fn masque_grant_pin_validation_is_fail_closed_for_untrusted_expired_and_bad_version() {
+        let mut grant = RelayGrant {
+            relay_masque_addr: "127.0.0.1:443".into(),
+            session_token: vec![3;16],
+            expires_at_unix: 1001,
+            ..Default::default()
+        };
+        // Exact old-grant representation: strict WebPKI, not permit-all.
+        assert_eq!(masque_grant_pin_at(&grant,true,1000).unwrap(),None);
+        assert!(masque_grant_pin_at(&grant,false,1000).is_err());
+        assert!(masque_grant_pin_at(&grant,true,1001).is_err());
+        grant.relay_masque_pin_version=1;
+        grant.relay_masque_pin=vec![1;32];
+        assert_eq!(masque_grant_pin_at(&grant,true,1000).unwrap(),Some(MasqueRelayPin::Ed25519([1;32])));
+        grant.relay_masque_pin.pop();
+        assert!(masque_grant_pin_at(&grant,true,1000).is_err());
+        grant.relay_masque_pin=vec![1;32];
+        grant.relay_masque_pin_version=99;
+        assert!(masque_grant_pin_at(&grant,true,1000).is_err());
+        grant.relay_masque_pin_version=0;
+        assert!(masque_grant_pin_at(&grant,true,1000).is_err());
+        grant.relay_masque_pin_version=1;
+        grant.assist_only=true;
+        assert!(masque_grant_pin_at(&grant,true,1000).is_err());
+    }
+
+    #[tokio::test]
+    async fn masque_grant_bad_trust_sends_no_connect_token_and_preserves_permitted_backup() {
+        let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = ConnectorEnvGuard::set("QLINK_RELAY_MODE", None);
+        let (addr,pin,receipts,masque_srv)=spawn_loopback_masque_server();
+        let (ws_url,ws_srv)=spawn_loopback_ws_server().await;
+        let (_sock,mux,_channels)=crate::mux::bind_mux_socket(0).unwrap();
+        let (version,bytes)=pin.to_grant_fields();
+        let mut grant=RelayGrant{
+            relay_masque_addr:addr.to_string(),
+            relay_tls_addr:ws_url,
+            session_token:vec![7;16],
+            expires_at_unix:u64::MAX,
+            ..Default::default()
+        };
+        let sid=Some([0x42;16]);
+        let bad_old=prepare_relay_race(&mux,Some(&grant),sid,'v',true,true).await;
+        assert!(bad_old.masque.is_none(),"old self-signed with no pin is not trusted by WebPKI");
+        assert!(bad_old.cf_ws.is_some(),"permitted independent WS fallback remains");
+        drop(bad_old);
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0);
+        grant.relay_masque_pin_version=version;
+        grant.relay_masque_pin=bytes.clone();
+        let untrusted=prepare_relay_race(&mux,Some(&grant),sid,'v',true,false).await;
+        assert!(untrusted.masque.is_none());
+        drop(untrusted);
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0);
+        grant.expires_at_unix=0;
+        let expired=prepare_relay_race(&mux,Some(&grant),sid,'v',true,true).await;
+        assert!(expired.masque.is_none());
+        drop(expired);
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0);
+        grant.expires_at_unix=u64::MAX;
+        grant.relay_masque_pin=bytes.clone();
+        grant.relay_masque_pin[0]^=1;
+        let wrong=prepare_relay_race(&mux,Some(&grant),sid,'v',true,true).await;
+        assert!(wrong.masque.is_none());
+        assert!(wrong.cf_ws.is_some());
+        drop(wrong);
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),0,"bad trust must never transmit CONNECT bearer token");
+        grant.relay_masque_pin=bytes;
+        grant.relay_tls_addr.clear();
+        let valid=prepare_relay_race(&mux,Some(&grant),sid,'v',true,true).await;
+        assert!(valid.masque.is_some(),"the exact listener pin must preserve legitimate MASQUE connection");
+        assert_eq!(receipts.load(std::sync::atomic::Ordering::Relaxed),1);
+        drop(valid);
+        masque_srv.abort();
+        ws_srv.abort();
+    }
+
     #[tokio::test]
     async fn connector_500ms_race_masque_wins_and_falls_back_to_ws_and_honors_kill_switches() {
         let _env_lock = crate::ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3969,7 +4169,8 @@ mod tests {
 
         use crate::mux::bind_mux_socket;
 
-        let (masque_addr, masque_srv) = spawn_loopback_masque_server();
+        let (masque_addr, masque_pin, _receipts, masque_srv) = spawn_loopback_masque_server();
+        let (pin_version, pin_bytes) = masque_pin.to_grant_fields();
         let (ws_url, ws_srv) = spawn_loopback_ws_server().await;
         let dead_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sid16 = [0x42u8; 16];
@@ -3989,9 +4190,12 @@ mod tests {
                 relay_tls_addr: ws_url.clone(),
                 relay_masque_addr: masque_addr.to_string(),
                 session_token: vec![0x55; 16],
+                expires_at_unix: u64::MAX,
+                relay_masque_pin_version: pin_version,
+                relay_masque_pin: pin_bytes.clone(),
                 ..Default::default()
             };
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true, true).await;
             assert_eq!(prep.mode, RelayMode::Auto);
             assert!(prep.masque.is_some());
             assert!(mux.has_masque_relay());
@@ -4029,10 +4233,13 @@ mod tests {
                 relay_tls_addr: ws_url.clone(),
                 relay_masque_addr: blocked_masque.local_addr().unwrap().to_string(),
                 session_token: vec![0x66; 16],
+                expires_at_unix: u64::MAX,
+                relay_masque_pin_version: pin_version,
+                relay_masque_pin: pin_bytes.clone(),
                 ..Default::default()
             };
             let t0 = Instant::now();
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true, true).await;
             let elapsed = t0.elapsed();
             assert!(
                 elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1200),
@@ -4076,9 +4283,12 @@ mod tests {
                 relay_tls_addr: ws_url.clone(),
                 relay_masque_addr: masque_addr.to_string(),
                 session_token: vec![0x77; 16],
+                expires_at_unix: u64::MAX,
+                relay_masque_pin_version: pin_version,
+                relay_masque_pin: pin_bytes.clone(),
                 ..Default::default()
             };
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true, true).await;
             assert_eq!(prep.mode, RelayMode::WsOnly);
             assert!(prep.masque.is_none());
             assert!(prep.cf_ws.is_some());
@@ -4117,9 +4327,12 @@ mod tests {
                 relay_tls_addr: ws_url,
                 relay_masque_addr: masque_addr.to_string(),
                 session_token: vec![0x88; 16],
+                expires_at_unix: u64::MAX,
+                relay_masque_pin_version: pin_version,
+                relay_masque_pin: pin_bytes.clone(),
                 ..Default::default()
             };
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', true, true).await;
             assert_eq!(prep.mode, RelayMode::UdpLegacy);
             assert!(prep.masque.is_none());
             assert!(!mux.has_masque_relay());
@@ -4496,10 +4709,11 @@ mod tests {
                 relay_tls_addr: ws_url.clone(),
                 relay_masque_addr: masque_addr.to_string(),
                 session_token: vec![0x11; 16],
+                expires_at_unix: u64::MAX,
                 assist_only: false,
                 ..Default::default()
             };
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', false).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'v', false, true).await;
             assert!(prep.masque.is_none(), "MASQUE must not dial when allow_pure_relay == false");
             assert!(prep.cf_ws.is_some(), "CF WS must still dial when relay_tls_addr is granted");
             assert!(!mux.has_masque_relay());
@@ -4514,10 +4728,11 @@ mod tests {
                 relay_tls_addr: ws_url.clone(),
                 relay_masque_addr: masque_addr.to_string(),
                 session_token: vec![0x22; 16],
+                expires_at_unix: u64::MAX,
                 assist_only: true,
                 ..Default::default()
             };
-            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'h', true).await;
+            let prep = prepare_relay_race(&mux, Some(&grant), Some(sid16), 'h', true, true).await;
             assert!(prep.masque.is_none(), "MASQUE must not dial when grant.assist_only == true");
             assert!(prep.cf_ws.is_some(), "CF WS must still dial when relay_tls_addr is granted");
             assert!(!mux.has_masque_relay());

@@ -167,9 +167,11 @@ class RemoteSessionController(
     var lastVideoFrameAtMs: Long = 0L
     @Volatile var lastReceivedVideoCodec = -1
     internal val decoderCallbacks = io.qlink.viewer.DecoderCallbacks()
+    internal val micCaptureGate = io.qlink.viewer.MicCaptureGate(nativeClient::setMicGeneration)
     internal var decoderTransport by mutableStateOf<io.qlink.viewer.DecoderTransport?>(null)
         private set
     internal fun bindDecoderTransport(stamp: io.qlink.viewer.DecoderTransport?) {
+        micCaptureGate.bind(stamp)
         decoderCallbacks.transport(stamp)
         decoderTransport = stamp
     }
@@ -193,13 +195,25 @@ class RemoteSessionController(
     var guideStep by mutableIntStateOf(0)
     var isPipMode by mutableStateOf(false)
     var isLandscape by mutableStateOf(false)
-    var isExiting by mutableStateOf(false)
+    private var isExitingValue by mutableStateOf(false)
+    var isExiting: Boolean
+        get() = isExitingValue
+        set(value) {
+            if (value && value != isExitingValue) micCaptureGate.revoke()
+            isExitingValue = value
+        }
     var fullscreenWindowGuideActive by mutableStateOf(false)
     var inlineToast by mutableStateOf<String?>(null)
 
     // Top quick actions
     var soundEnabled by mutableStateOf(true)
-    var viewOnly by mutableStateOf(false)
+    private var viewOnlyValue by mutableStateOf(false)
+    var viewOnly: Boolean
+        get() = viewOnlyValue
+        set(value) {
+            if (value && value != viewOnlyValue) micCaptureGate.revoke()
+            viewOnlyValue = value
+        }
     var annotateMode by mutableStateOf(false)
     var isAssistSession by mutableStateOf(false)
 
@@ -257,7 +271,13 @@ class RemoteSessionController(
 
     // Peripherals
     var micQuickBarVisible by mutableStateOf(prefs.getBoolean("mic_quick_bar", false))
-    var micActive by mutableStateOf(false)
+    private var micActiveValue by mutableStateOf(false)
+    var micActive: Boolean
+        get() = micActiveValue
+        set(value) {
+            if (!value && value != micActiveValue) micCaptureGate.revoke()
+            micActiveValue = value
+        }
     var connectedGamepadCount by mutableIntStateOf(0)
     var connectedKeyboardName by mutableStateOf("无")
     var connectedMouseName by mutableStateOf("无")
@@ -326,7 +346,13 @@ class RemoteSessionController(
         }
         return false
     }
-    var authChallengeRequired by mutableStateOf(false)
+    private var authChallengeRequiredValue by mutableStateOf(false)
+    var authChallengeRequired: Boolean
+        get() = authChallengeRequiredValue
+        set(value) {
+            if (value && value != authChallengeRequiredValue) micCaptureGate.revoke()
+            authChallengeRequiredValue = value
+        }
     var authRejectedMessage by mutableStateOf<String?>(null)
     // Compact top-center control request capsule ("C 想控制此设备")
     var controlNudgeBanner by mutableStateOf<String?>(null)

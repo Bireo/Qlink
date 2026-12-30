@@ -4,6 +4,102 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
+// Existing release-root Ed25519 metadata format; a signed app bundle must
+// provision this public key. Missing/unsupported trust stays manual-only.
+private enum MacReleaseTrust {
+    static let manual = "更新未通过可信发布校验，已保留当前版本和数据。请从 GitHub 官方 Releases 人工核验。"
+    static let minBytes: Int64 = 100_000
+    static let maxBytes: Int64 = 8 * 1024 * 1024 * 1024
+    struct Version {
+        let core: [UInt32]
+        let rank: UInt64
+        let dev: Bool
+        let normalized: String
+    }
+    struct Proof: Sendable {
+        let version: String
+        let fileName: String
+        let url: URL
+        let sha256: String
+        let size: Int64
+    }
+    static func parse(_ input: String) -> Version? {
+        var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.first == "v" || raw.first == "V" { raw.removeFirst() }
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return nil }
+        func number(_ s: Substring) -> UInt32? {
+            guard !s.isEmpty, s.count <= 9, !(s.count > 1 && s.first == "0"),
+                  s.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
+            return UInt32(s)
+        }
+        let components = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard components.count == 3 else { return nil }
+        let core = components.compactMap { number($0) }
+        guard core.count == 3 else { return nil }
+        if parts.count == 1 { return Version(core: core, rank: UInt64.max, dev: false, normalized: raw) }
+        let pre = parts[1]
+        guard pre.hasPrefix("dev") else { return nil }
+        let tail = pre.dropFirst(3)
+        if tail.isEmpty { return Version(core: core, rank: 0, dev: true, normalized: raw) }
+        guard let n = number(tail), n > 0 else { return nil }
+        return Version(core: core, rank: UInt64(n), dev: true, normalized: raw)
+    }
+    static func compare(_ a: Version, _ b: Version) -> Int {
+        for i in 0..<3 where a.core[i] != b.core[i] { return a.core[i] < b.core[i] ? -1 : 1 }
+        return a.rank == b.rank ? 0 : (a.rank < b.rank ? -1 : 1)
+    }
+    static func hex(_ raw: String, bytes: Int) -> Data? {
+        let letters = Array(raw.utf8)
+        guard letters.count == bytes * 2 else { return nil }
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        var data = Data(capacity: bytes)
+        for i in stride(from: 0, to: letters.count, by: 2) {
+            guard let a = nibble(letters[i]), let b = nibble(letters[i+1]) else { return nil }
+            data.append(a * 16 + b)
+        }
+        return data
+    }
+    static func verify(version: String, current: String, minimum: String, source: String, sha256: String,
+                       size: Int64, signature: String, root: String?, dev: Bool) -> Proof? {
+        guard let target = parse(version), let installed = parse(current), let floor = parse(minimum),
+              target.dev == dev, installed.dev == dev, compare(target, installed) > 0,
+              compare(installed, floor) >= 0, compare(target, floor) >= 0,
+              (minBytes...maxBytes).contains(size), hex(sha256, bytes: 32) != nil,
+              let sig = hex(signature, bytes: 64), let root, let key = hex(root, bytes: 32),
+              let verifier = try? Curve25519.Signing.PublicKey(rawRepresentation: key) else { return nil }
+        let prefix = dev ? "Qlink-Dev" : "Qlink"
+        let name = "\(prefix)-macOS-\(target.normalized).dmg"
+        let canonical = "https://github.com/Bireo/Qlink/releases/download/v\(target.normalized)/\(name)"
+        let latest = "https://github.com/Bireo/Qlink/releases/latest/download/\(name)"
+        guard source == canonical || (!dev && source == latest), let url = URL(string: canonical) else { return nil }
+        let digest = sha256.lowercased()
+        let msg = "QLINK-UPDATE-V2\n\(version.trimmingCharacters(in: .whitespacesAndNewlines))\n\(name)\n\(digest)\n\(minimum.trimmingCharacters(in: .whitespacesAndNewlines))"
+        guard verifier.isValidSignature(sig, for: Data(msg.utf8)) else { return nil }
+        return Proof(version: target.normalized, fileName: name, url: url, sha256: digest, size: size)
+    }
+    static func allowedTransport(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, let host = url.host?.lowercased() else { return false }
+        if host == "github.com" { return url.path.hasPrefix("/Bireo/Qlink/releases/") && !url.path.contains("..") }
+        return ["objects.githubusercontent.com", "release-assets.githubusercontent.com", "github-releases.githubusercontent.com",
+                "edgeone.gh-proxy.org", "ghproxy.net", "gh-proxy.org", "v6.gh-proxy.org", "gh-proxy.com", "hk.gh-proxy.org"].contains(host)
+    }
+    static func root() -> String? { Bundle.main.object(forInfoDictionaryKey: "QlinkUpdateRootPublicKey") as? String }
+    static func current(dev: Bool) -> String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "QlinkFullVersion") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        return dev && !raw.contains("-dev") ? raw + "-dev" : raw
+    }
+}
+
 struct MacUpdateInfo: Equatable, Sendable {
     let version: String
     let notes: String
@@ -12,6 +108,9 @@ struct MacUpdateInfo: Equatable, Sendable {
     let size: Int64
     let mandatory: Bool
     let releasePageURL: URL
+    let manifestSource: String
+    let minVersion: String
+    let signatureHex: String
 
     var noteLines: [String] {
         let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,6 +153,8 @@ private struct ParsedMacManifest: Sendable {
     let sha256: String
     let size: Int64
     let mandatory: Bool
+    let minVersion: String
+    let signatureHex: String
 }
 
 private enum ManifestRaceOutcome: Sendable {
@@ -73,6 +174,13 @@ private enum DmgVerificationOutcome: Sendable {
     case fatalFailure(String)
 }
 
+private final class MacReleaseRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(MacReleaseTrust.allowedTransport(request.url) ? request : nil)
+    }
+}
+
 private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private static let slowCheckMinElapsed: TimeInterval = 6.0
     private static let slowWindowSeconds: TimeInterval = 5.0
@@ -83,6 +191,7 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
     let delegateQueue: OperationQueue
     private let workQueue: DispatchQueue
     private let hasFallback: Bool
+    private let expectedBytes: Int64
     private let onProgress: @Sendable (Int64, Int64, Double) -> Void
     private let onComplete: @Sendable (Result<URL, Error>) -> Void
 
@@ -100,10 +209,12 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
 
     init(
         hasFallback: Bool,
+        expectedBytes: Int64,
         onProgress: @escaping @Sendable (Int64, Int64, Double) -> Void,
         onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
         self.hasFallback = hasFallback
+        self.expectedBytes = expectedBytes
         self.onProgress = onProgress
         self.onComplete = onComplete
         let queue = DispatchQueue(label: "io.qlink.macos.updater.dl")
@@ -223,6 +334,11 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
         }
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(MacReleaseTrust.allowedTransport(request.url) ? request : nil)
+    }
+
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -230,6 +346,10 @@ private final class MacDmgDownloadDelegate: NSObject, URLSessionDownloadDelegate
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if totalBytesWritten > expectedBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite != expectedBytes) {
+            failOnQueue(NSError(domain: MacUpdaterRouteError.domain, code: -9, userInfo: [NSLocalizedDescriptionKey: MacReleaseTrust.manual]), cancelTask: downloadTask)
+            return
+        }
         guard !finished else { return }
 
         if !validatedResponse {
@@ -456,7 +576,7 @@ final class MacAppUpdater: ObservableObject {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
-        let macObj = obj["macos"] as? [String: Any]
+        let macObj = (obj["platforms"] as? [String: Any])?["macos"] as? [String: Any] ?? obj["macos"] as? [String: Any]
         let macVer = (macObj?["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let topVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let targetVer = macVer.isEmpty ? topVer : macVer
@@ -467,8 +587,11 @@ final class MacAppUpdater: ObservableObject {
         let notes = (obj["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfEmpty ?? "性能优化与稳定性提升"
         let sha256 = (macObj?["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let size = (macObj?["size"] as? NSNumber)?.int64Value ?? 0
-        let mandatory = (obj["mandatory"] as? Bool) ?? false
+        let statedSize = macObj?["size"] as? NSNumber
+        let size = statedSize.map { $0.doubleValue == Double($0.int64Value) ? $0.int64Value : 0 } ?? 0
+        let mandatory = false // Legacy signed tuple does not authenticate mandatory/notes.
+        let minimum = (obj["min_version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let signature = ((macObj?["ed25519_sig"] as? String) ?? (obj["ed25519_sig"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         return ParsedMacManifest(
             targetVersion: targetVer,
@@ -476,7 +599,9 @@ final class MacAppUpdater: ObservableObject {
             notes: notes,
             sha256: sha256,
             size: size,
-            mandatory: mandatory
+            mandatory: mandatory,
+            minVersion: minimum,
+            signatureHex: signature
         )
     }
 
@@ -523,6 +648,8 @@ final class MacAppUpdater: ObservableObject {
         let session = account.configuredHttpSession
         let userAgent = "Qlink-macOS-Updater/\(currentVersion)"
         let requireNonEmptyVersion = !isDev
+        let trustedCurrent = MacReleaseTrust.current(dev: isDev)
+        let rootPin = MacReleaseTrust.root()
 
         let (matchedManifest, lastError): (ParsedMacManifest?, String?) = await withTaskGroup(of: ManifestRaceOutcome.self) { group in
             for url in candidateURLs {
@@ -536,18 +663,24 @@ final class MacAppUpdater: ObservableObject {
                 }
             }
             var firstError: String? = nil
+            var informational: ParsedMacManifest? = nil
             while let outcome = await group.next() {
                 switch outcome {
                 case .success(let manifest):
-                    group.cancelAll()
-                    return (manifest, nil)
+                    if MacReleaseTrust.verify(version: manifest.targetVersion, current: trustedCurrent, minimum: manifest.minVersion,
+                        source: manifest.rawMacURL, sha256: manifest.sha256, size: manifest.size, signature: manifest.signatureHex,
+                        root: rootPin, dev: isDev) != nil {
+                        group.cancelAll()
+                        return (manifest, nil)
+                    }
+                    if informational == nil { informational = manifest }
                 case .failure(let err):
                     if firstError == nil {
                         firstError = err
                     }
                 }
             }
-            return (nil, firstError)
+            return (informational, firstError)
         }
 
         var resolvedManifest = matchedManifest
@@ -579,7 +712,9 @@ final class MacAppUpdater: ObservableObject {
                         notes: notes.isEmpty ? "性能优化与稳定性提升" : notes,
                         sha256: "",
                         size: size,
-                        mandatory: false
+                        mandatory: false,
+                        minVersion: "",
+                        signatureHex: ""
                     )
                 }
             }
@@ -613,7 +748,7 @@ final class MacAppUpdater: ObservableObject {
                 finalUrlStr = Self.isOfficialGitHubReleaseURL(rawUrl) ? rawUrl : fallbackUrl
             }
             guard let dlUrl = URL(string: finalUrlStr),
-                  let pageUrl = URL(string: "https://github.com/Bireo/Qlink/releases/tag/v\(targetVer)") else {
+                  let pageUrl = URL(string: "https://github.com/Bireo/Qlink/releases") else {
                 return
             }
 
@@ -623,8 +758,11 @@ final class MacAppUpdater: ObservableObject {
                 downloadURL: dlUrl,
                 sha256: manifest.sha256,
                 size: manifest.size,
-                mandatory: manifest.mandatory,
-                releasePageURL: pageUrl
+                mandatory: false,
+                releasePageURL: pageUrl,
+                manifestSource: rawUrl,
+                minVersion: manifest.minVersion,
+                signatureHex: manifest.signatureHex
             )
             if availableUpdate?.version != info.version {
                 downloadPhase = .idle
@@ -666,7 +804,7 @@ final class MacAppUpdater: ObservableObject {
     }
 
     func openInBrowser() {
-        guard let url = availableUpdate?.downloadURL else { return }
+        guard let url = URL(string: "https://github.com/Bireo/Qlink/releases") else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -686,25 +824,36 @@ final class MacAppUpdater: ObservableObject {
     }
 
     func startDownload(account: MacAccountStore) {
-        guard let info = availableUpdate else { return }
+        guard let requested = availableUpdate else { return }
         guard !downloadPhase.isBusy else { return }
-
-        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let safeVer = info.version.replacingOccurrences(of: "[^0-9A-Za-z._-]", with: "_", options: .regularExpression)
-        let finalFile = downloadsDir.appendingPathComponent("Qlink-macOS-\(safeVer).dmg")
-
-        // Reuse already-downloaded DMG if SHA-256 matches
-        if !info.sha256.isEmpty, FileManager.default.fileExists(atPath: finalFile.path) {
+        let dev = DevTelemetry.isDevChannel
+        guard let proof = MacReleaseTrust.verify(version: requested.version, current: MacReleaseTrust.current(dev: dev),
+              minimum: requested.minVersion, source: requested.manifestSource, sha256: requested.sha256,
+              size: requested.size, signature: requested.signatureHex, root: MacReleaseTrust.root(), dev: dev) else {
+            downloadPhase = .failed(MacReleaseTrust.manual)
+            return
+        }
+        let info = MacUpdateInfo(version: requested.version, notes: requested.notes, downloadURL: proof.url,
+            sha256: proof.sha256, size: proof.size, mandatory: false, releasePageURL: requested.releasePageURL,
+            manifestSource: proof.url.absoluteString, minVersion: requested.minVersion, signatureHex: requested.signatureHex)
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let updatesDir = cache.appendingPathComponent("io.qlink.macos/verified-updates", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: updatesDir, withIntermediateDirectories: true) }
+        catch { downloadPhase = .failed(MacReleaseTrust.manual); return }
+        let finalFile = updatesDir.appendingPathComponent(String(proof.fileName.dropLast(4)) + "-" + proof.sha256 + ".dmg")
+        downloadGeneration &+= 1
+        let generation = downloadGeneration
+        if FileManager.default.fileExists(atPath: finalFile.path) {
             downloadPhase = .verifying
             Task.detached(priority: .userInitiated) { [weak self] in
-                let actual = Self.computeSha256Hex(fileURL: finalFile)
+                let valid = Self.isVerifiedDmg(finalFile, size: proof.size, sha256: proof.sha256)
                 await MainActor.run {
-                    guard let self else { return }
-                    if let actual, actual.caseInsensitiveCompare(info.sha256) == .orderedSame {
+                    guard let self, self.downloadGeneration == generation else { return }
+                    if valid {
                         self.downloadPhase = .ready(finalFile)
                         NSWorkspace.shared.open(finalFile)
                     } else {
+                        // Keep previous app and user Downloads untouched.
                         try? FileManager.default.removeItem(at: finalFile)
                         self.beginNetworkDownload(info: info, finalFile: finalFile, account: account)
                     }
@@ -712,8 +861,30 @@ final class MacAppUpdater: ObservableObject {
             }
             return
         }
-
         beginNetworkDownload(info: info, finalFile: finalFile, account: account)
+    }
+
+    private nonisolated static func isVerifiedDmg(_ path: URL, size: Int64, sha256: String) -> Bool {
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, actualSize == size, MacReleaseTrust.hex(sha256, bytes: 32) != nil,
+              computeSha256Hex(fileURL: path)?.lowercased() == sha256.lowercased() else { return false }
+        // Opening a disk image is distinct from installing it; require Apple's
+        // distribution/Gatekeeper trust as well as the pinned release hash.
+        let assessor = Process()
+        assessor.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        assessor.arguments = ["--assess", "--type", "open", "--context", "context:primary-signature", path.path]
+        assessor.standardOutput = FileHandle.nullDevice
+        assessor.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        assessor.terminationHandler = { _ in done.signal() }
+        do {
+            try assessor.run()
+            if done.wait(timeout: .now() + 20) == .timedOut {
+                if assessor.isRunning { assessor.terminate() }
+                return false
+            }
+            return assessor.terminationStatus == 0
+        } catch { return false }
     }
 
     private nonisolated static func probeSingleRoute(
@@ -830,7 +1001,11 @@ final class MacAppUpdater: ObservableObject {
         probeCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         probeCfg.timeoutIntervalForRequest = Self.probeHardTimeoutSeconds
         probeCfg.timeoutIntervalForResource = Self.probeHardTimeoutSeconds
-        let probeSession = URLSession(configuration: probeCfg)
+        probeCfg.httpShouldSetCookies = false
+        probeCfg.httpCookieStorage = nil
+        probeCfg.urlCredentialStorage = nil
+        probeCfg.httpAdditionalHeaders = nil
+        let probeSession = URLSession(configuration: probeCfg, delegate: MacReleaseRedirectGuard(), delegateQueue: nil)
         let userAgent = "Qlink-macOS-Updater/\(currentVersion)"
 
         activeProbeTask = Task { [weak self] in
@@ -881,6 +1056,7 @@ final class MacAppUpdater: ObservableObject {
 
         let delegate = MacDmgDownloadDelegate(
             hasFallback: hasFallback,
+            expectedBytes: info.size,
             onProgress: { [weak self] downloaded, expected, speed in
                 let total = expected > 0 ? expected : info.size
                 Task { @MainActor [weak self] in
@@ -935,6 +1111,11 @@ final class MacAppUpdater: ObservableObject {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 600
+        guard MacReleaseTrust.allowedTransport(candidateURL) else { downloadPhase = .failed(MacReleaseTrust.manual); return }
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.httpAdditionalHeaders = nil
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: delegate.delegateQueue)
         var req = URLRequest(url: candidateURL)
         req.setValue("Qlink-macOS-Updater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -966,9 +1147,9 @@ final class MacAppUpdater: ObservableObject {
             }
             let outcome: DmgVerificationOutcome
             let size = (try? fm.attributesOfItem(atPath: stagingFile.path)[.size] as? NSNumber)?.int64Value ?? 0
-            if size <= 0 {
+            if size != info.size {
                 outcome = .retryableFailure("下载的安装包为空，请重试或改用浏览器下载")
-            } else if !expectedSha.isEmpty,
+            } else if MacReleaseTrust.hex(expectedSha, bytes: 32) == nil ||
                       Self.computeSha256Hex(fileURL: stagingFile)?.lowercased() != expectedSha.lowercased() {
                 outcome = .retryableFailure("SHA-256 完整性校验失败，请重试下载")
             } else {
@@ -977,7 +1158,11 @@ final class MacAppUpdater: ObservableObject {
                         try fm.removeItem(at: finalFile)
                     }
                     try fm.moveItem(at: stagingFile, to: finalFile)
-                    outcome = .ready(finalFile)
+                    if Self.isVerifiedDmg(finalFile, size: info.size, sha256: expectedSha) {
+                        outcome = .ready(finalFile)
+                    } else {
+                        outcome = .fatalFailure(MacReleaseTrust.manual)
+                    }
                 } catch {
                     outcome = .fatalFailure("保存安装包失败：\(error.localizedDescription)")
                 }
