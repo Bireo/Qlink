@@ -296,8 +296,8 @@ impl Cpx {
 }
 
 struct Radix2CpxFft {
-    n: usize,
     bitrev: Vec<usize>,
+    // One contiguous slice per stage, prepared at initialization.
     twiddles: Vec<Cpx>,
 }
 
@@ -320,51 +320,67 @@ impl Radix2CpxFft {
             let angle = -2.0 * PI * (k as f32) / (n as f32);
             twiddles.push(Cpx::new(angle.cos(), angle.sin()));
         }
-        Self {
-            n,
-            bitrev,
-            twiddles,
-        }
-    }
-
-    #[inline]
-    fn forward(&self, buf: &mut [Cpx]) {
-        let n = self.n;
-        debug_assert_eq!(buf.len(), n);
-        for (i, &rev) in self.bitrev.iter().enumerate() {
-            if i < rev {
-                buf.swap(i, rev);
-            }
-        }
-        let mut half = 1usize;
+        let mut by_stage = Vec::with_capacity(n - 1);
+        let mut half = 1;
         while half < n {
-            let step_size = half << 1;
-            let tw_stride = n / step_size;
-            let mut base = 0usize;
-            while base < n {
-                for j in 0..half {
-                    let w = self.twiddles[j * tw_stride];
-                    let u = buf[base + j];
-                    let t = w.mul(buf[base + j + half]);
-                    buf[base + j] = u.add(t);
-                    buf[base + j + half] = u.sub(t);
-                }
-                base += step_size;
-            }
-            half = step_size;
+            let stride = n / (2 * half);
+            by_stage.extend((0..half).map(|k| twiddles[k * stride]));
+            half *= 2;
+        }
+        Self {
+            bitrev,
+            twiddles: by_stage,
         }
     }
 
+    /// Packing the real input already visits every lane. Fold the permutation
+    /// into that pass and leave the butterflies with contiguous data.
     #[inline]
-    fn inverse(&self, buf: &mut [Cpx]) {
-        for c in buf.iter_mut() {
-            c.im = -c.im;
+    fn transform_permuted(&self, buf: &mut [Cpx]) {
+        debug_assert_eq!(buf.len(), self.bitrev.len());
+        // The 512/1024 point real transforms always use these two complex
+        // sizes. Fixed butterfly spans let LLVM vectorize the inner loops.
+        if matches!(buf.len(), 256 | 512) {
+            self.stage::<1>(buf);
+            self.stage::<2>(buf);
+            self.stage::<4>(buf);
+            self.stage::<8>(buf);
+            self.stage::<16>(buf);
+            self.stage::<32>(buf);
+            self.stage::<64>(buf);
+            self.stage::<128>(buf);
+            if buf.len() == 512 {
+                self.stage::<256>(buf);
+            }
+            return;
         }
-        self.forward(buf);
-        let inv_n = 1.0 / (self.n as f32);
-        for c in buf.iter_mut() {
-            c.re *= inv_n;
-            c.im = -c.im * inv_n;
+        let mut half = 1;
+        while half < buf.len() {
+            let factors = &self.twiddles[half - 1..2 * half - 1];
+            for block in buf.chunks_exact_mut(2 * half) {
+                let (low, high) = block.split_at_mut(half);
+                for ((a, b), &w) in low.iter_mut().zip(high).zip(factors) {
+                    let u = *a;
+                    let t = w.mul(*b);
+                    *a = u.add(t);
+                    *b = u.sub(t);
+                }
+            }
+            half *= 2;
+        }
+    }
+
+    #[inline(always)]
+    fn stage<const HALF: usize>(&self, buf: &mut [Cpx]) {
+        let factors = &self.twiddles[HALF - 1..2 * HALF - 1];
+        for block in buf.chunks_exact_mut(2 * HALF) {
+            let (lo, hi) = block.split_at_mut(HALF);
+            for j in 0..HALF {
+                let u = lo[j];
+                let t = factors[j].mul(hi[j]);
+                lo[j] = u.add(t);
+                hi[j] = u.sub(t);
+            }
         }
     }
 }
@@ -401,21 +417,23 @@ impl RealFft {
         debug_assert_eq!(freq_out.len(), m + 1);
         debug_assert_eq!(scratch.len(), m);
 
-        for k in 0..m {
-            scratch[k] = Cpx::new(time_in[2 * k], time_in[2 * k + 1]);
+        for (&destination, pair) in self.cpx.bitrev.iter().zip(time_in.chunks_exact(2)) {
+            scratch[destination] = Cpx::new(pair[0], pair[1]);
         }
-        self.cpx.forward(scratch);
+        self.cpx.transform_permuted(scratch);
 
         freq_out[0] = Cpx::new(scratch[0].re + scratch[0].im, 0.0);
         freq_out[m] = Cpx::new(scratch[0].re - scratch[0].im, 0.0);
 
-        for k in 1..m {
-            let zk = scratch[k];
-            let zmk = scratch[m - k].conj();
+        let positive = &scratch[1..m];
+        for (((out, &zk), mirror), &w) in freq_out[1..m].iter_mut()
+            .zip(positive).zip(positive.iter().rev()).zip(&self.unpack_tw[1..m])
+        {
+            let zmk = mirror.conj();
             let even = Cpx::new(0.5 * (zk.re + zmk.re), 0.5 * (zk.im + zmk.im));
             let diff = zk.sub(zmk);
             let odd = Cpx::new(0.5 * diff.im, -0.5 * diff.re);
-            freq_out[k] = even.add(self.unpack_tw[k].mul(odd));
+            *out = even.add(w.mul(odd));
         }
     }
 
@@ -428,20 +446,23 @@ impl RealFft {
 
         scratch[0] = Cpx::new(
             0.5 * (freq_in[0].re + freq_in[m].re),
-            0.5 * (freq_in[0].re - freq_in[m].re),
+            -(0.5 * (freq_in[0].re - freq_in[m].re)),
         );
-        for k in 1..m {
-            let xk = freq_in[k];
-            let xmk = freq_in[m - k].conj();
+        let positive = &freq_in[1..m];
+        for (((&dst, &xk), mirror), &w) in self.cpx.bitrev[1..m].iter()
+            .zip(positive).zip(positive.iter().rev()).zip(&self.unpack_tw[1..m])
+        {
+            let xmk = mirror.conj();
             let even = Cpx::new(0.5 * (xk.re + xmk.re), 0.5 * (xk.im + xmk.im));
             let diff = Cpx::new(0.5 * (xk.re - xmk.re), 0.5 * (xk.im - xmk.im));
-            let odd = self.unpack_tw[k].conj().mul(diff);
-            scratch[k] = Cpx::new(even.re - odd.im, even.im + odd.re);
+            let odd = w.conj().mul(diff);
+            scratch[dst] = Cpx::new(even.re - odd.im, -(even.im + odd.re));
         }
-        self.cpx.inverse(scratch);
-        for k in 0..m {
-            time_out[2 * k] = scratch[k].re;
-            time_out[2 * k + 1] = scratch[k].im;
+        self.cpx.transform_permuted(scratch);
+        let scale = 1.0 / m as f32;
+        for (pair, x) in time_out.chunks_exact_mut(2).zip(scratch) {
+            pair[0] = x.re * scale;
+            pair[1] = -x.im * scale;
         }
     }
 }
@@ -770,6 +791,25 @@ impl PbfdafAec3Backend {
         }
     }
 
+    // The normalizer depends on the bin, never on the partition.
+    // Keep the original f32 order (divide first, then multiply).
+    fn adapt_filter(&mut self, shadow: bool, mu: f32, reg_eps: f32) {
+        let weights = if shadow { &mut self.w_shadow } else { &mut self.w_main };
+        let mut steps = [0f32; PBFDAF_BINS];
+        for (step, &power) in steps.iter_mut().zip(&self.s_xx) {
+            *step = mu / (power + reg_eps);
+        }
+        for (p, partition) in weights.iter_mut().enumerate() {
+            let x_slot = &self.x_hist[(self.x_head + p) % PBFDAF_PARTITIONS];
+            let bins = partition.iter_mut().zip(&steps).zip(&self.e_lin_f).zip(x_slot);
+            for (((weight, &step), &err), &reference) in bins {
+                let g = err.mul_conj(reference);
+                weight.re += step * g.re;
+                weight.im += step * g.im;
+            }
+        }
+    }
+
     /// 约束指定分区的时域梯度/权重，防止圆周卷积混叠。
     #[inline]
     fn constrain_partition(&mut self, p: usize, is_shadow: bool) {
@@ -791,7 +831,6 @@ impl PbfdafAec3Backend {
         debug_assert_eq!(mic_sub.len(), PBFDAF_HOP);
 
         // 1. 从 ref_delay_ring 读取预对齐远端 240 样本，并更新 512 点 Overlap-Save 输入窗
-        self.ref_overlap.copy_within(0..PBFDAF_OVERLAP, 0);
         self.time_buf_512[..PBFDAF_OVERLAP].copy_from_slice(&self.ref_overlap);
 
         let mut far_sub_pwr = 0.0f32;
@@ -845,11 +884,17 @@ impl PbfdafAec3Backend {
             let x_slot = &self.x_hist[(self.x_head + p) % PBFDAF_PARTITIONS];
             let wm = &self.w_main[p];
             let ws = &self.w_shadow[p];
+            let powers = &mut self.s_xx[..PBFDAF_BINS];
+            let main = &mut self.y_main_f[..PBFDAF_BINS];
+            let shadow = &mut self.y_shadow_f[..PBFDAF_BINS];
+            let x_slot = &x_slot[..PBFDAF_BINS];
+            let wm = &wm[..PBFDAF_BINS];
+            let ws = &ws[..PBFDAF_BINS];
             for k in 0..PBFDAF_BINS {
                 let xk = x_slot[k];
-                self.s_xx[k] += 0.35 * xk.norm_sq();
-                self.y_main_f[k] = self.y_main_f[k].add(xk.mul(wm[k]));
-                self.y_shadow_f[k] = self.y_shadow_f[k].add(xk.mul(ws[k]));
+                powers[k] += 0.35 * xk.norm_sq();
+                main[k] = main[k].add(xk.mul(wm[k]));
+                shadow[k] = shadow[k].add(xk.mul(ws[k]));
             }
         }
 
@@ -945,17 +990,7 @@ impl PbfdafAec3Backend {
 
             let shadow_extreme_dt = mic_mean > self.far_peak_ema * 4.5 + 2e-3;
             let mu_shadow_base = if shadow_extreme_dt { 0.10 } else { 1.45 };
-            for p in 0..PBFDAF_PARTITIONS {
-                let x_slot = &self.x_hist[(self.x_head + p) % PBFDAF_PARTITIONS];
-                let ws = &mut self.w_shadow[p];
-                for k in 0..PBFDAF_BINS {
-                    let norm = self.s_xx[k] + reg_eps;
-                    let step = mu_shadow_base / norm;
-                    let g = self.e_lin_f[k].mul_conj(x_slot[k]);
-                    ws[k].re += step * g.re;
-                    ws[k].im += step * g.im;
-                }
-            }
+            self.adapt_filter(true, mu_shadow_base, reg_eps);
 
             // 再更新 Main（双讲门控极低步长保护近端语音不发散）
             for i in 0..PBFDAF_HOP {
@@ -966,17 +1001,7 @@ impl PbfdafAec3Backend {
                 .forward(&self.time_buf_512, &mut self.e_lin_f, &mut self.fft_scratch_512);
 
             let mu_main_base = if double_talk { 0.015 } else { 0.95 };
-            for p in 0..PBFDAF_PARTITIONS {
-                let x_slot = &self.x_hist[(self.x_head + p) % PBFDAF_PARTITIONS];
-                let wm = &mut self.w_main[p];
-                for k in 0..PBFDAF_BINS {
-                    let norm = self.s_xx[k] + reg_eps;
-                    let step = mu_main_base / norm;
-                    let g = self.e_lin_f[k].mul_conj(x_slot[k]);
-                    wm[k].re += step * g.re;
-                    wm[k].im += step * g.im;
-                }
-            }
+            self.adapt_filter(false, mu_main_base, reg_eps);
 
             // 轮询分区时域因果约束，杜绝圆周卷绕
             for idx in 0..PBFDAF_CONSTRAIN_PER_SUBBLOCK {
@@ -1976,6 +2001,47 @@ mod tests {
     }
 
     #[test]
+    fn real_fft_bins_match_independent_sums_and_known_echo_delay() {
+        // Round trips alone could hide a matching error in both directions.
+        for size in [4usize, 8, 32, 128, 512, 1024] {
+            let fft = RealFft::new(size);
+            let data: Vec<f32> = (0..size)
+                .map(|i| (((i * 199 + i * i * 7) % 521) as f32 - 260.) / 260.)
+                .collect();
+            let mut bins = vec![Cpx::default(); size / 2 + 1];
+            let mut scratch = vec![Cpx::default(); size / 2];
+            fft.forward(&data, &mut bins, &mut scratch);
+            for (k, bin) in bins.iter().enumerate() {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &sample) in data.iter().enumerate() {
+                    let phase = -std::f64::consts::TAU * (i * k) as f64 / size as f64;
+                    re += f64::from(sample) * phase.cos();
+                    im += f64::from(sample) * phase.sin();
+                }
+                assert!((f64::from(bin.re) - re).abs() < 0.0002, "real {size}/{k}");
+                assert!((f64::from(bin.im) - im).abs() < 0.0002, "imag {size}/{k}");
+            }
+            // Circular correlation of an impulse with a delayed copy.
+            let mut x = vec![0f32; size];
+            let mut y = vec![0f32; size];
+            x[1] = 1.0;
+            let lag = size / 4;
+            y[1 + lag] = 1.0;
+            let mut other = vec![Cpx::default(); bins.len()];
+            fft.forward(&x, &mut bins, &mut scratch);
+            fft.forward(&y, &mut other, &mut scratch);
+            for (a, b) in bins.iter_mut().zip(other) {
+                *a = b.mul_conj(*a);
+            }
+            fft.inverse(&bins, &mut y, &mut scratch);
+            for (i, value) in y.iter().enumerate() {
+                let expected = if i == lag { 1.0 } else { 0.0 };
+                assert!((value - expected).abs() < 0.00001, "delay {size}/{i}");
+            }
+        }
+    }
+
+    #[test]
     fn pbfdaf_aec3_128ms_rir_delays_path_change_double_talk_and_cpu_budget() {
         // 构造 48 kHz 下 128ms (6144 样本) 指数衰减稀疏声学房间脉冲响应 (RIR)
         const RIR_LEN: usize = 6144; // 128 ms @ 48 kHz
@@ -2032,6 +2098,7 @@ mod tests {
             let mut dt_near_pwr = 0.0f64;
             let mut dt_clean_pwr = 0.0f64;
 
+            let mut processing = Duration::ZERO;
             let t0 = Instant::now();
             for f in 0..total_frames {
                 let base = hist_pad + f * DSP_FRAME_SAMPLES_48K;
@@ -2071,8 +2138,10 @@ mod tests {
                     mic_i16[i] = (total * 32767.0) as i16;
                 }
 
+                let process_start = Instant::now();
                 aec.feed_render_ref(&far_i16);
                 aec.process_capture_mic(&mut mic_i16);
+                processing += process_start.elapsed();
 
                 let out_pwr: f64 = mic_i16
                     .iter()
@@ -2100,14 +2169,16 @@ mod tests {
                     }
                 }
             }
+            // Keep the original end-to-end gate (including fixture generation).
             let per_frame = t0.elapsed() / (total_frames as u32);
+            let dsp_per_frame = processing / total_frames as u32;
             let erle_a_db = 10.0 * (erle_a_mic_pwr / erle_a_err_pwr.max(1e-12)).log10();
             let erle_b_db = 10.0 * (erle_b_mic_pwr / erle_b_err_pwr.max(1e-12)).log10();
             let dt_corr = dt_clean_corr_num / (dt_near_pwr * dt_clean_pwr).sqrt().max(1e-12);
             let dt_energy_ratio = dt_clean_pwr / dt_near_pwr.max(1e-12);
 
             eprintln!(
-                "[B4-PBFDAF] delay={delay_ms}ms aligned_samples={} erle_A={erle_a_db:.2}dB erle_B={erle_b_db:.2}dB dt_corr={dt_corr:.3} dt_ratio={dt_energy_ratio:.3} avg_frame={per_frame:?}",
+                "[B4-PBFDAF] delay={delay_ms}ms aligned_samples={} erle_A={erle_a_db:.2}dB erle_B={erle_b_db:.2}dB dt_corr={dt_corr:.3} dt_ratio={dt_energy_ratio:.3} avg_frame={per_frame:?} dsp_frame={dsp_per_frame:?}",
                 aec.aligned_delay_samples()
             );
 
