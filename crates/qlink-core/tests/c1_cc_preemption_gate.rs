@@ -15,6 +15,9 @@
 //! 4. In-process live Kill-Switch toggling (`QLINK_DISABLE_SINGLE_LOOP_CC`,
 //!    `QLINK_DISABLE_BULK_LEDBAT` `"0" -> "1" -> "0"`) plus static check against `OnceLock`/`LazyLock`.
 
+#[path = "support/pacing_receipts.rs"]
+mod pacing_receipts;
+
 use bytes::Bytes;
 use qlink_core::host::{run_host_agent, HostAgentConfig};
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
@@ -744,17 +747,17 @@ async fn run_concurrent_quic_preemption_case(
     // Media receiver drain task
     let media_done = bulk_done.clone();
     let media_recv_task = tokio::spawn(async move {
-        let mut rx_cnt = 0usize;
+        let mut receipts = pacing_receipts::Receipts::default();
         while !media_done.load(Ordering::Acquire) {
             match tokio::time::timeout(Duration::from_millis(50), media_srv_conn.read_datagram())
                 .await
             {
-                Ok(Ok(_pkt)) => rx_cnt += 1,
+                Ok(Ok(pkt)) => receipts.record(&pkt),
                 Ok(Err(_)) => break,
                 Err(_) => {}
             }
         }
-        rx_cnt
+        receipts
     });
 
     // Media sender task: 60 fps interactive datagrams smoothed via production MicroPacer,
@@ -773,6 +776,7 @@ async fn run_concurrent_quic_preemption_case(
         pacer.sync_single_loop_budget_kbps(media_low_kbps);
         let t_start = Instant::now();
         let mut frame_idx = 0u64;
+        let mut sent = Vec::with_capacity(360);
         while !media_done_tx.load(Ordering::Acquire) && t_start.elapsed() < Duration::from_secs(6) {
             if t_start.elapsed() >= Duration::from_millis(350) {
                 media_rate_tx.store(media_surge_kbps, Ordering::Release);
@@ -791,9 +795,10 @@ async fn run_concurrent_quic_preemption_case(
                 }
                 .max(64);
                 let mut pkt = vec![0x11u8; sz];
-                pkt[1..9].copy_from_slice(&frame_idx.to_be_bytes());
+                pacing_receipts::tag(&mut pkt, frame_idx, s, shards);
                 frame_shards.push(Bytes::from(pkt));
             }
+            sent.push(Instant::now());
             pacer.enqueue_frame_routed(
                 frame_idx as u32,
                 false,
@@ -807,6 +812,7 @@ async fn run_concurrent_quic_preemption_case(
             frame_timer.sleep_until(t_start + Duration::from_micros(frame_idx * 16_667));
         }
         drop(pacer);
+        sent
     });
 
     // Coordinator loop + Bulk sender task (LEDBAT++ + LinkCoordinator 10/20ms or LAN 4/8ms)
@@ -834,6 +840,7 @@ async fn run_concurrent_quic_preemption_case(
 
     let payload = vec![0x5Au8; bulk_total_bytes];
     let expected_hash = blake3::hash(&payload);
+    let bulk_start = Instant::now();
     let mut bulk_stream = bulk_cli_conn.open_uni().await.unwrap();
     let chunk_size = if cap_kbps <= 50_000 {
         4 * 1024
@@ -872,11 +879,13 @@ async fn run_concurrent_quic_preemption_case(
         .await
         .expect("bulk stream must complete within 10s")
         .unwrap();
+    let bulk_end = Instant::now();
     assert_eq!(received.len(), bulk_total_bytes);
     assert_eq!(blake3::hash(&received), expected_hash);
 
     bulk_done.store(true, Ordering::Release);
-    let _ = tokio::join!(media_send_task, media_recv_task, coord_task);
+    let (sent, receipts, coordinator) = tokio::join!(media_send_task, media_recv_task, coord_task);
+    coordinator.unwrap();
 
     let mut samples = bottleneck.media_q_samples_ms.lock().unwrap().clone();
     assert!(
@@ -886,6 +895,10 @@ async fn run_concurrent_quic_preemption_case(
     samples.sort_by(|a, b| a.total_cmp(b));
     let p50 = samples[samples.len() / 2];
     let p95 = samples[(((samples.len() as f64) * 0.95) as usize).min(samples.len() - 1)];
+    receipts.unwrap().report(
+        if is_lan { "upload_lan" } else { "upload_wan" },
+        &sent.unwrap(), bulk_start, bulk_end, bulk_total_bytes, p95,
+    );
     let observed_surge_quota = quota_after_surge.load(Ordering::Acquire);
     let expected_formula_cap =
         residual_bulk_budget_kbps(route, cap_kbps, media_surge_kbps);
@@ -1100,17 +1113,17 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
     // Viewer (Client) drains Host -> Viewer interactive media datagrams
     let media_done = bulk_done.clone();
     let media_recv_task = tokio::spawn(async move {
-        let mut rx_cnt = 0usize;
+        let mut receipts = pacing_receipts::Receipts::default();
         while !media_done.load(Ordering::Acquire) {
             match tokio::time::timeout(Duration::from_millis(50), media_cli_conn.read_datagram())
                 .await
             {
-                Ok(Ok(_pkt)) => rx_cnt += 1,
+                Ok(Ok(pkt)) => receipts.record(&pkt),
                 Ok(Err(_)) => break,
                 Err(_) => {}
             }
         }
-        rx_cnt
+        receipts
     });
 
     // Host (Server) sends 60 fps interactive media datagrams via MicroPacer
@@ -1126,6 +1139,7 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
         pacer.sync_single_loop_budget_kbps(media_low_kbps);
         let t_start = Instant::now();
         let mut frame_idx = 0u64;
+        let mut sent = Vec::with_capacity(360);
         while !media_done_tx.load(Ordering::Acquire) && t_start.elapsed() < Duration::from_secs(6) {
             if t_start.elapsed() >= Duration::from_millis(350) {
                 media_rate_tx.store(media_surge_kbps, Ordering::Release);
@@ -1144,9 +1158,10 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
                 }
                 .max(64);
                 let mut pkt = vec![0x11u8; sz];
-                pkt[1..9].copy_from_slice(&frame_idx.to_be_bytes());
+                pacing_receipts::tag(&mut pkt, frame_idx, s, shards);
                 frame_shards.push(Bytes::from(pkt));
             }
+            sent.push(Instant::now());
             pacer.enqueue_frame_routed(
                 frame_idx as u32,
                 false,
@@ -1160,6 +1175,7 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
             frame_timer.sleep_until(t_start + Duration::from_micros(frame_idx * 16_667));
         }
         drop(pacer);
+        sent
     });
 
     // LinkCoordinator loop monitoring downlink queue delay
@@ -1188,6 +1204,7 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
     // Host (Server) sends 2 MiB qlink-bulk/2 downlink stream to Viewer
     let payload = vec![0xA7u8; bulk_total_bytes];
     let expected_hash = blake3::hash(&payload);
+    let bulk_start = Instant::now();
     let mut bulk_stream = bulk_srv_conn.open_uni().await.unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut offset = 0usize;
@@ -1221,11 +1238,13 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
         .await
         .expect("server-to-client bulk stream must complete within 10s")
         .unwrap();
+    let bulk_end = Instant::now();
     assert_eq!(received.len(), bulk_total_bytes);
     assert_eq!(blake3::hash(&received), expected_hash);
 
     bulk_done.store(true, Ordering::Release);
-    let _ = tokio::join!(media_send_task, media_recv_task, coord_task);
+    let (sent, receipts, coordinator) = tokio::join!(media_send_task, media_recv_task, coord_task);
+    coordinator.unwrap();
 
     let mut samples = bottleneck.media_q_samples_ms.lock().unwrap().clone();
     assert!(
@@ -1235,6 +1254,10 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
     samples.sort_by(|a, b| a.total_cmp(b));
     let p50 = samples[samples.len() / 2];
     let p95 = samples[(((samples.len() as f64) * 0.95) as usize).min(samples.len() - 1)];
+    receipts.unwrap().report(
+        "download_wan",
+        &sent.unwrap(), bulk_start, bulk_end, bulk_total_bytes, p95,
+    );
     let observed_surge_quota = quota_after_surge.load(Ordering::Acquire);
     let expected_formula_cap =
         residual_bulk_budget_kbps(route, cap_kbps, media_surge_kbps);
