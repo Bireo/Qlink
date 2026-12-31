@@ -174,6 +174,7 @@ class DecoderHevcAndFirstFrameTest {
             adaptiveSupported = true,
             capMaxWidth = 3840,
             capMaxHeight = 2160,
+            supportsPair = { w, h -> w == 3840 && h == 2160 },
         )
         assertEquals(AdaptiveBounds(3840, 2160), ll)
 
@@ -184,6 +185,7 @@ class DecoderHevcAndFirstFrameTest {
             adaptiveSupported = true,
             capMaxWidth = 3840,
             capMaxHeight = 2160,
+            supportsPair = { w, h -> w == 3840 && h == 2160 },
         )
         assertEquals(AdaptiveBounds(3840, 2160), compat)
 
@@ -194,6 +196,7 @@ class DecoderHevcAndFirstFrameTest {
             adaptiveSupported = true,
             capMaxWidth = 1920,
             capMaxHeight = 1080,
+            supportsPair = { w, h -> w == 1920 && h == 1080 },
         )
         assertEquals(AdaptiveBounds(1920, 1080), capped1080p)
 

@@ -158,7 +158,7 @@ struct Args {
 }
 
 #[cfg(windows)]
-fn enable_dpi_and_timer_precision() {
+fn enable_dpi_awareness() {
     use std::ffi::c_void;
     use windows::core::s;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -174,12 +174,11 @@ fn enable_dpi_and_timer_precision() {
                 let _ = set_aware();
             }
         }
-        qlink_win_codec::timer::disable_win11_timer_and_power_throttling();
     }
 }
 
 #[cfg(not(windows))]
-fn enable_dpi_and_timer_precision() {}
+fn enable_dpi_awareness() {}
 
 fn default_identity_path() -> PathBuf {
     directories::ProjectDirs::from("io", "qlink", "Qlink")
@@ -546,7 +545,7 @@ fn apply_toggle_relay_assist(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    enable_dpi_and_timer_precision();
+    enable_dpi_awareness();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1088,6 +1087,7 @@ async fn main() -> Result<()> {
     let live_epoch_for_dec = decode_epoch.clone();
     let latency_slot_for_dec = active_latency_slot.clone();
     let av_audio_clock_for_dec = av_audio_clock.clone();
+    let muted_for_phase = local_audio_muted.clone();
     let av_clock_for_dec = av_clock_origin.clone();
     let is_lan_for_dec = is_lan_route_live.clone();
     #[cfg(windows)]
@@ -1120,7 +1120,6 @@ async fn main() -> Result<()> {
             let mut last_size = (0u32, 0u32);
             let mut video_clock = decode_session::Unwrap32::default();
             let mut use_video_microseconds: Option<bool> = None;
-            let mut last_video_pts_us: u64 = 0;
             let mut consecutive_av_drops: u32 = 0;
             #[cfg(windows)]
             let mut recycle_bgra: Option<Vec<u8>> = None;
@@ -1144,7 +1143,6 @@ async fn main() -> Result<()> {
                     scheduler.clear();
                     video_clock = decode_session::Unwrap32::default();
                     use_video_microseconds = None;
-                    last_video_pts_us = 0;
                     last_size = (0, 0);
                     zero_copy_stalls = 0;
                     consecutive_av_drops = 0;
@@ -1289,7 +1287,7 @@ async fn main() -> Result<()> {
                         let dec_t0 = Instant::now();
                         let micros = *use_video_microseconds.get_or_insert(unit.protocol_v2 && unit.session_clock_us != 0);
                         let timestamp = if micros { unit.session_clock_us } else { unit.rtp_ts_90k };
-                        last_video_pts_us = video_clock.push(timestamp).map(|ticks| {
+                        let candidate_pts_us = video_clock.push(timestamp).map(|ticks| {
                             if micros { ticks } else { ticks.saturating_mul(1_000_000) / 90_000 }
                         }).unwrap_or(0);
                         let frame_flags = unit.flags;
@@ -1412,23 +1410,24 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        decoded_opt
+                        decode_session::PhaseCandidate::from_decode(decoded_opt, candidate_pts_us)
                     });
                     if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
                         scheduler.clear();
                         break;
                     }
-                    if let Some(out) = newest {
-                        // A/V Phase Gate (±45ms): hold slightly if video runs ahead of audio, or skip
-                        // heavy presentation when lagging >45ms and a newer frame is already waiting.
+                    if let Some(decode_session::PhaseCandidate { picture: out, input_us: candidate_pts_us }) = newest {
+                        // A late candidate may yield to a queued one. This heuristic uses
+                        // enqueue timing, not speaker/display clocks; it never holds video.
                         let est_audio_us = av_audio_clock_for_dec.lock().ok().and_then(|receipt| {
                             (*receipt).and_then(|sample| decode_session::estimate_audio_us(sample, active_decode_epoch, av_clock_for_dec.now_us()))
                         });
                         if !is_lan_for_dec.load(std::sync::atomic::Ordering::Relaxed)
-                            && last_video_pts_us > 0
+                            && !muted_for_phase.load(std::sync::atomic::Ordering::Relaxed)
+                            && candidate_pts_us > 0
                         {
                             if let Some(est_audio_us) = est_audio_us {
-                            match qlink_media::av_sync::evaluate_av_sync(last_video_pts_us, est_audio_us) {
+                            match qlink_media::av_sync::evaluate_av_sync(candidate_pts_us, est_audio_us) {
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
                                     if !dec_in_rx.is_empty() && consecutive_av_drops < 2 =>
                                 {
@@ -1481,6 +1480,8 @@ async fn main() -> Result<()> {
 
     let mut remote_update = decode_session::RemoteUpdateTracker::default();
     'session_loop: loop {
+    #[cfg(windows)]
+    let mut video_timing = qlink_win_codec::timer::MediaTimingActivity::default();
     // Bind queued frame and decoder feedback to this transport session.
     let session_decode_epoch = decode_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
     dec_in_tx.require_idr();
@@ -1897,7 +1898,6 @@ async fn main() -> Result<()> {
                     let mut resampled_buf = Vec::<i16>::with_capacity(2048);
                     let mut sync_anchor: Option<(u64, u64)> = None;
                     let mut audio_clock = decode_session::Unwrap32::default();
-                    let mut last_ts_48k: u32 = 0;
                     let Ok(rt_aud) = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()
@@ -1905,16 +1905,28 @@ async fn main() -> Result<()> {
                         return;
                     };
                     rt_aud.block_on(async move {
+                        let mut audio_timing = qlink_win_codec::timer::MediaTimingActivity::default();
+                        let mut idle_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+                        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut drain_tick =
                             tokio::time::interval(std::time::Duration::from_millis(20));
                         drain_tick
                             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
                             if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
-                            let (playable, pkt_ts) = tokio::select! {
+                            let (playable, enqueue_tick) = tokio::select! {
+                                _ = idle_tick.tick(), if audio_timing.is_active() => {
+                                    audio_timing.check_quiet();
+                                    continue;
+                                }
                                 maybe = audio_rx.recv() => {
                                     let Some(pkt) = maybe else { break; };
-                                    last_ts_48k = pkt.timestamp_48k;
+                                    let tick = match pkt.kind {
+                                        qlink_proto::media::MEDIA_AUDIO_OPUS | qlink_proto::media::MEDIA_AUDIO_ADPCM => audio_clock.push(pkt.timestamp_48k),
+                                        _ => None,
+                                    };
+                                    let buffered = audio_rx_dec.buffered();
+                                    let repairs = (audio_rx_dec.fec_recovered_frames(), audio_rx_dec.plc_frames());
                                     let now = std::time::Instant::now();
                                     let frames = audio_rx_dec.push_packet(
                                         pkt.kind,
@@ -1923,15 +1935,18 @@ async fn main() -> Result<()> {
                                         &pkt.payload,
                                         now,
                                     );
-                                    (frames, pkt.timestamp_48k)
+                                    let changed = repairs != (audio_rx_dec.fec_recovered_frames(), audio_rx_dec.plc_frames());
+                                    let stamp = decode_session::attributable_audio_tick(tick, buffered, frames.len(), changed);
+                                    (frames, stamp)
                                 }
                                 _ = drain_tick.tick(), if audio_rx_dec.buffered() > 0 => {
                                     let frames = audio_rx_dec.drain_ready(std::time::Instant::now());
-                                    (frames, last_ts_48k)
+                                    (frames, None)
                                 }
                             };
                             if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
                             if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                audio_timing.clear();
                                 continue;
                             }
                             // Measure TRUE WASAPI render ring occupancy against the ~45ms target
@@ -1947,10 +1962,21 @@ async fn main() -> Result<()> {
                             for chunk in playable {
                                 if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
                                 drift_resampler.process_stereo(&chunk, &mut resampled_buf);
-                                if player.write_samples(&resampled_buf).is_err() { continue; }
+                                let queued = player.write_samples_counted(&resampled_buf).unwrap_or(0);
+                                let stamp = decode_session::accepted_audio_tick(enqueue_tick, resampled_buf.len(), queued);
+                                if stamp.is_none() {
+                                    if let Ok(mut receipt) = av_clock_pub.lock() {
+                                        if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch {
+                                            *receipt = None;
+                                        }
+                                    }
+                                }
+                                if queued == 0 { continue; }
+                                audio_timing.observe();
+                                let queued_samples = (queued as usize * 2).min(resampled_buf.len());
                                 if let Some(ref mut d) = dsp_for_play {
                                     let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
-                                    for slice in resampled_buf.chunks_exact(aec_n * 2) {
+                                    for slice in resampled_buf[..queued_samples].chunks_exact(aec_n * 2) {
                                         let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
                                         for (i, lr) in slice.chunks_exact(2).enumerate() {
                                             mono_frame.samples[i] =
@@ -1961,12 +1987,13 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 let wall_us = av_clk_play.now_us();
-                                let Some(ticks) = audio_clock.push(pkt_ts) else { continue };
+                                let Some(ticks) = stamp else { continue };
                                 let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(ticks);
                                 let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
                                 let rel_audio_us = media_us.saturating_sub(media0);
                                 if let Ok(mut receipt) = av_clock_pub.lock() {
-                                    if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch {
+                                    if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch
+                                        && !muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
                                         *receipt = Some(decode_session::AudioClockReceipt {
                                             epoch: session_decode_epoch, pts_us: media_us, wall_us,
                                         });
@@ -2637,6 +2664,7 @@ async fn main() -> Result<()> {
                     ViewerShortcutAction::ToggleMute => {
                         let prev = local_audio_muted.load(std::sync::atomic::Ordering::Relaxed);
                         local_audio_muted.store(!prev, std::sync::atomic::Ordering::Relaxed);
+                        if let Ok(mut receipt) = av_audio_clock.lock() { *receipt = None; }
                     }
                     ViewerShortcutAction::ToggleClipboard => {
                         clipboard_enabled = !clipboard_enabled;
@@ -3614,6 +3642,10 @@ async fn main() -> Result<()> {
             }
             frame = video_rx.recv() => {
                 let Some(frame) = frame else { break };
+                #[cfg(windows)]
+                if decode_enabled {
+                    video_timing.observe();
+                }
                 if let Some(prev_id) = last_frame_id {
                     let diff = frame.frame_id.wrapping_sub(prev_id);
                     if diff > 1 && diff < 300 {
@@ -3651,6 +3683,8 @@ async fn main() -> Result<()> {
                 }
             }
             _ = hud_tick.tick() => {
+                #[cfg(windows)]
+                video_timing.check_quiet();
                 if remote_update.expire(Instant::now()) {
                     #[cfg(windows)]
                     if let Some(ref w) = gui {
@@ -3829,6 +3863,8 @@ async fn main() -> Result<()> {
         }
     }
 
+    #[cfg(windows)]
+    drop(video_timing);
     let _ = input_stop_tx.send(true);
     if let Ok((rx_in, rx_rel, rx_wh)) = outbound_input_handle.await {
         input_rx = rx_in;
@@ -4226,6 +4262,43 @@ mod tests {
 
         let empty = LatencySnapshot::default();
         assert!((resolve_hud_frame_delay_ms(&empty, 7.5) - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn jitter_reorder_plays_every_chunk_without_relabeling_the_batch() {
+        use qlink_media::{audio::encode_stereo_adpcm, audio_jitter::OrderedAudioReceiver};
+        use qlink_proto::media::MEDIA_AUDIO_ADPCM;
+        let t = Instant::now();
+        let mut rx = OrderedAudioReceiver::new();
+        let pcm = vec![0_i16; 960 * 2];
+        let packet = encode_stereo_adpcm(&pcm);
+        assert!(rx.push_packet(MEDIA_AUDIO_ADPCM, 10, 0, &packet, t).is_empty());
+        assert_eq!(rx.drain_ready(t + Duration::from_millis(25)).len(), 1);
+        let later = t + Duration::from_millis(26);
+        assert!(rx.push_packet(MEDIA_AUDIO_ADPCM, 12, 1920, &packet, later).is_empty());
+        let before = rx.buffered();
+        let frames = rx.push_packet(MEDIA_AUDIO_ADPCM, 11, 960, &packet, later);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(decode_session::attributable_audio_tick(Some(960), before, frames.len(), false), None);
+        let before = rx.buffered();
+        let frames = rx.push_packet(MEDIA_AUDIO_ADPCM, 13, 2880, &packet, later);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(decode_session::attributable_audio_tick(Some(2880), before, frames.len(), false), Some(2880));
+    }
+
+    #[test]
+    fn no_output_decoder_input_does_not_retime_the_previous_picture() {
+        let mut scheduler = BatchDecodeScheduler::default();
+        for (pts, picture) in [(10, Some(1_u8)), (20, Some(2)), (30, None)] {
+            assert!(!scheduler.push((pts, picture)));
+        }
+        let mut last = None;
+        while !scheduler.is_empty() {
+            if let Some(candidate) = scheduler.drain_tick(|(pts, picture)| decode_session::PhaseCandidate::from_decode(picture, pts)) {
+                last = Some((candidate.picture, candidate.input_us));
+            }
+        }
+        assert_eq!(last, Some((2, 20)));
     }
 
     #[test]

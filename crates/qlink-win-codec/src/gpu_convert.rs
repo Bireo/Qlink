@@ -22,6 +22,30 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 const NV12_RING_SLOTS: usize = 4;
 
+// D3D11 CopyResource returns void, so reject unsupported resource domains and
+// shapes explicitly instead of treating a skipped GPU copy as a fresh frame.
+fn same_device(a: &ID3D11Device, b: &ID3D11Device) -> Result<bool> {
+    if a.as_raw() == b.as_raw() {
+        return Ok(true);
+    }
+    Ok(a.cast::<windows::core::IUnknown>()?.as_raw()
+        == b.cast::<windows::core::IUnknown>()?.as_raw())
+}
+
+unsafe fn checked_frame_texture(
+    device: &ID3D11Device, tex: &ID3D11Texture2D,
+) -> Result<D3D11_TEXTURE2D_DESC> {
+    ensure!(same_device(device, &tex.GetDevice()?)?, "texture belongs to a different D3D11 device");
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    tex.GetDesc(&mut desc);
+    ensure!(
+        desc.MipLevels == 1 && desc.ArraySize == 1
+            && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0,
+        "frame texture must be single mip, single slice, non-multisampled"
+    );
+    Ok(desc)
+}
+
 /// RAII critical-section guard over `ID3D11Multithread` for multi-call 3D pipeline blocks
 /// (IA/VS/PS/RS/OM/Draw/unbind) on a shared `ID3D11DeviceContext`. Never hold across `Map(READ)`.
 struct MultithreadLockGuard(Option<ID3D11Multithread>);
@@ -1137,8 +1161,7 @@ impl FrameDiffPass {
         deadband: u8,
         allow_async_nonblocking: bool,
     ) -> Result<Option<u32>> {
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        src_tex.GetDesc(&mut src_desc);
+        let src_desc = checked_frame_texture(device, src_tex)?;
 
         let (srv, fallback_copy_tex): (ID3D11ShaderResourceView, Option<ID3D11Texture2D>) =
             if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
@@ -1301,6 +1324,9 @@ pub struct GpuConverter {
     /// B1: GPU 异步围栏（替代 `render_desktop_to_nv12_surface` 热路径同步 `Flush()`）。
     fence: Option<(ID3D11DeviceContext4, ID3D11Fence)>,
     fence_seq: Cell<u64>,
+    // Failed same-device input wait must not turn into an apparently valid
+    // subsequent conversion. A fresh valid wait or owned CPU upload can recover.
+    input_fence_failed: Cell<bool>,
     /// Lazily allocated NV12 staging texture (synchronous exact readback).
     staging: RefCell<Option<ID3D11Texture2D>>,
     /// Lazily allocated 2-slot ping-pong NV12 staging ring for pipelined async cross-adapter readback
@@ -1728,6 +1754,7 @@ impl GpuConverter {
                 slot: Cell::new(0),
                 fence,
                 fence_seq: Cell::new(0),
+                input_fence_failed: Cell::new(false),
                 staging: RefCell::new(None),
                 staging_ring: RefCell::new(None),
                 cursor_staging: RefCell::new(None),
@@ -1756,6 +1783,7 @@ impl GpuConverter {
         deadband: u8,
         allow_async_nonblocking: bool,
     ) -> Result<Option<u32>> {
+        self.ensure_input_ready()?;
         if self.frame_diff_unavailable.get() {
             return Err(anyhow!("GPU 64x36 frame-diff pass unavailable"));
         }
@@ -1817,20 +1845,48 @@ impl GpuConverter {
     /// B1: 在 `GpuConverter` 所属上下文排队等待同设备上的 `ID3D11Fence`（0 CPU 阻塞）。
     /// 若 `QLINK_DISABLE_GPU_FENCE=1` 或围栏属于其他适配器设备（跨卡走 `CrossAdapterBridge`），安全忽略。
     pub fn wait_gpu_fence(&self, fence: &ID3D11Fence, value: u64) {
-        if value == 0 || crate::vram_ring::is_gpu_fence_disabled() {
+        if value == 0 {
             return;
         }
-        if let Some((ref ctx4, _)) = self.fence {
+        let result = (|| -> Result<bool> {
             unsafe {
-                if let Ok(f_dev) = fence.GetDevice() {
-                    if f_dev.as_raw() == self.device.as_raw() {
-                        let _ = ctx4.Wait(fence, value);
-                    }
+                // Other-device fences belong to the originating object's
+                // synchronization domain, never this converter's context.
+                if !same_device(&self.device, &fence.GetDevice()?)? {
+                    return Ok(false);
                 }
+                ensure!(value != u64::MAX, "invalid input fence generation");
+                // A previously issued fence is still a dependency even if the
+                // runtime kill-switch disables creation of new fence markers.
+                if let Some((ref ctx4, _)) = self.fence {
+                    ctx4.Wait(fence, value)?;
+                } else if let Ok(ctx4) = self.context.cast::<ID3D11DeviceContext4>() {
+                    ctx4.Wait(fence, value)?;
+                } else {
+                    // No wait-capable context. Accept only proven completion.
+                    ensure!(CrossAdapterBridge::fence_reached(fence.GetCompletedValue(), value)?,
+                        "input fence is not completed");
+                }
+                Ok(true)
+            }
+        })();
+        match result {
+            Ok(true) => self.input_fence_failed.set(false),
+            Ok(false) => {}
+            Err(e) => {
+                if !self.input_fence_failed.replace(true) {
+                    tracing::warn!(error = %e, "D3D11 input fence failed; rejecting GPU frame until synchronized");
+                }
+                self.has_clean_desktop.set(false);
+                self.reset_frame_diff_history();
             }
         }
     }
 
+    fn ensure_input_ready(&self) -> Result<()> {
+        ensure!(!self.input_fence_failed.get(), "D3D11 input synchronization failed");
+        Ok(())
+    }
     /// B1: 返回最近一次 `render_desktop_to_nv12_surface` 发出的 `ID3D11Fence` 信号值。
     pub fn last_output_fence(&self) -> Option<(&ID3D11Fence, u64)> {
         if crate::vram_ring::is_gpu_fence_disabled() {
@@ -1854,10 +1910,12 @@ impl GpuConverter {
         src_tex: &ID3D11Texture2D,
         sdr_white_nits: f32,
     ) -> Result<bool> {
+        self.ensure_input_ready()?;
         let (sw, sh, _, _) = self.dimensions;
+        self.has_clean_desktop.set(false);
         unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src_tex.GetDesc(&mut desc);
+            let desc = checked_frame_texture(&self.device, src_tex)?;
+            ensure!(src_tex.as_raw() != self.clean_desktop.as_raw(), "cannot copy frame texture to itself");
             ensure!(
                 desc.Width == sw && desc.Height == sh,
                 "DXGI texture {}x{} does not match converter source {}x{}",
@@ -1917,10 +1975,12 @@ impl GpuConverter {
     /// Must be on the same `ID3D11Device`, match `(sw, sh)`, and use an 8-bit BGRA-compatible format
     /// (prevents silent `CopyResource` no-ops on HDR/10-bit surfaces).
     pub fn upload_desktop_texture(&self, src_tex: &ID3D11Texture2D) -> Result<()> {
+        self.ensure_input_ready()?;
         let (sw, sh, _, _) = self.dimensions;
+        self.has_clean_desktop.set(false);
         unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src_tex.GetDesc(&mut desc);
+            let desc = checked_frame_texture(&self.device, src_tex)?;
+            ensure!(src_tex.as_raw() != self.clean_desktop.as_raw(), "cannot copy frame texture to itself");
             ensure!(
                 desc.Width == sw && desc.Height == sh,
                 "DXGI texture {}x{} does not match converter source {}x{}",
@@ -1967,6 +2027,7 @@ impl GpuConverter {
                 0,
             );
         }
+        self.input_fence_failed.set(false);
         self.has_clean_desktop.set(true);
         Ok(())
     }
@@ -1981,8 +2042,8 @@ impl GpuConverter {
         cursor: Option<(i32, i32, u32, u32, &[u8])>,
     ) -> Result<ID3D11Texture2D> {
         ensure!(
-            self.has_clean_desktop.get(),
-            "no desktop frame uploaded yet"
+            self.has_clean_desktop.get() && !self.input_fence_failed.get(),
+            "no valid synchronized frame uploaded yet"
         );
         let (sw, sh, dw, dh) = self.dimensions;
         unsafe {
@@ -2009,8 +2070,9 @@ impl GpuConverter {
             if !crate::vram_ring::is_gpu_fence_disabled() {
                 if let Some((ref ctx4, ref fence)) = self.fence {
                     let next = self.fence_seq.get().wrapping_add(1).max(1);
+                    ctx4.Signal(fence, next)
+                        .map_err(|e| anyhow!("NV12 output fence Signal failed: {e}"))?;
                     self.fence_seq.set(next);
-                    let _ = ctx4.Signal(fence, next);
                 }
             }
             // Always flush the immediate context after VideoProcessorBlt so independent GPU
@@ -2030,6 +2092,9 @@ impl GpuConverter {
     ) -> Result<()> {
         let (_, _, dw, dh) = self.dimensions;
         unsafe {
+            let desc = checked_frame_texture(&self.device, nv12_tex)?;
+            ensure!(desc.Width == dw && desc.Height == dh && desc.Format == DXGI_FORMAT_NV12,
+                "readback source must match converter NV12 output size and format");
             let mut staging_slot = self.staging.borrow_mut();
             if staging_slot.is_none() {
                 let td = D3D11_TEXTURE2D_DESC {
@@ -2095,6 +2160,9 @@ impl GpuConverter {
     ) -> Result<()> {
         let (_, _, dw, dh) = self.dimensions;
         unsafe {
+            let desc = checked_frame_texture(&self.device, nv12_tex)?;
+            ensure!(desc.Width == dw && desc.Height == dh && desc.Format == DXGI_FORMAT_NV12,
+                "readback source must match converter NV12 output size and format");
             let mut ring_slot = self.staging_ring.borrow_mut();
             if ring_slot.is_none() {
                 let td = D3D11_TEXTURE2D_DESC {
@@ -2425,6 +2493,7 @@ struct PingPongFenceState {
     next_read_seq: AtomicU64,
     slot_read_gen: [AtomicU64; 2],
     fence_dirty: AtomicBool,
+    retired: AtomicBool,
 }
 
 pub struct CrossAdapterBridge {
@@ -2506,12 +2575,12 @@ impl CrossAdapterBridge {
             src_tex_opt.ok_or_else(|| anyhow!("failed to create legacy cross-adapter src texture"))?;
         let src_mutex: IDXGIKeyedMutex = src_tex.cast()?;
         let dxgi_res: IDXGIResource1 = src_tex.cast()?;
+        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
         let nt_handle = dxgi_res.CreateSharedHandle(
             None,
             DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
             None,
         )?;
-        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
         let open_res = dst_dev1.OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
         let _ = CloseHandle(nt_handle);
         let dst_tex = open_res.map_err(|e| anyhow!("OpenSharedResource1(legacy) failed: {e}"))?;
@@ -2592,21 +2661,45 @@ impl CrossAdapterBridge {
             next_read_seq: AtomicU64::new(0),
             slot_read_gen: [AtomicU64::new(0), AtomicU64::new(0)],
             fence_dirty: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         })
     }
 
-    unsafe fn drain_fence(fence: &ID3D11Fence, target: u64) {
-        if target == 0 || fence.GetCompletedValue() >= target {
-            return;
+    fn fence_reached(completed: u64, target: u64) -> Result<bool> {
+        ensure!(completed != u64::MAX, "GPU removed while draining bridge fence");
+        Ok(completed >= target)
+    }
+
+    unsafe fn drain_fence(fence: &ID3D11Fence, target: u64, timeout_ms: u32) -> Result<()> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        if Self::fence_reached(fence.GetCompletedValue(), target)? {
+            return Ok(());
         }
-        if let Ok(ev) =
-            windows::Win32::System::Threading::CreateEventW(None, false, false, None)
-        {
-            if fence.SetEventOnCompletion(target, ev).is_ok() {
-                let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 2000);
-            }
-            let _ = windows::Win32::Foundation::CloseHandle(ev);
-        }
+        let ev = CreateEventW(None, false, false, None)?;
+        let result = (|| -> Result<()> {
+            fence.SetEventOnCompletion(target, ev)?;
+            let wait = WaitForSingleObject(ev, timeout_ms);
+            ensure!(wait == WAIT_OBJECT_0, "bridge fence {target} wait failed/timed out: {wait:?}");
+            ensure!(Self::fence_reached(fence.GetCompletedValue(), target)?, "bridge fence {target} did not complete");
+            Ok(())
+        })();
+        let _ = CloseHandle(ev);
+        result
+    }
+
+    fn keyed_mutex_owned(raw: i32) -> bool {
+        raw == 0 // S_OK only: WAIT_TIMEOUT and WAIT_ABANDONED are nonnegative.
+    }
+
+    unsafe fn acquire_key(
+        mutex: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex, key: u64, timeout: u32,
+    ) -> Result<()> {
+        // windows-rs 0.58 maps HRESULT through .ok(), losing positive wait statuses.
+        let status = (mutex.vtable().AcquireSync)(mutex.as_raw(), key, timeout);
+        ensure!(Self::keyed_mutex_owned(status.0), "bridge AcquireSync(key={key}) returned {status:?}");
+        Ok(())
     }
 
     pub fn new(
@@ -2678,7 +2771,8 @@ impl CrossAdapterBridge {
     }
 
     pub fn is_fence_ping_pong_active(&self) -> bool {
-        self.ping_pong.is_some() && !crate::vram_ring::is_gpu_fence_disabled()
+        self.ping_pong.as_ref().is_some_and(|pp| !pp.retired.load(Ordering::Acquire))
+            && !crate::vram_ring::is_gpu_fence_disabled()
     }
 
     /// 跨卡传输 `src_bgra`（iGPU 显存）至 dGPU 并调用 `f(&dst_tex)`：
@@ -2689,50 +2783,58 @@ impl CrossAdapterBridge {
         src_bgra: &ID3D11Texture2D,
         f: impl FnOnce(&ID3D11Texture2D) -> Result<R>,
     ) -> Result<R> {
+        // Serialize ownership/generation publication across the whole transfer, including
+        // kill-switch transitions. The normal host has one bridge owner.
+        let mut legacy_guard = self.legacy_mutex_slot.lock()
+            .map_err(|_| anyhow!("CrossAdapterBridge transfer lock poisoned"))?;
         unsafe {
-            if !crate::vram_ring::is_gpu_fence_disabled() {
-                if let (Some(ref pp), Some(ref src_ctx4), Some(ref dst_ctx4)) =
+            if self.is_fence_ping_pong_active() {
+                if let (Some(pp), Some(src_ctx4), Some(dst_ctx4)) =
                     (&self.ping_pong, &self.src_ctx4, &self.dst_ctx4)
                 {
+                    let retire = |stage: &str, err: windows::core::Error| {
+                        // A missing marker cannot be repaired by waiting for a later
+                        // numerical value. Never access either of these slots again.
+                        pp.retired.store(true, Ordering::Release);
+                        anyhow!("CrossAdapterBridge {stage} failed; fence ring retired: {err}")
+                    };
                     let slot = pp.write_slot.fetch_xor(1, Ordering::AcqRel);
                     let prev_gen = pp.slot_read_gen[slot].load(Ordering::Acquire);
                     if prev_gen > 0 {
-                        src_ctx4
-                            .Wait(&pp.src_read_fence, prev_gen)
-                            .map_err(|e| anyhow!("CrossAdapterBridge src Wait(read_fence) failed: {e}"))?;
+                        src_ctx4.Wait(&pp.src_read_fence, prev_gen)
+                            .map_err(|e| retire("src Wait(read)", e))?;
                     }
-                    let w_seq = pp.next_write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let w_seq = pp.next_write_seq.load(Ordering::Relaxed) + 1;
                     src_ctx4.CopyResource(&pp.slots[slot].src_tex, src_bgra);
-                    src_ctx4
-                        .Signal(&pp.src_write_fence, w_seq)
-                        .map_err(|e| anyhow!("CrossAdapterBridge src Signal(write_fence) failed: {e}"))?;
+                    src_ctx4.Signal(&pp.src_write_fence, w_seq)
+                        .map_err(|e| retire("src Signal(write)", e))?;
+                    pp.next_write_seq.store(w_seq, Ordering::Release);
                     pp.fence_dirty.store(true, Ordering::Release);
-
-                    dst_ctx4
-                        .Wait(&pp.dst_write_fence, w_seq)
-                        .map_err(|e| anyhow!("CrossAdapterBridge dst Wait(write_fence) failed: {e}"))?;
+                    dst_ctx4.Wait(&pp.dst_write_fence, w_seq)
+                        .map_err(|e| retire("dst Wait(write)", e))?;
                     let res = f(&pp.slots[slot].dst_tex);
-                    let r_seq = pp.next_read_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = dst_ctx4.Signal(&pp.dst_read_fence, r_seq);
+                    let r_seq = pp.next_read_seq.load(Ordering::Relaxed) + 1;
+                    dst_ctx4.Signal(&pp.dst_read_fence, r_seq)
+                        .map_err(|e| retire("dst Signal(read)", e))?;
+                    pp.next_read_seq.store(r_seq, Ordering::Release);
                     pp.slot_read_gen[slot].store(r_seq, Ordering::Release);
                     return res;
                 }
             }
 
-            // Kill-Switch (`QLINK_DISABLE_GPU_FENCE=1`) 动态开启或无共享 Fence：先排空在飞 `read_fence`
-            if let Some(ref pp) = self.ping_pong {
-                if pp.fence_dirty.swap(false, Ordering::AcqRel) {
+            if let Some(pp) = &self.ping_pong {
+                if !pp.retired.load(Ordering::Acquire) && pp.fence_dirty.load(Ordering::Acquire) {
                     self.src_ctx.Flush();
                     self.dst_ctx.Flush();
-                    let target_r = pp.next_read_seq.load(Ordering::Acquire);
-                    Self::drain_fence(&pp.dst_read_fence, target_r);
+                    let target = pp.next_read_seq.load(Ordering::Acquire);
+                    if let Err(e) = Self::drain_fence(&pp.dst_read_fence, target, 2000) {
+                        pp.retired.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    pp.fence_dirty.store(false, Ordering::Release);
                 }
             }
 
-            let mut legacy_guard = self
-                .legacy_mutex_slot
-                .lock()
-                .map_err(|_| anyhow!("CrossAdapterBridge legacy_mutex_slot poisoned"))?;
             if legacy_guard.is_none() {
                 *legacy_guard = Some(Self::create_legacy_keyed_mutex_slot(
                     &self.src_dev,
@@ -2742,24 +2844,25 @@ impl CrossAdapterBridge {
                 )?);
             }
             let legacy = legacy_guard.as_ref().unwrap();
-            legacy
-                .src_mutex
-                .AcquireSync(0, 16)
-                .map_err(|e| anyhow!("CrossAdapterBridge src AcquireSync(0) failed: {e}"))?;
-            self.src_ctx.CopyResource(&legacy.src_tex, src_bgra);
-            self.src_ctx.Flush();
-            legacy
-                .src_mutex
-                .ReleaseSync(1)
-                .map_err(|e| anyhow!("CrossAdapterBridge src ReleaseSync(1) failed: {e}"))?;
-
-            legacy
-                .dst_mutex
-                .AcquireSync(1, 32)
-                .map_err(|e| anyhow!("CrossAdapterBridge dst AcquireSync(1) failed: {e}"))?;
-            let res = f(&legacy.dst_tex);
-            let _ = legacy.dst_mutex.ReleaseSync(0);
-            res
+            // Nested Result separates unknown ownership (retire both keyed views)
+            // from a consumer error after an otherwise successful release.
+            let transfer = (|| -> Result<Result<R>> {
+                Self::acquire_key(&legacy.src_mutex, 0, 16)?;
+                self.src_ctx.CopyResource(&legacy.src_tex, src_bgra);
+                self.src_ctx.Flush();
+                legacy.src_mutex.ReleaseSync(1)?;
+                Self::acquire_key(&legacy.dst_mutex, 1, 32)?;
+                let res = f(&legacy.dst_tex);
+                legacy.dst_mutex.ReleaseSync(0)?;
+                Ok(res)
+            })();
+            match transfer {
+                Ok(res) => res,
+                Err(e) => {
+                    *legacy_guard = None;
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -2767,6 +2870,130 @@ impl CrossAdapterBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fence_completion_and_keyed_wait_require_positive_evidence() {
+        assert!(!CrossAdapterBridge::fence_reached(4, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(5, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(6, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(u64::MAX, 5).is_err());
+        assert!(CrossAdapterBridge::keyed_mutex_owned(0));
+        for status in [0x80, 0x102, 1, -1] {
+            assert!(!CrossAdapterBridge::keyed_mutex_owned(status));
+        }
+    }
+
+    #[test]
+    fn actual_fence_and_keyed_mutex_timeouts_do_not_grant_ownership() -> Result<()> {
+        // Producer/consumer are local D3D devices. No desktop capture, media or network.
+        let src = crate::mf_h264::create_shared_video_d3d11_device()?;
+        let dst = crate::mf_h264::create_shared_video_d3d11_device()?;
+        unsafe {
+            let slot = CrossAdapterBridge::create_legacy_keyed_mutex_slot(src.device(), dst.device(), 32, 32)?;
+            assert!(CrossAdapterBridge::acquire_key(&slot.dst_mutex, 1, 0).is_err());
+            CrossAdapterBridge::acquire_key(&slot.src_mutex, 0, 50)?;
+            slot.src_mutex.ReleaseSync(1)?;
+            CrossAdapterBridge::acquire_key(&slot.dst_mutex, 1, 50)?;
+            slot.dst_mutex.ReleaseSync(0)?;
+
+            let dev: ID3D11Device5 = src.device().cast()?;
+            let ctx: ID3D11DeviceContext4 = src.device().GetImmediateContext()?.cast()?;
+            let mut fence: Option<ID3D11Fence> = None;
+            dev.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence)?;
+            let fence = fence.ok_or_else(|| anyhow!("test fence missing"))?;
+            assert!(CrossAdapterBridge::drain_fence(&fence, 1, 2).is_err());
+            ctx.Signal(&fence, 1)?;
+            ctx.Flush();
+            CrossAdapterBridge::drain_fence(&fence, 1, 2000)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_converter_rejects_unsynchronized_frames_and_recovers() -> Result<()> {
+        let gpu = GpuConverter::new(32, 32, 32, 32, None)?;
+        let pixels = vec![128u8; 32 * 32 * 4];
+        gpu.upload_desktop_bgra(&pixels, 32 * 4)?;
+        let known = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut expected = Vec::new();
+        gpu.readback_nv12_surface(&known, &mut expected)?;
+        let independent_source = gpu.clean_desktop_texture().clone();
+        let (ctx4, _) = gpu.fence.as_ref()
+            .ok_or_else(|| anyhow!("test requires D3D11 fences"))?;
+        unsafe {
+            // Reserve a local input fence, separate from the converter's own output timeline.
+            let dev: ID3D11Device5 = gpu.device().cast()?;
+            let mut input: Option<ID3D11Fence> = None;
+            dev.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut input)?;
+            let input = input.ok_or_else(|| anyhow!("missing local test input fence"))?;
+            gpu.wait_gpu_fence(&input, u64::MAX);
+            assert!(gpu.input_fence_failed.get());
+            assert!(!gpu.has_desktop_frame());
+            assert!(gpu.render_desktop_to_nv12_surface(None).is_err());
+            assert!(gpu.detect_frame_diff_64x36(&independent_source, DEFAULT_FRAME_DIFF_DEADBAND, false).is_err());
+            gpu.wait_gpu_fence(&input, 0);
+            assert!(gpu.input_fence_failed.get());
+            ctx4.Signal(&input, 1)?;
+            gpu.wait_gpu_fence(&input, 1);
+            assert!(!gpu.input_fence_failed.get());
+            // A queue wait makes subsequent work ordered, but does not fabricate a fresh frame.
+            assert!(!gpu.has_desktop_frame());
+            gpu.upload_desktop_bgra(&pixels, 32 * 4)?;
+            let out = gpu.render_desktop_to_nv12_surface(None)?;
+            let mut read = Vec::new();
+            gpu.readback_nv12_surface(&out, &mut read)?;
+            assert_eq!(read, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_converter_rejects_foreign_or_incompatible_textures() -> Result<()> {
+        let gpu = GpuConverter::new(32, 32, 32, 32, None)?;
+        let foreign = crate::mf_h264::create_shared_video_d3d11_device()?;
+        let make = |dev: &ID3D11Device, array: u32, mips: u32| -> Result<ID3D11Texture2D> {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: 32,
+                Height: 32,
+                MipLevels: mips,
+                ArraySize: array,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut t = None;
+            unsafe { dev.CreateTexture2D(&td, None, Some(&mut t))? };
+            t.ok_or_else(|| anyhow!("missing local fixture texture"))
+        };
+        let valid = make(gpu.device(), 1, 1)?;
+        let wrong_dev = make(foreign.device(), 1, 1)?;
+        let wrong_array = make(gpu.device(), 2, 1)?;
+        let wrong_mips = make(gpu.device(), 1, 2)?;
+        let pixels = vec![96u8; 32 * 32 * 4];
+        unsafe { gpu.context().UpdateSubresource(&valid, 0, None, pixels.as_ptr().cast(), 32 * 4, 0); }
+        gpu.upload_desktop_texture(&valid)?;
+        assert!(gpu.has_desktop_frame());
+        let frame = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut read = vec![17u8];
+        assert!(gpu.readback_nv12_surface(&valid, &mut read).is_err());
+        assert_eq!(read, [17u8]);
+        assert!(gpu.readback_nv12_surface_pipelined(&valid, &mut read, true).is_err());
+        assert_eq!(read, [17u8]);
+        gpu.readback_nv12_surface(&frame, &mut read)?;
+        assert_eq!(read.len(), 32 * 32 * 3 / 2);
+        for invalid in [&wrong_dev, &wrong_array, &wrong_mips] {
+            assert!(gpu.upload_desktop_texture(invalid).is_err());
+            assert!(!gpu.has_desktop_frame());
+            assert!(gpu.render_desktop_to_nv12_surface(None).is_err());
+            assert!(gpu.upload_desktop_texture_hdr_aware(invalid, 240.0).is_err());
+            assert!(gpu.detect_frame_diff_64x36(invalid, DEFAULT_FRAME_DIFF_DEADBAND, false).is_err());
+            gpu.upload_desktop_texture(&valid)?;
+            assert!(gpu.has_desktop_frame());
+        }
+        Ok(())
+    }
 
     #[test]
     fn gpu_conversion_preserves_range_color_and_scaling() -> Result<()> {
@@ -2793,6 +3020,58 @@ mod tests {
         }
         assert!(gpu.convert(&[0; 16], 640 * 4, &mut actual).is_err());
         assert!(gpu.convert(&vec![0; 640 * 480 * 4], 639 * 4, &mut actual).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_gpu_bt709_patterned_luma_matches_cpu_reference() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        // Intentionally 1:1: different resampling kernels must not be judged as
+        // color errors. The fixture uses only owned synthetic pixels and requires
+        // a D3D11 hardware device (no silent skip if unavailable).
+        let (w, h) = (256u32, 128u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, None)?;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let gray = if y < h / 2 {
+                    // Full 0..255 grayscale in both directions catches range,
+                    // gradient and row-order mistakes.
+                    if (y / 16) % 2 == 0 { x as u8 } else { (255 - x) as u8 }
+                } else {
+                    // Repeated one-pixel vertical/horizontal strokes on a
+                    // light background expose luma smearing or misalignment.
+                    let sx = x % 16;
+                    let sy = y % 16;
+                    if sx == 2 || sx == 10 || ((sy == 3 || sy == 8) && (2..=10).contains(&sx)) {
+                        16u8
+                    } else {
+                        239u8
+                    }
+                };
+                bgra.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        let mut expected = Vec::new();
+        crate::color::bgra_to_nv12_bt709(&bgra, w, h, (w * 4) as usize, w, h, &mut expected);
+        let mut actual = Vec::new();
+        gpu.convert(&bgra, (w * 4) as usize, &mut actual)?;
+        let y_len = (w * h) as usize;
+        assert_eq!(actual.len(), y_len * 3 / 2);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!((expected[0], expected[(w - 1) as usize]), (16, 235));
+        for (i, (&got, &want)) in actual[..y_len].iter().zip(&expected[..y_len]).enumerate() {
+            // Allow integer/hardware rounding differences, but not lost
+            // contrast, incorrect nominal range or displaced strokes.
+            assert!(got.abs_diff(want) <= 4,
+                "BT.709 luma mismatch at ({},{}): GPU={got} CPU={want}",
+                i % w as usize, i / w as usize);
+        }
+        assert!(expected[y_len..].iter().all(|&v| v == 128));
+        for (i, &got) in actual[y_len..].iter().enumerate() {
+            assert!(got.abs_diff(128) <= 4,
+                "neutral grayscale produced chroma at byte {i}: {got}");
+        }
         Ok(())
     }
 

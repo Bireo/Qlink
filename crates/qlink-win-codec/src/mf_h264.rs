@@ -2930,7 +2930,7 @@ mod tests {
 
     #[test]
     fn zero_copy_d3d11_surface_encode_roundtrip() {
-        crate::timer::disable_win11_timer_and_power_throttling();
+        let _timing = crate::timer::MediaTimingGuard::enter();
         let Ok(gpu) = crate::gpu_convert::GpuConverter::new(1920, 1080, 1920, 1080, None) else {
             println!("[ZERO-COPY] no D3D11 VideoProcessor available, skipping");
             return;

@@ -20,6 +20,8 @@ object CodecCapabilityProbe {
     const val CODEC_MASK_H264: Int = 1 shl 0
     const val CODEC_MASK_HEVC: Int = 1 shl 1
 
+    // Negotiation ceilings, not a measurement: the display ceiling and maximum
+    // coded size are independent. They do not promise real-time 4K at maxFps.
     data class ProbedVideoCaps(
         val codecMask: Int,
         val maxWidth: Int,
@@ -53,42 +55,50 @@ object CodecCapabilityProbe {
             codecMask = mask,
             maxWidth = capW,
             maxHeight = capH,
-            maxFps = maxFps.coerceIn(60, 165),
+            maxFps = displayRateCeiling(maxFps),
             hwHevcDecoderName = hwHevcName,
         )
     }
 
-    data class AdaptivePlaybackCaps(
-        val supported: Boolean,
-        val maxWidth: Int,
-        val maxHeight: Int,
-    )
+    internal fun displayRateCeiling(refresh: Int): Int =
+        (if (refresh > 0) refresh else 60).coerceIn(15, 165)
 
-    fun probeAdaptivePlayback(mime: String, codecName: String? = null): AdaptivePlaybackCaps {
-        return runCatching {
-            val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            val match = infos.firstOrNull { info ->
-                if (info.isEncoder) return@firstOrNull false
-                if (codecName != null) {
-                    info.name.equals(codecName, ignoreCase = true)
-                } else {
-                    val name = info.name
-                    val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
-                        name.startsWith("OMX.google.", ignoreCase = true) ||
-                        name.contains(".sw.", ignoreCase = true) ||
-                        name.endsWith(".secure", ignoreCase = true) ||
-                        name.contains(".secure.", ignoreCase = true)
-                    !isKnownSw && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-                }
-            } ?: return AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0)
-            val caps = match.getCapabilitiesForType(mime)
-                ?: return AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0)
-            val adaptive = caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)
-            val vc = caps.videoCapabilities
-            val maxW = vc?.supportedWidths?.upper ?: 3840
-            val maxH = vc?.supportedHeights?.upper ?: 2160
-            AdaptivePlaybackCaps(supported = adaptive, maxWidth = maxW, maxHeight = maxH)
-        }.getOrDefault(AdaptivePlaybackCaps(supported = false, maxWidth = 0, maxHeight = 0))
+    internal fun hardwareCandidateName(name: String, accelerated: Boolean?, softwareOnly: Boolean?): Boolean {
+        if (name.isBlank() || name.startsWith("c2.android.", true) || name.startsWith("OMX.google.", true) ||
+            name.contains(".sw.", true) || name.endsWith(".secure", true) || name.contains(".secure.", true)) {
+            return false
+        }
+        // API 26–28 do not expose these flags: the legacy name heuristic is
+        // compatibility evidence only, not proof of hardware throughput.
+        return accelerated != false && softwareOnly != true
+    }
+
+    private fun hardwareCaps(info: MediaCodecInfo, mime: String): MediaCodecInfo.CodecCapabilities? {
+        try {
+            if (info.isEncoder || info.supportedTypes.none { it.equals(mime, true) }) return null
+            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                hardwareCandidateName(info.name, info.isHardwareAccelerated, info.isSoftwareOnly)
+            } else {
+                hardwareCandidateName(info.name, null, null)
+            }
+            if (!ok) return null
+            return info.getCapabilitiesForType(mime)?.takeUnless {
+                it.isFeatureRequired(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback)
+            }
+        } catch (_: RuntimeException) {
+            // Failure for one vendor component must not hide all subsequent components.
+            return null
+        }
+    }
+
+    internal fun adaptiveBounds(info: MediaCodecInfo, mime: String, width: Int, height: Int, profile: Int): AdaptiveBounds? {
+        // Inspect the codec instance we actually configured, never a different
+        // decoder from the registry. Upper width and height are not a supported pair.
+        val caps = info.getCapabilitiesForType(mime) ?: return null
+        val video = caps.videoCapabilities ?: return null
+        return computeAdaptiveFormatBounds(width, height, profile,
+            caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback),
+            video.supportedWidths.upper, video.supportedHeights.upper, video::isSizeSupported)
     }
 
     fun supportsHardware4kDecode(
@@ -97,20 +107,11 @@ object CodecCapabilityProbe {
     ): Boolean {
         return runCatching {
             val infos = cachedInfos ?: MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            val targetMime = if (hwHevcName != null) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val mime = if (hwHevcName != null) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
             infos.any { info ->
-                if (info.isEncoder) return@any false
-                if (hwHevcName != null && !info.name.equals(hwHevcName, ignoreCase = true)) return@any false
-                val name = info.name
-                val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
-                    name.startsWith("OMX.google.", ignoreCase = true) ||
-                    name.contains(".sw.", ignoreCase = true) ||
-                    name.endsWith(".secure", ignoreCase = true) ||
-                    name.contains(".secure.", ignoreCase = true)
-                if (isKnownSw) return@any false
-                if (!info.supportedTypes.any { it.equals(targetMime, ignoreCase = true) }) return@any false
-                val vc = info.getCapabilitiesForType(targetMime)?.videoCapabilities ?: return@any false
-                vc.isSizeSupported(3840, 2160)
+                if (hwHevcName != null && !info.name.equals(hwHevcName, true)) return@any false
+                val caps = hardwareCaps(info, mime) ?: return@any false
+                try { caps.videoCapabilities?.isSizeSupported(3840, 2160) == true } catch (_: RuntimeException) { false }
             }
         }.getOrDefault(false)
     }
@@ -118,25 +119,7 @@ object CodecCapabilityProbe {
     fun findHardwareHevcDecoderName(cachedInfos: Array<MediaCodecInfo>? = null): String? {
         return runCatching {
             val infos = cachedInfos ?: MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            infos.firstOrNull { info ->
-                if (info.isEncoder) return@firstOrNull false
-                val supportsHevc = info.supportedTypes.any {
-                    it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
-                }
-                if (!supportsHevc) return@firstOrNull false
-                val name = info.name
-                val isKnownSw = name.startsWith("c2.android.", ignoreCase = true) ||
-                    name.startsWith("OMX.google.", ignoreCase = true) ||
-                    name.contains(".sw.", ignoreCase = true) ||
-                    name.endsWith(".secure", ignoreCase = true) ||
-                    name.contains(".secure.", ignoreCase = true)
-                if (isKnownSw) return@firstOrNull false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    info.isHardwareAccelerated && !info.isSoftwareOnly
-                } else {
-                    true
-                }
-            }?.name
+            infos.firstOrNull { hardwareCaps(it, MediaFormat.MIMETYPE_VIDEO_HEVC) != null }?.name
         }.getOrNull()
     }
 

@@ -1,7 +1,6 @@
 package io.qlink.viewer
 
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -284,32 +283,10 @@ class H264SurfaceDecoder(
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInput)
                 // Probe FEATURE_AdaptivePlayback and apply KEY_MAX_WIDTH/HEIGHT on BOTH
                 // PROFILE_HW_LOW_LATENCY and PROFILE_HW_COMPAT when supported; use exact (w, h) otherwise.
-                val adaptiveCaps = if (profile == PROFILE_SW_COMPAT) {
-                    CodecCapabilityProbe.AdaptivePlaybackCaps(false, w, h)
-                } else {
-                    runCatching {
-                        val caps = mc.codecInfo.getCapabilitiesForType(mime)
-                        val supported = caps?.isFeatureSupported(
-                            MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback,
-                        ) == true
-                        val vc = caps?.videoCapabilities
-                        CodecCapabilityProbe.AdaptivePlaybackCaps(
-                            supported = supported,
-                            maxWidth = vc?.supportedWidths?.upper ?: 3840,
-                            maxHeight = vc?.supportedHeights?.upper ?: 2160,
-                        )
-                    }.getOrElse {
-                        CodecCapabilityProbe.probeAdaptivePlayback(mime, runCatching { mc.name }.getOrNull())
-                    }
-                }
-                computeAdaptiveFormatBounds(
-                    width = w,
-                    height = h,
-                    profile = profile,
-                    adaptiveSupported = adaptiveCaps.supported,
-                    capMaxWidth = adaptiveCaps.maxWidth,
-                    capMaxHeight = adaptiveCaps.maxHeight,
-                )?.let { bounds ->
+                val adaptiveBounds = if (profile == PROFILE_SW_COMPAT) null else try {
+                    CodecCapabilityProbe.adaptiveBounds(mc.codecInfo, mime, w, h, profile)
+                } catch (_: RuntimeException) { null }
+                adaptiveBounds?.let { bounds ->
                     format.setInteger(MediaFormat.KEY_MAX_WIDTH, bounds.maxWidth)
                     format.setInteger(MediaFormat.KEY_MAX_HEIGHT, bounds.maxHeight)
                 }
@@ -344,7 +321,7 @@ class H264SurfaceDecoder(
                 }
                 mc.configure(format, surface, null, 0)
                 mc.start()
-                Log.i("QlinkDecoder", "Started decoder mime=$mime profile=$profile ${w}x${h} adaptive=${adaptiveCaps.supported}")
+                Log.i("QlinkDecoder", "Started decoder mime=$mime profile=$profile ${w}x${h} adaptive=${adaptiveBounds != null}")
                 return mc to profile
             } catch (e: Exception) {
                 Log.w("QlinkDecoder", "Decoder profile=$profile mime=$mime failed: ${e.message}")
@@ -1113,19 +1090,25 @@ internal fun computeAdaptiveFormatBounds(
     height: Int,
     profile: Int,
     adaptiveSupported: Boolean,
-    capMaxWidth: Int = 3840,
-    capMaxHeight: Int = 2160,
+    capMaxWidth: Int = 0,
+    capMaxHeight: Int = 0,
+    supportsPair: (Int, Int) -> Boolean = { _, _ -> false },
 ): AdaptiveBounds? {
-    if (!adaptiveSupported) return null
-    if (profile != PROFILE_HW_LOW_LATENCY && profile != PROFILE_HW_COMPAT) return null
-    val w = width.coerceIn(320, 4096)
-    val h = height.coerceIn(240, 4096)
-    val boundedW = if (capMaxWidth > 0) minOf(3840, maxOf(w, capMaxWidth)) else 3840
-    val boundedH = if (capMaxHeight > 0) minOf(2160, maxOf(h, capMaxHeight)) else 2160
-    return AdaptiveBounds(
-        maxWidth = maxOf(w, boundedW),
-        maxHeight = maxOf(h, boundedH),
-    )
+    if (!adaptiveSupported || (profile != PROFILE_HW_LOW_LATENCY && profile != PROFILE_HW_COMPAT)) return null
+    if (width <= 0 || height <= 0 || capMaxWidth < width || capMaxHeight < height) return null
+    val portrait = height > width
+    fun oriented(long: Int, short: Int) = if (portrait) AdaptiveBounds(short, long) else AdaptiveBounds(long, short)
+    val target = oriented(3840, 2160)
+    val limit = AdaptiveBounds(minOf(capMaxWidth, maxOf(width, target.maxWidth)),
+        minOf(capMaxHeight, maxOf(height, target.maxHeight)))
+    // Allocate only a pair that this exact decoder advertises. If the larger
+    // pair is invalid, keep adaptive playback at a verified smaller size;
+    // if the metadata is absent, omit the optional hints and configure normally.
+    return listOf(limit, oriented(2560, 1440), oriented(1920, 1080), oriented(1280, 720),
+        AdaptiveBounds(width, height)).distinct().firstOrNull { (w, h) ->
+        w in width..limit.maxWidth && h in height..limit.maxHeight &&
+            try { supportsPair(w, h) } catch (_: RuntimeException) { false }
+    }
 }
 
 internal data class CodecChunk(

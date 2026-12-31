@@ -223,7 +223,15 @@ jobs:
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::interaction_backlog_keeps_click_position_and_drag_sequence" 1 -Exact
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 13
-          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 9
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 11
+          # Phase4 local timing/ownership fixtures. Do not run GPU-required tests on cloud.
+          Invoke-ReviewedRustTests qlink-win-codec lib "timer::leases::tests::" 7
+          Invoke-ReviewedRustTests qlink-win-codec lib "gpu_convert::tests::fence_completion_and_keyed_wait_require_positive_evidence" 1 -Exact
+          Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once" 1 -Exact
+          Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::retired_presenter_never_retries_the_failed_mode" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::jitter_reorder_plays_every_chunk_without_relabeling_the_batch" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::no_output_decoder_input_does_not_retime_the_previous_picture" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::hud_never_substitutes_decode_or_receive_for_display_measurement" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::control_feedback_prefers_dxgi_displayed_then_submitted_then_decoded" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::pending_presents_confirm_once_and_expire_without_another_frame" 1 -Exact
@@ -364,7 +372,17 @@ jobs:
               "thirdNetworkInvalidatesSecondEvenForIdenticalTransport",
               "revalidationAndTransportChangeOnSameNetwork",
           }, f"Missing or unexpected network cases: {network_cases}"
-          assert len(cases) == 133 and len(cases) - len(audio_cases) - len(network_cases) == 118, f"Expected 118 frozen plus 6 audio and 9 network tests, got {len(cases)}"
+          codec_caps_cases = {name for cls, name in identities if cls == "io.qlink.viewer.CodecCapabilitiesPolicyTest"}
+          assert codec_caps_cases == {
+              "axisMaximaAreNotAValidPairWithoutDriverEvidence",
+              "supportsRotatedAndNonstandardInputWithoutShrinkingIt",
+              "missingOrContradictoryCapsOmitOptionalHints",
+              "errorOnOnePairDoesNotHideSupportedSmallerPair",
+              "softwareAndSecureCodecsNeverBecomeHardwareByVendorName",
+              "knownSlowDisplayNeverRoundedUpToSixty",
+          }, f"Missing or unexpected codec-capabilities cases: {codec_caps_cases}"
+          added = len(audio_cases) + len(network_cases) + len(codec_caps_cases)
+          assert len(cases) == 139 and len(cases) - added == 118, f"Expected 118 frozen plus 6 audio, 9 network and 6 codec tests, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY

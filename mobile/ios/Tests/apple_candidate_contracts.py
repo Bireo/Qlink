@@ -28,7 +28,7 @@ def main():
     # Only Apple-independent production declarations; a mock owner has no transport or secrets.
     def block(start, end):
         return s[s.index(start):s.index(end)]
-    source = "import Foundation\n" + block("struct RemoteDirEntry:", "struct RemoteDisplayInfo:")
+    source = "import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\n" + block("struct RemoteDirEntry:", "struct RemoteDisplayInfo:")
     source += block("struct RemoteDisplayInfo:", "struct StunProbeResult:")
     display_source = (src / "H264DisplayLayerView.swift").read_text(encoding="utf-8")
     source += display_source[display_source.index("struct SubmittedVideoReceipt:"):display_source.index("/// Zero-copy Apple VideoToolbox")]

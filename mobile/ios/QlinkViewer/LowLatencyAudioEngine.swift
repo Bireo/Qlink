@@ -344,16 +344,78 @@ private final class AudioRingBuffer {
     }
 }
 
+/// Non-render-thread ownership. PCM admission and the ordering of graph commands
+/// share one lock; a retiring graph has its own ring and can never drain new PCM.
+private final class AudioPlaybackAdmission {
+    let queue = DispatchQueue(label: "io.qlink.ios.audio", qos: .userInitiated)
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var ring: AudioRingBuffer?
+    private var startRequested = false
+    private var runningGeneration: UInt64?
+
+    func write(samples: [Int16], channels: Int, start: @escaping (UInt64, AudioRingBuffer) -> Void) {
+        guard !samples.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        let buffer: AudioRingBuffer
+        if let ring { buffer = ring } else {
+            buffer = AudioRingBuffer(sampleRate: 48_000)
+            ring = buffer
+        }
+        buffer.write(samples: samples, channels: channels)
+        guard !startRequested else { return }
+        startRequested = true
+        let epoch = generation
+        queue.async { start(epoch, buffer) }
+    }
+
+    func retire(_ teardown: @escaping () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        ring?.reset()
+        ring = nil
+        generation &+= 1
+        startRequested = false
+        runningGeneration = nil
+        // Always execute retirement, in FIFO order, before a replacement start.
+        queue.async { teardown() }
+    }
+
+    func isCurrent(_ epoch: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return generation == epoch
+    }
+
+    func completeStart(_ epoch: UInt64, success: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard generation == epoch else { return }
+        runningGeneration = success ? epoch : nil
+        startRequested = success
+    }
+
+    func enqueueCurrent(_ action: @escaping (UInt64) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        let epoch = generation
+        queue.async { action(epoch) }
+    }
+
+    /// Capture only a confirmed running generation; queued events from a retired
+    /// graph must be rejected again on the audio queue before touching its state.
+    func observeRunning(_ action: @escaping (UInt64) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard let epoch = runningGeneration else { return }
+        queue.async { action(epoch) }
+    }
+}
+
 /// Pull-based stereo PCM player with a preallocated, non-waiting render handoff.
 final class LowLatencyAudioEngine {
     private let engine = AVAudioEngine()
-    private let ring = AudioRingBuffer(sampleRate: 48_000)
+    private let admission = AudioPlaybackAdmission()
     private var sourceNode: AVAudioSourceNode?
-    private let audioQueue = DispatchQueue(label: "io.qlink.ios.audio", qos: .userInitiated)
-    private let stateLock = NSLock()
+    // The graph state below is audio-queue owned. Producers only touch admission.
+    private var activeRing: AudioRingBuffer?
+    private var activeGeneration: UInt64?
     private var started = false
-    private var starting = false
-    private var generation: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
     var isMicActiveProvider: (() -> Bool)?
 
@@ -368,15 +430,16 @@ final class LowLatencyAudioEngine {
             guard let self,
                   let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
-            self.audioQueue.async {
+            self.admission.observeRunning { epoch in
+                guard self.admission.isCurrent(epoch), self.activeGeneration == epoch else { return }
                 if type == .began {
                     if self.started {
                         self.engine.pause()
                     }
                 } else if type == .ended, self.started {
-                    self.ring.reset()
+                    self.activeRing?.reset()
                     try? AVAudioSession.sharedInstance().setActive(true)
-                    _ = try? self.engine.start()
+                    self.resumePlayback(epoch)
                 }
             }
         }
@@ -386,12 +449,12 @@ final class LowLatencyAudioEngine {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.audioQueue.async {
-                guard self.started else { return }
-                self.ring.reset()
+            self.admission.observeRunning { epoch in
+                guard self.admission.isCurrent(epoch), self.activeGeneration == epoch, self.started else { return }
+                self.activeRing?.reset()
                 if !self.engine.isRunning {
                     try? AVAudioSession.sharedInstance().setActive(true)
-                    _ = try? self.engine.start()
+                    self.resumePlayback(epoch)
                 }
             }
         }
@@ -402,14 +465,14 @@ final class LowLatencyAudioEngine {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.audioQueue.async {
-                guard self.started else { return }
-                self.ring.reset()
+            self.admission.observeRunning { epoch in
+                guard self.admission.isCurrent(epoch), self.activeGeneration == epoch, self.started else { return }
+                self.activeRing?.reset()
                 if !self.engine.isRunning {
                     #if os(iOS)
                     try? AVAudioSession.sharedInstance().setActive(true)
                     #endif
-                    _ = try? self.engine.start()
+                    self.resumePlayback(epoch)
                 }
             }
         }
@@ -426,60 +489,43 @@ final class LowLatencyAudioEngine {
         }
     }
 
-    /// Resets engine & ring buffer immediately when starting a new connection or reconnecting.
+    /// Silence the retired PCM ring now and serialize graph teardown before the next start.
     func resetForNewSession() {
-        ring.reset()
-        stateLock.lock()
-        generation &+= 1
-        let targetGen = generation
-        starting = false
-        stateLock.unlock()
-
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let stillCurrent = (self.generation == targetGen)
-            self.stateLock.unlock()
-            guard stillCurrent else { return }
-            if self.started {
-                self.engine.stop()
-                self.started = false
-            }
-            self.ring.reset()
+        admission.retire { [weak self] in
+            self?.stopGraph()
         }
     }
 
     /// Producers serialize with other producers, not the CoreAudio render loop.
     func writePcm(sampleRate: UInt32, channels: UInt16, samples: [Int16]) {
-        guard !samples.isEmpty else { return }
-        ring.write(samples: samples, channels: Int(channels))
-
-        stateLock.lock()
-        let needStart = !started && !starting
-        if needStart {
-            starting = true
-        }
-        let enqueueGen = generation
-        stateLock.unlock()
-
-        if needStart {
-            audioQueue.async { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let validGen = (self.generation == enqueueGen)
-                self.stateLock.unlock()
-                guard validGen else { return }
-                self.setupAndStartLocked(sampleRate: Double(sampleRate > 0 ? sampleRate : 48_000))
-                self.stateLock.lock()
-                if self.generation == enqueueGen {
-                    self.starting = false
-                }
-                self.stateLock.unlock()
-            }
+        admission.write(samples: samples, channels: Int(channels)) { [weak self] epoch, ring in
+            guard let self, self.admission.isCurrent(epoch) else { return }
+            self.setupAndStartLocked(sampleRate: Double(sampleRate > 0 ? sampleRate : 48_000), epoch: epoch, ring: ring)
         }
     }
 
-    private func setupAndStartLocked(sampleRate: Double) {
+    private func stopGraph() {
+        if let node = sourceNode {
+            engine.stop()
+            engine.detach(node)
+            sourceNode = nil
+        }
+        activeGeneration = nil
+        activeRing = nil
+        started = false
+    }
+
+    private func resumePlayback(_ epoch: UInt64) {
+        do {
+            if !engine.isRunning { try engine.start() }
+            started = true
+        } catch {
+            started = false
+        }
+        admission.completeStart(epoch, success: started)
+    }
+
+    private func setupAndStartLocked(sampleRate: Double, epoch: UInt64, ring: AudioRingBuffer) {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let micActive = isMicActiveProvider?() ?? false
@@ -495,10 +541,13 @@ final class LowLatencyAudioEngine {
         #endif
 
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
+            admission.completeStart(epoch, success: false)
             return
         }
+        guard admission.isCurrent(epoch) else { return }
+        if activeGeneration != epoch { stopGraph() }
         if sourceNode == nil {
-            let ringRef = self.ring
+            let ringRef = ring
             let node = AVAudioSourceNode(format: fmt) { _, _, frameCount, audioBufferList -> OSStatus in
                 let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
                 guard abl.count >= 1,
@@ -514,23 +563,20 @@ final class LowLatencyAudioEngine {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: fmt)
             sourceNode = node
+            activeGeneration = epoch
+            activeRing = ring
         }
-        do {
-            if !engine.isRunning {
-                try engine.start()
-            }
-            started = true
-        } catch {
-            started = false
-        }
+        guard admission.isCurrent(epoch) else { return }
+        resumePlayback(epoch)
     }
 
     /// Restores full-bandwidth `.playback` audio output after microphone capture stops.
     /// Pass `reactivate: false` when tearing down / disconnecting so iOS does not keep the audio
     /// session active unnecessarily and clears the orange microphone indicator immediately.
     func restorePlaybackCategoryIfNeeded(reactivate: Bool = true, preserveMovieMode: Bool = false) {
-        audioQueue.async { [weak self] in
+        admission.enqueueCurrent { [weak self] epoch in
             guard let self else { return }
+            guard !reactivate || self.admission.isCurrent(epoch) else { return }
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             let keepMovieMode = preserveMovieMode || session.mode == .moviePlayback
@@ -545,8 +591,8 @@ final class LowLatencyAudioEngine {
                 try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             }
             #endif
-            if reactivate && self.started && !self.engine.isRunning {
-                _ = try? self.engine.start()
+            if reactivate && self.started && self.activeGeneration == epoch && !self.engine.isRunning {
+                self.resumePlayback(epoch)
             }
         }
     }
@@ -555,12 +601,9 @@ final class LowLatencyAudioEngine {
     /// Explicitly leaves `.playAndRecord` without calling `setActive(true)` so iOS clears
     /// the lock-screen orange microphone dot immediately.
     func deactivateAudioSessionAfterMicStop() {
-        audioQueue.async { [weak self] in
+        admission.retire { [weak self] in
             guard let self else { return }
-            if self.started {
-                self.engine.stop()
-                self.started = false
-            }
+            self.stopGraph()
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
             if session.category == .playAndRecord || session.category == .record {

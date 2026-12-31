@@ -747,9 +747,15 @@ mod wasapi {
         }
 
         pub fn write_samples(&self, pcm: &[i16]) -> Result<()> {
+            self.write_samples_counted(pcm).map(|_| ())
+        }
+
+        /// Frames accepted by the WASAPI render buffer, not frames heard at the device.
+        /// A saturated buffer can accept a prefix or zero without an API failure.
+        pub fn write_samples_counted(&self, pcm: &[i16]) -> Result<u32> {
             let frames_wanted = (pcm.len() / 2) as u32;
             if frames_wanted == 0 {
-                return Ok(());
+                return Ok(0);
             }
             let gap = self.last_write_at.borrow().elapsed();
             *self.last_write_at.borrow_mut() = std::time::Instant::now();
@@ -784,7 +790,7 @@ mod wasapi {
                 let available = self.buffer_frames.saturating_sub(padding);
                 let to_write = frames_wanted.min(available);
                 if to_write == 0 {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let ptr = self.render.GetBuffer(to_write)?;
                 let n_frames = to_write as usize;
@@ -806,7 +812,7 @@ mod wasapi {
                     }
                 }
                 self.render.ReleaseBuffer(to_write, 0)?;
-                Ok(())
+                Ok(to_write)
             }
         }
     }
