@@ -155,7 +155,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-26-intel
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -171,7 +171,11 @@ jobs:
           sudo xcode-select -s "${XCODE_26}/Contents/Developer"
           xcodebuild -version
           swift --version
-          xcodebuild -showsdks | grep iphoneos
+          XCODE_VERSION="$(xcodebuild -version | awk '/^Xcode / {print $2}')"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          test "${XCODE_VERSION%%.*}" -ge 26
+          test "${IOS_SDK%%.*}" -ge 26
+          echo "Xcode $XCODE_VERSION / iphoneos$IOS_SDK"
       - name: Install XcodeGen
         run: |
           set -e
@@ -186,9 +190,9 @@ jobs:
       - name: Compile Rust Core & XCFramework for iOS (aarch64-apple-ios)
         run: |
           if [ "$QLINK_CHANNEL" = "dev" ]; then
-            cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
+            cargo build --locked --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
           else
-            cargo build --release --target aarch64-apple-ios -p qlink-mobile-ffi
+            cargo build --locked --release --target aarch64-apple-ios -p qlink-mobile-ffi
           fi
           mkdir -p mobile/ios/libs
           cp target/aarch64-apple-ios/release/libqlink_mobile_ffi.a mobile/ios/libs/
@@ -220,6 +224,7 @@ jobs:
           cp -R "build/Build/Products/Release-iphoneos/${IOS_SCHEME}.app" Payload/
           echo "=== Verifying iOS Bundle Integrity & iOS 26 SDK (${IOS_SCHEME}) ==="
           file "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}"
+          lipo "Payload/${IOS_SCHEME}.app/${IOS_SCHEME}" -verify_arch arm64
           ls -lh "Payload/${IOS_SCHEME}.app/Assets.car"
           PLIST_DUMP="$(plutil -p "Payload/${IOS_SCHEME}.app/Info.plist")"
           echo "$PLIST_DUMP" | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier|DTSDKName|DTPlatformVersion|UIDeviceFamily|UIRequiresFullScreen|UISupportedInterfaceOrientations|UIUserInterfaceStyle|CADisableMinimumFrameDurationOnPhone|NSCameraUsageDescription|NSLocalNetworkUsageDescription|NSMicrophoneUsageDescription"
@@ -257,13 +262,14 @@ jobs:
         run: brew install xcodegen
       - name: Build Universal macOS Rust XCFramework
         run: |
-          cargo build --release --target x86_64-apple-darwin -p qlink-mobile-ffi
-          cargo build --release --target aarch64-apple-darwin -p qlink-mobile-ffi
+          cargo build --locked --release --target x86_64-apple-darwin -p qlink-mobile-ffi
+          cargo build --locked --release --target aarch64-apple-darwin -p qlink-mobile-ffi
           mkdir -p /tmp/qlink-mac-uni
           lipo -create \
             target/x86_64-apple-darwin/release/libqlink_mobile_ffi.a \
             target/aarch64-apple-darwin/release/libqlink_mobile_ffi.a \
             -output /tmp/qlink-mac-uni/libqlink_mobile_ffi.a
+          lipo /tmp/qlink-mac-uni/libqlink_mobile_ffi.a -verify_arch arm64 x86_64
           cp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
           cp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
           rm -rf mobile/ios/QlinkCore.xcframework
@@ -285,6 +291,7 @@ jobs:
           codesign --force --deep --sign - --entitlements ../../apps/macos/QlinkMac.entitlements "$STAGE/Qlink.app"
           codesign --verify --deep --strict "$STAGE/Qlink.app"
           lipo -info "$STAGE/Qlink.app/Contents/MacOS/Qlink"
+          lipo "$STAGE/Qlink.app/Contents/MacOS/Qlink" -verify_arch arm64 x86_64
           ln -s /Applications "$STAGE/Applications"
           hdiutil create -volname "Qlink ${RELEASE_VER}" -srcfolder "$STAGE" -ov -format UDZO "../../${OUT_DMG}"
           shasum -a 256 "../../${OUT_DMG}" > "../../${OUT_DMG}.sha256"
@@ -313,10 +320,10 @@ jobs:
         shell: pwsh
         run: |
           if ($env:QLINK_CHANNEL -eq "dev") {
-            cargo build --release -p qlink-hub
-            cargo build --release -p qlink-host-win -p qlink-viewer-win --features dev-telemetry
+            cargo build --locked --release -p qlink-hub
+            cargo build --locked --release -p qlink-host-win -p qlink-viewer-win --features dev-telemetry
           } else {
-            cargo build --release --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
+            cargo build --locked --release --bin qlink-hub --bin qlink-host-win --bin qlink-viewer-win
           }
       - name: Build Desktop Frontend & Tauri Binary
         shell: pwsh
@@ -345,12 +352,12 @@ jobs:
           $isDev = ($env:QLINK_CHANNEL -eq "dev")
           Push-Location apps\installer
           if ($isDev) {
-            cargo build --release --bin qlink-setup-stub --bin qlink-sfx-packer
+            cargo build --locked --release --bin qlink-setup-stub --bin qlink-sfx-packer
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo build --release -p qlink-setup-ui --features dev-channel
+            cargo build --locked --release -p qlink-setup-ui --features dev-channel
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            cargo build --release --bin qlink-setup-stub --bin qlink-setup-ui --bin qlink-sfx-packer
+            cargo build --locked --release --bin qlink-setup-stub --bin qlink-setup-ui --bin qlink-sfx-packer
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Pop-Location
@@ -400,7 +407,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl --bin qlink-hub
+          cargo build --locked --release --target x86_64-unknown-linux-musl --bin qlink-hub
           cp target/x86_64-unknown-linux-musl/release/qlink-hub qlink-hub-linux-x64
           chmod +x qlink-hub-linux-x64
           file qlink-hub-linux-x64

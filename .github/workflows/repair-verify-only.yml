@@ -94,7 +94,11 @@ jobs:
           }
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
           Invoke-ReviewedRustTests qlink-proto lib "" 22
-          Invoke-ReviewedRustTests qlink-media lib "" 169
+          Invoke-ReviewedRustTests qlink-media lib "" 172
+          Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
+          Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 7
+          Invoke-ReviewedRustTests qlink-hub lib "update_tests::legacy_" 2
+          Invoke-ReviewedRustTests qlink-core lib "host::relay_negotiation_tests::host_registries_share_live_sessions_and_release_idle_identities" 1 -Exact
 
           # Exact, reviewed Phase2 transport/security tests. These use pure state
           # or localhost only; no public discovery, external relay or real Host.
@@ -244,17 +248,28 @@ jobs:
           }
           cargo build --locked --manifest-path src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $case = 'red_team_tests::trusted_update_manifest_native_gate_binds_signed_asset_and_rejects_legacy'
-          $run = & cargo test --locked --manifest-path src-tauri/Cargo.toml --lib $case -- --exact --test-threads=1 2>&1
-          $code = $LASTEXITCODE
-          $lines = $run | ForEach-Object { $_.ToString() }
-          $lines | Write-Host
-          if ($code -ne 0) { exit $code }
-          if (@($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) { throw 'Missing exact desktop signed-update test result' }
+          foreach ($case in @(
+            'red_team_tests::trusted_update_manifest_native_gate_binds_signed_asset_and_rejects_legacy',
+            'red_team_tests::update_display_never_switches_channels',
+            'red_team_tests::update_display_rejects_unofficial_or_unbound_artifacts',
+            'red_team_tests::update_display_uses_the_native_asset_and_official_download',
+            'red_team_tests::cancel_update_never_reactivates_an_old_download'
+          )) {
+            $run = & cargo test --locked --manifest-path src-tauri/Cargo.toml --lib $case -- --exact --test-threads=1 2>&1
+            $code = $LASTEXITCODE
+            $lines = $run | ForEach-Object { $_.ToString() }
+            $lines | Write-Host
+            if ($code -ne 0) { exit $code }
+            if (@($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;' }).Count -ne 1) { throw 'Missing exact desktop signed-update test result' }
+          }
           # No Tauri bundler, setup packer, service installer or executable launch.
       - name: QA guard tests
         shell: pwsh
         run: |
+          .\scripts\run-stress-suite.ps1 -ComplianceOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-strip-types --test deploy/cf-hub/test/release-redirect.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-android-release-signature.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-qlink-offline-smoke.py -v
@@ -336,7 +351,19 @@ jobs:
               "zeroProgressNeitherStartsPlaybackNorHoldsFailedTrackForever",
               "malformedFramesCannotPrimeOrReachHardware",
           }, f"Missing or unexpected audio cases: {audio_cases}"
-          assert len(cases) == 124 and len(cases) - len(audio_cases) == 118, f"Expected 118 frozen plus 6 audio tests, got {len(cases)}"
+          network_cases = {name for cls, name in identities if cls == "io.qlink.viewer.DefaultNetworkStateTest"}
+          assert network_cases == {
+              "initialDeliveryAndRepeatsDoNotReconnect",
+              "firstUsableRouteAfterOfflineStartNotifiesOnce",
+              "initialRouteWithoutInternetCanRecoverWithSameId",
+              "lateLossOrCapabilitiesCannotDisplaceReplacement",
+              "validationSupersedesFallbackAndRepeatsKeepTheOriginalTimer",
+              "fallbackAndLaterValidationNotifyOnlyOnce",
+              "offlineAndLostCancelTimersAndRecoverySignalsOnce",
+              "thirdNetworkInvalidatesSecondEvenForIdenticalTransport",
+              "revalidationAndTransportChangeOnSameNetwork",
+          }, f"Missing or unexpected network cases: {network_cases}"
+          assert len(cases) == 133 and len(cases) - len(audio_cases) - len(network_cases) == 118, f"Expected 118 frozen plus 6 audio and 9 network tests, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY

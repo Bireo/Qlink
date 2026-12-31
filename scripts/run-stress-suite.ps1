@@ -12,10 +12,11 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $scriptDir
 Set-Location $repoRoot
 
-. .\scripts\dev-env.ps1
-
-$resultsRoot = Join-Path $repoRoot "results"
-New-Item -ItemType Directory -Force -Path $resultsRoot | Out-Null
+if (-not $ComplianceOnly) {
+    . .\scripts\dev-env.ps1
+    $resultsRoot = Join-Path $repoRoot "results"
+    New-Item -ItemType Directory -Force -Path $resultsRoot | Out-Null
+}
 
 $suiteStart = Get-Date
 $phaseLog = @()
@@ -40,54 +41,24 @@ function Run-ComplianceDeadRulesCheck {
         }
         foreach ($f in $files) {
             $relPath = ($f.FullName.Substring($repoRoot.Length + 1) -replace '\\', '/')
-            $lines = Get-Content -Path $f.FullName -Encoding UTF8
+            $lines = @(Get-Content -LiteralPath $f.FullName -Encoding UTF8)
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = $lines[$i]
-                # 排除 DesktopOverlays.tsx 中的 /downloads/ 防御性拦截过滤语句
-                if ($relPath -eq "apps/desktop/src/components/DesktopOverlays.tsx" -and $line -match 'rawPrimary\.includes\("/downloads/"\)') {
-                    continue
-                }
-                # 排除 deploy/nginx-hub-qlinkapp.conf 中合法的 302 重定向到 GitHub Releases
-                if ($relPath -eq "deploy/nginx-hub-qlinkapp.conf" -and $line -match 'rewrite\s+\^/downloads/\(\.\+\)\$\s+https://github\.com/Bireo/Qlink/releases/latest/download/\$1\s+redirect;') {
-                    continue
-                }
                 foreach ($m in $urlRegex.Matches($line)) {
                     $u = $m.Value
                     if ($u -match '^https?://(127\.0\.0\.1|localhost)(:|/|$)') { continue }
                     if ($u -notmatch '^https://github\.com/Bireo/Qlink/releases/') {
-                        $violations.Add("${relPath}:$($i + 1): disallowed installer/update URL '$u'")
+                        $violations.Add("${relPath}:$($i + 1): disallowed installer/update URL")
                     }
                 }
             }
         }
     }
 
-    # 校验 deploy/nginx-hub-qlinkapp.conf 存在 302 重定向且 DesktopOverlays.tsx 保留防御拦截
-    $nginxPath = Join-Path $repoRoot "deploy/nginx-hub-qlinkapp.conf"
-    if (Test-Path $nginxPath) {
-        $nginxRaw = Get-Content -Raw -Path $nginxPath -Encoding UTF8
-        if ($nginxRaw -notmatch 'location\s+\^~\s+/downloads/\s*\{[\s\S]*?https://github\.com/Bireo/Qlink/releases/latest/download/\$1\s+redirect;') {
-            $violations.Add("deploy/nginx-hub-qlinkapp.conf: missing /downloads/ 302 redirect to GitHub Releases")
-        }
-    }
-    $overlaysPath = Join-Path $repoRoot "apps/desktop/src/components/DesktopOverlays.tsx"
-    if (Test-Path $overlaysPath) {
-        $overlaysRaw = Get-Content -Raw -Path $overlaysPath -Encoding UTF8
-        if ($overlaysRaw -notmatch 'rawPrimary\.includes\("/downloads/"\)') {
-            $violations.Add("apps/desktop/src/components/DesktopOverlays.tsx: missing /downloads/ defensive filter")
-        }
-    }
-
-    # 校验 AGENTS.md Dead Rule 3 跨平台守卫 (.github/workflows/release-all.yml)
-    $wfPath = Join-Path $repoRoot ".github/workflows/release-all.yml"
-    if (Test-Path $wfPath) {
-        $wfRaw = Get-Content -Raw -Path $wfPath -Encoding UTF8
-        if ($wfRaw -notmatch 'runs-on:\s*macos-26' -or $wfRaw -notmatch 'iphoneos2\[6-9\]') {
-            $violations.Add(".github/workflows/release-all.yml: missing iOS Xcode 26+ Liquid Glass guard")
-        }
-        if ($wfRaw -notmatch 'ARCHS="arm64 x86_64"') {
-            $violations.Add(".github/workflows/release-all.yml: missing macOS Universal (arm64 x86_64) guard")
-        }
+    # Check the code that actually owns each download and the build and server templates.
+    & python -B (Join-Path $repoRoot "scripts/check-release-sources.py")
+    if ($LASTEXITCODE -ne 0) {
+        $violations.Add("Release source, redirect or build check failed")
     }
 
     $sw.Stop()
