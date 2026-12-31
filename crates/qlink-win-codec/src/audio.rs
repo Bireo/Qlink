@@ -695,12 +695,44 @@ mod wasapi {
         }
     }
 
+    // These output interfaces and the associated COM count belong to the opening thread.
+    struct PlaybackApartment<F: FnOnce()> {
+        release: Option<F>,
+        _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl<F: FnOnce()> PlaybackApartment<F> {
+        fn from_init(hr: windows::core::HRESULT, release: F) -> Result<Self> {
+            let release = if hr.is_ok() {
+                Some(release) // Both S_OK and S_FALSE increment this thread's count.
+            } else if hr == RPC_E_CHANGED_MODE {
+                None // Preserve the existing apartment; we acquired no count.
+            } else {
+                return Err(anyhow!("CoInitializeEx failed: {hr:?}"));
+            };
+            Ok(Self {
+                release,
+                _thread: std::marker::PhantomData,
+            })
+        }
+    }
+
+    impl<F: FnOnce()> Drop for PlaybackApartment<F> {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                release();
+            }
+        }
+    }
+
     pub struct WasapiPlayer {
         client: IAudioClient,
         render: IAudioRenderClient,
         buffer_frames: u32,
         is_float: bool,
         last_write_at: RefCell<std::time::Instant>,
+        // Fields drop in declaration order: release the interfaces before COM.
+        _apartment: PlaybackApartment<fn()>,
     }
 
     impl WasapiPlayer {
@@ -714,7 +746,11 @@ mod wasapi {
 
         pub fn open() -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                // Early returns also drop locally acquired interfaces before COM.
+                let apartment = PlaybackApartment::<fn()>::from_init(
+                    CoInitializeEx(None, COINIT_MULTITHREADED),
+                    || CoUninitialize(),
+                )?;
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -749,6 +785,7 @@ mod wasapi {
                     buffer_frames,
                     is_float,
                     last_write_at: RefCell::new(std::time::Instant::now()),
+                    _apartment: apartment,
                 })
             }
         }
@@ -835,6 +872,44 @@ mod wasapi {
             unsafe {
                 let _ = self.client.Stop();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod playback_apartment_tests {
+        use super::*;
+        use std::cell::Cell;
+        use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
+
+        #[test]
+        fn playback_apartment_balances_only_successful_initializations() {
+            for (status, ok, releases) in [
+                (S_OK, true, 1),
+                (S_FALSE, true, 1),
+                (RPC_E_CHANGED_MODE, true, 0),
+                (E_FAIL, false, 0),
+            ] {
+                let count = Cell::new(0);
+                let guard = PlaybackApartment::from_init(status, || count.set(count.get() + 1));
+                assert_eq!(guard.is_ok(), ok);
+                assert_eq!(count.get(), 0);
+                drop(guard);
+                assert_eq!(count.get(), releases);
+            }
+        }
+
+        #[test]
+        fn playback_apartment_balances_each_failed_open_on_retry() {
+            let count = Cell::new(0);
+            for _ in 0..32 {
+                let open = || -> Result<()> {
+                    let _guard =
+                        PlaybackApartment::from_init(S_FALSE, || count.set(count.get() + 1))?;
+                    Err(anyhow!("synthetic render initialization failure"))
+                };
+                assert!(open().is_err());
+            }
+            assert_eq!(count.get(), 32);
         }
     }
 

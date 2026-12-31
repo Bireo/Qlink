@@ -2,8 +2,13 @@
   try {
     var search = window.location.search || "";
     var isUpdater = search.indexOf("mode=updater") !== -1;
-    var raw = localStorage.getItem("qlink_prefs_v5");
-    var pref = raw ? JSON.parse(raw).theme : "system";
+    var pref = "system";
+    try {
+      var raw = localStorage.getItem("qlink_prefs_v5");
+      if (raw) pref = JSON.parse(raw).theme;
+    } catch (_) {
+      // Unavailable or unreadable preferences must not suppress window setup.
+    }
     var dark =
       search.indexOf("theme=dark") !== -1 ||
       (search.indexOf("theme=light") === -1 &&
