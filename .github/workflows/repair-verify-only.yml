@@ -479,13 +479,14 @@ jobs:
           set -euo pipefail
           for selector in scoped_file::tests:: file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation; do
             expected=11
-            args=()
+            # Keep the array nonempty for macOS system Bash with nounset.
+            args=(--test-threads=1)
             if [[ "$selector" == file_transfer::* ]]; then expected=1; args+=(--exact); fi
             output="$(cargo test --locked -p qlink-tools --lib "$selector" -- --list "${args[@]}")"
             printf '%s\n' "$output"
             count="$(grep -Ec '^.+: test$' <<< "$output")"
             test "$count" = "$expected"
-            cargo test --locked -p qlink-tools --lib "$selector" -- --test-threads=1 "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
+            cargo test --locked -p qlink-tools --lib "$selector" -- "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
             grep -Eq "^test result: ok\. $expected passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/qlink-scoped-$expected.log"
           done
       - name: Link universal native core and compile application and test target

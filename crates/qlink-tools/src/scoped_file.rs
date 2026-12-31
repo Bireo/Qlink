@@ -585,7 +585,8 @@ mod platform {
             let e = io::Error::last_os_error();
             if e.raw_os_error() != Some(libc::ENOSYS) { return Err(e); }
         }
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode) };
+        // Explicit C variadic integer promotion; Darwin mode_t is narrower than int.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, mode as libc::c_uint) };
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
     }
     fn ensure_type(file: File, directory: Option<bool>) -> io::Result<File> {
