@@ -265,7 +265,8 @@ pub struct FecOutput {
     pub confirmed_lost_shards: u32,
     /// Subset of confirmed_lost_shards belonging to expired frames.
     pub expired_missing_shards: u32,
-    /// Observations evicted under pressure before the grace period elapsed.
+    /// Observations evicted early under pressure or spanning a path change.
+    /// These cannot be reliably attributed to the current path.
     pub unverified_shards: u32,
     /// Frame-number gaps without enough metadata to count source shards.
     pub unknown_frame_gaps: u32,
@@ -422,11 +423,18 @@ impl FecDecoder {
         candidate != baseline && candidate.wrapping_sub(baseline) < 0x8000_0000
     }
 
-    /// Updates the reorder grace window and R9 NACK time-budget gate from live QUIC RTT so cross-network
-    /// P2P/5G jitter never triggers spurious reference-chain breaks or wasteful high-RTT P-frame NACKs.
+    /// Hold back time for decode and display when scheduling repair requests.
     pub fn set_output_reserve_ms(&mut self, ms: f64) {
         self.output_reserve_ms = if ms.is_finite() { ms.clamp(0.0, 40.0) } else { 0.0 };
     }
+
+    /// Start a fresh network accounting interval. Keep assemblies, reference
+    /// state and reorder grace intact, including repairs already in flight.
+    pub fn on_network_path_change(&mut self, now: Instant) {
+        self.loss.change_path(now);
+    }
+
+    /// Update reorder grace and NACK timing from live QUIC RTT.
     pub fn set_rtt_ms(&mut self, rtt_ms: f64) {
         if rtt_ms.is_finite() && rtt_ms >= 0.0 {
             self.rtt_ms = rtt_ms;
@@ -1035,6 +1043,7 @@ impl FecDecoder {
         }
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
+            let first_seen = assembly.created_at;
             let missing_data: Vec<usize> = if assembly.data.len() < k {
                 assembly.data.missing(k).collect()
             } else {
@@ -1042,7 +1051,7 @@ impl FecDecoder {
             };
             if let Some((frame, recovered_shards)) = self.finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
-                self.loss.check_later(frame.frame_id, missing_data, false, now, &mut out);
+                self.loss.check_later(frame.frame_id, missing_data, false, first_seen, now, &mut out);
 
                 if frame.keyframe {
                     // A completed keyframe resets the decode chain cleanly: discard superseded older pending/deferred frames
@@ -1289,12 +1298,12 @@ impl FecDecoder {
                             .filter(|i| !frame.received_source_shards.contains(i))
                             .map(usize::from)
                             .collect();
-                        self.loss.check_later(id, missing, true, now, &mut out);
+                        self.loss.check_later(id, missing, true, frame.created_at, now, &mut out);
                     }
                     any_rlnc_expired = true;
                 } else if let Some(frame) = self.pending.remove(&id) {
                     let missing = frame.data.missing(usize::from(frame.meta.data_shards)).collect();
-                    self.loss.check_later(id, missing, true, now, &mut out);
+                    self.loss.check_later(id, missing, true, frame.created_at, now, &mut out);
                 }
                 out.dropped_frames += 1;
                 if max_expired_id.is_none_or(|prev| Self::is_frame_id_newer(id, prev)) {
@@ -1619,9 +1628,9 @@ impl FecDecoder {
 
         // Collect all newly solved RLNC frames in ascending frame_id order.
         let completed_list = self.rlnc.take_ready_frames(now);
-        for (frame, missing_data, recovered_shards) in completed_list {
-            out.fec_recovered_shards += recovered_shards;
-            self.loss.check_later(frame.frame_id, missing_data, false, now, &mut out);
+        for (frame, missing_data, first_seen) in completed_list {
+            out.fec_recovered_shards += missing_data.len() as u32;
+            self.loss.check_later(frame.frame_id, missing_data, false, first_seen, now, &mut out);
 
             if frame.keyframe {
                 let obsolete_rs: Vec<u32> = self
@@ -2818,7 +2827,7 @@ impl SlidingRlncDecoder {
         true
     }
 
-    fn take_ready_frames(&mut self, now: Instant) -> Vec<(ReconstructedFrame, Vec<usize>, u32)> {
+    fn take_ready_frames(&mut self, now: Instant) -> Vec<(ReconstructedFrame, Vec<usize>, Instant)> {
         let mut ready_ids: Vec<u32> = self
             .frames
             .iter()
@@ -2914,7 +2923,7 @@ impl SlidingRlncDecoder {
                     fec_span_ms,
                 },
                 missing_data,
-                recovered_shards,
+                meta.created_at,
             ));
         }
         if !out.is_empty() || (self.frames.is_empty() && self.pivots.len() > MAX_RLNC_WINDOW + 1) {

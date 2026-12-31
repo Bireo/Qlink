@@ -2725,31 +2725,43 @@ impl ViewerSession {
             }
             let mono_origin = Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(10));
-            let mut last_fb = Instant::now();
             let mut recovery = qlink_media::feedback::ReferenceRecovery::default();
             let mut last_frame_rx_at = Instant::now();
             let mut last_video_rx_at = Instant::now();
             let mut got_first_keyframe = false;
-            let mut rx_pkts: u32 = 0;
-            let mut rx_packets_delta: u32 = 0;
-            let mut rx_bytes_delta: u64 = 0;
-            let mut fec_rec: u32 = 0;
-            let mut confirmed_fec_lost: u32 = 0;
-            let mut shard_totals = ShardTotals::default();
-            // Strictly separated 3-domain telemetry counters (never mix local drops into network loss):
-            let mut dependency_drops = 0u32;
-            let mut net_dropped_frames: u32 = 0;
-            let mut local_dropped_frames: u32 = 0;
-            let mut frames_in_window: u32 = 0;
             let mut last_frame_id: u32 = 0;
-            // 1.0s time-bounded sliding window: (elapsed_ms, rx_frames, net_dropped_frames, rx_shards, est_lost_shards)
-            let mut win_1s: std::collections::VecDeque<(u32, u32, u32, u32, u32)> =
-                std::collections::VecDeque::with_capacity(48);
+            let mut feedback = reception::FeedbackWindow::new(dg_mux.path_epoch(), Instant::now());
             let mut delay_grad = qlink_media::telemetry::DelayGradientEstimator::default();
-            let mut last_seen_path_epoch = dg_mux.path_epoch();
-            let init_path = dg_conn.stats().path;
-            let mut prev_lost_pkts: u64 = init_path.lost_packets;
-            let mut prev_sent_pkts: u64 = init_path.sent_packets;
+            // Both local relay rescue and peer-driven switches enter here.
+            // Only unilateral rescue already reset the congestion controller.
+            let sync_path = |feedback: &mut reception::FeedbackWindow,
+                             decoder: &mut FecDecoder,
+                             gradient: &mut qlink_media::telemetry::DelayGradientEstimator,
+                             controller_reset: bool| {
+                let epoch = dg_mux.path_epoch();
+                if epoch == feedback.epoch {
+                    return;
+                }
+                let now = Instant::now();
+                feedback.switch(epoch, now);
+                decoder.on_network_path_change(now);
+                gradient.reset();
+                if let Ok(mut tracker) = dg_latency.lock() {
+                    tracker.reset_network_path();
+                }
+                if let Ok(mut nm) = dg_net_metrics.lock() {
+                    *nm = ViewerNetMetrics {
+                        shard_totals: feedback.totals,
+                        present_fps: nm.present_fps,
+                        frame_rates: nm.frame_rates,
+                        ..Default::default()
+                    };
+                }
+                if !controller_reset {
+                    dg_cc_bridge.bump_epoch();
+                    let _ = dg_mux.refresh_transmit_segments();
+                }
+            };
 
             // RTT-aware IDR recovery cooldown: ultra-fast (80ms) on LAN, storm-safe (120..650ms)
             // on high-RTT WAN/Relay so we never fire a second IDR while the first is still in flight.
@@ -2779,9 +2791,8 @@ impl ViewerSession {
                             });
                             continue;
                         }
-                        rx_pkts = rx_pkts.saturating_add(1);
-                        rx_packets_delta = rx_packets_delta.saturating_add(1);
-                        rx_bytes_delta = rx_bytes_delta.saturating_add(bytes.len() as u64);
+                        sync_path(&mut feedback, &mut decoder, &mut delay_grad, false);
+                        feedback.current.received(bytes.len());
                         last_video_rx_at = Instant::now();
                         let send_ts_opt = if bytes.len() >= 32
                             && bytes[0] == qlink_proto::media::MEDIA_VIDEO_SHARD_V2
@@ -2805,7 +2816,7 @@ impl ViewerSession {
                             delay_grad.observe_packet(send_ts_ms_low, recv_mono_low, Instant::now());
                         }
                         let out = decoder.push_datagram(bytes, Instant::now());
-                        shard_totals.observe(&out);
+                        feedback.observe(&out);
                         // Phase 2.1 + P4: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs
                         // (and mirror over `0x06` BGP Assist when Direct P2P/4G is degraded so Host
                         // retransmits up to 2x faster on cross-ISP/4G links!).
@@ -2816,17 +2827,12 @@ impl ViewerSession {
                             }
                             let _ = dg_conn.send_datagram(encoded);
                         }
-                        fec_rec = fec_rec.saturating_add(out.fec_recovered_shards);
-                        confirmed_fec_lost = confirmed_fec_lost.saturating_add(out.confirmed_lost_shards);
-                        dependency_drops = dependency_drops.saturating_add(out.dependency_drops);
-                            net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames.saturating_sub(out.dependency_drops));
                         if out.intra_refresh_converged { recovery.restored(); }
                         if out.need_idr { recovery.lost(); }
                         for frame in out.completed {
                             last_frame_rx_at = Instant::now();
                             let restores = frame.keyframe || (frame.flags & qlink_proto::media::FLAG_LTR_RECOVERY) != 0;
                             last_frame_id = frame.frame_id;
-                            frames_in_window += 1;
                             {
                                 let recv_mono_low = (mono_origin.elapsed().as_millis() & 0xFFFF) as u16;
                                 let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
@@ -2860,17 +2866,18 @@ impl ViewerSession {
                                 qlink_media::pipeline::PushOutcome::Overflow => {
                                     got_first_keyframe = false;
                                     recovery.lost();
-                                    local_dropped_frames = local_dropped_frames.saturating_add(1);
+                                    feedback.current.local_drops = feedback.current.local_drops.saturating_add(1);
                                 }
                             }
                         }
                     }
                     _ = tick.tick() => {
+                        sync_path(&mut feedback, &mut decoder, &mut delay_grad, false);
                         dg_mux.observe_authenticated_quic_progress(&dg_conn.stats());
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         decoder.set_ltr_enabled(viewer_ltr_enabled());
                         let out = decoder.expire(Instant::now());
-                        shard_totals.observe(&out);
+                        feedback.observe(&out);
                         for nack in out.nack_requests {
                             let encoded = nack.encode();
                             if let Some(ref assist) = dg_assist {
@@ -2889,12 +2896,7 @@ impl ViewerSession {
                             Some(dg_cc_bridge.as_ref()),
                         ) {
                             MigrationAction::UnilateralRelayRescue { relay, epoch } => {
-                                win_1s.clear();
-                                delay_grad.reset();
-                                if let Ok(mut tracker) = dg_latency.lock() {
-                                    tracker.reset_network_path();
-                                }
-                                last_seen_path_epoch = dg_mux.path_epoch();
+                                sync_path(&mut feedback, &mut decoder, &mut delay_grad, true);
                                 if stability_guard().record_instability(&dg_target_id) {
                                     migration_ctrl.set_config(PathMigrationConfig::safe_plan1());
                                     tracing::warn!(
@@ -2928,16 +2930,12 @@ impl ViewerSession {
                             }
                             _ => {}
                         }
-                        confirmed_fec_lost = confirmed_fec_lost.saturating_add(out.confirmed_lost_shards);
-                        dependency_drops = dependency_drops.saturating_add(out.dependency_drops);
-                            net_dropped_frames = net_dropped_frames.saturating_add(out.dropped_frames.saturating_sub(out.dependency_drops));
                         if out.intra_refresh_converged { recovery.restored(); }
                         if out.need_idr { recovery.lost(); }
                         for frame in out.completed {
                             last_frame_rx_at = Instant::now();
                             let restores = frame.keyframe || (frame.flags & qlink_proto::media::FLAG_LTR_RECOVERY) != 0;
                             last_frame_id = frame.frame_id;
-                            frames_in_window += 1;
                             let keyframe = frame.keyframe;
                             match video_tx.push(frame, keyframe) {
                                 qlink_media::pipeline::PushOutcome::Closed => return,
@@ -2952,7 +2950,7 @@ impl ViewerSession {
                                 qlink_media::pipeline::PushOutcome::Overflow => {
                                     got_first_keyframe = false;
                                     recovery.lost();
-                                    local_dropped_frames = local_dropped_frames.saturating_add(1);
+                                    feedback.current.local_drops = feedback.current.local_drops.saturating_add(1);
                                 }
                             }
                         }
@@ -2973,30 +2971,9 @@ impl ViewerSession {
                                 assist.mirror_idr_if_active(last_frame_id);
                             }
                         }
-                        let cur_path_epoch = dg_mux.path_epoch();
-                        if cur_path_epoch != last_seen_path_epoch {
-                            win_1s.clear();
-                            rx_pkts = 0;
-                            rx_packets_delta = 0;
-                            rx_bytes_delta = 0;
-                            fec_rec = 0;
-                            confirmed_fec_lost = 0;
-                            dependency_drops = 0;
-                            net_dropped_frames = 0;
-                            local_dropped_frames = 0;
-                            frames_in_window = 0;
-                            last_fb = Instant::now();
-                            delay_grad.reset();
-                            if let Ok(mut tracker) = dg_latency.lock() {
-                                tracker.reset_network_path();
-                            }
-                            dg_cc_bridge.bump_epoch();
-                            let _ = dg_mux.refresh_transmit_segments();
-                            last_seen_path_epoch = cur_path_epoch;
-                        }
-                        let fb_elapsed = last_fb.elapsed();
-                        let video_active = frames_in_window > 0
-                            || rx_packets_delta > 0
+                        let fb_elapsed = feedback.since.elapsed();
+                        let video_active = feedback.current.frames > 0
+                            || feedback.current.packets > 0
                             || last_video_rx_at.elapsed() < Duration::from_secs(2);
                         let fb_interval_ms: u64 = if video_active {
                             if cur_rtt_ms.is_finite() && cur_rtt_ms > 0.0 {
@@ -3008,68 +2985,17 @@ impl ViewerSession {
                             200
                         };
                         if fb_elapsed >= Duration::from_millis(fb_interval_ms) {
-                            let dt_ms = (fb_elapsed.as_millis() as u32).clamp(15, 2000);
+                            // Send deltas and rolling loss for the same route. A full
+                            // second of samples keeps short feedback intervals useful
+                            // even when an individual report contains very few shards.
                             let rtt_ms = dg_conn.rtt().as_secs_f32() * 1000.0;
-                            let qpath = dg_conn.stats().path;
-                            let _ = qpath.lost_packets.saturating_sub(prev_lost_pkts);
-                            let _ = qpath.sent_packets.saturating_sub(prev_sent_pkts);
-                            prev_lost_pkts = qpath.lost_packets;
-                            prev_sent_pkts = qpath.sent_packets;
-                            // Measure TRUE Host->Viewer downlink confirmed shard & frame loss over an
-                            // actual 1000ms sliding window regardless of 25-50ms vs 200ms cadence.
-                            // A lost frame can break its entire reference chain. Only confirmed
-                            // missing shards are network loss, never multiply dependent frames.
-                            let est_lost_shards = confirmed_fec_lost;
-                            win_1s.push_back((
-                                dt_ms,
-                                frames_in_window,
-                                net_dropped_frames,
-                                rx_pkts,
-                                est_lost_shards,
-                            ));
-                            let mut total_win_ms: u32 = win_1s.iter().map(|x| x.0).sum();
-                            while win_1s.len() > 1
-                                && total_win_ms.saturating_sub(win_1s.front().map_or(0, |x| x.0)) >= 1000
-                            {
-                                if let Some(old) = win_1s.pop_front() {
-                                    total_win_ms = total_win_ms.saturating_sub(old.0);
-                                }
-                            }
-                            let (sum_ms, sum_frames, sum_net_drop, sum_rx_shards, sum_lost_shards) =
-                                win_1s.iter().fold((0u32, 0u32, 0u32, 0u32, 0u32), |acc, x| {
-                                    (
-                                        acc.0.saturating_add(x.0),
-                                        acc.1.saturating_add(x.1),
-                                        acc.2.saturating_add(x.2),
-                                        acc.3.saturating_add(x.3),
-                                        acc.4.saturating_add(x.4),
-                                    )
-                                });
-                            // Measure TRUE shard-level downlink packet loss strictly separately
-                            // from frame-level `fec_unrecoverable_frames` (never amplify 1% shard
-                            // drops into 13-23% synthetic N/30 transport loss during low-FPS stalls!).
-                            let total_frames_1s = sum_frames.saturating_add(sum_net_drop);
-                            let total_dl_shards_1s = sum_rx_shards.saturating_add(sum_lost_shards);
-                            let transport_loss_percent = reception::shard_loss_percent(
-                                sum_lost_shards, total_dl_shards_1s, sum_net_drop,
-                            );
-                            let fec_unrecoverable_percent = if sum_net_drop == 0 || total_frames_1s == 0 {
-                                0.0
-                            } else {
-                                (sum_net_drop as f32 / total_frames_1s.max(30) as f32 * 100.0)
-                                    .clamp(0.0, 100.0)
-                            };
-                            let loss_percent = transport_loss_percent;
-                            let total_local_drops = local_dropped_frames
+                            let report = feedback.report(Instant::now());
+                            let delta = report.delta;
+                            let transport_loss_percent = report.transport_loss_percent;
+                            let fec_unrecoverable_percent = report.fec_unrecoverable_percent;
+                            let rx_fps = report.rx_fps;
+                            let total_local_drops = delta.local_drops
                                 .saturating_add(dg_ext_local_drops.swap(0, Ordering::Relaxed));
-                            let rx_fps = if sum_ms >= 250 {
-                                ((u64::from(sum_frames) * 1000 + u64::from(sum_ms / 2))
-                                    / u64::from(sum_ms)) as u32
-                            } else {
-                                ((u64::from(sum_frames) * 1000) / u64::from(sum_ms.max(1))) as u32
-                            };
-                            // Report 1s sliding-window total downlink shards in `transport_sent_packets`
-                            // so Host v2 telemetry never falls back to Quinn loss during 25ms slices!
                             let (snap, rates) = dg_latency.lock()
                                 .map(|lt| (lt.snapshot(), lt.frame_rates())).unwrap_or_default();
                             let _ = apply_output_deadline_reserve(
@@ -3080,13 +3006,13 @@ impl ViewerSession {
                                 snap.present_p99_ms,
                             );
                             let present_fps = rates.submitted;
-                            let total_dl_shards = total_dl_shards_1s;
+                            let total_dl_shards = report.total_shards;
                             if let Ok(mut nm) = dg_net_metrics.lock() {
                                 *nm = ViewerNetMetrics {
-                                    shard_totals,
+                                    shard_totals: feedback.totals,
                                     transport_loss_percent,
                                     fec_unrecoverable_percent,
-                                    fec_unrecoverable_frames: net_dropped_frames,
+                                    fec_unrecoverable_frames: delta.network_drops,
                                     local_drop_frames: total_local_drops,
                                     transport_sent_packets: total_dl_shards,
                                     present_fps,
@@ -3103,10 +3029,10 @@ impl ViewerSession {
                                 ts_ms: now_ms(),
                                 payload: Some(ControlPayload::Telemetry(TelemetryFeedback {
                                     ts_ms: now_ms(),
-                                    received_packets: rx_pkts,
-                                    lost_packets: net_dropped_frames,
-                                    fec_recovered_packets: fec_rec,
-                                    loss_percent,
+                                    received_packets: delta.packets,
+                                    lost_packets: delta.network_drops,
+                                    fec_recovered_packets: delta.repaired,
+                                    loss_percent: transport_loss_percent,
                                     rtt_ms,
                                     jitter_ms: snap.present_jitter_p99_ms,
                                     rendered_fps: rates.displayed,
@@ -3122,7 +3048,7 @@ impl ViewerSession {
                                     present_p99_ms: snap.present_p99_ms,
                                     transport_loss_percent,
                                     fec_unrecoverable_percent,
-                                    fec_unrecoverable_frames: net_dropped_frames,
+                                    fec_unrecoverable_frames: delta.network_drops,
                                     local_drop_frames: total_local_drops,
                                     present_fps,
                                     transport_sent_packets: total_dl_shards,
@@ -3130,9 +3056,9 @@ impl ViewerSession {
                                     telemetry_schema_ver: qlink_proto::control::TELEMETRY_SCHEMA_V2,
                                     one_way_delay_gradient_ms: grad.gradient_ms_per_s,
                                     filtered_queue_delay_ms: grad.filtered_queue_delay_ms,
-                                    feedback_interval_ms: dt_ms,
-                                    rx_packets_delta: rx_packets_delta,
-                                    rx_bytes_delta,
+                                    feedback_interval_ms: report.interval_ms,
+                                    rx_packets_delta: delta.packets,
+                                    rx_bytes_delta: delta.bytes,
                                     rx_fps,
                                     decoded_fps: rates.decoded,
                                     submitted_fps: rates.submitted,
@@ -3140,21 +3066,11 @@ impl ViewerSession {
                                     merged_outputs: rates.merged,
                                     display_window_ms: 1000,
                                     decode_p95_ms: rates.decode_p95_ms,
-                                    path_epoch: cur_path_epoch,
-                                    confirmed_missing_shards: confirmed_fec_lost,
-                                    dependency_drops,
+                                    path_epoch: feedback.epoch,
+                                    confirmed_missing_shards: delta.confirmed,
+                                    dependency_drops: delta.dependency_drops,
                                 })),
                             });
-                            rx_pkts = 0;
-                            rx_packets_delta = 0;
-                            rx_bytes_delta = 0;
-                            fec_rec = 0;
-                            confirmed_fec_lost = 0;
-                            dependency_drops = 0;
-                            net_dropped_frames = 0;
-                            local_dropped_frames = 0;
-                            frames_in_window = 0;
-                            last_fb = Instant::now();
                         }
                     }
                 }

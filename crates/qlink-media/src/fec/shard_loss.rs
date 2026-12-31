@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 64;
 
 struct Pending {
+    first_seen: Instant,
     since: Instant,
     missing: Vec<usize>,
     expired: bool,
@@ -14,12 +15,17 @@ struct Pending {
 
 #[derive(Default)]
 pub(super) struct ShardLoss {
+    path_since: Option<Instant>,
     waiting: BTreeMap<u32, Pending>,
     // A late retry of the same expired frame must not bill the loss twice.
     recent_expired: VecDeque<u32>,
 }
 
 impl ShardLoss {
+    pub(super) fn change_path(&mut self, now: Instant) {
+        self.path_since = Some(now);
+    }
+
     pub(super) fn arrived(&mut self, id: u32, index: usize) {
         if let Some(frame) = self.waiting.get_mut(&id) {
             frame.missing.retain(|&i| i != index);
@@ -34,6 +40,7 @@ impl ShardLoss {
         id: u32,
         missing: Vec<usize>,
         expired: bool,
+        first_seen: Instant,
         now: Instant,
         out: &mut FecOutput,
     ) {
@@ -59,6 +66,7 @@ impl ShardLoss {
         self.waiting.insert(
             id,
             Pending {
+                first_seen,
                 since: now,
                 missing,
                 expired,
@@ -73,6 +81,13 @@ impl ShardLoss {
                 return true;
             }
             let n = frame.missing.len() as u32;
+            // A repair completed or expired across a migration. Allow late
+            // originals to cancel the estimate, but don't charge a new path
+            // for missing data from a frame started before it took over.
+            if self.path_since.is_some_and(|cut| frame.first_seen < cut) {
+                out.unverified_shards += n;
+                return false;
+            }
             out.confirmed_lost_shards += n;
             if frame.expired {
                 out.expired_missing_shards += n;
@@ -91,14 +106,14 @@ mod tests {
         let mut ledger = ShardLoss::default();
         let now = Instant::now();
         let mut out = FecOutput::default();
-        ledger.check_later(8, vec![0, 2, 3], true, now, &mut out);
+        ledger.check_later(8, vec![0, 2, 3], true, now, now, &mut out);
         ledger.arrived(8, 2);
         ledger.arrived(8, 2);
-        ledger.check_later(8, vec![0, 1, 2, 3], true, now, &mut out);
+        ledger.check_later(8, vec![0, 1, 2, 3], true, now, now, &mut out);
         ledger.confirm(now + Duration::from_millis(89), 120., &mut out);
         assert_eq!(out.confirmed_lost_shards, 0);
         ledger.confirm(now + Duration::from_millis(90), 120., &mut out);
-        ledger.check_later(8, vec![1, 2], false, now, &mut out);
+        ledger.check_later(8, vec![1, 2], false, now, now, &mut out);
         ledger.confirm(now + Duration::from_millis(500), 120., &mut out);
         assert_eq!(
             (out.confirmed_lost_shards, out.expired_missing_shards),
@@ -111,9 +126,16 @@ mod tests {
         let mut ledger = ShardLoss::default();
         let now = Instant::now();
         let mut out = FecOutput::default();
-        ledger.check_later(u32::MAX, vec![1, 2, 3], false, now, &mut out);
+        ledger.check_later(u32::MAX, vec![1, 2, 3], false, now, now, &mut out);
         for id in 0..LIMIT as u32 {
-            ledger.check_later(id, vec![1], true, now + Duration::from_micros(1), &mut out);
+            ledger.check_later(
+                id,
+                vec![1],
+                true,
+                now,
+                now + Duration::from_micros(1),
+                &mut out,
+            );
         }
         assert_eq!(ledger.waiting.len(), LIMIT);
         assert_eq!(out.unverified_shards, 3);
