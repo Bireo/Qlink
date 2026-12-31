@@ -2693,7 +2693,8 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation() {
-        use super::{format_listed_path, list_remote_dir_page, list_remote_dir_with_path};
+        use super::{format_listed_path, list_remote_dir_page, list_remote_dir_with_path,
+            stat_remote_file, download_file_resumable, upload_file_resumable, FileResponse};
         use std::net::SocketAddr;
         use std::sync::Arc;
 

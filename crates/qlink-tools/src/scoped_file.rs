@@ -11,8 +11,24 @@ static SCOPED_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn denied(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, msg) }
 fn invalid(msg: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, msg) }
+fn is_internal_stage_component(name: &str) -> bool {
+    // Reserve only the exact internal generated-name shape in restricted mode;
+    // arbitrary filenames sharing its prefix remain ordinary authorized names.
+    const PREFIX: &str = ".qlink-part-";
+    let Some(prefix) = name.get(..PREFIX.len()) else { return false; };
+    if !prefix.eq_ignore_ascii_case(PREFIX) { return false; }
+    let mut parts = name[PREFIX.len()..].split('-');
+    let (Some(pid),Some(time),Some(seq),None) = (parts.next(),parts.next(),parts.next(),parts.next()) else { return false; };
+    !pid.is_empty() && pid.bytes().all(|c|c.is_ascii_digit())
+        && !time.is_empty() && time.bytes().all(|c|c.is_ascii_hexdigit())
+        && !seq.is_empty() && seq.bytes().all(|c|c.is_ascii_hexdigit())
+}
 fn components(request: &str) -> io::Result<Vec<String>> {
-    restricted_components(request).map_err(|_| denied("restricted file path rejected"))
+    let parts=restricted_components(request).map_err(|_| denied("restricted file path rejected"))?;
+    if parts.iter().any(|part|is_internal_stage_component(part)) {
+        return Err(denied("restricted internal staging object unavailable"));
+    }
+    Ok(parts)
 }
 fn virtual_path(parts: &[String]) -> String {
     if parts.is_empty() { "/".into() } else { format!("/{}", parts.join("/")) }
@@ -999,6 +1015,32 @@ mod tests {
         assert_eq!(listed.entries[0].name,"测试文件.bin");
         let opened=b.metadata_file(&path,false).unwrap();
         assert_eq!(opened.file.metadata().unwrap().len(),4);
+        f.unchanged_outside();
+    }
+
+    #[test]
+    fn internal_stage_is_private_during_parallel_requests() {
+        let f=Fixture::new();
+        let b=f.binding();
+        let (mut data,mut upload)=b.upload("target.bin",true,4,||true).unwrap();
+        data.write_all(b"DATA").unwrap(); data.sync_all().unwrap();
+        let stage=std::fs::read_dir(&f.root).unwrap().map(|e|e.unwrap().file_name().to_string_lossy().to_string())
+            .find(|n|is_internal_stage_component(n)).expect("actual stage object exists until commit");
+        let parallel=b.clone();
+        assert!(!parallel.list("/").unwrap().1.entries.iter().any(|e|e.name==stage));
+        for path in [stage.clone(),stage.to_ascii_uppercase(),format!("{stage}/payload")] {
+            assert!(parallel.list(&path).is_err());
+            assert!(parallel.metadata_file(&path,false).is_err());
+            assert!(parallel.download(&path).is_err());
+            assert!(parallel.upload(&path,true,1,||true).is_err());
+            assert!(parallel.upload(&path,false,1,||true).is_err());
+        }
+        std::fs::write(f.root.join(".qlink-part-report.txt"),b"ordinary").unwrap();
+        assert_eq!(read_scoped(&parallel,".qlink-part-report.txt"),b"ordinary");
+        drop(data);
+        upload.commit(||true).unwrap();
+        drop(upload); // production commit worker releases stage/parent handles before reply
+        assert_eq!(read_scoped(&parallel,"target.bin"),b"DATA");
         f.unchanged_outside();
     }
 
