@@ -86,6 +86,21 @@ pub fn resample_stereo_sample(stereo: &[(f32, f32)], pos: f64, ratio: f64) -> (f
     }
 }
 
+// A WASAPI packet may be released only after a successful acquisition. An
+// unsuccessful release is not a committed packet and must reach the caller.
+#[cfg(any(windows, test))]
+fn submit_silent_frames<E>(
+    frames: u32,
+    acquire: impl FnOnce(u32) -> Result<(), E>,
+    release_silent: impl FnOnce(u32) -> Result<(), E>,
+) -> Result<(), E> {
+    if frames == 0 {
+        return Ok(());
+    }
+    acquire(frames)?;
+    release_silent(frames)
+}
+
 #[cfg(windows)]
 mod wasapi {
     use super::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
@@ -689,6 +704,14 @@ mod wasapi {
     }
 
     impl WasapiPlayer {
+        fn write_silence(render: &IAudioRenderClient, frames: u32) -> windows::core::Result<()> {
+            super::submit_silent_frames(
+                frames,
+                |n| unsafe { render.GetBuffer(n).map(|_| ()) },
+                |n| unsafe { render.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) },
+            )
+        }
+
         pub fn open() -> Result<Self> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -717,13 +740,7 @@ mod wasapi {
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
                 let prefill = ((AUDIO_SAMPLE_RATE * 35) / 1000).min(buffer_frames / 2); // ~35ms jitter cushion
-                let bytes_per_frame = (AUDIO_CHANNELS as usize) * if is_float { 4 } else { 2 };
-                if prefill > 0 {
-                    if let Ok(ptr) = render.GetBuffer(prefill) {
-                        std::ptr::write_bytes(ptr, 0, (prefill as usize) * bytes_per_frame);
-                        let _ = render.ReleaseBuffer(prefill, 0);
-                    }
-                }
+                Self::write_silence(&render, prefill)?;
                 client.Start()?;
                 tracing::info!(buffer_frames, prefill, is_float, "WASAPI audio playback started (48kHz stereo)");
                 Ok(Self {
@@ -759,7 +776,6 @@ mod wasapi {
             }
             let gap = self.last_write_at.borrow().elapsed();
             *self.last_write_at.borrow_mut() = std::time::Instant::now();
-            let bytes_per_frame = (AUDIO_CHANNELS as usize) * if self.is_float { 4 } else { 2 };
             unsafe {
                 let mut padding = self.client.GetCurrentPadding()?;
                 // Keep emergency soft cap generous (160ms = 7680 frames) and never block the async
@@ -780,10 +796,7 @@ mod wasapi {
                 if underran && gap >= std::time::Duration::from_millis(120) && self.buffer_frames >= frames_wanted * 2 {
                     let cushion = ((AUDIO_SAMPLE_RATE * 16) / 1000).min(self.buffer_frames - frames_wanted);
                     if cushion > 0 {
-                        if let Ok(zptr) = self.render.GetBuffer(cushion) {
-                            std::ptr::write_bytes(zptr, 0, (cushion as usize) * bytes_per_frame);
-                            let _ = self.render.ReleaseBuffer(cushion, 0);
-                        }
+                        Self::write_silence(&self.render, cushion)?;
                         padding = self.client.GetCurrentPadding()?;
                     }
                 }
@@ -1010,6 +1023,34 @@ pub use wasapi::{LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, Wasapi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_silence_skips_zero_and_pairs_positive_frames() {
+        use std::cell::RefCell;
+        for n in [0, 1, 768, 1680] {
+            let calls = RefCell::new(Vec::new());
+            let result = submit_silent_frames(
+                n,
+                |k| { calls.borrow_mut().push(("acquire", k)); Ok::<(), ()>(()) },
+                |k| { calls.borrow_mut().push(("release_silent", k)); Ok(()) },
+            );
+            assert_eq!(result, Ok(()));
+            let expected = if n == 0 { vec![] } else { vec![("acquire", n), ("release_silent", n)] };
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn render_silence_propagates_acquire_and_release_errors() {
+        assert_eq!(
+            submit_silent_frames(768, |_| Err("acquire"), |_| panic!("release without buffer")),
+            Err("acquire")
+        );
+        assert_eq!(
+            submit_silent_frames(1680, |_| Ok(()), |_| Err("release")),
+            Err("release")
+        );
+    }
 
     #[cfg(windows)]
     #[test]

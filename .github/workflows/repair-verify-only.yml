@@ -224,6 +224,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-win-codec lib "gpu_convert::tests::fence_completion_and_keyed_wait_require_positive_evidence" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
+          Invoke-ReviewedRustTests qlink-win-codec lib "audio::tests::render_silence_" 2
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::retired_presenter_never_retries_the_failed_mode" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::jitter_reorder_plays_every_chunk_without_relabeling_the_batch" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::no_output_decoder_input_does_not_retime_the_previous_picture" 1 -Exact

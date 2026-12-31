@@ -3365,6 +3365,9 @@ mod tests {
     fn benchmark_gpu_conversion() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         let gpu = GpuConverter::new(1920, 1080, 1920, 1080, None)?;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        let desc = unsafe { gpu.device().cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? };
+        eprintln!("fixture_adapter vendor={:04x} device={:04x} sub={:08x} rev={:x} luid={:08x}:{:08x}", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision, desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
         let bgra = [64u8, 128, 192, 255].repeat(1920 * 1080);
         let mut out = Vec::new();
         for _ in 0..5 {
