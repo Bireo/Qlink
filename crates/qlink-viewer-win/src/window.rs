@@ -1239,19 +1239,17 @@ mod win_impl {
             true
         }
 
-        unsafe fn try_init_dxgi_target(&mut self, hwnd: HWND, w: u32, h: u32) -> bool {
+        unsafe fn try_init_dxgi_target(
+            &mut self, hwnd: HWND, w: u32, h: u32, attempt: crate::presenter::PresenterAttempt,
+        ) -> bool {
             let Some(ref shared) = self.shared_d3d11 else {
                 return false;
             };
 
             // Phase 1.3 + A4 Primary Path: Dedicated MMCSS D3D11 Single-Pass Presentation Thread
             // (Waitable FLIP_DISCARD + NV12 SRV + Lanczos + CAS + Decoupled Offscreen UI Device/Fences)!
-            match crate::presenter::DedicatedPresenter::spawn(
-                shared,
-                hwnd,
-                w,
-                h,
-                self.latency.clone(),
+            match crate::presenter::DedicatedPresenter::spawn_for_attempt(
+                shared, hwnd, w, h, self.latency.clone(), attempt,
             ) {
                 Ok(pres) => {
                     let (d2d_dev, dc) = if pres.has_decoupled_ui_device() {
@@ -1397,9 +1395,14 @@ mod win_impl {
             if w == 0 || h == 0 {
                 return false;
             }
+            let mut attempt = crate::presenter::PresenterAttempt::Configured;
+            if let Some(p) = self.presenter.as_ref().filter(|p| !p.is_active()) {
+                attempt = crate::presenter::PresenterAttempt::after_failure(p.has_decoupled_ui_device());
+                self.invalidate_device();
+            }
             unsafe {
                 if self.d2d_dc.is_none() && self.rt.is_none() {
-                    if !self.try_init_dxgi_target(hwnd, w, h) {
+                    if !self.try_init_dxgi_target(hwnd, w, h, attempt) {
                         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
                             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -2450,14 +2453,7 @@ mod win_impl {
                 std::mem::size_of_val(&corner_pref) as u32,
             );
 
-            #[link(name = "winmm")]
-            extern "system" {
-                fn timeBeginPeriod(uPeriod: u32) -> u32;
-                fn timeEndPeriod(uPeriod: u32) -> u32;
-            }
-            // Request 1ms OS timer granularity so WM_TIMER runs smoothly on 120/144/240Hz monitors
-            // instead of Windows' default 15.625ms (~64Hz) tick clamp!
-            let _ = timeBeginPeriod(1);
+            // The connected media session owns timer precision, not the window shell.
             state.hwnd.store(hwnd.0 as isize, Ordering::Release);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetTimer(hwnd, TIMER_ANIM, 4, None);
@@ -2468,7 +2464,6 @@ mod win_impl {
                 DispatchMessageW(&msg);
             }
             let _ = KillTimer(hwnd, TIMER_ANIM);
-            let _ = timeEndPeriod(1);
             state.hwnd.store(0, Ordering::Release);
             if let Ok(mut g) = state.d2d.lock() {
                 *g = None;

@@ -258,7 +258,7 @@ fn filter_stale_codec_frame(
     false
 }
 
-fn enable_dpi_and_timer_precision() {
+fn enable_dpi_awareness() {
     use std::ffi::c_void;
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{
@@ -279,12 +279,11 @@ fn enable_dpi_and_timer_precision() {
                 let _ = set_aware();
             }
         }
-        qlink_win_codec::timer::disable_win11_timer_and_power_throttling();
     }
 }
 
 #[cfg(not(windows))]
-fn enable_dpi_and_timer_precision() {}
+fn enable_dpi_awareness() {}
 
 fn default_identity_path() -> PathBuf {
     #[cfg(windows)]
@@ -1458,7 +1457,7 @@ enum MuteCmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    enable_dpi_and_timer_precision();
+    enable_dpi_awareness();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -9586,6 +9585,7 @@ fn run_win_capture_encode_loop(
         tier,
         ctrl: ctrl.clone(),
     };
+    let _media_timing = qlink_win_codec::timer::MediaTimingGuard::enter();
 
     // Invariant I1/I2 (Shared Single-Capture Dual Rendition):
     // When `Low` spawns while `High` already owns DXGI/WGC capture on `disp_key`, consume frames
@@ -12213,6 +12213,7 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
 
     let waiter = qlink_win_codec::timer::HiResWaiter::new();
     let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
+    let _media_timing = qlink_win_codec::timer::MediaTimingGuard::enter();
     loop {
         let (want_opus, want_adpcm) = reg.active_codec_demands();
         if !want_opus && !want_adpcm {

@@ -59,6 +59,33 @@ pub struct AudioClockReceipt {
     pub wall_us: u64,
 }
 
+/// This input estimate travels with the selected decode-call result, never a later
+/// input that produced no picture. It is not the decoder's output sample PTS.
+pub struct PhaseCandidate<P> {
+    pub picture: P,
+    pub input_us: u64,
+}
+
+impl<P> PhaseCandidate<P> {
+    pub fn from_decode(picture: Option<P>, input_us: u64) -> Option<Self> {
+        picture.map(|picture| Self { picture, input_us })
+    }
+}
+
+/// A jitter drain may emit several older chunks, a repaired frame, or concealment.
+/// Only a single unqueued, unassisted data packet has an identifiable input timestamp.
+pub fn attributable_audio_tick(
+    tick: Option<u64>, previously_buffered: usize, emitted: usize, repaired_or_concealed: bool,
+) -> Option<u64> {
+    tick.filter(|_| previously_buffered == 0 && emitted == 1 && !repaired_or_concealed)
+}
+
+/// Publish software enqueue timing only for a fully accepted nonempty stereo chunk.
+/// Partial writes still play, but cannot drive the video phase gate.
+pub fn accepted_audio_tick(tick: Option<u64>, stereo_samples: usize, queued_frames: u32) -> Option<u64> {
+    tick.filter(|_| stereo_samples != 0 && stereo_samples % 2 == 0 && stereo_samples / 2 == queued_frames as usize)
+}
+
 pub fn estimate_audio_us(receipt: AudioClockReceipt, epoch: u64, now_us: u64) -> Option<u64> {
     let age = now_us.checked_sub(receipt.wall_us)?;
     if receipt.epoch != epoch || receipt.pts_us == 0 || receipt.wall_us == 0 || age > 250_000 {
@@ -179,6 +206,25 @@ impl RemoteUpdateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_phase_requires_a_unique_data_timestamp() {
+        assert_eq!(attributable_audio_tick(Some(960), 0, 1, false), Some(960));
+        assert_eq!(attributable_audio_tick(None, 0, 1, false), None); // timer or parity
+        assert_eq!(attributable_audio_tick(Some(960), 0, 0, false), None);
+        assert_eq!(attributable_audio_tick(Some(960), 0, 2, false), None);
+        assert_eq!(attributable_audio_tick(Some(960), 1, 1, false), None);
+        assert_eq!(attributable_audio_tick(Some(960), 0, 1, true), None);
+    }
+
+    #[test]
+    fn audio_phase_rejects_zero_partial_and_malformed_stereo_writes() {
+        assert_eq!(accepted_audio_tick(Some(960), 1920, 960), Some(960));
+        for (samples, frames) in [(1920, 0), (1920, 959), (1920, 961), (0, 0), (1919, 959)] {
+            assert_eq!(accepted_audio_tick(Some(960), samples, frames), None);
+        }
+        assert_eq!(accepted_audio_tick(None, 1920, 960), None);
+    }
 
     #[test]
     fn remote_update_requires_requested_order_and_new_session_version() {

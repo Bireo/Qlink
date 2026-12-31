@@ -893,7 +893,9 @@ unsafe impl Send for PresentShared {}
 /// straight into `DedicatedPresenter` WITHOUT ever acquiring `SharedState::d2d` (zero WM_PAINT contention!).
 #[derive(Clone)]
 pub struct PresenterSubmitHandle {
-    shared: Arc<(Mutex<PresentShared>, Condvar)>,
+    // A stale decode handle must not keep the failed HWND swap chain alive
+    // while the window creates its replacement.
+    shared: std::sync::Weak<(Mutex<PresentShared>, Condvar)>,
     active: Arc<AtomicBool>,
 }
 
@@ -903,20 +905,24 @@ impl PresenterSubmitHandle {
     }
 
     pub fn submit_gpu_surface(&self, surface: GpuDecodedSurface, scale_fill: bool) {
-        let (lock, cv) = &*self.shared;
+        let Some(shared) = self.shared.upgrade() else { return; };
+        let (lock, cv) = &*shared;
         if let Ok(mut st) = lock.lock() {
+            if st.closed { return; }
             st.gpu_surface = Some(surface);
             st.cpu_bgra = None;
             st.has_cpu_uploaded = false;
             st.scale_fill = scale_fill;
             st.frame_seq = st.frame_seq.wrapping_add(1);
             cv.notify_one();
-        }
+        };
     }
 
     pub fn submit_cpu_bgra(&self, width: u32, height: u32, bgra: Vec<u8>, scale_fill: bool) -> Option<Vec<u8>> {
-        let (lock, cv) = &*self.shared;
+        let Some(shared) = self.shared.upgrade() else { return Some(bgra); };
+        let (lock, cv) = &*shared;
         if let Ok(mut st) = lock.lock() {
+            if st.closed { return Some(bgra); }
             let old = st.cpu_bgra.replace((width, height, bgra)).map(|(_, _, b)| b);
             st.gpu_surface = None;
             st.scale_fill = scale_fill;
@@ -928,14 +934,15 @@ impl PresenterSubmitHandle {
     }
 
     pub fn clear_video(&self) {
-        let (lock, cv) = &*self.shared;
+        let Some(shared) = self.shared.upgrade() else { return; };
+        let (lock, cv) = &*shared;
         if let Ok(mut st) = lock.lock() {
             st.gpu_surface = None;
             st.cpu_bgra = None;
             st.has_cpu_uploaded = false;
             st.frame_seq = st.frame_seq.wrapping_add(1);
             cv.notify_one();
-        }
+        };
     }
 }
 
@@ -994,7 +1001,35 @@ impl PendingPresents {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresenterAttempt {
+    Configured,
+    LockedDevice,
+    LegacyDxgi,
+}
+
+impl PresenterAttempt {
+    pub(crate) fn after_failure(decoupled: bool) -> Self {
+        if decoupled { Self::LockedDevice } else { Self::LegacyDxgi }
+    }
+}
+
 impl DedicatedPresenter {
+    // Stop both owners before waking any slot waiter. The next window paint
+    // selects the next existing presentation path; never swap contexts in flight.
+    fn retire_fence_path(
+        shared: &Arc<(Mutex<PresentShared>, Condvar)>, active: &AtomicBool,
+        stage: &str, error: windows::core::Error,
+    ) {
+        let (lock, cv) = &**shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.present_sampling_slot = None;
+        active.store(false, Ordering::Release);
+        cv.notify_all();
+        tracing::warn!(stage, %error, "D3D11 fence failed; retired presentation resources");
+    }
+
     /// Initializes DXGI 1.3 Waitable `FLIP_DISCARD` SwapChain + Single-Pass HLSL Shader +
     /// Offscreen Transparent UI Texture and spawns the dedicated MMCSS Presentation Thread!
     pub fn spawn(
@@ -1004,6 +1039,24 @@ impl DedicatedPresenter {
         height: u32,
         latency: Option<Arc<Mutex<SegmentedLatencyTracker>>>,
     ) -> Result<Self> {
+        Self::spawn_for_attempt(shared_d3d11, hwnd, width, height, latency, PresenterAttempt::Configured)
+    }
+
+    pub(crate) fn spawn_for_attempt(
+        shared_d3d11: &SharedD3d11Device,
+        hwnd: HWND, width: u32, height: u32,
+        latency: Option<Arc<Mutex<SegmentedLatencyTracker>>>,
+        attempt: PresenterAttempt,
+    ) -> Result<Self> {
+        if attempt != PresenterAttempt::Configured {
+            // draw_pass explicitly unbinds the RTV/SRVs. The previous owner and
+            // its swap chain are gone; flush deferred DXGI destruction before
+            // attaching another flip chain to the same HWND. Fault path only.
+            unsafe { shared_d3d11.device().GetImmediateContext()?.Flush(); }
+        }
+        if attempt == PresenterAttempt::LegacyDxgi {
+            return Err(anyhow!("single-device presenter retired; using existing DXGI/D2D fallback"));
+        }
         let w = width.max(1);
         let h = height.max(1);
         let device = shared_d3d11.device().clone();
@@ -1061,7 +1114,7 @@ impl DedicatedPresenter {
             (sc, allow_tearing, waitable)
         };
 
-        let locked_env = present_locked_d3d_by_env();
+        let locked_env = attempt == PresenterAttempt::LockedDevice || present_locked_d3d_by_env();
         let (decoupled_ui, mut present_fences, mut ui_signal_sync) = if !locked_env {
             match unsafe { DecoupledUiResources::try_new(&device, &pipeline.ctx) } {
                 Ok((ui_res, p_sync, u_sync)) => (Some(ui_res), Some(p_sync), Some(u_sync)),
@@ -1228,7 +1281,7 @@ impl DedicatedPresenter {
 
     pub fn submit_handle(&self) -> PresenterSubmitHandle {
         PresenterSubmitHandle {
-            shared: self.shared.clone(),
+            shared: Arc::downgrade(&self.shared),
             active: self.active.clone(),
         }
     }
@@ -1390,8 +1443,9 @@ impl DedicatedPresenter {
             (bmp, fence_wait)
         };
         if let Some((ui_ctx4, ui_read_fence, wait_gen)) = fence_wait {
-            unsafe {
-                let _ = ui_ctx4.Wait(&ui_read_fence, wait_gen);
+            if let Err(e) = unsafe { ui_ctx4.Wait(&ui_read_fence, wait_gen) } {
+                Self::retire_fence_path(&self.shared, &self.active, "UI Wait(read)", e);
+                return false;
             }
         }
         unsafe {
@@ -1410,7 +1464,10 @@ impl DedicatedPresenter {
         let next_gpu_seq = if let Some(ref sync) = self.ui_signal_sync {
             let seq = sync.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
             unsafe {
-                let _ = sync.ui_ctx4.Signal(&sync.ui_fence, seq);
+                if let Err(e) = sync.ui_ctx4.Signal(&sync.ui_fence, seq) {
+                    Self::retire_fence_path(&self.shared, &self.active, "UI Signal(write)", e);
+                    return;
+                }
                 sync.ui_ctx4.Flush();
             }
             Some(seq)
@@ -1420,6 +1477,10 @@ impl DedicatedPresenter {
         let (lock, cv) = &*self.shared;
         if let Ok(mut st) = lock.lock() {
             st.ui_painting_active = false;
+            if st.closed {
+                cv.notify_all();
+                return;
+            }
             st.ui_front = st.ui_painting_slot;
             st.has_ui_layer = true;
             if let Some(seq) = next_gpu_seq {
@@ -1765,10 +1826,9 @@ impl DedicatedPresenter {
                     };
                     if ui_srv.is_some() && ui_wait_seq > last_waited_ui_seq {
                         if let Some(ref fences) = present_fences {
-                            unsafe {
-                                let _ = fences
-                                    .present_ctx4
-                                    .Wait(&fences.present_ui_fence, ui_wait_seq);
+                            if let Err(e) = unsafe { fences.present_ctx4.Wait(&fences.present_ui_fence, ui_wait_seq) } {
+                                Self::retire_fence_path(&shared, &active, "present Wait(write)", e);
+                                break 'present;
                             }
                             last_waited_ui_seq = ui_wait_seq;
                         }
@@ -1819,9 +1879,10 @@ impl DedicatedPresenter {
                             if let Some(ref fences) = present_fences {
                                 next_read_gen = next_read_gen.wrapping_add(1);
                                 unsafe {
-                                    let _ = fences
-                                        .present_ctx4
-                                        .Signal(&fences.present_read_fence, next_read_gen);
+                                    if let Err(e) = fences.present_ctx4.Signal(&fences.present_read_fence, next_read_gen) {
+                                        Self::retire_fence_path(&shared, &active, "present Signal(read)", e);
+                                        break 'present;
+                                    }
                                     fences.present_ctx4.Flush();
                                 }
                                 Some(next_read_gen)
@@ -1937,8 +1998,11 @@ impl DedicatedPresenter {
         }
 
         // Clean up DXGI waitable handle cleanly on thread exit
-        let (lock, _) = &*shared;
+        let (lock, cv) = &*shared;
         if let Ok(mut st) = lock.lock() {
+            st.closed = true;
+            st.present_sampling_slot = None;
+            cv.notify_all();
             if st.waitable_handle != 0 {
                 unsafe {
                     let _ = CloseHandle(HANDLE(st.waitable_handle as *mut core::ffi::c_void));
@@ -1970,6 +2034,12 @@ impl Drop for DedicatedPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_presenter_never_retries_the_failed_mode() {
+        assert_eq!(PresenterAttempt::after_failure(true), PresenterAttempt::LockedDevice);
+        assert_eq!(PresenterAttempt::after_failure(false), PresenterAttempt::LegacyDxgi);
+    }
 
     #[test]
     fn pending_presents_confirm_once_and_expire_without_another_frame() {
@@ -2510,7 +2580,7 @@ mod tests {
             // Phase A: Enable Win11 timer precision + MMCSS priority (matching real viewer runtime),
             // warm up 8 frames (DWM flip-model cold start), then measure steady-state 120fps pacing
             // (80 frames via HiResWaiter) -> verify present_p50 < 1.5ms & jitter P99 < 2.5ms!
-            qlink_win_codec::timer::disable_win11_timer_and_power_throttling();
+            let _timing = qlink_win_codec::timer::MediaTimingGuard::enter();
             qlink_win_codec::timer::boost_media_thread_priority();
             let waiter = qlink_win_codec::timer::HiResWaiter::new();
             let frame_period = Duration::from_micros(8_333);
@@ -2657,6 +2727,37 @@ mod tests {
             None,
         )
         .expect("CreateWindowExW test hwnd")
+    }
+
+    #[test]
+    fn retired_presenter_releases_hwnd_with_stale_submit_handle() {
+        use windows::core::w;
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set("QLINK_PRESENT_LOCKED_D3D", None);
+        let shared = qlink_win_codec::mf_h264::create_shared_video_d3d11_device().unwrap();
+        unsafe {
+            let hwnd = make_test_hwnd(w!("QlinkLocalPresenterRecovery"), 64, 64);
+            let old = DedicatedPresenter::spawn(&shared, hwnd, 64, 64, None).unwrap();
+            assert!(old.has_decoupled_ui_device());
+            let stale = old.submit_handle();
+            // Inject the error result; do not remove or reset the actual GPU.
+            DedicatedPresenter::retire_fence_path(&old.shared, &old.active, "test", windows::core::Error::from_hresult(E_FAIL));
+            assert!(!stale.is_active());
+            assert!(!old.begin_offscreen_ui_paint(old.ui_d2d_dc().unwrap()));
+            drop(old);
+            assert!(stale.shared.upgrade().is_none());
+            assert_eq!(stale.submit_cpu_bgra(1, 1, vec![1; 4], false), Some(vec![1; 4]));
+            let replacement = DedicatedPresenter::spawn_for_attempt(
+                &shared, hwnd, 64, 64, None, PresenterAttempt::LockedDevice,
+            ).unwrap();
+            assert!(replacement.is_active());
+            assert!(replacement.needs_d3d_ctx_lock());
+            drop(replacement);
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     #[test]

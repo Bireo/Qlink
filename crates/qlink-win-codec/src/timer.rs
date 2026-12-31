@@ -1,18 +1,13 @@
-//! High-resolution Windows 10/11 timer & EcoQoS opt-out helpers.
-//!
-//! Starting with Windows 11, windowless background processes (`CREATE_NO_WINDOW`) have
-//! `timeBeginPeriod(1)` ignored unless `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`
-//! is explicitly cleared via `SetProcessInformation`. Without this, every `std::thread::sleep`
-//! (even 250us!) is rounded up to 15.625ms, capping async MFT and frame-pacing loops to ~20-40 FPS.
+//! Windows media timing helpers. Timer resolution is a best-effort scheduling hint,
+//! not evidence of a particular presentation rate or latency.
 
 use std::marker::PhantomData;
 use std::time::Duration;
-use windows::core::{s, w, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
-    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
+    GetCurrentProcess, GetCurrentThread, GetProcessInformation, ProcessPowerThrottling, SetProcessInformation,
     SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
@@ -22,32 +17,97 @@ use windows::Win32::System::Threading::{
 /// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (Windows 11 22H2+ SDK constant = 0x4).
 const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
 
-/// Opts the current process out of Windows 11 timer-resolution throttling and EcoQoS core
-/// throttling, and requests 1ms multimedia timer granularity.
-pub fn disable_win11_timer_and_power_throttling() {
-    unsafe {
-        // Opt out of Windows 11 timer-resolution throttling + EcoQoS efficiency-core parking
-        let state = PROCESS_POWER_THROTTLING_STATE {
+#[path = "timer_leases.rs"]
+mod leases;
+use leases::{Backend, Leases, Policy};
+
+const MEDIA_MASK: u32 =
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+const PERIOD_MS: u32 = 1;
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
+struct WinTiming;
+impl Backend for WinTiming {
+    fn policy(&self) -> Option<Policy> {
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            ControlMask: 0,
             StateMask: 0,
         };
-        let _ = SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        );
+        unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(), ProcessPowerThrottling,
+                (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of_val(&state) as u32,
+            )
+        }.ok()?;
+        Some(Policy { control: state.ControlMask, state: state.StateMask })
+    }
 
-        // Request 1ms multimedia timer period (best-effort; paired with high-res waitable timers)
-        if let Ok(mm_mod) = LoadLibraryA(s!("winmm.dll")) {
-            if let Some(f) = GetProcAddress(mm_mod, s!("timeBeginPeriod")) {
-                type TimeBeginFn = unsafe extern "system" fn(u32) -> u32;
-                let time_begin: TimeBeginFn = std::mem::transmute(f);
-                let _ = time_begin(1);
-            }
-        }
+    fn set_policy(&self, value: Policy) -> bool {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: value.control,
+            StateMask: value.state,
+        };
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(), ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of_val(&state) as u32,
+            )
+        }.is_ok()
+    }
+    fn begin_period(&self) -> bool {
+        unsafe { timeBeginPeriod(PERIOD_MS) == 0 }
+    }
+    fn end_period(&self) -> bool {
+        unsafe { timeEndPeriod(PERIOD_MS) == 0 }
+    }
+}
+
+fn media_leases() -> std::sync::MutexGuard<'static, Leases> {
+    static LEASES: std::sync::OnceLock<std::sync::Mutex<Leases>> = std::sync::OnceLock::new();
+    LEASES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep process timing hints active only while local media work needs them.
+/// Concurrent video and audio owners share one request; the final drop restores policy.
+#[must_use = "retain the guard for the active media scope"]
+pub struct MediaTimingGuard(());
+impl MediaTimingGuard {
+    pub fn enter() -> Self {
+        media_leases().acquire(&WinTiming, MEDIA_MASK);
+        Self(())
+    }
+}
+impl Drop for MediaTimingGuard {
+    fn drop(&mut self) {
+        media_leases().release(&WinTiming, MEDIA_MASK);
+    }
+}
+
+/// For media consumers that can stay connected while their streams are silent.
+/// Poll from a coarse housekeeping tick; frame delivery itself does not read a timer.
+#[derive(Default)]
+pub struct MediaTimingActivity(leases::Activity<MediaTimingGuard>);
+impl MediaTimingActivity {
+    pub fn observe(&mut self) {
+        self.0.observe(MediaTimingGuard::enter);
+    }
+    pub fn is_active(&self) -> bool {
+        self.0.is_active()
+    }
+    pub fn check_quiet(&mut self) {
+        self.0.check_quiet(std::time::Instant::now(), Duration::from_secs(2));
+    }
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -289,7 +349,7 @@ mod tests {
 
     #[test]
     fn hi_res_waiter_achieves_sub_4ms_granularity() {
-        disable_win11_timer_and_power_throttling();
+        let _timing = MediaTimingGuard::enter();
         let waiter = HiResWaiter::new();
         // Warm up one tick
         waiter.sleep_for(Duration::from_millis(1));

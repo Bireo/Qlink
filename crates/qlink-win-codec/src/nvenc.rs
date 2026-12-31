@@ -485,6 +485,13 @@ struct RegisteredTexEntry {
     format: u32,
 }
 
+/// Windows auto-reset events represent one hardware completion, consumed once.
+fn confirm_slot_event(ev: HANDLE, timeout_ms: u32) -> Result<()> {
+    let rc = unsafe { WaitForSingleObject(ev, timeout_ms) };
+    ensure!(rc == WAIT_OBJECT_0, "NVENC completion not confirmed: 0x{:x}", rc.0);
+    Ok(())
+}
+
 struct AsyncEncodeSlot {
     bitstream: NV_ENC_OUTPUT_PTR,
     event: HANDLE,
@@ -1341,12 +1348,13 @@ impl NvencEncoder {
     ) -> Result<NV_ENC_REGISTERED_PTR> {
         let key = tex.as_raw() as usize;
         if let Some(entry) = sess.registered_cache.get(&key) {
-            if entry.format == expected_fmt {
-                return Ok(entry.registered);
-            }
+            ensure!(entry.format == expected_fmt, "NVENC registered texture format changed");
+            return Ok(entry.registered);
         }
         // Evict entire cache if > MAX_REGISTERED_CACHE (prevents unbounded COM holds on resize)
         if sess.registered_cache.len() >= MAX_REGISTERED_CACHE {
+            // A cache miss must not unregister another queued picture's input.
+            ensure!(sess.in_flight_order.is_empty(), "NVENC registration cache busy; drain pending outputs first");
             Self::clear_registered_cache_locked(fns, encoder, sess);
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -1540,16 +1548,7 @@ impl NvencEncoder {
                 break;
             };
             if ev_raw != 0 {
-                let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
-                if wait_rc != WAIT_OBJECT_0 {
-                    if let Ok(mut sess) = self.session.lock() {
-                        Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
-                    }
-                    return Err(anyhow!(
-                        "NVENC async WaitForSingleObject failed/timed out during drain: 0x{:x}",
-                        wait_rc.0
-                    ));
-                }
+                confirm_slot_event(HANDLE(ev_raw as *mut c_void), 2000)?;
             }
             let mut sess = self
                 .session
@@ -1586,60 +1585,38 @@ impl NvencEncoder {
 
     /// 最佳努力排空所有在飞异步槽（用于 `Drop` / `reconfigure_resolution` / `set_rate_and_qp` 前置清理）。
     /// 当 `preserve_outputs == true` 时将已编码完成的包写入 `drained_pending`，确保 0 静默丢帧。
-    fn drain_in_flight_best_effort(&self, preserve_outputs: bool) {
-        while let Ok(next) = self.session.lock().map(|s| {
-            s.in_flight_order
-                .front()
-                .copied()
-                .map(|slot_idx| (slot_idx, s.slots[slot_idx].event.0 as usize))
-        }) {
-            let Some((slot_idx, ev_raw)) = next else {
-                break;
+    /// Auto-reset events have one consumer. Control operations must not steal a
+    /// completion from a host reaper that is already waiting on this slot.
+    fn drain_for_control_change(&self) -> Result<()> {
+        if self.external_async_reaper.load(Ordering::Acquire) {
+            let sess = self.session.lock().map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            ensure!(sess.in_flight_order.is_empty(), "NVENC host reaper owns pending outputs");
+            return Ok(());
+        }
+        self.drain_preserving_outputs(true)
+    }
+
+    fn drain_preserving_outputs(&self, preserve_outputs: bool) -> Result<()> {
+        loop {
+            let (slot_idx, generation, ev) = {
+                let sess = self.session.lock().map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+                let Some(&idx) = sess.in_flight_order.front() else { return Ok(()) };
+                (idx, sess.slots[idx].frame_idx, sess.slots[idx].event)
             };
-            if ev_raw != 0 {
-                let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
-                if wait_rc != WAIT_OBJECT_0 {
-                    if let Ok(mut sess) = self.session.lock() {
-                        Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
-                    }
-                    continue;
-                }
+            if !ev.0.is_null() {
+                // No signal, no release. Do not hold the session lock while waiting.
+                confirm_slot_event(ev, 2000)?;
             }
-            if let Ok(mut sess) = self.session.lock() {
-                if sess.slots[slot_idx].in_flight {
-                    match Self::finish_async_slot_locked(
-                        &self.fns,
-                        self.encoder,
-                        self.codec,
-                        &mut sess,
-                        slot_idx,
-                    ) {
-                        Ok(item) => {
-                            if preserve_outputs {
-                                Self::push_drained_pending_locked(&mut sess, item);
-                            }
-                        }
-                        Err(_) => {
-                            Self::abort_async_slot_locked(
-                                &self.fns,
-                                self.encoder,
-                                &mut sess,
-                                slot_idx,
-                            );
-                        }
-                    }
-                } else {
-                    sess.in_flight_order.retain(|&i| i != slot_idx);
-                }
-            } else {
-                break;
+            let mut sess = self.session.lock().map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
+            ensure!(sess.in_flight_order.front() == Some(&slot_idx) && sess.slots[slot_idx].frame_idx == generation,
+                "NVENC drain ownership changed");
+            let item = Self::finish_async_slot_locked(&self.fns, self.encoder, self.codec, &mut sess, slot_idx)?;
+            if preserve_outputs {
+                Self::push_drained_pending_locked(&mut sess, item);
             }
         }
     }
 
-    /// 接口 A（同步帧级语义）：即使会话以 `enableEncodeAsync = 1` 初始化或运行期触发了
-    /// `QLINK_DISABLE_NVENC_ASYNC=1`，仍传有效已注册 `slot.event` 并立即 `WaitForSingleObject`
-    /// （绝不传 `NULL` 导致 `NV_ENC_ERR_INVALID_EVENT`），然后取流解锁并解除映射。
     fn encode_registered_d3d11(
         &mut self,
         tex: &ID3D11Texture2D,
@@ -1648,7 +1625,7 @@ impl NvencEncoder {
     ) -> Result<Vec<EncodedPacket>> {
         self.sync_slice_config_if_needed();
         // 若此前存在未回收异步槽，先安全排空（保留已完成包至 drained_pending）以保证编码序与 DPB 一致。
-        self.drain_in_flight_best_effort(true);
+        self.drain_for_control_change()?;
 
         let map_fn = self
             .fns
@@ -1663,7 +1640,7 @@ impl NvencEncoder {
             .nvEncEncodePicture
             .ok_or_else(|| anyhow!("nvEncEncodePicture missing"))?;
 
-        let (slot_idx, ev_raw, mapped_ptr) = {
+        let (slot_idx, ev_raw) = {
             let mut sess = self
                 .session
                 .lock()
@@ -1677,6 +1654,13 @@ impl NvencEncoder {
                 expected_fmt,
             )?;
 
+            let ev_handle = if self.async_initialized {
+                let ev = sess.slots[slot_idx].event;
+                unsafe { ResetEvent(ev) }.map_err(|e| anyhow!("NVENC completion event reset failed: {e}"))?;
+                ev.0
+            } else {
+                std::ptr::null_mut()
+            };
             let mut map = NV_ENC_MAP_INPUT_RESOURCE {
                 version: NV_ENC_MAP_INPUT_RESOURCE_VER,
                 registeredResource: reg_handle,
@@ -1696,15 +1680,6 @@ impl NvencEncoder {
                 expected_fmt
             };
 
-            let ev_handle = if self.async_initialized {
-                let ev = sess.slots[slot_idx].event;
-                unsafe {
-                    let _ = ResetEvent(ev);
-                }
-                ev.0
-            } else {
-                std::ptr::null_mut()
-            };
             let clarity_idr = self.pending_clarity_idr.swap(false, Ordering::AcqRel);
             let cur_frame_idx = sess.frame_idx;
             let is_idr = force_idr || clarity_idr || cur_frame_idx == 0;
@@ -1766,24 +1741,11 @@ impl NvencEncoder {
             sess.in_flight_order.push_back(slot_idx);
             sess.frame_idx = sess.frame_idx.wrapping_add(1);
             sess.next_slot = (slot_idx + 1) % sess.slots.len();
-            (slot_idx, ev_handle as usize, mapped_ptr)
+            (slot_idx, ev_handle as usize)
         };
 
         if ev_raw != 0 {
-            let wait_rc = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 2000) };
-            if wait_rc != WAIT_OBJECT_0 {
-                if let Ok(mut sess) = self.session.lock() {
-                    Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
-                } else {
-                    unsafe {
-                        let _ = unmap_fn(self.encoder, mapped_ptr);
-                    }
-                }
-                return Err(anyhow!(
-                    "NVENC sync-wait WaitForSingleObject failed/timed out: 0x{:x}",
-                    wait_rc.0
-                ));
-            }
+            confirm_slot_event(HANDLE(ev_raw as *mut c_void), 2000)?;
         }
 
         let mut sess = self
@@ -1905,16 +1867,7 @@ impl VideoEncoder for NvencEncoder {
                     break;
                 };
                 if old_ev != 0 {
-                    let wait_rc = unsafe { WaitForSingleObject(HANDLE(old_ev as *mut c_void), 2000) };
-                    if wait_rc != WAIT_OBJECT_0 {
-                        if let Ok(mut sess) = self.session.lock() {
-                            Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, old_slot);
-                        }
-                        return Err(anyhow!(
-                            "NVENC async WaitForSingleObject failed on full ring: 0x{:x}",
-                            wait_rc.0
-                        ));
-                    }
+                    confirm_slot_event(HANDLE(old_ev as *mut c_void), 2000)?;
                 }
                 let mut sess = self
                     .session
@@ -1969,6 +1922,8 @@ impl VideoEncoder for NvencEncoder {
             nv12_tex,
             expected_fmt,
         )?;
+        let ev = sess.slots[slot_idx].event;
+        unsafe { ResetEvent(ev) }.map_err(|e| anyhow!("NVENC completion event reset failed: {e}"))?;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
             version: NV_ENC_MAP_INPUT_RESOURCE_VER,
             registeredResource: reg_handle,
@@ -1988,10 +1943,6 @@ impl VideoEncoder for NvencEncoder {
             expected_fmt
         };
 
-        let ev = sess.slots[slot_idx].event;
-        unsafe {
-            let _ = ResetEvent(ev);
-        }
         let clarity_idr = self.pending_clarity_idr.swap(false, Ordering::AcqRel);
         let cur_frame_idx = sess.frame_idx;
         let is_idr = force_idr || clarity_idr || cur_frame_idx == 0;
@@ -2097,6 +2048,9 @@ impl VideoEncoder for NvencEncoder {
                 return Ok(Some(item));
             }
         }
+        if self.external_async_reaper.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let next = {
             let sess = self
                 .session
@@ -2116,9 +2070,7 @@ impl VideoEncoder for NvencEncoder {
                 return Ok(None);
             }
             if wait_rc != WAIT_OBJECT_0 {
-                if let Ok(mut sess) = self.session.lock() {
-                    Self::abort_async_slot_locked(&self.fns, self.encoder, &mut sess, slot_idx);
-                }
+                // Not a completion fence: keep the slot mapped and queued.
                 return Err(anyhow!(
                     "try_reap_async WaitForSingleObject failed: 0x{:x}",
                     wait_rc.0
@@ -2144,6 +2096,9 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn drain_async_outputs(&mut self) -> Result<Vec<(u64, Vec<EncodedPacket>)>> {
+        if self.external_async_reaper.load(Ordering::Acquire) {
+            self.drain_for_control_change()?;
+        }
         let mut drained: Vec<(u64, Vec<EncodedPacket>)> = {
             let mut sess = self
                 .session
@@ -2190,7 +2145,7 @@ impl VideoEncoder for NvencEncoder {
             return false;
         };
         // 先在锁外排空在飞异步槽位（保留已完成的包至 drained_pending），确保不与 Reaper 并发调用 NVENC C API。
-        self.drain_in_flight_best_effort(true);
+        if self.drain_for_control_change().is_err() { return false; }
         let Ok(mut sess) = self.session.lock() else {
             return false;
         };
@@ -2255,7 +2210,7 @@ impl VideoEncoder for NvencEncoder {
 
         // 先在未持锁状态下排空全部在飞异步槽（保留已完成包至 drained_pending），随后严格按 `session_lock -> reconfig` 顺序加锁。
         let mut _sess_guard = loop {
-            self.drain_in_flight_best_effort(true);
+            if self.drain_for_control_change().is_err() { return false; }
             let Ok(guard) = self.session.lock() else {
                 return false;
             };
@@ -2396,7 +2351,7 @@ impl VideoEncoder for NvencEncoder {
         }
         // 先排空在飞异步槽（保留已完成包至 drained_pending），随后严格按 `session_lock -> reconfig` 顺序加锁。
         let mut sess_guard = loop {
-            self.drain_in_flight_best_effort(true);
+            if self.drain_for_control_change().is_err() { return false; }
             let Ok(guard) = self.session.lock() else {
                 return false;
             };
@@ -2639,7 +2594,7 @@ impl VideoEncoder for NvencEncoder {
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
         // 先排空在飞异步编码（锁外等待事件 + 解除输入映射），再注销异步事件并释放 Win32 句柄与码流缓冲。
-        self.drain_in_flight_best_effort(false);
+        let _ = self.drain_preserving_outputs(false);
         if let Ok(mut sess) = self.session.lock() {
             Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess);
             for slot in &mut sess.slots {
@@ -3346,6 +3301,47 @@ mod tests {
             }
             None
         }
+    }
+
+    #[test]
+    fn p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once() {
+        use windows::Win32::System::Threading::SetEvent;
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        assert!(confirm_slot_event(event, 0).is_err());
+        unsafe { SetEvent(event) }.unwrap();
+        assert!(confirm_slot_event(event, 100).is_ok());
+        assert!(confirm_slot_event(event, 0).is_err());
+        unsafe { CloseHandle(event) }.unwrap();
+    }
+
+    // Explicit hardware gate: a missing device cannot silently pass this test.
+    #[test]
+    #[ignore = "requires a Windows NVIDIA adapter and NVENC async encode support"]
+    fn p4_external_reaper_preserves_event_gpu() {
+        let _env = B2_TEST_ENV_LOCK.lock().unwrap();
+        let dev = create_nvidia_d3d11_device().expect("NVIDIA D3D11 device required");
+        let gpu = GpuConverter::new_bt709(320, 240, 320, 240, Some(&dev)).unwrap();
+        let pixels = vec![0x64u8; 320 * 240 * 4];
+        gpu.upload_desktop_bgra(&pixels, 320 * 4).unwrap();
+        let input = gpu.render_desktop_to_nv12_surface(None).unwrap();
+        let mut enc = NvencEncoder::new_on_d3d11(&dev, NvencEncoderOptions {
+            codec: VideoCodecKind::H264, width: 320, height: 240,
+            max_width: 320, max_height: 240, fps: 60, bitrate_kbps: 2000,
+            chroma: NvencChromaMode::Yuv420, full_range_bt709: false,
+            enable_intra_refresh: false, enable_spatial_aq: false,
+        }).unwrap();
+        assert!(enc.supports_async_encode());
+        enc.set_external_async_reaper(true);
+        let AsyncSubmitOutcome::Pending { slot_idx, event_handle, .. } =
+            enc.submit_d3d11_async(&input, true, 1).unwrap()
+        else { panic!("hardware did not enqueue the test picture") };
+        assert!(!enc.set_rate_and_qp(2200, 5, 40, 60, false));
+        assert!(enc.drain_async_outputs().is_err());
+        assert!(enc.try_reap_async(1).unwrap().is_none());
+        assert_eq!(unsafe { WaitForSingleObject(HANDLE(event_handle as *mut c_void), 2000) }, WAIT_OBJECT_0);
+        let output = enc.finish_async_slot(slot_idx).unwrap();
+        assert!(output.iter().any(|p| !p.data.is_empty()));
+        assert!(enc.drain_async_outputs().unwrap().is_empty());
     }
 
     #[test]

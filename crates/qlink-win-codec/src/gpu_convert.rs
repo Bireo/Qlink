@@ -2009,8 +2009,9 @@ impl GpuConverter {
             if !crate::vram_ring::is_gpu_fence_disabled() {
                 if let Some((ref ctx4, ref fence)) = self.fence {
                     let next = self.fence_seq.get().wrapping_add(1).max(1);
+                    ctx4.Signal(fence, next)
+                        .map_err(|e| anyhow!("NV12 output fence Signal failed: {e}"))?;
                     self.fence_seq.set(next);
-                    let _ = ctx4.Signal(fence, next);
                 }
             }
             // Always flush the immediate context after VideoProcessorBlt so independent GPU
@@ -2425,6 +2426,7 @@ struct PingPongFenceState {
     next_read_seq: AtomicU64,
     slot_read_gen: [AtomicU64; 2],
     fence_dirty: AtomicBool,
+    retired: AtomicBool,
 }
 
 pub struct CrossAdapterBridge {
@@ -2506,12 +2508,12 @@ impl CrossAdapterBridge {
             src_tex_opt.ok_or_else(|| anyhow!("failed to create legacy cross-adapter src texture"))?;
         let src_mutex: IDXGIKeyedMutex = src_tex.cast()?;
         let dxgi_res: IDXGIResource1 = src_tex.cast()?;
+        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
         let nt_handle = dxgi_res.CreateSharedHandle(
             None,
             DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
             None,
         )?;
-        let dst_dev1: ID3D11Device1 = dst_dev.cast()?;
         let open_res = dst_dev1.OpenSharedResource1::<_, ID3D11Texture2D>(nt_handle);
         let _ = CloseHandle(nt_handle);
         let dst_tex = open_res.map_err(|e| anyhow!("OpenSharedResource1(legacy) failed: {e}"))?;
@@ -2592,21 +2594,45 @@ impl CrossAdapterBridge {
             next_read_seq: AtomicU64::new(0),
             slot_read_gen: [AtomicU64::new(0), AtomicU64::new(0)],
             fence_dirty: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         })
     }
 
-    unsafe fn drain_fence(fence: &ID3D11Fence, target: u64) {
-        if target == 0 || fence.GetCompletedValue() >= target {
-            return;
+    fn fence_reached(completed: u64, target: u64) -> Result<bool> {
+        ensure!(completed != u64::MAX, "GPU removed while draining bridge fence");
+        Ok(completed >= target)
+    }
+
+    unsafe fn drain_fence(fence: &ID3D11Fence, target: u64, timeout_ms: u32) -> Result<()> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        if Self::fence_reached(fence.GetCompletedValue(), target)? {
+            return Ok(());
         }
-        if let Ok(ev) =
-            windows::Win32::System::Threading::CreateEventW(None, false, false, None)
-        {
-            if fence.SetEventOnCompletion(target, ev).is_ok() {
-                let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 2000);
-            }
-            let _ = windows::Win32::Foundation::CloseHandle(ev);
-        }
+        let ev = CreateEventW(None, false, false, None)?;
+        let result = (|| -> Result<()> {
+            fence.SetEventOnCompletion(target, ev)?;
+            let wait = WaitForSingleObject(ev, timeout_ms);
+            ensure!(wait == WAIT_OBJECT_0, "bridge fence {target} wait failed/timed out: {wait:?}");
+            ensure!(Self::fence_reached(fence.GetCompletedValue(), target)?, "bridge fence {target} did not complete");
+            Ok(())
+        })();
+        let _ = CloseHandle(ev);
+        result
+    }
+
+    fn keyed_mutex_owned(raw: i32) -> bool {
+        raw == 0 // S_OK only: WAIT_TIMEOUT and WAIT_ABANDONED are nonnegative.
+    }
+
+    unsafe fn acquire_key(
+        mutex: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex, key: u64, timeout: u32,
+    ) -> Result<()> {
+        // windows-rs 0.58 maps HRESULT through .ok(), losing positive wait statuses.
+        let status = (mutex.vtable().AcquireSync)(mutex.as_raw(), key, timeout);
+        ensure!(Self::keyed_mutex_owned(status.0), "bridge AcquireSync(key={key}) returned {status:?}");
+        Ok(())
     }
 
     pub fn new(
@@ -2678,7 +2704,8 @@ impl CrossAdapterBridge {
     }
 
     pub fn is_fence_ping_pong_active(&self) -> bool {
-        self.ping_pong.is_some() && !crate::vram_ring::is_gpu_fence_disabled()
+        self.ping_pong.as_ref().is_some_and(|pp| !pp.retired.load(Ordering::Acquire))
+            && !crate::vram_ring::is_gpu_fence_disabled()
     }
 
     /// 跨卡传输 `src_bgra`（iGPU 显存）至 dGPU 并调用 `f(&dst_tex)`：
@@ -2689,50 +2716,58 @@ impl CrossAdapterBridge {
         src_bgra: &ID3D11Texture2D,
         f: impl FnOnce(&ID3D11Texture2D) -> Result<R>,
     ) -> Result<R> {
+        // Serialize ownership/generation publication across the whole transfer, including
+        // kill-switch transitions. The normal host has one bridge owner.
+        let mut legacy_guard = self.legacy_mutex_slot.lock()
+            .map_err(|_| anyhow!("CrossAdapterBridge transfer lock poisoned"))?;
         unsafe {
-            if !crate::vram_ring::is_gpu_fence_disabled() {
-                if let (Some(ref pp), Some(ref src_ctx4), Some(ref dst_ctx4)) =
+            if self.is_fence_ping_pong_active() {
+                if let (Some(pp), Some(src_ctx4), Some(dst_ctx4)) =
                     (&self.ping_pong, &self.src_ctx4, &self.dst_ctx4)
                 {
+                    let retire = |stage: &str, err: windows::core::Error| {
+                        // A missing marker cannot be repaired by waiting for a later
+                        // numerical value. Never access either of these slots again.
+                        pp.retired.store(true, Ordering::Release);
+                        anyhow!("CrossAdapterBridge {stage} failed; fence ring retired: {err}")
+                    };
                     let slot = pp.write_slot.fetch_xor(1, Ordering::AcqRel);
                     let prev_gen = pp.slot_read_gen[slot].load(Ordering::Acquire);
                     if prev_gen > 0 {
-                        src_ctx4
-                            .Wait(&pp.src_read_fence, prev_gen)
-                            .map_err(|e| anyhow!("CrossAdapterBridge src Wait(read_fence) failed: {e}"))?;
+                        src_ctx4.Wait(&pp.src_read_fence, prev_gen)
+                            .map_err(|e| retire("src Wait(read)", e))?;
                     }
-                    let w_seq = pp.next_write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let w_seq = pp.next_write_seq.load(Ordering::Relaxed) + 1;
                     src_ctx4.CopyResource(&pp.slots[slot].src_tex, src_bgra);
-                    src_ctx4
-                        .Signal(&pp.src_write_fence, w_seq)
-                        .map_err(|e| anyhow!("CrossAdapterBridge src Signal(write_fence) failed: {e}"))?;
+                    src_ctx4.Signal(&pp.src_write_fence, w_seq)
+                        .map_err(|e| retire("src Signal(write)", e))?;
+                    pp.next_write_seq.store(w_seq, Ordering::Release);
                     pp.fence_dirty.store(true, Ordering::Release);
-
-                    dst_ctx4
-                        .Wait(&pp.dst_write_fence, w_seq)
-                        .map_err(|e| anyhow!("CrossAdapterBridge dst Wait(write_fence) failed: {e}"))?;
+                    dst_ctx4.Wait(&pp.dst_write_fence, w_seq)
+                        .map_err(|e| retire("dst Wait(write)", e))?;
                     let res = f(&pp.slots[slot].dst_tex);
-                    let r_seq = pp.next_read_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = dst_ctx4.Signal(&pp.dst_read_fence, r_seq);
+                    let r_seq = pp.next_read_seq.load(Ordering::Relaxed) + 1;
+                    dst_ctx4.Signal(&pp.dst_read_fence, r_seq)
+                        .map_err(|e| retire("dst Signal(read)", e))?;
+                    pp.next_read_seq.store(r_seq, Ordering::Release);
                     pp.slot_read_gen[slot].store(r_seq, Ordering::Release);
                     return res;
                 }
             }
 
-            // Kill-Switch (`QLINK_DISABLE_GPU_FENCE=1`) 动态开启或无共享 Fence：先排空在飞 `read_fence`
-            if let Some(ref pp) = self.ping_pong {
-                if pp.fence_dirty.swap(false, Ordering::AcqRel) {
+            if let Some(pp) = &self.ping_pong {
+                if !pp.retired.load(Ordering::Acquire) && pp.fence_dirty.load(Ordering::Acquire) {
                     self.src_ctx.Flush();
                     self.dst_ctx.Flush();
-                    let target_r = pp.next_read_seq.load(Ordering::Acquire);
-                    Self::drain_fence(&pp.dst_read_fence, target_r);
+                    let target = pp.next_read_seq.load(Ordering::Acquire);
+                    if let Err(e) = Self::drain_fence(&pp.dst_read_fence, target, 2000) {
+                        pp.retired.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    pp.fence_dirty.store(false, Ordering::Release);
                 }
             }
 
-            let mut legacy_guard = self
-                .legacy_mutex_slot
-                .lock()
-                .map_err(|_| anyhow!("CrossAdapterBridge legacy_mutex_slot poisoned"))?;
             if legacy_guard.is_none() {
                 *legacy_guard = Some(Self::create_legacy_keyed_mutex_slot(
                     &self.src_dev,
@@ -2742,24 +2777,25 @@ impl CrossAdapterBridge {
                 )?);
             }
             let legacy = legacy_guard.as_ref().unwrap();
-            legacy
-                .src_mutex
-                .AcquireSync(0, 16)
-                .map_err(|e| anyhow!("CrossAdapterBridge src AcquireSync(0) failed: {e}"))?;
-            self.src_ctx.CopyResource(&legacy.src_tex, src_bgra);
-            self.src_ctx.Flush();
-            legacy
-                .src_mutex
-                .ReleaseSync(1)
-                .map_err(|e| anyhow!("CrossAdapterBridge src ReleaseSync(1) failed: {e}"))?;
-
-            legacy
-                .dst_mutex
-                .AcquireSync(1, 32)
-                .map_err(|e| anyhow!("CrossAdapterBridge dst AcquireSync(1) failed: {e}"))?;
-            let res = f(&legacy.dst_tex);
-            let _ = legacy.dst_mutex.ReleaseSync(0);
-            res
+            // Nested Result separates unknown ownership (retire both keyed views)
+            // from a consumer error after an otherwise successful release.
+            let transfer = (|| -> Result<Result<R>> {
+                Self::acquire_key(&legacy.src_mutex, 0, 16)?;
+                self.src_ctx.CopyResource(&legacy.src_tex, src_bgra);
+                self.src_ctx.Flush();
+                legacy.src_mutex.ReleaseSync(1)?;
+                Self::acquire_key(&legacy.dst_mutex, 1, 32)?;
+                let res = f(&legacy.dst_tex);
+                legacy.dst_mutex.ReleaseSync(0)?;
+                Ok(res)
+            })();
+            match transfer {
+                Ok(res) => res,
+                Err(e) => {
+                    *legacy_guard = None;
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -2767,6 +2803,44 @@ impl CrossAdapterBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fence_completion_and_keyed_wait_require_positive_evidence() {
+        assert!(!CrossAdapterBridge::fence_reached(4, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(5, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(6, 5).unwrap());
+        assert!(CrossAdapterBridge::fence_reached(u64::MAX, 5).is_err());
+        assert!(CrossAdapterBridge::keyed_mutex_owned(0));
+        for status in [0x80, 0x102, 1, -1] {
+            assert!(!CrossAdapterBridge::keyed_mutex_owned(status));
+        }
+    }
+
+    #[test]
+    fn actual_fence_and_keyed_mutex_timeouts_do_not_grant_ownership() -> Result<()> {
+        // Producer/consumer are local D3D devices. No desktop capture, media or network.
+        let src = crate::mf_h264::create_shared_video_d3d11_device()?;
+        let dst = crate::mf_h264::create_shared_video_d3d11_device()?;
+        unsafe {
+            let slot = CrossAdapterBridge::create_legacy_keyed_mutex_slot(src.device(), dst.device(), 32, 32)?;
+            assert!(CrossAdapterBridge::acquire_key(&slot.dst_mutex, 1, 0).is_err());
+            CrossAdapterBridge::acquire_key(&slot.src_mutex, 0, 50)?;
+            slot.src_mutex.ReleaseSync(1)?;
+            CrossAdapterBridge::acquire_key(&slot.dst_mutex, 1, 50)?;
+            slot.dst_mutex.ReleaseSync(0)?;
+
+            let dev: ID3D11Device5 = src.device().cast()?;
+            let ctx: ID3D11DeviceContext4 = src.device().GetImmediateContext()?.cast()?;
+            let mut fence: Option<ID3D11Fence> = None;
+            dev.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence)?;
+            let fence = fence.ok_or_else(|| anyhow!("test fence missing"))?;
+            assert!(CrossAdapterBridge::drain_fence(&fence, 1, 2).is_err());
+            ctx.Signal(&fence, 1)?;
+            ctx.Flush();
+            CrossAdapterBridge::drain_fence(&fence, 1, 2000)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn gpu_conversion_preserves_range_color_and_scaling() -> Result<()> {
