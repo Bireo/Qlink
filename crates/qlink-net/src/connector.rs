@@ -6,6 +6,7 @@
 //!   Tier 2.5 (opt-in): Overlay/Mesh NIC fallback via `QLINK_ALLOW_OVERLAY_NICS` (e.g. EasyTier)
 //!   Tier 3: Backup Relay (qlink-hub UDP Relay -> Cloudflare Hub WS Relay, ONLY if Tier 0..2 fail)
 
+mod deferred_dns;
 mod trickle;
 pub use trickle::StunPlan;
 
@@ -1957,6 +1958,10 @@ pub async fn race_free_first_with_trickle(
         )
     };
 
+    // Keep optional name resolution inside the same time window as direct
+    // discovery. Literal addresses are ready on the first poll as before.
+    let relay_spec = relay_grant.map_or("", |g| g.relay_udp_addr.as_str());
+    let mut relay_lookup = deferred_dns::Lookup::new(resolve_relay_addrs(relay_spec));
     if !force_relay {
         // Pre-warm Hub dual-stack UDP QAD registration (`0x05` IPv4 + IPv6) even when
         // `assist_only = true` or `!allow_pure_relay`: single 17-byte QAD ping per endpoint
@@ -1966,26 +1971,11 @@ pub async fn race_free_first_with_trickle(
         let mut dual_stack_qad_endpoints: Vec<(SocketAddr, [u8; 16])> = Vec::new();
         let mut last_qad_sent_at: Option<Instant> = None;
         let mut round1_mid_qad_sent = false;
-        if (relay_assist || !allow_pure_relay) && !(allow_pure_relay && relay_mode_pre.is_ws_only())
-        {
-            if let Some(grant) = relay_grant {
-                if let Ok(token) = <[u8; 16]>::try_from(grant.session_token.as_slice()) {
-                    let addrs = resolve_relay_addrs(&grant.relay_udp_addr).await;
-                    for server_addr in addrs {
-                        dual_stack_qad_endpoints.push((server_addr, token));
-                        let _ = mux.register_with_relay(server_addr, token).await;
-                    }
-                    if !dual_stack_qad_endpoints.is_empty() {
-                        last_qad_sent_at = Some(Instant::now());
-                        tracing::info!(
-                            qad_endpoints = dual_stack_qad_endpoints.len(),
-                            assist_only = grant.assist_only,
-                            "Round 1 dual-stack Aliyun 0x05 QAD assist pre-warmed (single rhythmic 17B ping, zero pure-relay data)"
-                        );
-                    }
-                }
-            }
-        }
+        let mut warm_grant = relay_grant.filter(|grant| {
+            (relay_assist || !allow_pure_relay)
+                && !(allow_pure_relay && relay_mode_pre.is_ws_only())
+                && grant.session_token.len() == 16
+        });
 
         let mut targets: Vec<(CandidateKind, SocketAddr, u32)> = remote_candidates
             .iter()
@@ -2135,6 +2125,25 @@ pub async fn race_free_first_with_trickle(
 
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                addrs = relay_lookup.addresses(), if warm_grant.is_some() => {
+                    if let Some(grant) = warm_grant.take() {
+                        let Ok(token) = <[u8; 16]>::try_from(grant.session_token.as_slice()) else {
+                            continue;
+                        };
+                        for &server_addr in addrs {
+                            dual_stack_qad_endpoints.push((server_addr, token));
+                            let _ = mux.register_with_relay(server_addr, token).await;
+                        }
+                        if !dual_stack_qad_endpoints.is_empty() {
+                            last_qad_sent_at = Some(Instant::now());
+                            tracing::info!(
+                                qad_endpoints = dual_stack_qad_endpoints.len(),
+                                assist_only = grant.assist_only,
+                                "Round 1 dual-stack Aliyun 0x05 QAD assist pre-warmed (single rhythmic 17B ping, zero pure-relay data)"
+                            );
+                        }
+                    }
+                }
                 _ = async {
                     match trickle_bursts.front() {
                         Some((at, _, _)) => tokio::time::sleep_until(*at).await,
@@ -2874,7 +2883,7 @@ pub async fn race_free_first_with_trickle(
         if bootstrap_enabled && relay_assist && !force_relay && relay_mode_boot.allows_udp_legacy() {
             if let Some(grant) = relay_grant {
                 if let (Some(server_addr), Ok(token)) = (
-                    resolve_relay_addr(&grant.relay_udp_addr).await,
+                    relay_lookup.best(relay_spec).await,
                     <[u8; 16]>::try_from(grant.session_token.as_slice()),
                 ) {
                     mux.set_masque_relay(None);
@@ -2975,7 +2984,7 @@ pub async fn race_free_first_with_trickle(
     // Skip pure video relay when `grant.assist_only == true` (Hub disabled pure relay while keeping
     // `0x06` BGP Assist active).
     if let Some(grant) = relay_grant.filter(|g| allow_pure_relay && !g.assist_only) {
-        let resolved_addr = resolve_relay_addr(&grant.relay_udp_addr).await;
+        let resolved_addr = relay_lookup.best(relay_spec).await;
         let token_res = <[u8; 16]>::try_from(grant.session_token.as_slice());
         match (resolved_addr, token_res) {
             (Some(server_addr), Ok(token)) => {

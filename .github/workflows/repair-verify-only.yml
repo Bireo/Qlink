@@ -98,6 +98,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 4
           Invoke-ReviewedRustTests qlink-media "test:repair_accounting" "" 4
           Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
+          Invoke-ReviewedRustTests qlink-net lib "connector::deferred_dns::tests::" 4
           Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 7
           Invoke-ReviewedRustTests qlink-hub lib "update_tests::legacy_" 2
           Invoke-ReviewedRustTests qlink-core lib "host::handover_tests::" 3
