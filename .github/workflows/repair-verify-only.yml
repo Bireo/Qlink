@@ -166,7 +166,7 @@ jobs:
 
           # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
           # production service, real devices, shell commands or broadcast are exercised.
-          Invoke-ReviewedRustTests qlink-mobile-ffi lib "startup::tests::" 6
+          Invoke-ReviewedRustTests qlink-mobile-ffi lib "startup::tests::" 7
           Invoke-ReviewedRustTests qlink-mobile-ffi lib "startup_e2e::loopback_first_output_obeys_one_real_deadline_at_the_c_abi" 1 -Exact
           $ffiTests = @(
             "transport_mailbox_retires_every_ephemeral_input_without_replay",

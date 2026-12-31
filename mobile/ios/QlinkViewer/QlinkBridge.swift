@@ -2212,6 +2212,16 @@ final class QlinkBridge: ObservableObject {
             }
         }
     }
+    func retryStartupRelay() -> Bool {
+        var queued = false
+        desktopTicket?.withMediaLane { _, lane in
+            lane.withHandle { h, epoch, attempt in
+                queued = qlink_client_retry_startup_relay_for_transport(h, epoch, attempt)
+            }
+        }
+        return queued
+    }
+
     func requestIdr() {
         desktopTicket?.withMediaLane { _, lane in
             lane.withHandle { h, epoch, attempt in qlink_client_request_idr_for_transport(h, epoch, attempt) }

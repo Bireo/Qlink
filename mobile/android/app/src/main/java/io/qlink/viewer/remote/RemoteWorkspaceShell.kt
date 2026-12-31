@@ -866,10 +866,14 @@ fun RemoteWorkspaceShell(
                     ) {
                         FirstFrameStallDecision.SilentRelayFallback -> {
                             firstFrameAutoFallbackTried = true
-                            firstFrameAutoFallbackUsedRelay = true
-                            firstFrameStallReason = null
-                            latestOnForceRelayReconnect()
-                            return@LaunchedEffect
+                            // Keep the user request and its remaining startup budget.
+                            // The explicit manual retry button still creates a new one.
+                            if (controller.nativeClient.retryStartupRelay(watchdogStamp)) {
+                                firstFrameAutoFallbackUsedRelay = true
+                                firstFrameStallReason = null
+                                return@LaunchedEffect
+                            }
+                            firstFrameStallReason = "尚未收到远程画面，请检查网络后重试"
                         }
                         is FirstFrameStallDecision.ShowStallReason -> {
                             firstFrameStallReason = decision.reason

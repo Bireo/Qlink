@@ -178,6 +178,11 @@ void qlink_client_send_gamepad(
     int32_t right_y
 );
 void qlink_client_request_idr(QlinkClient *client);
+/* Only for a foreground first-frame stall. A queued automatic fallback
+   keeps the same user request, the remaining time, and relay restrictions. */
+bool qlink_client_retry_startup_relay_for_transport(
+    QlinkClient *client, uint64_t connection_epoch, uint64_t transport_attempt
+);
 void qlink_client_request_idr_for_transport(
     QlinkClient *client, uint64_t connection_epoch, uint64_t transport_attempt
 );

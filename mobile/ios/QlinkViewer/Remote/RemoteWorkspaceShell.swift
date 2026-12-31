@@ -4387,8 +4387,9 @@ struct IOSRemoteWorkspaceShell: View {
                     && (store.allowPureRelay || store.allowCfRelay)
                 {
                     firstFrameAutoFallbackTried = true
-                    onForceRelayReconnect()
-                    return
+                    // Automatic fallback stays within this user request.
+                    // The explicit retry button below still starts a new request.
+                    if bridge.retryStartupRelay() { return }
                 }
                 stallHandled = true
                 if let mapped = Self.localizedFirstFrameBlockedReason(blocked) {

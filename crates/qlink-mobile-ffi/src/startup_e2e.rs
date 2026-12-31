@@ -86,7 +86,11 @@ unsafe extern "C" fn on_event(ud: *mut c_void, raw: *const c_char) {
     }
 }
 
-async fn run_case(video: bool, receipt: u32) {
+async fn run_case(video: bool, receipt: u32, retry_on_relay: bool) {
+    let store = AccountStore::open(None).unwrap();
+    store
+        .set_relay_policy(Some(retry_on_relay), Some(false))
+        .unwrap();
     let (bound, hub) = qlink_hub::start_hub_with_accounts(
         HubArgs {
             ws_bind: "127.0.0.1:0".parse().unwrap(),
@@ -95,7 +99,7 @@ async fn run_case(video: bool, receipt: u32) {
             public_host: "127.0.0.1".into(),
             relay_max_mbps: 100,
         },
-        AccountStore::open(None).unwrap(),
+        store,
         SecurityConfig::default(),
     )
     .await
@@ -132,6 +136,7 @@ async fn run_case(video: bool, receipt: u32) {
     let stun = CString::new(bound.stun_addr.to_string()).unwrap();
     let start = Instant::now();
     unsafe {
+        qlink_client_set_allow_pure_relay(client, retry_on_relay);
         qlink_client_set_event_callback(client, ud, Some(on_event));
         assert_eq!(
             qlink_client_connect_ex(
@@ -159,10 +164,25 @@ async fn run_case(video: bool, receipt: u32) {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut id = 0;
+    let mut requested = false;
     while start.elapsed() < VIEWER_CONNECT_BUDGET + Duration::from_millis(1800) {
         tokio::select! {
             _=tick.tick()=>{
                 if sink.error.lock().unwrap().is_some() {break;}
+                if !requested && start.elapsed() >= Duration::from_secs(6) {
+                    requested=true;
+                    let epoch=sink.epoch.load(Ordering::Acquire);
+                    let attempt=sink.attempt.load(Ordering::Acquire);
+                    let accepted=unsafe { qlink_client_retry_startup_relay_for_transport(client,epoch,attempt) };
+                    assert_eq!(accepted,retry_on_relay);
+                    if accepted {
+                        assert_eq!(peer.path.route,RouteKind::LanDirect);
+                        let next=tokio::time::timeout(Duration::from_secs(7),rx.recv()).await.unwrap().unwrap();
+                        assert_eq!(next.path.route,RouteKind::RelayBackup);
+                        assert_eq!(unsafe { qlink_client_connection_epoch(client) },epoch);
+                        peer=next;
+                    }
+                }
                 if video && start.elapsed()<VIEWER_CONNECT_BUDGET-Duration::from_millis(200) {
                     id+=1;
                     peer.send_video_frame(&[5;3800],FrameMeta{
@@ -175,11 +195,15 @@ async fn run_case(video: bool, receipt: u32) {
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let actual = sink.error.lock().unwrap().clone();
-    assert_eq!(sink.attempt.load(Ordering::Acquire), 1);
+    assert!(requested);
+    assert_eq!(
+        sink.attempt.load(Ordering::Acquire),
+        if retry_on_relay { 2 } else { 1 }
+    );
     assert_eq!(sink.frames.load(Ordering::Acquire) > 0, video);
     let evidence = sink.evidence.lock().unwrap().clone();
     println!(
-        "startup video={video} receipt={receipt} evidence={evidence:?} error_after_ms={:?}",
+        "startup video={video} retry={retry_on_relay} receipt={receipt} evidence={evidence:?} error_after_ms={:?}",
         actual
             .as_ref()
             .map(|(at, _)| at.saturating_duration_since(start).as_millis())
@@ -225,10 +249,11 @@ async fn run_case(video: bool, receipt: u32) {
 async fn loopback_first_output_obeys_one_real_deadline_at_the_c_abi() {
     tokio::time::timeout(Duration::from_secs(50), async {
         tokio::join!(
-            run_case(false, 0),
-            run_case(true, 0),
-            run_case(true, startup::SURFACE_READY),
-            run_case(true, startup::LAYER_SUBMITTED)
+            run_case(false, 0, false),
+            run_case(false, 0, true),
+            run_case(true, 0, false),
+            run_case(true, startup::SURFACE_READY, false),
+            run_case(true, startup::LAYER_SUBMITTED, false)
         );
     })
     .await

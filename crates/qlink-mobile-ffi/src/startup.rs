@@ -34,6 +34,7 @@ pub(super) struct State {
     approval_wait: Duration,
     pub(super) video_paused: bool,
     needs_receipt: bool,
+    relay_available: bool,
     complete: bool,
     pub(super) ready: Option<(Instant, Evidence)>,
 }
@@ -87,6 +88,7 @@ impl State {
 pub(super) struct Startup {
     state: Mutex<State>,
     changed: Notify,
+    pub(super) retry_on_relay: Notify,
 }
 
 impl Startup {
@@ -99,11 +101,39 @@ impl Startup {
                 approval_wait: Duration::ZERO,
                 video_paused: false,
                 needs_receipt: false,
+                relay_available: false,
                 complete: false,
                 ready: (!video).then(|| (Instant::now(), Evidence::ControlOnly)),
             }),
             changed: Notify::new(),
+            retry_on_relay: Notify::new(),
         }
+    }
+
+    pub(super) fn with_relay_option(mut self, available: bool) -> Self {
+        self.state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .relay_available = available;
+        self
+    }
+
+    /// The UI owns its existing six-second policy and foreground checks.
+    /// Accept at most one request on the currently stalled transport.
+    pub(super) fn request_relay(&self, now: Instant) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.relay_available
+            || !s.needs_receipt
+            || s.complete
+            || s.ready.is_some()
+            || s.paused_since.is_some()
+            || s.expired(now)
+        {
+            return false;
+        }
+        s.relay_available = false;
+        self.retry_on_relay.notify_one();
+        true
     }
 
     pub(super) fn snapshot(&self) -> State {
@@ -287,6 +317,28 @@ mod tests {
         assert!(next.snapshot().ready.is_none());
         next.feedback(LAYER_SUBMITTED, t + BUDGET + s(1));
         assert!(next.snapshot().expired(t + BUDGET + s(1)));
+    }
+
+    #[test]
+    fn automatic_relay_uses_only_leftover_time_and_requires_a_stalled_foreground_viewer() {
+        let t = Instant::now();
+        let first = Startup::new(t + BUDGET, true).with_relay_option(true);
+        assert!(!first.request_relay(t));
+        first.feedback(EXPECT_OUTPUT, t);
+        first.set_video_paused(true, t + s(1));
+        assert!(!first.request_relay(t + s(6)));
+        first.set_video_paused(false, t + s(8));
+        assert!(first.request_relay(t + s(14)));
+        assert!(!first.request_relay(t + s(14)));
+        let next = first.snapshot().next_deadline(t + s(14), 0);
+        assert_eq!(next, t + BUDGET + s(7));
+        let relay = Startup::new(next, true);
+        relay.feedback(EXPECT_OUTPUT, t + s(15));
+        assert!(!relay.request_relay(t + s(21)));
+        let direct = Startup::new(t + BUDGET, true).with_relay_option(true);
+        direct.feedback(EXPECT_OUTPUT, t);
+        direct.first_complete(t + s(3));
+        assert!(!direct.request_relay(t + s(6)));
     }
 
     #[tokio::test]

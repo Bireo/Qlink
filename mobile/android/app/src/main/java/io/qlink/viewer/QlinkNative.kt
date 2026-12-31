@@ -155,6 +155,8 @@ class QlinkNative(identityPath: String?) {
     internal fun stillCurrent(stamp: DecoderTransport) = withFeedbackHandle {
         nativeTransportAttempt(it, stamp.epoch) == stamp.attempt
     } == true
+    internal fun retryStartupRelay(s: DecoderTransport): Boolean =
+        withFeedbackHandle { nativeRetryStartupRelay(it, s.epoch, s.attempt) } == true
     internal fun decoderIdr(s: DecoderTransport) { withFeedbackHandle { nativeScopedIdr(it, s.epoch, s.attempt) } }
     internal fun decoderFallback(s: DecoderTransport, from: Int, to: Int, reason: String) {
         withFeedbackHandle { nativeScopedFallback(it, from, to, reason, s.epoch, s.attempt) }
@@ -532,6 +534,7 @@ class QlinkNative(identityPath: String?) {
     private external fun nativeDisconnectDesktop(handle: Long, ctx: Long)
     private external fun nativeSubmitAssistCodeForTransport(handle: Long, code: String, epoch: Long, attempt: Long, challenge: Long): Int
     private external fun nativeTransportAttempt(handle: Long, epoch: Long): Long
+    private external fun nativeRetryStartupRelay(handle: Long, epoch: Long, attempt: Long): Boolean
     private external fun nativeScopedIdr(handle: Long, epoch: Long, attempt: Long)
     private external fun nativeScopedFallback(handle: Long, from: Int, to: Int, reason: String, epoch: Long, attempt: Long)
     private external fun nativeScopedOutput(handle: Long, event: Int, age: Long, epoch: Long, attempt: Long)

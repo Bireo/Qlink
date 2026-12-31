@@ -1131,6 +1131,13 @@ JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeTransportAttempt(
     (void)e; (void)t;
     return h && epoch > 0 ? (jlong)qlink_client_transport_attempt((QlinkClient *)(uintptr_t)h,(uint64_t)epoch) : 0;
 }
+JNIEXPORT jboolean JNICALL Java_io_qlink_viewer_QlinkNative_nativeRetryStartupRelay(
+        JNIEnv *e, jobject t, jlong h, jlong epoch, jlong attempt) {
+    (void)e; (void)t;
+    if (!h || epoch <= 0 || attempt <= 0) return JNI_FALSE;
+    return qlink_client_retry_startup_relay_for_transport(
+        (QlinkClient *)(uintptr_t)h, (uint64_t)epoch, (uint64_t)attempt) ? JNI_TRUE : JNI_FALSE;
+}
 JNIEXPORT void JNICALL Java_io_qlink_viewer_QlinkNative_nativeScopedIdr(JNIEnv *e,jobject t,jlong h,jlong epoch,jlong attempt) {
     (void)e; (void)t;
     if (h && epoch > 0 && attempt > 0)

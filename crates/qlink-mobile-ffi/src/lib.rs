@@ -418,12 +418,16 @@ impl TransportCommandLane {
 /// All other control, input, microphone, clipboard and autotest commands use the
 /// ephemeral lane. Each new target/user connect gets a new mailbox.
 struct SessionCommandMailbox {
+    // Local selection for the existing user request. Never carry it to
+    // another target or a subsequent manual connect.
+    startup_relay: std::sync::atomic::AtomicBool,
     current: Mutex<Option<TransportCommandLane>>,
     quality: tokio::sync::watch::Sender<Option<qlink_proto::control::QualityIntent>>,
 }
 impl SessionCommandMailbox {
     fn new() -> Self {
         Self {
+            startup_relay: std::sync::atomic::AtomicBool::new(false),
             current: Mutex::new(None),
             quality: tokio::sync::watch::channel(None).0,
         }
@@ -1816,6 +1820,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
         .allow_pure_relay
         .load(std::sync::atomic::Ordering::Acquire);
     let task_allow_cf_relay = client.allow_cf_relay.clone();
+    let task_allow_pure_relay = client.allow_pure_relay.clone();
     let task_cellular = client.cellular_network.clone();
     let task_force_takeover = client.force_takeover.clone();
     let task_sender_name = client.sender_name.clone();
@@ -1899,6 +1904,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             };
             // User's explicit "中转优化辅助" toggle controls persistent `0x06` BGP Assist only;
             // connection-time hole-punch assist runs automatically and releases once P2P wins.
+            let force_relay = force_relay
+                || task_mailbox.startup_relay.load(std::sync::atomic::Ordering::Acquire);
+            let allow_pure_relay = allow_pure_relay
+                && task_allow_pure_relay.load(std::sync::atomic::Ordering::Acquire);
             let effective_relay_assist = relay_assist && !force_relay;
             let stage_cb_live = task_cb.clone();
             let stage_attempt = reconnect_attempts;
@@ -2007,7 +2016,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 };
                 coord.set_route(b_route);
             }
-            let startup = Arc::new(startup::Startup::new(connect_deadline, expects_video));
+            let relay_allowed = || {
+                (allow_pure_relay && task_allow_pure_relay.load(std::sync::atomic::Ordering::Acquire))
+                    || task_allow_cf_relay.load(std::sync::atomic::Ordering::Acquire)
+            };
+            let startup = Arc::new(
+                startup::Startup::new(connect_deadline, expects_video).with_relay_option(
+                    !force_relay && !active_route.is_relay() && relay_allowed() && reconnect_attempts < 5,
+                ),
+            );
             let (mut lane, mut cmd_rx) =
                 TransportCommandLane::with_startup(transport_attempt, startup.clone());
             #[cfg(feature = "dev-telemetry")]
@@ -2505,11 +2522,21 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let first_output_timeout = startup.timeout();
             tokio::pin!(first_output_timeout);
             let mut startup_timed_out = false;
+            let mut startup_relay_retry = false;
             loop {
                 tokio::select! {
                     _ = &mut first_output_timeout => {
                         startup_timed_out = true;
                         break;
+                    }
+                    _ = startup.retry_on_relay.notified(), if !force_relay && first_frame_at.is_none() => {
+                        if !auth_pending && !auth_rejected && !capture_blocked
+                            && !startup.snapshot().video_paused && !session.current_route_live().is_relay()
+                            && relay_allowed() && reconnect_attempts < 5
+                        {
+                            startup_relay_retry = true;
+                            break;
+                        }
                     }
                     ctrl = ctrl_rx.recv() => {
                         let Some(msg) = ctrl else { break };
@@ -3147,6 +3174,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             previous_user_wait += progress.waiting(ended);
             connect_deadline = progress.next_deadline(ended, reconnect_attempts);
             reconnect_attempts += 1;
+            if startup_relay_retry {
+                // No fresh deadline, no new user request, no duplicate backoff.
+                // ViewerSession still applies the current server grant on this dial.
+                task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
+                continue;
+            }
             const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
             let wait_ms = DISCONNECT_BACKOFF_MS
                 [(reconnect_attempts as usize).saturating_sub(1).min(DISCONNECT_BACKOFF_MS.len() - 1)];
@@ -3465,6 +3498,25 @@ pub unsafe extern "C" fn qlink_client_request_idr(client: *mut QlinkClient) {
     }
     let client = &*client;
     try_send_cmd(client, OutboundCmd::RequestIdr);
+}
+
+/// Called only by the first-frame watchdog. A manual reconnect still begins
+/// a fresh user request through the normal connect entry point.
+#[no_mangle]
+pub unsafe extern "C" fn qlink_client_retry_startup_relay_for_transport(
+    client: *mut QlinkClient,
+    connection_epoch: u64,
+    transport_attempt: u64,
+) -> bool {
+    let Some(client) = client.as_ref() else { return false; };
+    if !client.allow_pure_relay.load(std::sync::atomic::Ordering::Acquire)
+        && !client.allow_cf_relay.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
+    with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+        lane.startup.request_relay(tokio::time::Instant::now())
+    }).unwrap_or(false)
 }
 
 #[no_mangle]
@@ -3938,7 +3990,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
             session_id.clone(),
             active.hub_ws_url.clone(),
             active.raw_target_device_id.clone(),
-            active.force_relay,
+            active.force_relay || active.mailbox.startup_relay.load(Ordering::Acquire),
             conn_opt,
             active.link_coord.clone(),
             lane.active.clone(),
@@ -5388,7 +5440,9 @@ fn active_tools_scope(
         let epoch = active.live_path_epoch.lock().ok()
             .and_then(|g| g.as_ref().map(|a| a.load(std::sync::atomic::Ordering::Acquire)))
             .unwrap_or(0);
-        Some((Some(sid), epoch, (active.force_relay == force_relay).then_some(conn)))
+        let using_relay = active.force_relay
+            || active.mailbox.startup_relay.load(std::sync::atomic::Ordering::Acquire);
+        Some((Some(sid), epoch, (using_relay == force_relay).then_some(conn)))
     }).unwrap_or((None, 0, None))
 }
 
