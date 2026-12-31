@@ -833,7 +833,14 @@ impl NetSqc {
             };
             // Preserve the fast emergency response. Only ordinary high-RTT
             // fluctuations need an extended cooldown.
-            let cooldown = if severe_loss || q_est >= severe_q_th || s.rtt_ms <= 60.0 {
+            // A short path can cross 60 ms solely because the measured queue
+            // just started growing. Keep the 40 ms response for that early
+            // ramp, without treating a large RTT jump as a short path.
+            let early_rise = gradient_rising
+                && self.baseline_rtt_ms > 0.0
+                && self.baseline_rtt_ms <= 60.0
+                && s.rtt_ms <= self.baseline_rtt_ms + q_th;
+            let cooldown = if severe_loss || q_est >= severe_q_th || s.rtt_ms <= 60.0 || early_rise {
                 40
             } else {
                 s.rtt_ms.clamp(40.0, 500.0) as u64
@@ -1320,6 +1327,46 @@ mod tests {
         }
         // Removing env var restores single-loop gradient response immediately
         assert!(!is_single_loop_cc_disabled());
+    }
+
+    #[test]
+    fn gradient_cooldown_distinguishes_early_queue_rise_from_long_rtt() {
+        let _lock = SQC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = SingleLoopEnvGuard::set(None);
+        for (baseline, rtt, quick) in [(55.0, 73.0, true), (95.0, 113.0, false), (55.0, 240.0, false)] {
+            let mut sqc = NetSqc::new(SqcRouteKind::RelayBackup, 8_000, TuningProfile::default());
+            let t0 = Instant::now();
+            let sample = |rtt_ms, queue_delay_ms, gradient_ms_per_s, transport_loss_pct| DelayGradientSample {
+                rtt_ms,
+                queue_delay_ms,
+                gradient_ms_per_s,
+                transport_loss_pct,
+                fec_unrec_frames: 0,
+                local_drop_frames: 0,
+                actual_bitrate_kbps: 8_000,
+                bitrate_ceiling_kbps: 8_000,
+            };
+            sqc.on_delay_gradient(sample(baseline, 0.0, 0.0, 0.0), t0);
+            let start = t0 + Duration::from_millis(60);
+            let first = sqc.on_delay_gradient(sample(baseline + 14.0, 14.0, 35.0, 0.0), start);
+            assert_eq!(first.reason, "sqc_gradient_asymmetric_backoff");
+            let second = sqc.on_delay_gradient(
+                sample(rtt, 18.0, 35.0, 0.0),
+                start + Duration::from_millis(45),
+            );
+            if quick {
+                assert_eq!(second.reason, "sqc_gradient_asymmetric_backoff");
+                assert!(second.total_budget_kbps < first.total_budget_kbps);
+            } else {
+                assert_eq!(second.reason, "sqc_gradient_micro_cooldown_hold");
+                assert_eq!(second.total_budget_kbps, first.total_budget_kbps);
+            }
+            let loss = sqc.on_delay_gradient(
+                sample(rtt, 18.0, 35.0, 10.0),
+                start + Duration::from_millis(90),
+            );
+            assert_eq!(loss.reason, "sqc_gradient_asymmetric_backoff");
+        }
     }
 
     #[test]

@@ -1901,6 +1901,8 @@ impl FecDecoder {
 // Phase C (Node C2): Pure Rust GF(2^8) Sliding-Window RLNC Codec (`0x12`)
 // ============================================================================
 
+mod repair_xor;
+
 const GF_PRIM_POLY: u16 = 0x11D;
 /// 须容纳单个最大分片帧（`MAX_RLNC_SHARDS = 2048`）及跨帧滑窗余量，
 /// 避免大关键帧在第 65 片到达时驱逐早期分片或误拒乱序/重传分片。
@@ -1972,13 +1974,7 @@ pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
         }
         return;
     }
-    let (exp, log) = &GF_TABLES;
-    let log_c = usize::from(log[usize::from(coeff)]);
-    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
-        if s != 0 {
-            *d ^= exp[usize::from(log[usize::from(s)]) + log_c];
-        }
-    }
+    repair_xor::add(&mut dst[..n], &src[..n], coeff);
 }
 
 #[inline]
@@ -2251,7 +2247,7 @@ impl SlidingRlncEncoder {
         for idx in 0..data_shards {
             let start = idx * shard_len;
             let end = (start + shard_len).min(frame.len());
-            let shard_bytes = Bytes::copy_from_slice(&frame[start..end]);
+            let shard_bytes = &frame[start..end];
 
             // Before `trim_window_for` evicts an older symbol due to window/boundary limits,
             // flush any earned repair packets so those symbols receive their protection first.
@@ -2296,7 +2292,11 @@ impl SlidingRlncEncoder {
                 send_ts_ms_low: v2.send_ts_ms_low,
                 session_clock_us: v2.session_clock_us,
             };
-            out.push(hdr.encode(&shard_bytes));
+            // Share immutable payload bytes with the repair window. The
+            // packet header stays outside the symbol used for parity.
+            let packet = hdr.encode(shard_bytes);
+            let payload = packet.slice(qlink_proto::media::RLNC_SOURCE_HEADER_LEN..);
+            out.push(packet);
 
             self.window.push_back(EncoderWindowSymbol {
                 symbol_seq,
@@ -2307,7 +2307,7 @@ impl SlidingRlncEncoder {
                 shard_index: idx as u16,
                 frame_flags: base_flags,
                 enqueued_at: now,
-                payload: shard_bytes,
+                payload,
             });
 
             if ratio > 0.001 {
@@ -2474,6 +2474,9 @@ impl RlncFrameMeta {
 /// zero padding using `rlnc_shard_slice_len` and outputs `ReconstructedFrame` immediately.
 pub struct SlidingRlncDecoder {
     pivots: BTreeMap<u32, PivotRow>,
+    // A unit row cannot contain another symbol. If every row is already
+    // solved, back substitution for a distinct pivot is a no-op.
+    may_have_mixed_rows: bool,
     frames: BTreeMap<u32, RlncFrameMeta>,
     highest_symbol_seq_seen: Option<u32>,
 }
@@ -2488,6 +2491,7 @@ impl SlidingRlncDecoder {
     pub fn new() -> Self {
         Self {
             pivots: BTreeMap::new(),
+            may_have_mixed_rows: false,
             frames: BTreeMap::new(),
             highest_symbol_seq_seen: None,
         }
@@ -2495,6 +2499,7 @@ impl SlidingRlncDecoder {
 
     pub fn reset(&mut self) {
         self.pivots.clear();
+        self.may_have_mixed_rows = false;
         self.frames.clear();
         self.highest_symbol_seq_seen = None;
     }
@@ -2598,6 +2603,7 @@ impl SlidingRlncDecoder {
     }
 
     pub fn retain_only_keyframes_and_reset_window(&mut self) {
+        self.may_have_mixed_rows = false;
         self.frames.retain(|_, m| m.is_keyframe());
         if self.frames.is_empty() {
             self.pivots.clear();
@@ -2676,12 +2682,21 @@ impl SlidingRlncDecoder {
         eq.pivot_seq = new_pivot;
 
         // Step 3: Back-substitute `new_pivot` into all existing rows to preserve RREF.
-        for prow in self.pivots.values_mut() {
-            let factor = prow.coeff_at(new_pivot);
-            if factor != 0 {
-                prow.add_scaled(&eq, factor);
+        if self.may_have_mixed_rows {
+            let mut mixed = false;
+            for prow in self.pivots.values_mut() {
+                if prow.is_unit() {
+                    continue;
+                }
+                let factor = prow.coeff_at(new_pivot);
+                if factor != 0 {
+                    prow.add_scaled(&eq, factor);
+                }
+                mixed |= !prow.is_unit();
             }
+            self.may_have_mixed_rows = mixed;
         }
+        self.may_have_mixed_rows |= !eq.is_unit();
 
         // Step 4: Bounded insertion.
         self.evict_pivots_if_full();
@@ -2766,6 +2781,11 @@ impl SlidingRlncDecoder {
             entry.received_source_shards.insert(hdr.shard_index);
         }
 
+        // A late original can improve loss accounting even if parity has
+        // already solved the symbol. Preserve that metadata above.
+        if self.pivots.get(&hdr.symbol_seq).is_some_and(PivotRow::is_unit) {
+            return true;
+        }
         self.insert_equation(PivotRow {
             pivot_seq: hdr.symbol_seq,
             base_seq: hdr.symbol_seq,
@@ -2872,6 +2892,15 @@ impl SlidingRlncDecoder {
             }
         }
 
+        // A repair consisting only of solved symbols contributes no new
+        // data. Preserve frame registration, timing and boundary updates above.
+        if hdr.coeffs.iter().enumerate().all(|(offset, &coefficient)| {
+            coefficient == 0 || self.pivots
+                .get(&hdr.window_base_seq.wrapping_add(offset as u32))
+                .is_some_and(PivotRow::is_unit)
+        }) {
+            return true;
+        }
         self.insert_equation(PivotRow {
             pivot_seq: hdr.window_base_seq,
             base_seq: hdr.window_base_seq,
@@ -2887,6 +2916,14 @@ impl SlidingRlncDecoder {
             .iter()
             .filter_map(|(&fid, meta)| {
                 let k = usize::from(meta.data_shards);
+                // Until the last symbol is covered by a source or repair, a
+                // full prefix scan after each packet is quadratic on large IDRs.
+                let last = meta.base_symbol_seq.wrapping_add(k.saturating_sub(1) as u32);
+                if self.pivots.len() < k || self.highest_symbol_seq_seen
+                    .is_none_or(|highest| is_seq_newer(last, highest))
+                {
+                    return None;
+                }
                 let all_solved = (0..k).all(|i| {
                     let sym = meta.base_symbol_seq.wrapping_add(i as u32);
                     self.pivots.get(&sym).is_some_and(PivotRow::is_unit)
@@ -2939,9 +2976,13 @@ impl SlidingRlncDecoder {
             if !ok || full.len() != meta.frame_byte_len as usize {
                 continue;
             }
-            let missing_data: Vec<usize> = (0..k)
-                .filter(|i| !meta.received_source_shards.contains(&(*i as u16)))
-                .collect();
+            let missing_data: Vec<usize> = if meta.received_source_shards.len() == k {
+                Vec::new()
+            } else {
+                (0..k)
+                    .filter(|i| !meta.received_source_shards.contains(&(*i as u16)))
+                    .collect()
+            };
             let recovered_shards = missing_data.len() as u32;
             let fec_span_ms = now
                 .saturating_duration_since(meta.created_at)

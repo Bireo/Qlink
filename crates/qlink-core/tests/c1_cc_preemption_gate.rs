@@ -1561,11 +1561,12 @@ fn c1_live_kill_switch_toggle_and_no_oncelock() {
     // to confirm real-time invocation without OnceLock / LazyLock caching.
     let host_win_src =
         std::fs::read_to_string(workspace_root.join("crates/qlink-host-win/src/main.rs")).unwrap();
-    let host_win_prod = host_win_src
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap_or(&host_win_src);
-    let host_win_lines: Vec<&str> = host_win_prod.lines().collect();
+    // A cfg(test) helper also lives inside the production ownership registry.
+    // Scan through that helper up to the actual trailing unit-test module.
+    let host_win_lines: Vec<&str> = host_win_src
+        .lines()
+        .take_while(|line| *line != "mod tests {")
+        .collect();
     let mut found_host_win_cc_call = false;
     for (idx, line) in host_win_lines.iter().enumerate() {
         let t = line.trim_start();
