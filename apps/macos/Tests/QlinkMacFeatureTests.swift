@@ -968,7 +968,7 @@ final class QlinkMacFeatureTests: XCTestCase {
         XCTAssertNil(state.micFailureBanner)
     }
 
-    func testMacAppUpdaterOfficialGitHubValidationAndMirrorExpansion() {
+    func testMacAppUpdaterOnlyAllowsOfficialGitHubEntryPoints() {
         let canonicalDmg = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"
         let canonicalManifest = "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json"
 
@@ -985,71 +985,36 @@ final class QlinkMacFeatureTests: XCTestCase {
         XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://github.com/OtherRepo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"))
         XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL(""))
 
-        // Canonical GitHub URL expands to canonical + all verified mirrors in order
-        let candidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: canonicalDmg)
-        XCTAssertEqual(candidates.count, 1 + MacAppUpdater.githubMirrorPrefixes.count)
-        XCTAssertEqual(candidates.first?.absoluteString, canonicalDmg)
-        for (idx, prefix) in MacAppUpdater.githubMirrorPrefixes.enumerated() {
-            XCTAssertEqual(candidates[idx + 1].absoluteString, prefix + canonicalDmg)
-        }
-
-        // Non-GitHub URLs (e.g. dev channel or foreign host) must NOT be mirrored
-        let nonGitHub = "https://hub.example.com/api/update/dev"
-        let nonGitHubCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: nonGitHub)
-        XCTAssertEqual(nonGitHubCandidates.map(\.absoluteString), [nonGitHub])
-
-        let aliyunLegacy = "https://8.156.41.13/downloads/Qlink-macOS-2.3.0.dmg"
-        let aliyunCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: aliyunLegacy)
-        XCTAssertEqual(aliyunCandidates.map(\.absoluteString), [aliyunLegacy])
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://ghproxy.net/\(canonicalDmg)"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://objects.githubusercontent.com/asset"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL("https://github.com/Bireo/Qlink/issues"))
+        XCTAssertFalse(MacAppUpdater.isOfficialGitHubReleaseURL(canonicalDmg + "?source=other"))
     }
 
-    func testMacAppUpdaterRouteRankingAndContentTypeFiltering() throws {
-        let canonicalStr = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"
-        let canonicalURL = try XCTUnwrap(URL(string: canonicalStr))
-        let allCandidates = MacAppUpdater.buildCandidateURLs(forCanonicalGitHubURL: canonicalStr)
-        XCTAssertGreaterThanOrEqual(allCandidates.count, 6)
-
-        let mirror0 = allCandidates[1]
-        let mirror1 = allCandidates[2]
-        let mirror2 = allCandidates[3]
-
-        // Case 1: Direct GitHub <= 0.45s wins #1 even if a mirror is slightly faster
-        let directFastRanked = MacAppUpdater.rankDownloadCandidates(
-            canonicalURL: canonicalURL,
-            allCandidates: allCandidates,
-            probeLatencies: [canonicalURL: 0.30, mirror0: 0.22, mirror1: 0.40]
-        )
-        XCTAssertEqual(directFastRanked.first, canonicalURL)
-        XCTAssertEqual(directFastRanked.count, allCandidates.count)
-        XCTAssertEqual(Set(directFastRanked), Set(allCandidates))
-
-        // Case 2: Direct failed -> fastest mirror #1, Direct guaranteed fallback at end
-        let mirrorFastRanked = MacAppUpdater.rankDownloadCandidates(
-            canonicalURL: canonicalURL,
-            allCandidates: allCandidates,
-            probeLatencies: [mirror1: 0.18, mirror2: 0.35]
-        )
-        XCTAssertEqual(mirrorFastRanked.first, mirror1)
-        XCTAssertEqual(mirrorFastRanked[1], mirror2)
-        XCTAssertEqual(mirrorFastRanked.last, canonicalURL)
-        XCTAssertEqual(mirrorFastRanked.count, allCandidates.count)
+    func testMacAppUpdaterChannelVersionOrderingAndContentTypeFiltering() throws {
+        XCTAssertTrue(MacAppUpdater.isVersionNewer("2.10.0", than: "2.9.0"))
+        XCTAssertTrue(MacAppUpdater.isVersionNewer("2.4.0-dev11", than: "2.4.0-dev2"))
+        XCTAssertFalse(MacAppUpdater.isVersionNewer("2.4.0-dev2", than: "2.3.0"))
+        XCTAssertFalse(MacAppUpdater.isVersionNewer("2.4.0", than: "2.3.0-dev1"))
+        XCTAssertFalse(MacAppUpdater.isVersionNewer("2.4.0.1", than: "2.3.0"))
+        let direct = try XCTUnwrap(URL(string: "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-macOS-2.3.0.dmg"))
 
         // Content-Type filter rejects HTML/JSON error pages and accepts binary DMG
         let htmlResp = HTTPURLResponse(
-            url: mirror0,
+            url: direct,
             statusCode: 200,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "text/html; charset=utf-8"]
         )
         let jsonResp = HTTPURLResponse(
-            url: mirror0,
+            url: direct,
             statusCode: 200,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
         )
         let dmgResp = HTTPURLResponse(
-            url: mirror0,
-            statusCode: 206,
+            url: direct,
+            statusCode: 200,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/octet-stream"]
         )

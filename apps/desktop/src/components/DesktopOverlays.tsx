@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { isDevChannelSync, isLabChannelSync } from "../utils/devTelemetry";
 import {
   Check,
   Copy,
@@ -1750,38 +1749,8 @@ export const StandaloneUpdaterApp: React.FC<{
   const [taskManifest, setTaskManifest] = useState<UpdateManifest | null>(null);
   const inFlightRef = useRef(false);
 
-  const resolveInstallerFileName = (manifest: UpdateManifest): string => {
-    const rawUrl = manifest.windows?.url?.trim() || "";
-    try {
-      const parsed = new URL(rawUrl);
-      const base = decodeURIComponent(parsed.pathname.split("/").pop() || "").trim();
-      if (base && /^[A-Za-z0-9._-]+\.(exe|msi)$/i.test(base)) {
-        return base;
-      }
-    } catch {}
-    const safeVer = manifest.version.replace(/[^0-9A-Za-z._-]/g, "") || "latest";
-    const lower = safeVer.toLowerCase();
-    const prefix =
-      lower.includes("dev") || isDevChannelSync()
-        ? "Qlink-Dev_"
-        : lower.includes("lab") || isLabChannelSync()
-          ? "Qlink-Lab_"
-          : "Qlink_";
-    return `${prefix}${safeVer}_x64-setup.exe`;
-  };
-
-  const buildCandidateUrls = (manifest: UpdateManifest, fileName: string): string[] => {
-    const rawPrimary = manifest.windows?.url?.trim() || "";
-    const primary = rawPrimary.includes("/downloads/") ? "" : rawPrimary;
-    const ver = manifest.version.replace(/[^0-9A-Za-z._-]/g, "");
-    // Hard rule: installers download strictly from GitHub Releases (zero Aliyun bandwidth).
-    const list = [
-      primary,
-      ver ? `https://github.com/Bireo/Qlink/releases/download/v${ver}/${fileName}` : "",
-      `https://github.com/Bireo/Qlink/releases/latest/download/${fileName}`,
-    ].filter((u) => u.startsWith("https://") || u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost"));
-    return Array.from(new Set(list));
-  };
+  const resolveInstallerFileName = (manifest: UpdateManifest): string =>
+    manifest.windows?.url?.split("/").pop() ?? "";
 
   const handleCancelUpdater = () => {
     void native.cancelUpdaterAndRestoreMain().catch((e: unknown) => {
@@ -1791,9 +1760,9 @@ export const StandaloneUpdaterApp: React.FC<{
     });
   };
 
-  const handleOpenBrowserDownload = (url: string) => {
-    if (!url) return;
-    void native.openExternalUrl(url).catch((e: unknown) => {
+  const handleOpenBrowserDownload = (fileName: string) => {
+    if (!fileName) return;
+    void native.openReleaseDownload(fileName).catch((e: unknown) => {
       setStage("error");
       setErrorMsg(e instanceof Error ? e.message : String(e || "无法打开浏览器下载"));
     });
@@ -1811,8 +1780,7 @@ export const StandaloneUpdaterApp: React.FC<{
     }
 
     const fileName = resolveInstallerFileName(manifest);
-    const candidateUrls = buildCandidateUrls(manifest, fileName);
-    if (candidateUrls.length === 0) {
+    if (!fileName) {
       setStage("error");
       setErrorMsg("仅支持从受信任的 HTTPS 地址下载更新包");
       setStatusLine("更新未能完成");
@@ -1845,7 +1813,7 @@ export const StandaloneUpdaterApp: React.FC<{
         }
       );
 
-      await native.downloadUpdateFile(candidateUrls, fileName, asset.size || 0);
+      await native.downloadUpdateFile(fileName, asset.size);
       unlisten?.();
       unlisten = null;
 
@@ -1940,7 +1908,7 @@ export const StandaloneUpdaterApp: React.FC<{
       : stage === "verifying"
       ? "校验中"
       : `${displayPct}%`;
-  const browserDownloadUrl = taskManifest?.windows?.url || "";
+  const browserFileName = taskManifest ? resolveInstallerFileName(taskManifest) : "";
 
   return (
     <div className={`qlink-standalone-updater ${theme === "dark" ? "is-dark" : "is-light"}`}>
@@ -2008,11 +1976,11 @@ export const StandaloneUpdaterApp: React.FC<{
                   重试更新
                 </button>
               )}
-              {browserDownloadUrl && (
+              {browserFileName && (
                 <button
                   type="button"
                   className="qlink-updater-btn subtle"
-                  onClick={() => handleOpenBrowserDownload(browserDownloadUrl)}
+                  onClick={() => handleOpenBrowserDownload(browserFileName)}
                 >
                   浏览器下载
                 </button>

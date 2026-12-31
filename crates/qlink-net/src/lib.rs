@@ -25,6 +25,8 @@ pub mod qlog;
 pub mod signaling;
 pub mod stun;
 pub mod upnp;
+#[cfg(windows)]
+pub mod update_http;
 pub mod update_trust;
 pub mod win_rio;
 

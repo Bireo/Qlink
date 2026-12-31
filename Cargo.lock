@@ -1338,6 +1338,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
@@ -1345,6 +1346,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tracing",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

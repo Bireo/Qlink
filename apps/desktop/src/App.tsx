@@ -663,7 +663,7 @@ export default function App() {
     const runSilentCheck = async () => {
       try {
         const [manifest, currentVersion] = await Promise.all([
-          hubLatestUpdate(prefsRef.current.hubHttp),
+          hubLatestUpdate(),
           getVersion(),
         ]);
         if (cancelled) return;

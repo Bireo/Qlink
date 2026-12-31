@@ -437,7 +437,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setCheckingUpdate(true);
     try {
       const [manifest, clientVer] = await Promise.all([
-        hubLatestUpdate(prefs.hubHttp),
+        hubLatestUpdate(),
         getVersion(),
       ]);
       const latest = (manifest.version || "").trim();

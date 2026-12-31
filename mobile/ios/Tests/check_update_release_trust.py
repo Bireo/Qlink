@@ -73,17 +73,26 @@ private func hx(_ data: Data) -> String { data.map { String(format: "%02x", $0) 
             check(good(version: "2.4.0-dev2", current: "2.4.0-dev", source: devUrl, proof: devSig, dev: true), "PLATFORM signed dev")
             check(GATE.allowedTransport(URL(string: url)), "PLATFORM official transport")
             check(GATE.allowedTransport(URL(string: "https://release-assets.githubusercontent.com/fixture")), "PLATFORM GitHub CDN")
-            check(GATE.allowedTransport(URL(string: "https://ghproxy.net/\(url)")), "PLATFORM approved mirror")
+            check(!GATE.allowedTransport(URL(string: "https://ghproxy.net/\(url)")), "PLATFORM reject mirror")
+            let manifest = URL(string: GATE.manifestURL)
+            let tagged = URL(string: "https://github.com/Bireo/Qlink/releases/download/v2.4.0/update-manifest.json")
+            let cdn = URL(string: "https://release-assets.githubusercontent.com/fixture?format=binary")
+            check(GATE.allowedRedirect(from: manifest, to: tagged), "PLATFORM manifest resolves release tag")
+            check(GATE.allowedRedirect(from: URL(string: url), to: cdn), "PLATFORM authorized asset redirects to CDN")
+            check(!GATE.allowedRedirect(from: cdn, to: tagged), "PLATFORM no CDN origin")
+            check(!GATE.allowedRedirect(from: manifest, to: URL(string: url)), "PLATFORM manifest cannot become installer")
+            check(!GATE.allowedRedirect(from: URL(string: url), to: tagged), "PLATFORM pinned asset cannot become manifest")
+            check(!GATE.allowedRedirect(from: manifest, to: URL(string: "https://github.com/Bireo/Qlink/releases/download/other/update-manifest.json")), "PLATFORM invalid tag")
             check(!GATE.allowedTransport(URL(string: "http://github.com/Bireo/Qlink/releases/latest")), "PLATFORM HTTP rejected")
             check(!GATE.allowedTransport(URL(string: "https://github.com/Other/Qlink/releases/latest")), "PLATFORM other repo rejected")
             check(!GATE.allowedTransport(URL(string: "https://evil.example/\(url)")), "PLATFORM untrusted redirect rejected")
         }
 """
         code += block.replace("PLATFORM", platform).replace("EXT", ext).replace("GATE", gate)
-    code += '        print("passed", passed, "synthetic CryptoKit release-gate assertions")\n        precondition(passed == 46)\n    }\n}\n'
+    code += '        print("passed", passed, "synthetic CryptoKit release-gate assertions")\n        precondition(passed == 58)\n    }\n}\n'
     if args.emit_only is not None:
         args.emit_only.write_text(code, encoding="utf-8")
-        print("Generated 46 synthetic Swift assertions; zero executed")
+        print("Generated 58 synthetic Swift assertions; zero executed")
         return
     swiftc = shutil.which("swiftc")
     if not swiftc:

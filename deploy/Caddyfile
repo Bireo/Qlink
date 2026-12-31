@@ -12,6 +12,9 @@ hub.example.com {
         -Server
     }
 
+    @legacyDownloads path_regexp legacy ^/downloads/(.*)$
+    redir @legacyDownloads https://github.com/Bireo/Qlink/releases/latest/download/{re.legacy.1} 302
+
     reverse_proxy 127.0.0.1:9000 {
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}

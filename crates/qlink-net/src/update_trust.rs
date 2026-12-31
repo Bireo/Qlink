@@ -8,6 +8,8 @@
 use crate::identity::verify_signed_update_manifest;
 
 pub const MANUAL_UPDATE: &str = "更新未通过可信发布校验，已保留当前版本和数据。请从 GitHub 官方 Releases 人工核验。";
+pub const UPDATE_MANIFEST_URL: &str =
+    "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
 pub const MIN_UPDATE_BYTES: u64 = 100_000;
 pub const MAX_UPDATE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -68,6 +70,22 @@ pub fn expected_file_name(platform: ReleasePlatform, channel: ReleaseChannel, ve
         ReleasePlatform::MacOS => format!("{prefix}-macOS-{version}.dmg"),
         ReleasePlatform::IOS => format!("{prefix}-iOS-{version}.ipa"),
     }
+}
+
+pub fn release_channel(version: &str) -> Option<ReleaseChannel> {
+    version_order(version).map(|(_, _, channel)| channel)
+}
+
+/// Check publisher naming and source before presenting an update. Download and
+/// launch still require the full signature, size, version and digest checks.
+pub fn official_windows_asset(version: &str, file_name: &str, url: &str) -> bool {
+    let Some(channel) = release_channel(version) else { return false; };
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    let name = expected_file_name(ReleasePlatform::Windows, channel, version);
+    file_name == name
+        && (url == format!("https://github.com/Bireo/Qlink/releases/download/v{version}/{name}")
+            || (channel == ReleaseChannel::Prod
+                && url == format!("https://github.com/Bireo/Qlink/releases/latest/download/{name}")))
 }
 
 pub struct ReleaseProof<'a> {

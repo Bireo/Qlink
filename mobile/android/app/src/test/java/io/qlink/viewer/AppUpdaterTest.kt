@@ -31,19 +31,18 @@ class AppUpdaterTest {
     }
 
     @Test
-    fun resolveAssetUrl_handlesAbsoluteRelativeAndFallback() {
-        assertEquals(
-            "https://dl.example.com/app.apk",
-            AppUpdater.resolveAssetUrl("https://dl.example.com/app.apk", "https://hub.example.com", "1.2.0"),
-        )
-        assertEquals(
-            "https://github.com/Bireo/Qlink/releases/download/v1.2.0/Qlink.apk",
-            AppUpdater.resolveAssetUrl("/downloads/Qlink.apk", "https://hub.example.com/", "1.2.0"),
-        )
-        assertEquals(
-            "https://github.com/Bireo/Qlink/releases/download/v1.2.0/Qlink-Android-1.2.0.apk",
-            AppUpdater.resolveAssetUrl("", "https://hub.example.com", "1.2.0"),
-        )
+    fun resolveAssetUrl_onlyAllowsTheExpectedVersionedGitHubAsset() {
+        val name = "Qlink-Android-1.2.0.apk"
+        val official = "https://github.com/Bireo/Qlink/releases/download/v1.2.0/$name"
+        for (raw in listOf("", official, "/downloads/$name",
+            "https://github.com/Bireo/Qlink/releases/latest/download/$name")) {
+            assertEquals(official, AppUpdater.resolveAssetUrl(raw, "1.2.0"))
+        }
+        for (raw in listOf("https://dl.example.com/app.apk", "/downloads/Qlink.apk",
+            official.replace("1.2.0", "1.2.1"), "https://ghproxy.net/$official")) {
+            assertEquals("", AppUpdater.resolveAssetUrl(raw, "1.2.0"))
+        }
+        assertEquals("", AppUpdater.resolveAssetUrl("", "../1.2.0"))
     }
 
     @Test
@@ -75,72 +74,29 @@ class AppUpdaterTest {
     }
 
     @Test
-    fun buildMirrorCandidates_expandsOfficialGitHubAndLeavesNonOfficialAlone() {
-        val official = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-Android-2.3.0.apk"
-        val candidates = AppUpdater.buildMirrorCandidates(official)
-        assertEquals(1 + AppUpdater.GITHUB_MIRROR_PREFIXES.size, candidates.size)
-        assertEquals(official, candidates.first())
-        AppUpdater.GITHUB_MIRROR_PREFIXES.forEachIndexed { idx, prefix ->
-            assertEquals("$prefix$official", candidates[idx + 1])
+    fun productionManifestAlwaysStartsAtLatestRelease() {
+        assertEquals("https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json", AppUpdater.PROD_MANIFEST_URL)
+        assertTrue(AppUpdater.isAllowedArtifactTransport(AppUpdater.PROD_MANIFEST_URL))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://ghproxy.net/" + AppUpdater.PROD_MANIFEST_URL))
+        assertFalse(AppUpdater.isOfficialGitHubReleaseUrl("https://release-assets.githubusercontent.com/artifact"))
+    }
+
+    @Test
+    fun devAndProdArtifactNamesAreChannelSpecific() {
+        val dev = "https://github.com/Bireo/Qlink/releases/download/v2.3.5-dev2/Qlink-Dev-Android-2.3.5-dev2.apk"
+        assertEquals(dev, AppUpdater.resolveAssetUrl(dev, "2.3.5-dev2"))
+        assertEquals("", AppUpdater.resolveAssetUrl(dev.replace("-Dev-", "-"), "2.3.5-dev2"))
+        assertEquals("", AppUpdater.resolveAssetUrl(dev, "2.3.5"))
+    }
+
+    @Test
+    fun resumeRequiresTheEntireRemainingRange() {
+        assertTrue(AppUpdater.matchesResumeRange("bytes 100-2047/2048", 100, 2048))
+        for (value in listOf(null, "", "bytes 0-2047/2048", "bytes 100-2046/2048",
+            "bytes 100-2047/4096", "bytes 100-2047/*")) {
+            assertFalse(AppUpdater.matchesResumeRange(value, 100, 2048))
         }
-
-        val devUrl = "https://dev.example.com/api/update/dev/Qlink-Dev.apk"
-        assertEquals(listOf(devUrl), AppUpdater.buildMirrorCandidates(devUrl))
-        assertEquals(emptyList<String>(), AppUpdater.buildMirrorCandidates("   "))
-    }
-
-    @Test
-    fun rankDownloadRoutes_prefersFastDirectGitHubWithin450Ms() {
-        val direct = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-Android-2.3.0.apk"
-        val m0 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[0]}$direct"
-        val m1 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[1]}$direct"
-        val m2 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[2]}$direct"
-
-        val rankedFast = AppUpdater.rankDownloadRoutes(
-            direct,
-            mapOf(direct to 220L, m0 to 120L, m1 to 180L, m2 to null),
-        )
-        assertEquals(direct, rankedFast.first())
-        assertEquals(m0, rankedFast[1])
-        assertEquals(m1, rankedFast[2])
-        assertEquals(1 + AppUpdater.GITHUB_MIRROR_PREFIXES.size, rankedFast.size)
-        assertEquals(rankedFast.size, rankedFast.toSet().size)
-
-        val rankedBoundary = AppUpdater.rankDownloadRoutes(
-            direct,
-            mapOf(direct to 450L, m0 to 90L),
-        )
-        assertEquals(direct, rankedBoundary.first())
-    }
-
-    @Test
-    fun rankDownloadRoutes_promotesFastestDomesticMirrorWhenDirectSlowOrFailed() {
-        val direct = "https://github.com/Bireo/Qlink/releases/download/v2.3.0/Qlink-Android-2.3.0.apk"
-        val m0 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[0]}$direct"
-        val m1 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[1]}$direct"
-        val m2 = "${AppUpdater.GITHUB_MIRROR_PREFIXES[2]}$direct"
-
-        // Direct failed (blocked/timeout): fastest mirror wins #1, Direct preserved at fallback tail
-        val rankedFailedDirect = AppUpdater.rankDownloadRoutes(
-            direct,
-            mapOf(direct to null, m0 to 310L, m1 to 140L, m2 to null),
-        )
-        assertEquals(m1, rankedFailedDirect.first())
-        assertEquals(m0, rankedFailedDirect[1])
-        assertEquals(direct, rankedFailedDirect.last())
-        assertEquals(1 + AppUpdater.GITHUB_MIRROR_PREFIXES.size, rankedFailedDirect.size)
-        assertEquals(rankedFailedDirect.size, rankedFailedDirect.toSet().size)
-
-        // Direct slow (> 450ms): fastest domestic mirror wins #1, Direct remains in fallback tail
-        val rankedSlowDirect = AppUpdater.rankDownloadRoutes(
-            direct,
-            mapOf(direct to 1200L, m0 to 260L, m1 to 190L, m2 to null),
-        )
-        assertEquals(m1, rankedSlowDirect.first())
-        assertEquals(m0, rankedSlowDirect[1])
-        assertTrue(rankedSlowDirect.indexOf(direct) > 1)
-        assertEquals(1 + AppUpdater.GITHUB_MIRROR_PREFIXES.size, rankedSlowDirect.size)
-        assertEquals(rankedSlowDirect.size, rankedSlowDirect.toSet().size)
+        assertFalse(AppUpdater.matchesResumeRange("bytes 0-2047/2048", 0, 2048))
     }
 
     @Test
@@ -209,7 +165,7 @@ class AppUpdaterTest {
         val official = "https://github.com/Bireo/Qlink/releases/download/v2.4.0/Qlink-Android-2.4.0.apk"
         assertTrue(AppUpdater.isAllowedArtifactTransport(official))
         assertTrue(AppUpdater.isAllowedArtifactTransport("https://release-assets.githubusercontent.com/path?token=fixture"))
-        assertTrue(AppUpdater.isAllowedArtifactTransport("https://ghproxy.net/$official"))
+        assertFalse(AppUpdater.isAllowedArtifactTransport("https://ghproxy.net/$official"))
         assertFalse(AppUpdater.isAllowedArtifactTransport("http://github.com/Bireo/Qlink/releases/latest"))
         assertFalse(AppUpdater.isAllowedArtifactTransport("https://github.com/Other/Qlink/releases/latest"))
         assertFalse(AppUpdater.isAllowedArtifactTransport("https://github.com@evil.example/releases/latest"))

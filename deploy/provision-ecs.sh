@@ -78,6 +78,10 @@ server {
     server_tokens off;
     client_max_body_size 2m;
 
+    location ^~ /downloads/ {
+        rewrite ^/downloads/(.*)$ https://github.com/Bireo/Qlink/releases/latest/download/$1? redirect;
+    }
+
     location ~ ^(/api/qlink)?/ws$ {
         proxy_pass http://127.0.0.1:9000;
         proxy_http_version 1.1;
