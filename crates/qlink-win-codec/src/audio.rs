@@ -86,6 +86,21 @@ pub fn resample_stereo_sample(stereo: &[(f32, f32)], pos: f64, ratio: f64) -> (f
     }
 }
 
+// A WASAPI packet may be released only after a successful acquisition. An
+// unsuccessful release is not a committed packet and must reach the caller.
+#[cfg(any(windows, test))]
+fn submit_silent_frames<E>(
+    frames: u32,
+    acquire: impl FnOnce(u32) -> Result<(), E>,
+    release_silent: impl FnOnce(u32) -> Result<(), E>,
+) -> Result<(), E> {
+    if frames == 0 {
+        return Ok(());
+    }
+    acquire(frames)?;
+    release_silent(frames)
+}
+
 #[cfg(windows)]
 mod wasapi {
     use super::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
@@ -680,18 +695,62 @@ mod wasapi {
         }
     }
 
+    // These output interfaces and the associated COM count belong to the opening thread.
+    struct PlaybackApartment<F: FnOnce()> {
+        release: Option<F>,
+        _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl<F: FnOnce()> PlaybackApartment<F> {
+        fn from_init(hr: windows::core::HRESULT, release: F) -> Result<Self> {
+            let release = if hr.is_ok() {
+                Some(release) // Both S_OK and S_FALSE increment this thread's count.
+            } else if hr == RPC_E_CHANGED_MODE {
+                None // Preserve the existing apartment; we acquired no count.
+            } else {
+                return Err(anyhow!("CoInitializeEx failed: {hr:?}"));
+            };
+            Ok(Self {
+                release,
+                _thread: std::marker::PhantomData,
+            })
+        }
+    }
+
+    impl<F: FnOnce()> Drop for PlaybackApartment<F> {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                release();
+            }
+        }
+    }
+
     pub struct WasapiPlayer {
         client: IAudioClient,
         render: IAudioRenderClient,
         buffer_frames: u32,
         is_float: bool,
         last_write_at: RefCell<std::time::Instant>,
+        // Fields drop in declaration order: release the interfaces before COM.
+        _apartment: PlaybackApartment<fn()>,
     }
 
     impl WasapiPlayer {
+        fn write_silence(render: &IAudioRenderClient, frames: u32) -> windows::core::Result<()> {
+            super::submit_silent_frames(
+                frames,
+                |n| unsafe { render.GetBuffer(n).map(|_| ()) },
+                |n| unsafe { render.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) },
+            )
+        }
+
         pub fn open() -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                // Early returns also drop locally acquired interfaces before COM.
+                let apartment = PlaybackApartment::<fn()>::from_init(
+                    CoInitializeEx(None, COINIT_MULTITHREADED),
+                    || CoUninitialize(),
+                )?;
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -717,13 +776,7 @@ mod wasapi {
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
                 let prefill = ((AUDIO_SAMPLE_RATE * 35) / 1000).min(buffer_frames / 2); // ~35ms jitter cushion
-                let bytes_per_frame = (AUDIO_CHANNELS as usize) * if is_float { 4 } else { 2 };
-                if prefill > 0 {
-                    if let Ok(ptr) = render.GetBuffer(prefill) {
-                        std::ptr::write_bytes(ptr, 0, (prefill as usize) * bytes_per_frame);
-                        let _ = render.ReleaseBuffer(prefill, 0);
-                    }
-                }
+                Self::write_silence(&render, prefill)?;
                 client.Start()?;
                 tracing::info!(buffer_frames, prefill, is_float, "WASAPI audio playback started (48kHz stereo)");
                 Ok(Self {
@@ -732,6 +785,7 @@ mod wasapi {
                     buffer_frames,
                     is_float,
                     last_write_at: RefCell::new(std::time::Instant::now()),
+                    _apartment: apartment,
                 })
             }
         }
@@ -759,7 +813,6 @@ mod wasapi {
             }
             let gap = self.last_write_at.borrow().elapsed();
             *self.last_write_at.borrow_mut() = std::time::Instant::now();
-            let bytes_per_frame = (AUDIO_CHANNELS as usize) * if self.is_float { 4 } else { 2 };
             unsafe {
                 let mut padding = self.client.GetCurrentPadding()?;
                 // Keep emergency soft cap generous (160ms = 7680 frames) and never block the async
@@ -780,10 +833,7 @@ mod wasapi {
                 if underran && gap >= std::time::Duration::from_millis(120) && self.buffer_frames >= frames_wanted * 2 {
                     let cushion = ((AUDIO_SAMPLE_RATE * 16) / 1000).min(self.buffer_frames - frames_wanted);
                     if cushion > 0 {
-                        if let Ok(zptr) = self.render.GetBuffer(cushion) {
-                            std::ptr::write_bytes(zptr, 0, (cushion as usize) * bytes_per_frame);
-                            let _ = self.render.ReleaseBuffer(cushion, 0);
-                        }
+                        Self::write_silence(&self.render, cushion)?;
                         padding = self.client.GetCurrentPadding()?;
                     }
                 }
@@ -822,6 +872,44 @@ mod wasapi {
             unsafe {
                 let _ = self.client.Stop();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod playback_apartment_tests {
+        use super::*;
+        use std::cell::Cell;
+        use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
+
+        #[test]
+        fn playback_apartment_balances_only_successful_initializations() {
+            for (status, ok, releases) in [
+                (S_OK, true, 1),
+                (S_FALSE, true, 1),
+                (RPC_E_CHANGED_MODE, true, 0),
+                (E_FAIL, false, 0),
+            ] {
+                let count = Cell::new(0);
+                let guard = PlaybackApartment::from_init(status, || count.set(count.get() + 1));
+                assert_eq!(guard.is_ok(), ok);
+                assert_eq!(count.get(), 0);
+                drop(guard);
+                assert_eq!(count.get(), releases);
+            }
+        }
+
+        #[test]
+        fn playback_apartment_balances_each_failed_open_on_retry() {
+            let count = Cell::new(0);
+            for _ in 0..32 {
+                let open = || -> Result<()> {
+                    let _guard =
+                        PlaybackApartment::from_init(S_FALSE, || count.set(count.get() + 1))?;
+                    Err(anyhow!("synthetic render initialization failure"))
+                };
+                assert!(open().is_err());
+            }
+            assert_eq!(count.get(), 32);
         }
     }
 
@@ -1010,6 +1098,34 @@ pub use wasapi::{LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, Wasapi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_silence_skips_zero_and_pairs_positive_frames() {
+        use std::cell::RefCell;
+        for n in [0, 1, 768, 1680] {
+            let calls = RefCell::new(Vec::new());
+            let result = submit_silent_frames(
+                n,
+                |k| { calls.borrow_mut().push(("acquire", k)); Ok::<(), ()>(()) },
+                |k| { calls.borrow_mut().push(("release_silent", k)); Ok(()) },
+            );
+            assert_eq!(result, Ok(()));
+            let expected = if n == 0 { vec![] } else { vec![("acquire", n), ("release_silent", n)] };
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn render_silence_propagates_acquire_and_release_errors() {
+        assert_eq!(
+            submit_silent_frames(768, |_| Err("acquire"), |_| panic!("release without buffer")),
+            Err("acquire")
+        );
+        assert_eq!(
+            submit_silent_frames(1680, |_| Ok(()), |_| Err("release")),
+            Err("release")
+        );
+    }
 
     #[cfg(windows)]
     #[test]

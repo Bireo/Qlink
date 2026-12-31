@@ -3068,6 +3068,57 @@ mod tests {
     }
 
     #[test]
+    fn local_gpu_bt709_saturated_tiles_match_known_nv12_codes() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        // Local offscreen fixture, no captured pixels. At 1:1 this isolates
+        // the color matrix, Cb/Cr ordering and row pitch from resize filters.
+        let (w, h) = (96usize, 64usize);
+        let stride = w * 4 + 32;
+        let gpu = GpuConverter::new_bt709(w as u32, h as u32, w as u32, h as u32, None)?;
+        // BGRA -> rounded 8-bit limited-range BT.709 Y,Cb,Cr; independently
+        // derived with Kr=.2126, Kb=.0722, Y excursion 219, chroma excursion 224.
+        let tiles = [
+            ([0u8, 0, 255, 255], [63u8, 102, 240]), // red
+            ([255, 0, 0, 255], [32, 240, 118]),     // blue
+            ([0, 255, 0, 255], [173, 42, 26]),      // green
+            ([255, 255, 0, 255], [188, 154, 16]),   // cyan
+        ];
+        let mut pixels = vec![0xa5u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y / (h / 2)) * 2 + x / (w / 2);
+                let p = y * stride + x * 4;
+                pixels[p..p + 4].copy_from_slice(&tiles[i].0);
+            }
+        }
+        let mut actual = Vec::new();
+        gpu.convert(&pixels, stride, &mut actual)?;
+        let y_len = w * h;
+        assert_eq!(actual.len(), y_len * 3 / 2);
+        for (i, (_, expected)) in tiles.iter().enumerate() {
+            let (x0, y0) = ((i % 2) * w / 2, (i / 2) * h / 2);
+            // Exclude boundary mixing from implementation-specific 4:2:0
+            // filtering. Inspect luma and both interleaved chroma channels.
+            for y in y0 + 2..y0 + h / 2 - 2 {
+                for x in x0 + 2..x0 + w / 2 - 2 {
+                    let got = actual[y * w + x];
+                    assert!(got.abs_diff(expected[0]) <= 3,
+                        "BT.709 Y tile {i} at ({x},{y}): got {got}, expected {}", expected[0]);
+                    if x % 2 == 0 && y % 2 == 0 {
+                        let uv = y_len + (y / 2) * w + x;
+                        for k in 0..2 {
+                            let got = actual[uv + k];
+                            assert!(got.abs_diff(expected[1 + k]) <= 3,
+                                "BT.709 UV[{k}] tile {i} at ({x},{y}): got {got}, expected {}", expected[1 + k]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_gpu_bt709_patterned_luma_matches_cpu_reference() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         // Intentionally 1:1: different resampling kernels must not be judged as
@@ -3365,6 +3416,9 @@ mod tests {
     fn benchmark_gpu_conversion() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         let gpu = GpuConverter::new(1920, 1080, 1920, 1080, None)?;
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        let desc = unsafe { gpu.device().cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? };
+        eprintln!("fixture_adapter vendor={:04x} device={:04x} sub={:08x} rev={:x} luid={:08x}:{:08x}", desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision, desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
         let bgra = [64u8, 128, 192, 255].repeat(1920 * 1080);
         let mut out = Vec::new();
         for _ in 0..5 {
