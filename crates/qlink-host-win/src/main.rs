@@ -6457,18 +6457,27 @@ async fn serve_peer(
                             high_subs,
                             is_low_owner_now,
                         );
+                        // Keep raw loss for FEC. Promote only when the actual display and
+                        // the post-parity controller budget support a higher tier.
+                        let mut observe_weak_link = || weak_link.observe_with_delivery(
+                            now_telem,
+                            is_auto_q && !live_route.is_lan() && t.telemetry_schema_ver >= 2,
+                            t.fec_unrecoverable_frames,
+                            viewer_dl_loss,
+                            combined_queue_ms,
+                            t.transport_sent_packets >= 10,
+                            qlink_media::weak_link::Delivery {
+                                measured_fps: (t.display_window_ms > 0).then_some((t.rx_fps, t.displayed_fps)),
+                                stalled: genuine_local_decode_drops != 0 || t.dependency_drops != 0 || t.thermal_level >= 2,
+                                video_budget_kbps: sqc_dec.map(|decision| decision.video_bitrate_kbps),
+                                delay_gradient_ms_per_s: t.one_way_delay_gradient_ms,
+                            },
+                        );
                         if !tier_owner {
                             // P2.3: Non-owner viewers sharing High (or secondary viewers on Low) MUST
                             // still run their own HostPeer CC / pacing / dynamic FEC loop independently
                             // without mutating the shared `producer_ctrl`!
-                            let local_limit = weak_link.observe(
-                                now_telem,
-                                is_auto_q && !live_route.is_lan() && t.telemetry_schema_ver >= 2,
-                                t.fec_unrecoverable_frames,
-                                viewer_dl_loss,
-                                combined_queue_ms,
-                                t.transport_sent_packets >= 10,
-                            );
+                            let local_limit = observe_weak_link();
                             let prev_fec = peer.current_fec_ratio().clamp(0.0, 0.50);
                             let local_floor = burst_protection.floor(
                                 now_telem,
@@ -6520,10 +6529,7 @@ async fn serve_peer(
                         ) {
                             continue;
                         }
-                        let limit = weak_link.observe(now_telem,
-                            is_auto_q && !live_route.is_lan() && t.telemetry_schema_ver >= 2,
-                            t.fec_unrecoverable_frames, viewer_dl_loss, combined_queue_ms,
-                            t.transport_sent_packets >= 10);
+                        let limit = observe_weak_link();
                         if let Ok(mut guard) = producer_ctrl.weak_limit.lock() {
                             *guard = (limit != qlink_media::weak_link::Level::Normal)
                                 .then_some((now_telem, limit));

@@ -115,6 +115,9 @@ impl Level {
     }
 }
 
+mod recovery;
+pub use recovery::Delivery;
+
 #[derive(Default)]
 pub struct WeakLink {
     level: Level,
@@ -122,7 +125,7 @@ pub struct WeakLink {
     start: Option<Instant>,
     drops: u32,
     bad_windows: u8,
-    good_windows: u8,
+    recovery: recovery::Recovery,
     severe_since: Option<Instant>,
     last_damage: Option<Instant>,
     severe_drops: u32,
@@ -134,11 +137,18 @@ pub struct WeakLink {
 impl WeakLink {
     pub fn observe(&mut self, now: Instant, enabled: bool, lost_frames: u32,
                    loss_pct: f32, queue_ms: f64, active: bool) -> Level {
+        self.observe_with_delivery(now, enabled, lost_frames, loss_pct, queue_ms, active, Delivery::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_delivery(&mut self, now: Instant, enabled: bool, lost_frames: u32,
+                                 loss_pct: f32, queue_ms: f64, active: bool, delivery: Delivery) -> Level {
         if !enabled || self.last.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(2)) {
             *self = Self::default();
         }
         if !enabled { return Level::Normal; }
         self.last = Some(now);
+        self.recovery.observe(now, &mut self.level, lost_frames, loss_pct, queue_ms, active, delivery);
         // Do not wait a full second when successive reports confirm ongoing
         // reference loss. Never count retransmitted rolling loss percentages.
         if !active || !(loss_pct >= 18.0 || queue_ms >= 140.0)
@@ -154,7 +164,7 @@ impl WeakLink {
             self.severe_drops = self.severe_drops.saturating_add(lost_frames);
             if self.severe_drops >= 6 && now.saturating_duration_since(since) >= Duration::from_millis(300) {
                 self.level = Level::Emergency;
-                self.good_windows = 0;
+                self.recovery.reset_progress();
             }
         }
         // Compound severe loss + saturated queue fast-path: while a broken reference chain only
@@ -173,7 +183,7 @@ impl WeakLink {
             self.sat_events = self.sat_events.saturating_add(1);
             if self.sat_events >= 2 && now.saturating_duration_since(since) >= Duration::from_millis(250) {
                 self.level = Level::Emergency;
-                self.good_windows = 0;
+                self.recovery.reset_progress();
             }
         }
         self.drops = self.drops.saturating_add(lost_frames);
@@ -185,7 +195,7 @@ impl WeakLink {
             || (drops >= 1 && loss_pct >= 18.0 && queue_ms >= 55.0);
         if damaged {
             self.bad_windows = self.bad_windows.saturating_add(1);
-            self.good_windows = 0;
+            self.recovery.reset_progress();
             if self.bad_windows >= 2 {
                 let severe = loss_pct >= 18.0 || queue_ms >= 140.0 || drops >= 8
                     || self.bad_windows >= 5;
@@ -193,19 +203,8 @@ impl WeakLink {
             }
         } else {
             self.bad_windows = 0;
-            if active && drops == 0 && loss_pct < 4.0 && queue_ms < 35.0 {
-                self.good_windows = self.good_windows.saturating_add(1);
-                if self.good_windows >= 8 {
-                    self.level = match self.level {
-                        Level::Emergency => Level::Reduced,
-                        _ => Level::Normal,
-                    };
-                    self.good_windows = 0;
-                }
-            } else {
-                self.good_windows = 0;
-            }
         }
+        self.recovery.window(now, &mut self.level, drops, loss_pct, queue_ms);
         self.level
     }
 }
