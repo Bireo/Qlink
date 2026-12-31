@@ -93,6 +93,18 @@ struct ActiveViewerSessionEntry {
     prior: Option<EstablishedTransport>,
 }
 
+impl ActiveViewerSessionEntry {
+    fn restore_prior(&mut self) -> bool {
+        let Some(prior) = self.prior.take().filter(EstablishedTransport::live) else {
+            return false;
+        };
+        self.session_id = prior.session_id;
+        self.close_handle = Some(prior.close_handle);
+        self.handshake_abort = None;
+        true
+    }
+}
+
 struct EstablishedTransport {
     session_id: String,
     close_handle: HostPeerCloseHandle,
@@ -245,16 +257,23 @@ impl ActiveViewerSessionRegistry {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             tokio::select! {
-                _ = current.closed() => return,
+                _ = current.closed() => {},
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {},
-                result = rx => if result.is_err() { return; },
+                // A dropped feedback sender proves neither success nor failure.
+                // Disable this arm but keep the close and deadline arms alive.
+                Ok(()) = rx => {},
             }
             let prior = {
                 let mut guard = registry.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = guard.get_mut(&key) else { return; };
-                if current.close_reason().is_some()
-                    || !entry.close_handle.as_ref().is_some_and(|h| h.0.stable_id() == current.stable_id())
-                {
+                if !entry.close_handle.as_ref().is_some_and(|h| h.0.stable_id() == current.stable_id()) {
+                    return;
+                }
+                if current.close_reason().is_some() {
+                    // The application's peer object may outlive the connection.
+                    if !entry.restore_prior() {
+                        guard.remove(&key);
+                    }
                     return;
                 }
                 entry.prior.take()
@@ -274,12 +293,7 @@ impl ActiveViewerSessionRegistry {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = guard.get_mut(&key) else { return; };
         if entry.session_id == session_id {
-            if let Some(prior) = entry.prior.take().filter(EstablishedTransport::live) {
-                // The replacement closed or failed before completing handover.
-                entry.session_id = prior.session_id;
-                entry.close_handle = Some(prior.close_handle);
-                entry.handshake_abort = None;
-            } else {
+            if !entry.restore_prior() {
                 guard.remove(&key);
             }
         } else if entry.prior.as_ref().is_some_and(|p| p.session_id == session_id) {
@@ -2130,6 +2144,13 @@ async fn accept_peer_session(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&evicted_sid);
     }
+    // Install cleanup before the first cancellation point after reservation.
+    let active_session_guard = ActiveSessionCleanup {
+        registry: session_registry.clone(),
+        viewer_device_id: reg_viewer_id.clone(),
+        tools_only: req.tools_only,
+        session_id: req.session_id.clone(),
+    };
     if let Ok(my_abort) = self_abort_rx.await {
         session_registry.attach_handshake_abort(
             &reg_viewer_id,
@@ -2138,12 +2159,6 @@ async fn accept_peer_session(
             my_abort,
         );
     }
-    let active_session_guard = ActiveSessionCleanup {
-        registry: session_registry.clone(),
-        viewer_device_id: reg_viewer_id.clone(),
-        tools_only: req.tools_only,
-        session_id: req.session_id.clone(),
-    };
 
     let local_nat_hint = Arc::new(AtomicU32::new(0));
     let host_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> = Arc::new(Mutex::new(None));
@@ -4863,6 +4878,9 @@ async fn await_relay_grant(
         .map_err(|_| anyhow!("Hub relay negotiation timed out"))?
         .map_err(|_| anyhow!("Hub relay negotiation closed before acknowledgement"))
 }
+
+#[cfg(test)]
+mod handover_tests;
 
 #[cfg(test)]
 mod relay_negotiation_tests {
