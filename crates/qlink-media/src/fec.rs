@@ -260,9 +260,15 @@ pub struct FecOutput {
     pub dropped_frames: u32,
     pub dependency_drops: u32,
     pub fec_recovered_shards: u32,
-    /// Data shards that were reconstructed by parity AND still never arrived after the
-    /// UDP reorder verification window (distinguishes genuine packet loss from benign reordering!).
+    /// Source shards missing after the reorder grace period. Includes both
+    /// repaired and expired frames, never guessed sizes for whole-frame gaps.
     pub confirmed_lost_shards: u32,
+    /// Subset of confirmed_lost_shards belonging to expired frames.
+    pub expired_missing_shards: u32,
+    /// Observations evicted under pressure before the grace period elapsed.
+    pub unverified_shards: u32,
+    /// Frame-number gaps without enough metadata to count source shards.
+    pub unknown_frame_gaps: u32,
     pub need_idr: bool,
     /// True when a progressive `FLAG_INTRA_REFRESH` recovery cycle completed cleanly without an IDR.
     pub intra_refresh_converged: bool,
@@ -277,6 +283,7 @@ struct IntraRefreshState {
 }
 
 mod rs;
+mod shard_loss;
 
 struct FrameAssembly {
     meta: VideoShardHeader,
@@ -315,9 +322,7 @@ pub struct FecDecoder {
     /// Live smoothed RTT in milliseconds (0.0 when unknown).
     rtt_ms: f64,
     output_reserve_ms: f64,
-    /// Recently parity-reconstructed frames waiting briefly to verify whether missing data
-    /// shards were genuinely lost or merely arrived 0.1-15ms out-of-order behind a parity shard.
-    verify_missing: BTreeMap<u32, (Instant, Vec<usize>)>,
+    loss: shard_loss::ShardLoss,
     /// Node B3：是否启用高 RTT 1-RTT LTR 局部参考帧自愈（默认 `false` 保持既有单测 100% 不变）。
     ltr_enabled: bool,
     /// When `true` (production ViewerSession), LTR recovery ONLY unbreaks the chain on a frame
@@ -357,7 +362,7 @@ impl FecDecoder {
             reorder_grace: REORDER_GRACE,
             rtt_ms: 0.0,
             output_reserve_ms: 0.0,
-            verify_missing: BTreeMap::new(),
+            loss: shard_loss::ShardLoss::default(),
             ltr_enabled: false,
             require_explicit_ltr_flag: false,
             has_seen_keyframe: false,
@@ -936,12 +941,7 @@ impl FecDecoder {
         // Wi-Fi/5G UDP reordering (parity arriving 0.1-15ms before data) is NEVER miscounted
         // as transport packet loss!
         if idx < k {
-            if let Some((_, missing)) = self.verify_missing.get_mut(&hdr.frame_id) {
-                missing.retain(|&m_idx| m_idx != idx);
-                if missing.is_empty() {
-                    self.verify_missing.remove(&hdr.frame_id);
-                }
-            }
+            self.loss.arrived(hdr.frame_id, idx);
         }
         // Ignore frames we already delivered or superseded (u32 wrap-safe half-range comparison).
         if let Some(last) = self.last_completed_frame {
@@ -1042,18 +1042,7 @@ impl FecDecoder {
             };
             if let Some((frame, recovered_shards)) = self.finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
-                if !missing_data.is_empty() {
-                    while self.verify_missing.len() >= 64 {
-                        if let Some((&oldest_id, _)) = self.verify_missing.iter().next() {
-                            if let Some((_, rem)) = self.verify_missing.remove(&oldest_id) {
-                                out.confirmed_lost_shards += rem.len() as u32;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    self.verify_missing.insert(frame.frame_id, (now, missing_data));
-                }
+                self.loss.check_later(frame.frame_id, missing_data, false, now, &mut out);
 
                 if frame.keyframe {
                     // A completed keyframe resets the decode chain cleanly: discard superseded older pending/deferred frames
@@ -1235,27 +1224,7 @@ impl FecDecoder {
             self.break_chain(&mut out);
             return out;
         }
-        // Flush parity-recovered frames whose missing data shards still never arrived after the
-        // reorder verification window -> these are genuine confirmed packet drops!
-        // Keep floor at 45ms so normal 802.11 A-MPDU / 5G HARQ reordering is never misclassified
-        // as confirmed transport loss on 7-10ms Wi-Fi LANs.
-        let verify_win = Duration::from_millis((self.rtt_ms * 1.2).clamp(45.0, 90.0) as u64);
-        let ready_verify: Vec<u32> = self
-            .verify_missing
-            .iter()
-            .filter_map(|(&id, (done_at, _))| {
-                if now.saturating_duration_since(*done_at) >= verify_win {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for id in ready_verify {
-            if let Some((_, rem)) = self.verify_missing.remove(&id) {
-                out.confirmed_lost_shards += rem.len() as u32;
-            }
-        }
+        self.loss.confirm(now, self.rtt_ms, &mut out);
         let newest_deferred = self.newest_deferred_id();
         let grace = self.reorder_grace;
         // A keyframe is paced out at wire rate and may legitimately occupy the chain for up to
@@ -1312,11 +1281,20 @@ impl FecDecoder {
             let mut max_expired_id: Option<u32> = None;
             let mut any_rlnc_expired = false;
             for &(id, _, is_rlnc) in &expired {
+                // Only count known source indices. Reordering and retransmissions
+                // get the same verification grace as successful FEC repairs.
                 if is_rlnc {
-                    self.rlnc.frames.remove(&id);
+                    if let Some(frame) = self.rlnc.frames.remove(&id) {
+                        let missing = (0..frame.data_shards)
+                            .filter(|i| !frame.received_source_shards.contains(i))
+                            .map(usize::from)
+                            .collect();
+                        self.loss.check_later(id, missing, true, now, &mut out);
+                    }
                     any_rlnc_expired = true;
-                } else {
-                    self.pending.remove(&id);
+                } else if let Some(frame) = self.pending.remove(&id) {
+                    let missing = frame.data.missing(usize::from(frame.meta.data_shards)).collect();
+                    self.loss.check_later(id, missing, true, now, &mut out);
                 }
                 out.dropped_frames += 1;
                 if max_expired_id.is_none_or(|prev| Self::is_frame_id_newer(id, prev)) {
@@ -1405,6 +1383,7 @@ impl FecDecoder {
                     && now.saturating_duration_since(arrived_at) >= grace
             });
             if stale_gap {
+                out.unknown_frame_gaps += 1;
                 let bad_id = self
                     .last_completed_frame
                     .map(|l| l.wrapping_add(1))
@@ -1512,12 +1491,7 @@ impl FecDecoder {
                 self.highest_frame_id_seen = Some(hdr.frame_id);
             }
             // Track late-arriving source shard for reorder-vs-loss confirmation.
-            if let Some((_, missing)) = self.verify_missing.get_mut(&hdr.frame_id) {
-                missing.retain(|&m_idx| m_idx != usize::from(hdr.shard_index));
-                if missing.is_empty() {
-                    self.verify_missing.remove(&hdr.frame_id);
-                }
-            }
+            self.loss.arrived(hdr.frame_id, usize::from(hdr.shard_index));
 
             let is_completed_or_deferred = self
                 .last_completed_frame
@@ -1647,19 +1621,7 @@ impl FecDecoder {
         let completed_list = self.rlnc.take_ready_frames(now);
         for (frame, missing_data, recovered_shards) in completed_list {
             out.fec_recovered_shards += recovered_shards;
-            if !missing_data.is_empty() {
-                while self.verify_missing.len() >= 64 {
-                    if let Some((&oldest_id, _)) = self.verify_missing.iter().next() {
-                        if let Some((_, rem)) = self.verify_missing.remove(&oldest_id) {
-                            out.confirmed_lost_shards += rem.len() as u32;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                self.verify_missing
-                    .insert(frame.frame_id, (now, missing_data));
-            }
+            self.loss.check_later(frame.frame_id, missing_data, false, now, &mut out);
 
             if frame.keyframe {
                 let obsolete_rs: Vec<u32> = self
