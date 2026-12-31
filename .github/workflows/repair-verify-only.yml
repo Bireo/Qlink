@@ -350,7 +350,7 @@ jobs:
       - name: Compile and link JNI plus Kotlin and JVM unit tests (no APK)
         working-directory: mobile/android
         run: |
-          gradle --no-daemon :app:externalNativeBuildProdDebug :app:compileProdDebugKotlin :app:testProdDebugUnitTest
+          gradle --no-daemon :app:externalNativeBuildProdDebug :app:compileProdDebugKotlin :app:compileDevDebugKotlin :app:testProdDebugUnitTest
       - name: Require real Android JUnit cases and zero skipped/failures
         shell: bash
         run: |
@@ -402,16 +402,15 @@ jobs:
         run: |
           set -euo pipefail
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          python3 -B scripts/test-android-jni.py -v
+          CLASSES="mobile/android/app/build/tmp/kotlin-classes"
           for ABI in arm64-v8a x86_64; do
             SO="$(find mobile/android/app/.cxx mobile/android/app/build -type f -path "*/$ABI/libqlink_jni.so" -print -quit 2>/dev/null || true)"
             if [ -z "$SO" ]; then echo "Missing JNI for $ABI"; exit 1; fi
-            # Exact JNI symbols must exist in both ABIs, including scoped callbacks.
-            SYMBOLS="$("$READELF" --dyn-syms --wide "$SO")"
-            for FN in nativeConnectionEpoch nativePtyOpenWithTicket nativePtyCloseWithTicket nativePtyWriteWithTicket nativePtyResizeWithTicket nativeDisconnectDesktop nativeTransportAttempt nativeScopedIdr nativeScopedFallback nativeScopedOutput nativeScopedTiming nativeSubmitAssistCodeForTransport nativePtyOpen nativePtyClose nativePtyWrite nativePtyResize nativeSubmitAssistCode nativeDisconnect nativeToolsGeneration nativeFileListForToolsGeneration nativeListDirPageForToolsGeneration nativeFileDownloadForToolsGeneration nativeFileUploadForToolsGeneration nativeFilePauseForToolsGeneration nativePortForwardStartForToolsGeneration nativePortForwardStopForToolsGeneration nativeFileList nativeListDirPage nativeFileDownload nativeFileUpload nativeFilePause nativePortForwardStart nativePortForwardStop nativeSendMicPcmForTransport nativeSetMicGenerationForTransport nativeSendMicPcmForTransportGeneration; do
-              if ! grep -Eq "[[:space:]]Java_io_qlink_viewer_QlinkNative_${FN}$" <<< "$SYMBOLS"; then
-                echo "Missing JNI symbol in $ABI: $FN"; exit 1
-              fi
-            done
+            # Compare method types from both compiled variants with the C definitions.
+            # Every binding needs a defined, visible function in the target ELF.
+            python3 -B scripts/check-android-jni.py "$CLASSES/prodDebug" "$CLASSES/devDebug" \
+              --readelf "$READELF" --library "$SO"
             NEEDED="$("$READELF" -d "$SO" | grep NEEDED)"
             if printf '%s\n' "$NEEDED" | grep -qE '/|runner|libqlink_mobile_ffi'; then echo "Unexpected shared dependency in $ABI"; exit 1; fi
             ALIGNS="$("$READELF" -lW "$SO" | awk '$1=="LOAD" {print $NF}')"
