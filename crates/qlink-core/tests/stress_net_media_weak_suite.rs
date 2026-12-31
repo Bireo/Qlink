@@ -72,7 +72,9 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
         burst_size: 100,
     };
     sec.max_ws_per_ip = 64;
-    let (bound, _hub_task) = start_hub_with_security(
+    let accounts = qlink_hub::accounts::AccountStore::open(None).unwrap();
+    accounts.set_relay_policy(Some(true), Some(false)).unwrap();
+    let (bound, _hub_task) = qlink_hub::start_hub_with_accounts(
         HubArgs {
             ws_bind: "127.0.0.1:0".parse().unwrap(),
             stun_bind: "127.0.0.1:0".parse().unwrap(),
@@ -80,7 +82,7 @@ async fn stress_net_02_03_10_13_14_force_relay_background_hot_promotion_and_reco
             public_host: "127.0.0.1".into(),
             relay_max_mbps: 100,
         },
-        None,
+        accounts,
         sec,
     )
     .await

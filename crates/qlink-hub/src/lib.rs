@@ -1214,6 +1214,16 @@ pub async fn start_hub_with_security(
     data_file: Option<PathBuf>,
     security_cfg: SecurityConfig,
 ) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
+    start_hub_with_accounts(args, AccountStore::open(data_file)?, security_cfg).await
+}
+
+/// Use a preconfigured store, including an isolated in-memory one for local sessions.
+/// Telemetry and the blacklist follow this store's persistence policy.
+pub async fn start_hub_with_accounts(
+    args: HubArgs,
+    accounts: AccountStore,
+    security_cfg: SecurityConfig,
+) -> Result<(BoundHub, tokio::task::JoinHandle<Result<()>>)> {
     let stun_sock = bind_single_udp_dual_stack_or_addr(args.stun_bind)?;
     let default_relay_workers: usize = if cfg!(unix) {
         std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 16))
@@ -1261,11 +1271,11 @@ pub async fn start_hub_with_security(
         .as_ref()
         .and_then(|s| s.local_addr().ok())
         .map(|a| a.port());
-    let blacklist_path = data_file
-        .as_ref()
+    let blacklist_path = accounts
+        .storage_path()
         .map(|p| p.with_file_name("security-blacklist.json"));
-    let telemetry = ConnectTelemetryStore::new(data_file.as_ref());
-    let accounts = Arc::new(AccountStore::open(data_file)?);
+    let telemetry = ConnectTelemetryStore::new(accounts.storage_path());
+    let accounts = Arc::new(accounts);
     let security = Arc::new(SecurityState::new(security_cfg.clone(), blacklist_path));
 
     let sanitized_public_host = args
@@ -1591,7 +1601,7 @@ pub async fn start_hub_with_security(
         Router::new()
             .route("/health", get(health_handler))
             .route("/api/update/latest", get(latest_update_handler))
-            .route("/api/update/dev", get(dev_update_handler))
+            .route("/api/update/dev", get(latest_update_handler))
             .route("/api/update/altstore-source.json", get(altstore_source_handler))
             .merge(auth_routes)
             .merge(captcha_routes)
@@ -3729,136 +3739,17 @@ async fn power_device_handler(
 }
 
 pub const LATEST_CLIENT_VERSION: &str = "2.3.2";
-const DEFAULT_PUBLIC_ORIGIN: &str = "https://8.156.41.13";
-const GITHUB_RELEASES_BASE: &str = "https://github.com/Bireo/Qlink/releases";
-const GITHUB_ICON_URL: &str =
-    "https://raw.githubusercontent.com/Bireo/Qlink/main/apps/desktop/src-tauri/icons/128x128.png";
+const ALTSTORE_SOURCE_URL: &str =
+    "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json";
 
-fn load_update_manifest() -> Option<serde_json::Value> {
-    static CACHE: OnceLock<std::sync::Mutex<Option<(String, Instant, Option<serde_json::Value>)>>> =
-        OnceLock::new();
-    let path = std::env::var("QLINK_UPDATE_MANIFEST_FILE")
-        .unwrap_or_else(|_| "/var/lib/qlink/update-manifest.json".to_string());
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some((ref cached_path, cached_at, ref val)) = *g {
-            if *cached_path == path && cached_at.elapsed() < Duration::from_secs(5) {
-                return val.clone();
-            }
-        }
-    }
-    let loaded = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    if let Ok(mut g) = cache.lock() {
-        *g = Some((path, Instant::now(), loaded.clone()));
-    }
-    loaded
+// Old clients can still resolve their URLs. Neither endpoint serves a local
+// manifest or synthesizes partial metadata from the installed Hub version.
+async fn latest_update_handler() -> impl IntoResponse {
+    (StatusCode::FOUND, [(header::LOCATION, qlink_net::update_trust::UPDATE_MANIFEST_URL)])
 }
 
-fn resolve_public_origin(headers: &HeaderMap) -> String {
-    let raw_host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 255
-                && !s.contains('/')
-                && !s.contains(' ')
-                && !s.contains('@')
-        });
-    let Some(host) = raw_host else {
-        return DEFAULT_PUBLIC_ORIGIN.to_string();
-    };
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
-        .filter(|p| p == "http" || p == "https")
-        .unwrap_or_else(|| {
-            if host.starts_with("127.0.0.1") || host.starts_with("localhost") {
-                "http".to_string()
-            } else {
-                "https".to_string()
-            }
-        });
-    format!("{proto}://{host}")
-}
-
-fn build_effective_update_manifest(_origin: &str) -> serde_json::Value {
-    let altstore_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
-    if let Some(mut manifest) = load_update_manifest() {
-        if let Some(ios) = manifest.get_mut("ios").and_then(|v| v.as_object_mut()) {
-            let missing_source = ios
-                .get("altstore_source_url")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            if missing_source {
-                ios.insert(
-                    "altstore_source_url".to_string(),
-                    serde_json::Value::String(altstore_url),
-                );
-            }
-        }
-        return manifest;
-    }
-    serde_json::json!({
-        "version": LATEST_CLIENT_VERSION,
-        "notes": "- 新增最小流量协同辅助打洞与双栈 IPv6 探测，大幅提升 4G/5G 流量直连成功率\n- 修复连接初期及偶发掉 0 帧问题，解决高刷模式下帧率正常但画面静止卡死\n- 彻底修复安卓端首帧及重连卡在加载桌面内容、HEVC 回退黑屏问题",
-        "mandatory": false,
-        "windows": {
-            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink_{LATEST_CLIENT_VERSION}_x64-setup.exe"),
-            "sha256": "",
-            "size": 0
-        },
-        "macos": {
-            "version": LATEST_CLIENT_VERSION,
-            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-macOS-{LATEST_CLIENT_VERSION}.dmg"),
-            "sha256": "",
-            "size": 0
-        },
-        "android": {
-            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-Android-{LATEST_CLIENT_VERSION}.apk"),
-            "sha256": "",
-            "size": 0
-        },
-        "ios": {
-            "url": format!("{GITHUB_RELEASES_BASE}/download/v{LATEST_CLIENT_VERSION}/Qlink-iOS-{LATEST_CLIENT_VERSION}.ipa"),
-            "sha256": "",
-            "size": 0,
-            "altstore_source_url": altstore_url
-        }
-    })
-}
-
-async fn latest_update_handler(
-    State(_state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let origin = resolve_public_origin(&headers);
-    (StatusCode::OK, Json(build_effective_update_manifest(&origin)))
-}
-
-async fn dev_update_handler(
-    State(_state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let origin = resolve_public_origin(&headers);
-    let path = std::env::var("QLINK_DEV_UPDATE_MANIFEST_FILE")
-        .unwrap_or_else(|_| "/var/lib/qlink/update-manifest-dev.json".to_string());
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            return (StatusCode::OK, Json(val));
-        }
-    }
-    let mut fallback = build_effective_update_manifest(&origin);
-    if let Some(obj) = fallback.as_object_mut() {
-        obj.insert("channel".into(), serde_json::json!("dev"));
-    }
-    (StatusCode::OK, Json(fallback))
+async fn altstore_source_handler() -> impl IntoResponse {
+    (StatusCode::FOUND, [(header::LOCATION, ALTSTORE_SOURCE_URL)])
 }
 
 fn dev_diag_storage_dir() -> PathBuf {
@@ -4057,99 +3948,6 @@ async fn dev_diag_list_handler(
     )
 }
 
-fn build_altstore_source_payload(origin: &str) -> serde_json::Value {
-    let manifest = build_effective_update_manifest(origin);
-    let version = manifest
-        .get("version")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(LATEST_CLIENT_VERSION)
-        .to_string();
-    let notes = manifest
-        .get("notes")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("性能优化与体验升级")
-        .to_string();
-    let ios_url = manifest
-        .pointer("/ios/url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains("/downloads/"))
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
-            format!("{GITHUB_RELEASES_BASE}/download/v{version}/Qlink-iOS-{version}.ipa")
-        });
-    let ios_size = manifest
-        .pointer("/ios/size")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let release_date = manifest
-        .get("release_date")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("2026-12-26T17:20:00Z")
-        .to_string();
-    let source_url = format!("{GITHUB_RELEASES_BASE}/latest/download/altstore-source.json");
-    let icon_url = GITHUB_ICON_URL.to_string();
-
-    // Dual-compatible AltStore v1 (flat fields required by 全能签 / 轻松签 / ESign / GBox — missing
-    // `iconURL` or top-level `version`/`downloadURL`/`versionDate`/`size` causes an immediate nil
-    // force-unwrap crash on launch!) + AltStore v2 (`versions` array for AltStore / SideStore).
-    serde_json::json!({
-        "name": "Qlink 官方自签更新源",
-        "identifier": "io.qlink.altstore.source",
-        "subtitle": "Qlink 远程桌面 iOS 自签 IPA 自动更新源",
-        "description": "添加到全能签、轻松签、AltStore 或 SideStore 后，可自动检测 Qlink iOS 新版本并一键重签升级。",
-        "iconURL": icon_url,
-        "sourceURL": source_url,
-        "website": origin,
-        "tintColor": "007AFF",
-        "userInfo": {},
-        "apps": [
-            {
-                "name": "Qlink 远程",
-                "bundleIdentifier": "io.qlink.ios",
-                "developerName": "Qlink",
-                "subtitle": "超低延迟端到端加密远程桌面",
-                "version": version,
-                "versionDate": release_date,
-                "versionDescription": notes,
-                "downloadURL": ios_url,
-                "localizedDescription": notes,
-                "iconURL": icon_url,
-                "tintColor": "007AFF",
-                "size": ios_size,
-                "beta": false,
-                "category": "utilities",
-                "screenshotURLs": [],
-                "versions": [
-                    {
-                        "version": version,
-                        "date": release_date,
-                        "localizedDescription": notes,
-                        "downloadURL": ios_url,
-                        "size": ios_size,
-                        "minOSVersion": "16.0"
-                    }
-                ]
-            }
-        ],
-        "news": []
-    })
-}
-
-async fn altstore_source_handler(
-    State(_state): State<Arc<HubState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let origin = resolve_public_origin(&headers);
-    (StatusCode::OK, Json(build_altstore_source_payload(&origin)))
-}
-
 async fn ingest_connect_telemetry_handler(
     State(state): State<Arc<HubState>>,
     Json(report): Json<qlink_net::diag::ConnectTelemetryReport>,
@@ -4184,15 +3982,13 @@ async fn health_handler(State(state): State<Arc<HubState>>) -> impl IntoResponse
     let relays = state.relay_sessions.len();
     let email_provider = state.otp_gateways.email_provider();
     let sms_provider = state.otp_gateways.sms_provider();
-    let latest_ver = load_update_manifest()
-        .and_then(|m| m.get("version").and_then(|v| v.as_str()).map(ToString::to_string))
-        .unwrap_or_else(|| LATEST_CLIENT_VERSION.to_string());
     let (stun_ipv6, relay_udp_ipv6) = advertised_ipv6_endpoints(&state);
     Json(serde_json::json!({
         "status": "ok",
         "service": "qlink-hub-rs",
         "version": LATEST_CLIENT_VERSION,
-        "latest_client_version": latest_ver,
+        // Informational compatibility field. Clients resolve updates via GitHub.
+        "latest_client_version": LATEST_CLIENT_VERSION,
         "online_hosts": hosts,
         "active_relay_sessions": relays,
         "allow_pure_relay": state.accounts.allow_pure_relay(),
@@ -5104,52 +4900,22 @@ async fn run_relay_server(sock: Arc<UdpSocket>, state: Arc<HubState>) {
 mod update_tests {
     use super::*;
 
-    #[test]
-    fn resolve_origin_prefers_forwarded_and_sanitizes_host() {
-        let mut h = HeaderMap::new();
-        assert_eq!(resolve_public_origin(&h), DEFAULT_PUBLIC_ORIGIN);
-
-        h.insert(header::HOST, HeaderValue::from_static("hub.example.com"));
-        assert_eq!(resolve_public_origin(&h), "https://hub.example.com");
-
-        h.insert("x-forwarded-host", HeaderValue::from_static("dl.example.com:8443"));
-        h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        assert_eq!(resolve_public_origin(&h), "https://dl.example.com:8443");
-
-        let mut bad = HeaderMap::new();
-        bad.insert(header::HOST, HeaderValue::from_static("evil.com/path"));
-        assert_eq!(resolve_public_origin(&bad), DEFAULT_PUBLIC_ORIGIN);
+    #[tokio::test]
+    async fn legacy_update_endpoints_only_redirect_to_github_releases() {
+        let response = latest_update_handler().await.into_response();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION],
+            "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json");
+        assert!(axum::body::to_bytes(response.into_body(), 0).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn manifest_and_altstore_urls_match_origin() {
-        let m = build_effective_update_manifest("https://hub.example.com");
-        assert_eq!(m["version"].as_str(), Some(LATEST_CLIENT_VERSION));
-        assert!(m["android"]["url"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://github.com/Bireo/Qlink/releases/download/"));
-        assert!(m["ios"]["url"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://github.com/Bireo/Qlink/releases/download/"));
-        assert_eq!(
-            m["ios"]["altstore_source_url"].as_str(),
-            Some("https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json")
-        );
-
-        let src = build_altstore_source_payload("https://hub.example.com");
-        assert_eq!(src["iconURL"].as_str(), Some(GITHUB_ICON_URL));
-        let app = &src["apps"][0];
-        assert_eq!(app["iconURL"].as_str(), Some(GITHUB_ICON_URL));
-        assert_eq!(app["version"].as_str(), Some(LATEST_CLIENT_VERSION));
-        assert!(app["versionDate"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(app["downloadURL"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("https://github.com/Bireo/Qlink/releases/") && s.ends_with(".ipa")));
-        assert!(app["size"].is_u64());
-        assert!(app["screenshotURLs"].is_array());
-        assert!(app["versions"].as_array().is_some_and(|v| !v.is_empty()));
+    #[tokio::test]
+    async fn legacy_altstore_endpoint_redirects_without_synthesizing_metadata() {
+        let response = altstore_source_handler().await.into_response();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION],
+            "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json");
+        assert!(axum::body::to_bytes(response.into_body(), 0).await.unwrap().is_empty());
     }
 
     #[test]

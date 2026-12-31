@@ -4,24 +4,17 @@
 //!   1. Free LAN Direct E2EE QUIC + RS-FEC video frame delivery + Control Input round-trip
 //!   2. Backup Relay (`force_relay = true`) E2EE QUIC + RS-FEC video frame + Control Input
 
+mod support;
+
 use qlink_core::host::{run_host_agent, HostAgentConfig};
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
-use qlink_hub::{start_hub, HubArgs};
 use qlink_proto::control::{ControlPayload, InputEvent, InputKind, MouseMoveAbs};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 async fn run_e2e(force_relay: bool, expected_route: RouteKind) {
-    let (bound, _hub_task) = start_hub(HubArgs {
-        ws_bind: "127.0.0.1:0".parse().unwrap(),
-        stun_bind: "127.0.0.1:0".parse().unwrap(),
-        relay_bind: "127.0.0.1:0".parse().unwrap(),
-        public_host: "127.0.0.1".into(),
-        relay_max_mbps: 100,
-    })
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(force_relay, 100).await;
 
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
@@ -249,15 +242,7 @@ async fn run_e2e(force_relay: bool, expected_route: RouteKind) {
 ///   asserts 600/600 EXACT strict causal order (0 drop, 0 duplicate, 0 reorder)!
 #[tokio::test]
 async fn red_team_v2_phase1_ultra_stress_0x11_telemetry_bistream2_ordered_input_and_v1_compat() {
-    let (bound, _hub_handle) = start_hub(HubArgs {
-        ws_bind: "127.0.0.1:0".parse().unwrap(),
-        stun_bind: "127.0.0.1:0".parse().unwrap(),
-        relay_bind: "127.0.0.1:0".parse().unwrap(),
-        public_host: "127.0.0.1".into(),
-        relay_max_mbps: 100,
-    })
-    .await
-    .unwrap();
+    let (bound, _hub_handle) = support::loopback_hub(false, 100).await;
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
     let viewer_id = DeviceIdentity::generate();
@@ -628,15 +613,7 @@ async fn red_team_ultra_stress_relay_assist_fps_latency_quality_churn() {
     use qlink_proto::control::{HostActionKind, HostCommand};
     use std::time::Instant;
 
-    let (bound, _hub_task) = start_hub(HubArgs {
-        ws_bind: "127.0.0.1:0".parse().unwrap(),
-        stun_bind: "127.0.0.1:0".parse().unwrap(),
-        relay_bind: "127.0.0.1:0".parse().unwrap(),
-        public_host: "127.0.0.1".into(),
-        relay_max_mbps: 200,
-    })
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(true, 200).await;
 
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
@@ -979,15 +956,7 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
     use std::net::SocketAddr;
     use std::time::Instant;
 
-    let (bound, _hub_handles) = start_hub(HubArgs {
-        ws_bind: "127.0.0.1:0".parse().unwrap(),
-        stun_bind: "127.0.0.1:0".parse().unwrap(),
-        relay_bind: "127.0.0.1:0".parse().unwrap(),
-        public_host: "127.0.0.1".into(),
-        relay_max_mbps: 200,
-    })
-    .await
-    .expect("start hub");
+    let (bound, _hub_handles) = support::loopback_hub(true, 200).await;
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
 
     let host_id = DeviceIdentity::generate();
@@ -1267,6 +1236,13 @@ async fn red_team_phase2_live_quic_relay_to_p2p_promotion_blackhole_self_rescue_
         "Old session was still alive until replacement delivered first IDR (true Make-Before-Break!)"
     );
 
+    // A confirmed display, not a raw packet, completes the transport handover.
+    replacement.latency_tracker().lock().unwrap().record_displayed(Duration::from_millis(1));
+    tokio::time::timeout(Duration::from_secs(2), viewer.conn.closed())
+        .await
+        .expect("old transport must retire on first display feedback before the overlap limit");
+    assert!(replacement.conn.close_reason().is_none());
+
     viewer.close();
     host_peer.close();
     replacement.close();
@@ -1514,30 +1490,7 @@ fn a_poisoned_counter_lock_does_not_kill_the_session() {
 
 #[tokio::test]
 async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_relay_after_win() {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "qlink_e2e_assist_only_{}_{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
-    store.set_allow_pure_relay(false).unwrap();
-    drop(store);
-
-    let (bound, _hub_task) = qlink_hub::start_hub_with_store(
-        HubArgs {
-            ws_bind: "127.0.0.1:0".parse().unwrap(),
-            stun_bind: "127.0.0.1:0".parse().unwrap(),
-            relay_bind: "127.0.0.1:0".parse().unwrap(),
-            public_host: "127.0.0.1".into(),
-            relay_max_mbps: 100,
-        },
-        Some(tmp_path.clone()),
-    )
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(false, 100).await;
 
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
@@ -1644,7 +1597,6 @@ async fn e2e_assist_only_mode_blocks_force_relay_and_converges_direct_with_zero_
     viewer.close();
     host_peer.close();
     host_agent.abort();
-    let _ = std::fs::remove_file(&tmp_path);
 }
 
 async fn fetch_hub_health_json(ws_addr: std::net::SocketAddr) -> serde_json::Value {
@@ -1662,30 +1614,7 @@ async fn fetch_hub_health_json(ws_addr: std::net::SocketAddr) -> serde_json::Val
 
 #[tokio::test]
 async fn e2e_assist_bootstrap_only_stays_under_40kib_promotes_via_switch_path_ack_and_delivers_video() {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "qlink_e2e_boot_ack_{}_{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
-    store.set_allow_pure_relay(false).unwrap();
-    drop(store);
-
-    let (bound, _hub_task) = qlink_hub::start_hub_with_store(
-        HubArgs {
-            ws_bind: "127.0.0.1:0".parse().unwrap(),
-            stun_bind: "127.0.0.1:0".parse().unwrap(),
-            relay_bind: "127.0.0.1:0".parse().unwrap(),
-            public_host: "127.0.0.1".into(),
-            relay_max_mbps: 100,
-        },
-        Some(tmp_path.clone()),
-    )
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(false, 100).await;
 
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
@@ -1883,7 +1812,6 @@ async fn e2e_assist_bootstrap_only_stays_under_40kib_promotes_via_switch_path_ac
     viewer.close();
     host_peer.close();
     host_agent.abort();
-    let _ = std::fs::remove_file(&tmp_path);
 }
 
 #[tokio::test]
@@ -1891,15 +1819,7 @@ async fn e2e_out_of_order_switch_path_waits_and_converges_without_skip() {
     use qlink_net::mux::PhysicalTarget;
     use std::net::SocketAddr;
 
-    let (bound, _hub_task) = start_hub(HubArgs {
-        ws_bind: "127.0.0.1:0".parse().unwrap(),
-        stun_bind: "127.0.0.1:0".parse().unwrap(),
-        relay_bind: "127.0.0.1:0".parse().unwrap(),
-        public_host: "127.0.0.1".into(),
-        relay_max_mbps: 100,
-    })
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(true, 100).await;
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
     let viewer_id = DeviceIdentity::generate();

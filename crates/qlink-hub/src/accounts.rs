@@ -401,6 +401,10 @@ impl Drop for AccountStore {
 }
 
 impl AccountStore {
+    pub(crate) fn storage_path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
+    }
+
     pub fn open(path: Option<PathBuf>) -> Result<Self> {
         let async_mode = async_store_enabled();
         let mut assets_map: HashMap<String, DeviceStaticAssets> = HashMap::new();

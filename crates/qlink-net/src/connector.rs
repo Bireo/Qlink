@@ -6,6 +6,9 @@
 //!   Tier 2.5 (opt-in): Overlay/Mesh NIC fallback via `QLINK_ALLOW_OVERLAY_NICS` (e.g. EasyTier)
 //!   Tier 3: Backup Relay (qlink-hub UDP Relay -> Cloudflare Hub WS Relay, ONLY if Tier 0..2 fail)
 
+mod trickle;
+pub use trickle::StunPlan;
+
 use crate::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use crate::masque_relay::{relay_mode_from_env, validate_masque_grant_expiry, MasqueRelayHandle, MasqueRelayPin, RelayMode};
 use crate::mux::{
@@ -679,6 +682,11 @@ pub async fn resolve_stun_pool(
     primary: Option<SocketAddr>,
     extra_hosts: &[&str],
 ) -> Vec<SocketAddr> {
+    let pair = hub_pair(primary, extra_hosts);
+    resolve_stun_pool_pair(primary, pair.get(1).copied(), extra_hosts).await
+}
+
+fn hub_pair(primary: Option<SocketAddr>, extra_hosts: &[&str]) -> Vec<SocketAddr> {
     let derived_secondary = primary.and_then(|p| {
         let is_third_party_literal = extra_hosts
             .iter()
@@ -689,7 +697,7 @@ pub async fn resolve_stun_pool(
             None
         }
     });
-    resolve_stun_pool_pair(primary, derived_secondary, extra_hosts).await
+    primary.into_iter().chain(derived_secondary).collect()
 }
 
 /// Resolves Hub primary + optional secondary STUN endpoints ahead of public fallback STUNs.
@@ -1099,216 +1107,15 @@ pub fn spawn_trickle_gatherer(
     spawn_trickle_gatherer_with_extras(mux, stun_rx, stun_server, Vec::new(), local_ips)
 }
 
-/// Same as [`spawn_trickle_gatherer`], plus `extra_priority_stuns` (e.g. Hub IPv6 AAAA `:3478`
-/// endpoint) that are blasted immediately on Round 0 alongside IPv4 STUNs to punch cellular
-/// IPv6 stateful firewalls in 1 RTT with ~40 bytes of traffic!
+/// Compatibility entry point for callers that already have numeric endpoints.
 pub fn spawn_trickle_gatherer_with_extras(
     mux: MuxHandle,
-    mut stun_rx: mpsc::Receiver<DemuxPacket>,
+    stun_rx: mpsc::Receiver<DemuxPacket>,
     stun_server: Option<SocketAddr>,
     extra_priority_stuns: Vec<SocketAddr>,
     local_ips: Vec<IpAddr>,
 ) -> mpsc::Receiver<TrickleUpdate> {
-    let (tx, rx) = mpsc::channel::<TrickleUpdate>(16);
-    tokio::spawn(async move {
-        let local_port = mux.local_addr().port();
-        let is_loopback_stun = stun_server.is_some_and(|sa| sa.ip().is_loopback());
-
-        // Spawn PCP + NAT-PMP + UPnP IGD race in parallel so its 650ms timeout never blocks STUN replies.
-        let upnp_tx = tx.clone();
-        let upnp_handle = tokio::spawn(async move {
-            if is_loopback_stun {
-                return;
-            }
-            if let Some(m) =
-                portmap::discover_and_map_any(local_port, 600, Duration::from_millis(650)).await
-            {
-                let ext = m.external_addr.to_string();
-                let _ = upnp_tx
-                    .send(TrickleUpdate {
-                        candidates: vec![Candidate::new(CandidateKind::UpnpV4, ext)],
-                        nat_hint: None,
-                        end_of_candidates: false,
-                        port_mapping: Some(m),
-                    })
-                    .await;
-            }
-        });
-
-        let mut servers = if is_loopback_stun {
-            stun_server.into_iter().collect::<Vec<_>>()
-        } else {
-            rank_stun_servers(&resolve_stun_pool(stun_server, DEFAULT_PUBLIC_STUN_HOSTS).await)
-        };
-        if !is_loopback_stun {
-            for extra in extra_priority_stuns {
-                if !is_vpn_fake_ip(&extra) && !servers.contains(&extra) {
-                    servers.insert(0, extra);
-                }
-            }
-        }
-
-        let mut nat_type = NatType::Unknown;
-        if !servers.is_empty() {
-            let mut tx_ids: Vec<([u8; 12], SocketAddr, Instant, bool)> =
-                Vec::with_capacity(servers.len());
-            for &srv in &servers {
-                let mut tid = [0u8; 12];
-                rand::thread_rng().fill_bytes(&mut tid);
-                tx_ids.push((tid, srv, Instant::now(), false));
-            }
-            let distinct_v4 = servers
-                .iter()
-                .filter(|s| s.is_ipv4())
-                .map(|s| s.ip())
-                .collect::<HashSet<_>>()
-                .len();
-            let want_v4 = distinct_v4.min(2);
-            let has_local_v4 = local_ips
-                .iter()
-                .any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback()));
-            let has_public_v6 = local_ips
-                .iter()
-                .any(|ip| matches!(ip, IpAddr::V6(v6) if nic::is_public_v6(*v6)));
-            let has_v6_stun = servers.iter().any(SocketAddr::is_ipv6);
-            let mut emitted: HashSet<SocketAddr> = HashSet::new();
-            let mut observations: Vec<StunObservation> = Vec::new();
-            let mut replied_v4: HashSet<IpAddr> = HashSet::new();
-            let mut replied_endpoints: HashSet<SocketAddr> = HashSet::new();
-            let mut first_v4_at: Option<tokio::time::Instant> = None;
-            let mut enough_v4_at: Option<tokio::time::Instant> = None;
-            let mut first_v6_at: Option<tokio::time::Instant> = None;
-            // Generous 1800ms upper bound for cold 4G/5G cellular DNS+STUN while keeping 40ms
-            // early exit as soon as 2 STUN endpoints reply (0ms extra latency on healthy links).
-            let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
-            let mut retry = tokio::time::interval(Duration::from_millis(220));
-            let mut rounds = 0u8;
-
-            loop {
-                let mut deadline = hard_deadline;
-                if let Some(t) = enough_v4_at {
-                    let v6_grace = if has_public_v6 && has_v6_stun && first_v6_at.is_none() {
-                        Duration::from_millis(120)
-                    } else {
-                        Duration::from_millis(40)
-                    };
-                    deadline = deadline.min(t + v6_grace);
-                } else if let Some(t) = first_v4_at {
-                    deadline = deadline.min(t + Duration::from_millis(220));
-                } else if !has_local_v4 || want_v4 == 0 {
-                    if let Some(t) = first_v6_at {
-                        deadline = deadline.min(t + Duration::from_millis(120));
-                    }
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = retry.tick() => {
-                        if rounds < 3 {
-                            let now = Instant::now();
-                            let mut v4_sent_r0 = 0usize;
-                            let mut v6_sent_r0 = 0usize;
-                            for (tid, srv, sent_at, was_sent) in tx_ids.iter_mut() {
-                                if rounds == 0 {
-                                    // Round 0: probe top 4 IPv4 STUNs AND up to 3 IPv6 STUNs
-                                    // concurrently (0ms stagger for cellular IPv6 pinhole opening!).
-                                    if srv.is_ipv6() {
-                                        if v6_sent_r0 >= 3 {
-                                            continue;
-                                        }
-                                        v6_sent_r0 += 1;
-                                    } else {
-                                        if v4_sent_r0 >= 4 {
-                                            continue;
-                                        }
-                                        v4_sent_r0 += 1;
-                                    }
-                                }
-                                if replied_endpoints.contains(srv) {
-                                    continue;
-                                }
-                                let req = stun::build_binding_request(*tid);
-                                if mux.send_raw(&req, *srv).await.is_ok() && !*was_sent {
-                                    *sent_at = now;
-                                    *was_sent = true;
-                                }
-                            }
-                            rounds += 1;
-                        }
-                    }
-                    pkt = stun_rx.recv() => {
-                        let Some(pkt) = pkt else { break };
-                        let Some((resp_tx, mapped)) = stun::parse_binding_response(&pkt.data) else {
-                            continue;
-                        };
-                        let Some((_, srv, sent_at, _)) = tx_ids.iter().find(|t| matches_stun_reply(t, resp_tx, pkt.from, mapped, &replied_endpoints)) else {
-                            continue;
-                        };
-                        let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
-                        record_stun_rtt(*srv, rtt_ms);
-                        replied_endpoints.insert(*srv);
-                        if !observations.iter().any(|o| o.server == *srv && o.mapped == mapped) {
-                            observations.push(StunObservation { server: *srv, mapped, rtt_ms });
-                        }
-                        if emitted.insert(mapped) {
-                            let kind = match mapped {
-                                SocketAddr::V4(_) => CandidateKind::SrflxV4,
-                                SocketAddr::V6(_) => CandidateKind::PublicV6,
-                            };
-                            let _ = tx.send(TrickleUpdate {
-                                candidates: vec![Candidate::new(kind, mapped.to_string())],
-                                nat_hint: None,
-                                end_of_candidates: false,
-                                port_mapping: None,
-                            }).await;
-                        }
-                        if mapped.is_ipv4() {
-                            replied_v4.insert(srv.ip());
-                            if first_v4_at.is_none() {
-                                first_v4_at = Some(tokio::time::Instant::now());
-                            }
-                            // Early finish if dual-port same-IP already proved Symmetric NAT!
-                            let fast_sym = matches!(
-                                classify_nat_type(&local_ips, &observations),
-                                NatType::Symmetric { .. }
-                            );
-                            if (replied_v4.len() >= want_v4 || fast_sym) && enough_v4_at.is_none() {
-                                enough_v4_at = Some(tokio::time::Instant::now());
-                            }
-                        } else if mapped.is_ipv6() && first_v6_at.is_none() {
-                            first_v6_at = Some(tokio::time::Instant::now());
-                        }
-                    }
-                }
-            }
-            if rounds > 0 {
-                for (_, srv, _, was_sent) in &tx_ids {
-                    if *was_sent && !observations.iter().any(|o| o.server == *srv) {
-                        record_stun_timeout(*srv);
-                    }
-                }
-            }
-            nat_type = classify_nat_type(&local_ips, &observations);
-            let _ = tx
-                .send(TrickleUpdate {
-                    candidates: Vec::new(),
-                    nat_hint: Some(nat_type),
-                    end_of_candidates: false,
-                    port_mapping: None,
-                })
-                .await;
-        }
-
-        let _ = upnp_handle.await;
-        let _ = tx
-            .send(TrickleUpdate {
-                candidates: Vec::new(),
-                nat_hint: Some(nat_type),
-                end_of_candidates: true,
-                port_mapping: None,
-            })
-            .await;
-    });
-    rx
+    StunPlan::resolved(stun_server, extra_priority_stuns).spawn(mux, stun_rx, local_ips)
 }
 
 /// Gathers physical NIC candidates (Tier 0 LAN + Tier 1 Public IPv6), parallel UPnP IGD mapping

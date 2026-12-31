@@ -23,7 +23,7 @@ use qlink_net::cf_relay::{connect_cf_ws_relay, CfRelayHandle};
 use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     gather_instant_candidates, prepare_relay_race, race_free_first_with_trickle,
-    should_escalate_to_cf_edge_relay, spawn_trickle_gatherer_with_extras, CfWsBackgroundDial,
+    should_escalate_to_cf_edge_relay, StunPlan, CfWsBackgroundDial,
     RouteKind, TrickleUpdate, WonPath, TWO_ROUND_DEFAULT_BUDGET,
 };
 use qlink_net::identity::{
@@ -49,10 +49,10 @@ use qlink_proto::signaling::{
     ConnectRequest, ConnectResponse, RegisterHost, RelayGrant, SignalBody, SignalEnvelope,
 };
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -90,59 +90,86 @@ struct ActiveViewerSessionEntry {
     session_id: String,
     handshake_abort: Option<tokio::task::AbortHandle>,
     close_handle: Option<HostPeerCloseHandle>,
+    prior: Option<EstablishedTransport>,
 }
 
-/// Tracks active and in-flight Host sessions per `(viewer_device_id, tools_only)` so a Viewer
-/// reconnecting after sleep/background immediately evicts any stale/zombie prior session instead
-/// of deadlocking 18s waiting for the old QUIC connection's idle timeout.
+struct EstablishedTransport {
+    session_id: String,
+    close_handle: HostPeerCloseHandle,
+}
+
+impl EstablishedTransport {
+    fn live(&self) -> bool {
+        self.close_handle.0.close_reason().is_none()
+    }
+}
+
+type ViewerSessions = Mutex<HashMap<ViewerSessionKey, ActiveViewerSessionEntry>>;
+
+/// One current attempt per viewer and service. During a signaled desktop
+/// handover, keep at most one usable prior transport until the replacement
+/// displays a frame. Admission and control authority remain with the host app.
 #[derive(Clone, Default)]
 struct ActiveViewerSessionRegistry {
-    inner: Arc<Mutex<HashMap<ViewerSessionKey, ActiveViewerSessionEntry>>>,
+    inner: Arc<ViewerSessions>,
 }
 
 impl ActiveViewerSessionRegistry {
-    /// Synchronously evicts any prior in-flight or established session for the same
-    /// `(viewer_device_id, tools_only)` and reserves the slot for `new_session_id`.
-    /// Returns the evicted prior `session_id`, if any.
+    /// Direct LAN has already authenticated its replacement and can preempt immediately.
     fn evict_and_reserve(
         &self,
         viewer_device_id: &str,
         tools_only: bool,
         new_session_id: String,
     ) -> Option<String> {
+        self.reserve(viewer_device_id, tools_only, new_session_id, false)
+    }
+
+    fn reserve(
+        &self,
+        viewer_device_id: &str,
+        tools_only: bool,
+        new_session_id: String,
+        handover: bool,
+    ) -> Option<String> {
         let key = ViewerSessionKey {
             viewer_device_id: canonical_viewer_id(viewer_device_id),
             tools_only,
         };
-        let evicted = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = guard.insert(
-                key,
-                ActiveViewerSessionEntry {
-                    session_id: new_session_id.clone(),
-                    handshake_abort: None,
-                    close_handle: None,
-                },
-            );
-            prev.filter(|e| e.session_id != new_session_id)
-        };
-        if let Some(prev) = evicted {
-            if let Some(h) = prev.handshake_abort {
-                h.abort();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prev = guard.remove(&key);
+        let mut prior = None;
+        if let Some(old) = prev.as_mut() {
+            if handover && !tools_only && old.session_id != new_session_id {
+                // A second interrupted handover must not grow a chain or
+                // displace the last usable transport with an unfinished one.
+                prior = old.prior.take().filter(EstablishedTransport::live);
+                if prior.is_none() {
+                    prior = old.close_handle.take().map(|close_handle| EstablishedTransport {
+                        session_id: old.session_id.clone(),
+                        close_handle,
+                    }).filter(EstablishedTransport::live);
+                }
             }
-            if let Some(close) = prev.close_handle {
-                close.close(b"superseded_by_reconnect");
-            }
-            tracing::info!(
-                viewer = %viewer_device_id,
-                tools_only,
-                evicted_session_id = %prev.session_id,
-                new_session_id = %new_session_id,
-                "Proactively evicted stale prior session on Viewer reconnect (zero 18s idle deadlock)"
-            );
-            return Some(prev.session_id);
         }
-        None
+        guard.insert(key, ActiveViewerSessionEntry {
+            session_id: new_session_id.clone(),
+            handshake_abort: None,
+            close_handle: None,
+            prior,
+        });
+        drop(guard);
+        let prev = prev.filter(|e| e.session_id != new_session_id)?;
+        if let Some(h) = prev.handshake_abort {
+            h.abort();
+        }
+        if let Some(close) = prev.close_handle {
+            close.close(b"superseded_by_reconnect");
+        }
+        if let Some(older) = prev.prior {
+            older.close_handle.close(b"superseded_by_reconnect");
+        }
+        Some(prev.session_id)
     }
 
     fn attach_handshake_abort(
@@ -193,17 +220,70 @@ impl ActiveViewerSessionRegistry {
         false
     }
 
+    /// Feedback is scoped to the new QUIC control stream. Older viewers may
+    /// never report display telemetry, so cap transport overlap independently.
+    fn await_first_display(
+        &self,
+        viewer_device_id: &str,
+        session_id: &str,
+        conn: &quinn::Connection,
+    ) -> Option<oneshot::Sender<()>> {
+        let key = ViewerSessionKey {
+            viewer_device_id: canonical_viewer_id(viewer_device_id),
+            tools_only: false,
+        };
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get(&key)?;
+            if entry.session_id != session_id || entry.prior.is_none() {
+                return None;
+            }
+        }
+
+        let registry = self.clone();
+        let current = conn.clone();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = current.closed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+                result = rx => if result.is_err() { return; },
+            }
+            let prior = {
+                let mut guard = registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = guard.get_mut(&key) else { return; };
+                if current.close_reason().is_some()
+                    || !entry.close_handle.as_ref().is_some_and(|h| h.0.stable_id() == current.stable_id())
+                {
+                    return;
+                }
+                entry.prior.take()
+            };
+            if let Some(prior) = prior {
+                prior.close_handle.close(b"replaced_by_ready_transport");
+            }
+        });
+        Some(tx)
+    }
+
     fn unregister_if_matching(&self, viewer_device_id: &str, tools_only: bool, session_id: &str) {
         let key = ViewerSessionKey {
             viewer_device_id: canonical_viewer_id(viewer_device_id),
             tools_only,
         };
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(&key)
-            .is_some_and(|entry| entry.session_id == session_id)
-        {
-            guard.remove(&key);
+        let Some(entry) = guard.get_mut(&key) else { return; };
+        if entry.session_id == session_id {
+            if let Some(prior) = entry.prior.take().filter(EstablishedTransport::live) {
+                // The replacement closed or failed before completing handover.
+                entry.session_id = prior.session_id;
+                entry.close_handle = Some(prior.close_handle);
+                entry.handshake_abort = None;
+            } else {
+                guard.remove(&key);
+            }
+        } else if entry.prior.as_ref().is_some_and(|p| p.session_id == session_id) {
+            entry.prior = None;
         }
     }
 }
@@ -226,12 +306,17 @@ impl Drop for ActiveSessionCleanup {
 /// sessions (`run_host_agent`) and zero-Hub direct LAN sessions (`HostDirectLanListener`) enforce
 /// unified preemption for the same viewer without colliding across distinct Host identities.
 fn session_registry_for_host(host_pubkey: [u8; 32]) -> ActiveViewerSessionRegistry {
-    static REGISTRIES: std::sync::OnceLock<
-        Mutex<HashMap<[u8; 32], ActiveViewerSessionRegistry>>,
-    > = std::sync::OnceLock::new();
-    let map = REGISTRIES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entry(host_pubkey).or_default().clone()
+    // Only active listeners, handshakes and established sessions own the entries.
+    // Serializing upgrade/create keeps LAN and signaling on the same registry.
+    static REGISTRIES: Mutex<BTreeMap<[u8; 32], Weak<ViewerSessions>>> = Mutex::new(BTreeMap::new());
+    let mut guard = REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(inner) = guard.get(&host_pubkey).and_then(Weak::upgrade) {
+        return ActiveViewerSessionRegistry { inner };
+    }
+    guard.retain(|_, sessions| sessions.strong_count() != 0);
+    let registry = ActiveViewerSessionRegistry::default();
+    guard.insert(host_pubkey, Arc::downgrade(&registry.inner));
+    registry
 }
 
 /// Lightweight cloneable handle to forcefully close a `HostPeer`'s QUIC connection
@@ -1673,8 +1758,7 @@ async fn run_host_once(
         )))
         .await?;
 
-    let mut stun_addr: Option<SocketAddr> = None;
-    let mut extra_stun_addrs: Vec<SocketAddr> = Vec::new();
+    let mut stun_plan = StunPlan::registered(&cfg.hub_ws_url, "");
     let pending_grants: Arc<Mutex<HashMap<String, oneshot::Sender<Option<RelayGrant>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let ws_relays: Arc<Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>> =
@@ -1750,38 +1834,12 @@ async fn run_host_once(
                     if !ack.ok {
                         return Err(anyhow!("hub rejected host registration: {}", ack.error));
                     }
-                    let (primary_stun, extras) = resolve_stun_addrs(&ack.stun_addr).await;
-                    stun_addr = primary_stun;
-                    extra_stun_addrs = extras;
-                    if stun_addr.is_none()
-                        && !cfg.hub_ws_url.contains("127.0.0.1")
-                        && !cfg.hub_ws_url.contains("localhost")
-                    {
-                        for fallback in [
-                            "stun.miwifi.com:3478",
-                            "stun.qq.com:3478",
-                            "stun.cloudflare.com:3478",
-                        ] {
-                            let (sa, fb_extras) = resolve_stun_addrs(fallback).await;
-                            if let Some(sa) = sa {
-                                stun_addr = Some(sa);
-                                for e in fb_extras {
-                                    if !extra_stun_addrs.contains(&e) {
-                                        extra_stun_addrs.push(e);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        // Direct-IP fallback: Clash/Mihomo Fake-IP DNS can never disable STUN + UPnP
-                        if stun_addr.is_none() {
-                            stun_addr = "111.206.174.2:3478".parse().ok();
-                        }
-                    }
+                    // Keep the signaling reader available for connection requests and
+                    // heartbeats. Lookups run concurrently inside the session gatherer.
+                    stun_plan = StunPlan::registered(&cfg.hub_ws_url, &ack.stun_addr);
                     tracing::info!(
                         device_id = %identity.device_id,
-                        stun = ?stun_addr,
-                        extra_stuns = extra_stun_addrs.len(),
+                        local_only = stun_plan.local_only(),
                         "Host registered online with Qlink Hub"
                     );
                 }
@@ -1833,8 +1891,7 @@ async fn run_host_once(
                     let sig = sig_tx.clone();
                     let out = peer_tx.clone();
                     let grace = cfg.p2p_grace;
-                    let stun = stun_addr;
-                    let stun_extras = extra_stun_addrs.clone();
+                    let stun = stun_plan.clone();
                     let relays_map = ws_relays.clone();
                     let trickle_map = trickle_routes.clone();
                     let grants_map = pending_grants.clone();
@@ -1844,7 +1901,6 @@ async fn run_host_once(
                             id,
                             req,
                             stun,
-                            stun_extras,
                             sig,
                             grant_rx,
                             trickle_rx,
@@ -1870,49 +1926,11 @@ async fn run_host_once(
     }
 }
 
-fn is_vpn_fake_ip(sa: &SocketAddr) -> bool {
-    match sa.ip() {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            // RFC 2544 benchmark range (198.18.0.0/15) used by Clash/TUN Fake-IP DNS
-            a == 198 && (b == 18 || b == 19)
-        }
-        std::net::IpAddr::V6(_) => false,
-    }
-}
-
-async fn resolve_stun_addrs(spec: &str) -> (Option<SocketAddr>, Vec<SocketAddr>) {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return (None, Vec::new());
-    }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return ((!is_vpn_fake_ip(&sa)).then_some(sa), Vec::new());
-    }
-    // Resolve DNS STUN hostnames (e.g. `stun.qlinkapp.top:3478`), returning primary IPv4 plus
-    // optional dual-stack IPv6 AAAA so Host opens IPv6 pinholes on Round 0 (0ms).
-    let Ok(Ok(iter)) =
-        tokio::time::timeout(Duration::from_millis(800), tokio::net::lookup_host(trimmed)).await
-    else {
-        return (None, Vec::new());
-    };
-    let addrs: Vec<SocketAddr> = iter.filter(|a| !is_vpn_fake_ip(a)).collect();
-    let v4 = addrs.iter().find(|a| a.is_ipv4()).copied();
-    let v6 = addrs.iter().find(|a| a.is_ipv6()).copied();
-    match (v4, v6) {
-        (Some(a4), Some(a6)) => (Some(a4), vec![a6]),
-        (Some(a4), None) => (Some(a4), Vec::new()),
-        (None, Some(a6)) => (Some(a6), Vec::new()),
-        (None, None) => (None, Vec::new()),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn accept_peer_session(
     identity: DeviceIdentity,
     req: ConnectRequest,
-    stun_addr: Option<SocketAddr>,
-    extra_stun_addrs: Vec<SocketAddr>,
+    stun_plan: StunPlan,
     sig_tx: qlink_net::signaling::SignalSender,
     grant_rx: oneshot::Receiver<Option<RelayGrant>>,
     remote_trickle_rx: mpsc::Receiver<TrickleUpdate>,
@@ -1982,7 +2000,7 @@ async fn accept_peer_session(
 
     let (mux_sock, mux_handle, mut channels) = bind_mux_socket(0)?;
     mux_handle.set_probe_key(probe_key);
-    if stun_addr.is_some_and(|sa| !sa.ip().is_loopback()) {
+    if !stun_plan.local_only() {
         mux_handle.enable_tun_bypass();
     }
 
@@ -2038,7 +2056,7 @@ async fn accept_peer_session(
                 | qlink_proto::signaling::CandidateKind::LanV6
         )
     });
-    let allow_loopback_cands = stun_addr.is_none_or(|sa| sa.ip().is_loopback())
+    let allow_loopback_cands = stun_plan.local_only()
         || req
             .candidates
             .iter()
@@ -2097,14 +2115,15 @@ async fn accept_peer_session(
         )))
         .await?;
 
-    // Only evict any prior active session AFTER validation succeeded and `accepted = true`!
+    // Supersede unfinished attempts only after validation. Desktop handover keeps the prior transport.
     // Key by cryptographic `derive_device_id(&viewer_pubkey)` so signaling & direct LAN sessions
     // for the same viewer share the exact same slot and malformed requests never kill live peers.
     let reg_viewer_id = qlink_net::identity::derive_device_id(&viewer_pubkey);
-    if let Some(evicted_sid) = session_registry.evict_and_reserve(
+    if let Some(evicted_sid) = session_registry.reserve(
         &reg_viewer_id,
         req.tools_only,
         req.session_id.clone(),
+        !req.tools_only,
     ) {
         pending_grants
             .lock()
@@ -2128,13 +2147,8 @@ async fn accept_peer_session(
 
     let local_nat_hint = Arc::new(AtomicU32::new(0));
     let host_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> = Arc::new(Mutex::new(None));
-    let mut local_trickle_rx = spawn_trickle_gatherer_with_extras(
-        mux_handle.clone(),
-        channels.stun_rx,
-        stun_addr,
-        extra_stun_addrs,
-        local_ips,
-    );
+    let mut local_trickle_rx =
+        stun_plan.spawn(mux_handle.clone(), channels.stun_rx, local_ips);
     let local_trickle_abort = {
         let sig_trickle = sig_tx.clone();
         let sid_trickle = req.session_id.clone();
@@ -2889,9 +2903,7 @@ async fn accept_peer_session(
         }
     };
 
-    // Promote this established QUIC connection into the active viewer registry so any future
-    // reconnect from the same viewer immediately evicts us (and if a newer reconnect
-    // already superseded us during handshake, abort cleanly now!).
+    // Reject a stale handshake without letting it take over a newer reservation.
     if !session_registry.promote_established(
         &reg_viewer_id,
         req.tools_only,
@@ -3466,6 +3478,11 @@ async fn accept_peer_session(
     let ctrl_allow_loopback = allow_loopback_cands;
     let host_cand_generation = Arc::new(AtomicU64::new(0));
     let ctrl_host_cand_gen = host_cand_generation.clone();
+    let mut first_display = if req.tools_only {
+        None
+    } else {
+        session_registry.await_first_display(&reg_viewer_id, &req.session_id, &conn)
+    };
     tokio::spawn(async move {
         let mut active_birthday_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
         let mut applied_switch_epoch = None;
@@ -3481,6 +3498,13 @@ async fn accept_peer_session(
             }
             if matches!(msg.payload, Some(ControlPayload::RequestIdr(_))) {
                 idr_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(ControlPayload::Telemetry(ref feedback)) = msg.payload {
+                if feedback.displayed_fps > 0 {
+                    if let Some(ready) = first_display.take() {
+                        let _ = ready.send(());
+                    }
+                }
             }
             if let Some(ControlPayload::PunchSync(ref ps)) = msg.payload {
                 if let Ok(mut guard) = ctrl_seen_viewer_direct.lock() {
@@ -5170,6 +5194,23 @@ mod relay_negotiation_tests {
             112 * 1024,
         );
         assert!(r_pframe <= 0.50 + 1e-6);
+    }
+
+    #[test]
+    fn host_registries_share_live_sessions_and_release_idle_identities() {
+        let host = [91; 32];
+        let hub = session_registry_for_host(host);
+        let lan = session_registry_for_host(host);
+        let other = session_registry_for_host([92; 32]);
+        assert!(Arc::ptr_eq(&hub.inner, &lan.inner));
+        assert!(!Arc::ptr_eq(&hub.inner, &other.inner));
+        let weak = Arc::downgrade(&hub.inner);
+        drop(hub);
+        assert!(weak.upgrade().is_some());
+        drop(lan);
+        assert!(weak.upgrade().is_none());
+        let fresh = session_registry_for_host(host);
+        assert!(!Weak::ptr_eq(&weak, &Arc::downgrade(&fresh.inner)));
     }
 
     #[tokio::test]

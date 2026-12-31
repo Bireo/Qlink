@@ -26,7 +26,7 @@ use qlink_net::portmap::PortMapLeaseGuard;
 use qlink_net::connector::{
     build_padded_probe, build_probe, gather_instant_candidates, is_mtu_safe_probe,
     prepare_relay_race, race_free_first_with_trickle, should_escalate_to_cf_edge_relay,
-    spawn_trickle_gatherer_with_extras, verify_probe, CfWsBackgroundDial, NatType, RouteKind,
+    StunPlan, verify_probe, CfWsBackgroundDial, NatType, RouteKind,
     TrickleUpdate, WonPath, TWO_ROUND_DEFAULT_BUDGET,
 };
 use qlink_net::identity::{
@@ -663,23 +663,12 @@ impl ViewerSession {
             runtime,
         )?;
 
-        let is_loopback_hub = opts.hub_ws_url.contains("127.0.0.1")
-            || opts.hub_ws_url.contains("localhost")
-            || opts.hub_ws_url.contains("[::1]");
+        let is_loopback_hub = StunPlan::loopback_hub(&opts.hub_ws_url);
         if !is_loopback_hub {
             mux_handle.enable_tun_bypass();
         }
-        let (stun_addr, extra_stun_addrs) = match opts.stun_addr {
-            Some(sa) => (Some(sa), Vec::new()),
-            None if is_loopback_hub => (None, Vec::new()),
-            // Derive self-hosted Hub dual-stack STUN (IPv4 `:3478` + optional IPv6 AAAA `:3478`)
-            // from `hub_ws_url` so mobile 4G/5G uses the exact same BGP STUN anchor as Host on
-            // Round 0 (0ms) for both IPv4 NAT classification and IPv6 pinhole opening.
-            None => {
-                let (primary, extras) = derive_hub_stun_addrs(&opts.hub_ws_url).await;
-                (primary.or_else(|| "111.206.174.2:3478".parse().ok()), extras)
-            }
-        };
+        // Signal LAN candidates before any optional STUN hostname lookup.
+        let stun_plan = StunPlan::viewer(&opts.hub_ws_url, opts.stun_addr);
 
         let (instant_candidates, local_ips) = gather_instant_candidates(mux_handle.local_addr().port());
 
@@ -735,14 +724,9 @@ impl ViewerSession {
         let local_nat_hint = Arc::new(AtomicU32::new(0));
         let viewer_portmap_lease: Arc<Mutex<Option<PortMapLeaseGuard>>> =
             Arc::new(Mutex::new(None));
-        let local_trickle_abort = if !(is_loopback_hub && stun_addr.is_none()) {
-            let mut local_trickle_rx = spawn_trickle_gatherer_with_extras(
-                mux_handle.clone(),
-                channels.stun_rx,
-                stun_addr,
-                extra_stun_addrs,
-                local_ips,
-            );
+        let local_trickle_abort = if !is_loopback_hub || opts.stun_addr.is_some() {
+            let mut local_trickle_rx =
+                stun_plan.spawn(mux_handle.clone(), channels.stun_rx, local_ips);
             let sig_trickle = sig_tx.clone();
             let sid_trickle = session_id.clone();
             let target_trickle = opts.target_device_id.clone();
@@ -3650,6 +3634,7 @@ impl ViewerSession {
             let dn_assist = bgp_assist.clone();
             let dn_path_epoch = path_epoch.clone();
             let dn_probe_rx_slot = probe_rx_slot.clone();
+            let ping_ready = channels.ping_ready;
             let mut dn_alt_cands = remote_direct_candidates.clone();
             let dn_seen = seen_remote_direct.clone();
             let dn_cand_book = host_cand_book.clone();
@@ -3667,6 +3652,25 @@ impl ViewerSession {
                     let mut dn_host_rev: u64 = 0;
                     loop {
                         tokio::select! {
+                            // The host proves the reverse path independently. Its PING may
+                            // arrive just after we receive SwitchPathAck and return the RX slot.
+                            // Answer promptly without blocking the promotion task on an idle RX.
+                            _ = ping_ready.notified() => {
+                                if !dn_mux.alias_snapshot().is_some_and(|a| matches!(a.active, PhysicalTarget::Direct(_))) {
+                                    continue;
+                                }
+                                if let Ok(mut guard) = dn_probe_rx_slot.try_lock() {
+                                    if let Some(rx) = guard.as_mut() {
+                                        // Notifications coalesce. Bound each turn so media, route
+                                        // changes and shutdown remain schedulable during a burst.
+                                        for _ in 0..64 {
+                                            let Ok(pkt) = rx.try_recv() else { break; };
+                                            let _ = disco.handle_packet(&dn_mux, &probe_key, pkt.from, &pkt.data).await;
+                                        }
+                                        if !rx.is_empty() { ping_ready.notify_one(); }
+                                    }
+                                }
+                            }
                             _ = poll_tick.tick() => {
                                 dn_mux.observe_authenticated_quic_progress(&dn_conn.stats());
                                 observation.observe(&dn_mux, &dn_conn);
@@ -4713,61 +4717,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-async fn derive_hub_stun_addrs(hub_ws_url: &str) -> (Option<SocketAddr>, Vec<SocketAddr>) {
-    let Some(without_scheme) = hub_ws_url
-        .trim()
-        .strip_prefix("wss://")
-        .or_else(|| hub_ws_url.trim().strip_prefix("ws://"))
-        .or_else(|| hub_ws_url.trim().strip_prefix("https://"))
-        .or_else(|| hub_ws_url.trim().strip_prefix("http://"))
-    else {
-        return (None, Vec::new());
-    };
-    let Some(authority) = without_scheme.split('/').next().map(str::trim) else {
-        return (None, Vec::new());
-    };
-    if authority.is_empty() {
-        return (None, Vec::new());
-    }
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        match rest.split(']').next().map(str::trim) {
-            Some(h) if !h.is_empty() => h,
-            _ => return (None, Vec::new()),
-        }
-    } else {
-        match authority.split(':').next().map(str::trim) {
-            Some(h) if !h.is_empty() => h,
-            _ => return (None, Vec::new()),
-        }
-    };
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return (Some(SocketAddr::new(ip, 3478)), Vec::new());
-    }
-    let Ok(Ok(resolved)) = tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::net::lookup_host((host, 3478)),
-    )
-    .await
-    else {
-        return (None, Vec::new());
-    };
-    let mut v4 = None;
-    let mut v6 = None;
-    for sa in resolved {
-        if sa.is_ipv4() && v4.is_none() {
-            v4 = Some(sa);
-        } else if sa.is_ipv6() && v6.is_none() {
-            v6 = Some(sa);
-        }
-    }
-    match (v4, v6) {
-        (Some(a4), Some(a6)) => (Some(a4), vec![a6]),
-        (Some(a4), None) => (Some(a4), Vec::new()),
-        (None, Some(a6)) => (Some(a6), Vec::new()),
-        (None, None) => (None, Vec::new()),
-    }
 }
 
 fn spawn_audio_v2_reader(conn: quinn::Connection, tx: mpsc::Sender<AudioDatagram>) {

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 pub const MAGIC_PROBE: u8 = 0x02;
 pub const MAGIC_RELAY: u8 = 0x03;
@@ -1316,6 +1316,8 @@ pub fn unwrap_v4_mapped(addr: SocketAddr) -> SocketAddr {
 pub struct MuxChannels {
     pub stun_rx: mpsc::Receiver<DemuxPacket>,
     pub probe_rx: mpsc::Receiver<DemuxPacket>,
+    /// Wake a shared receiver on queued PINGs without holding its lock while idle.
+    pub ping_ready: Arc<Notify>,
 }
 
 /// Binds a dual-stack UDP socket (falls back to IPv4 `0.0.0.0:0` if IPv6 is unavailable)
@@ -1344,6 +1346,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
     let relay_qad = Arc::new(Mutex::new(RelayQadState::default()));
     let (stun_tx, stun_rx) = mpsc::channel(64);
     let (probe_tx, probe_rx) = mpsc::channel(1024);
+    let ping_ready = Arc::new(Notify::new());
     let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
     let (masque_inbound_tx, masque_inbound_rx) = mpsc::channel(512);
     let (direct_inbound_tx, direct_inbound_rx) = mpsc::channel(64);
@@ -1402,6 +1405,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         socket_swap_rx: Mutex::new(socket_swap_rx),
         stun_tx,
         probe_tx,
+        ping_ready: ping_ready.clone(),
         relay_qad,
         assist_tx,
         ws_was_armed,
@@ -1409,7 +1413,7 @@ pub fn bind_mux_socket(bind_port: u16) -> Result<(MuxUdpSocket, MuxHandle, MuxCh
         bypass_if_index,
         last_bypass_refresh_ms,
     };
-    Ok((mux, handle, MuxChannels { stun_rx, probe_rx }))
+    Ok((mux, handle, MuxChannels { stun_rx, probe_rx, ping_ready }))
 }
 
 /// Binds a lightweight ephemeral UDP socket (32 KiB buffers) for Birthday-Attack Symmetric NAT punching.
@@ -1919,6 +1923,7 @@ pub struct MuxUdpSocket {
     socket_swap_rx: Mutex<mpsc::Receiver<()>>,
     stun_tx: mpsc::Sender<DemuxPacket>,
     probe_tx: mpsc::Sender<DemuxPacket>,
+    ping_ready: Arc<Notify>,
     relay_qad: Arc<Mutex<RelayQadState>>,
     assist_tx: mpsc::Sender<Vec<u8>>,
     ws_was_armed: Arc<AtomicBool>,
@@ -2229,10 +2234,13 @@ impl MuxUdpSocket {
                     }
                 }
             }
-            let _ = self.probe_tx.try_send(DemuxPacket {
+            let queued = self.probe_tx.try_send(DemuxPacket {
                 from,
                 data: filled.to_vec(),
             });
+            if queued.is_ok() && filled[1] == 0x01 {
+                self.ping_ready.notify_one();
+            }
             return false;
         }
 

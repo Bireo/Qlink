@@ -11,10 +11,12 @@
 //!    Kill-Switch responsiveness & static `OnceLock`/`LazyLock` audit across core modules and
 //!    all `QLINK_*` Kill-Switches.
 
+mod support;
+
 use qlink_core::host::{run_host_agent, HostAgentConfig, HostDirectLanListener};
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
-use qlink_hub::{start_hub, start_hub_with_store, HubArgs};
+use qlink_hub::{start_hub, HubArgs};
 use qlink_media::fec::FrameTelemetryV2;
 use qlink_net::lan_discovery::parse_direct_lan_target;
 use qlink_proto::control::{
@@ -404,30 +406,7 @@ async fn r1_fast_connect_ipv6_loopback_and_dual_stack_under_1000ms() {
 
 #[tokio::test]
 async fn r2_assisted_punch_allow_pure_relay_false_promotes_and_streams_cleanly() {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "qlink_r2_accept_{}_{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let store = qlink_hub::accounts::AccountStore::open(Some(tmp_path.clone())).unwrap();
-    store.set_allow_pure_relay(false).unwrap();
-    drop(store);
-
-    let (bound, _hub_task) = start_hub_with_store(
-        HubArgs {
-            ws_bind: "127.0.0.1:0".parse().unwrap(),
-            stun_bind: "127.0.0.1:0".parse().unwrap(),
-            relay_bind: "127.0.0.1:0".parse().unwrap(),
-            public_host: "127.0.0.1".into(),
-            relay_max_mbps: 100,
-        },
-        Some(tmp_path.clone()),
-    )
-    .await
-    .unwrap();
+    let (bound, _hub_task) = support::loopback_hub(false, 100).await;
 
     let hub_ws_url = format!("ws://{}/ws", bound.ws_addr);
     let host_id = DeviceIdentity::generate();
@@ -560,7 +539,6 @@ async fn r2_assisted_punch_allow_pure_relay_false_promotes_and_streams_cleanly()
     viewer.close();
     host_peer.close();
     host_agent.abort();
-    let _ = std::fs::remove_file(&tmp_path);
 }
 
 #[tokio::test]
