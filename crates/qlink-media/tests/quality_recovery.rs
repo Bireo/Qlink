@@ -269,3 +269,45 @@ fn every_trial_tier_rolls_back_on_new_damage_between_feedback_windows() {
         }
     }
 }
+
+#[test]
+fn submission_only_renderers_can_recover_but_cannot_mask_a_measured_display_stall() {
+    use qlink_media::weak_link::OutputProgress;
+    use qlink_proto::control::TelemetryFeedback;
+    let t = Instant::now();
+    for (displayed, expected) in [(false, Level::Normal), (true, Level::Emergency)] {
+        let mut link = damaged(t);
+        let mut output = OutputProgress::default();
+        let mut report = TelemetryFeedback {
+            display_window_ms: 1000,
+            rx_fps: 20,
+            submitted_fps: 20,
+            displayed_fps: if displayed { 20 } else { 0 },
+            ..Default::default()
+        };
+        assert_eq!(output.sample(&report), Some((20, 20)));
+        report.displayed_fps = 0;
+        let mut level = Level::Emergency;
+        for ms in (0..=15000).step_by(50) {
+            let mut feedback = healthy_delivery();
+            feedback.measured_fps = output.sample(&report);
+            level = link.observe_with_delivery(
+                t + Duration::from_millis(1000 + ms),
+                true,
+                0,
+                5.,
+                5.,
+                true,
+                feedback,
+            );
+        }
+        assert_eq!(level, expected);
+        assert_eq!(output.actual_displayed(&report), displayed.then_some(0));
+        report.submitted_fps = 0;
+        report.decoded_fps = 20;
+        assert_eq!(output.sample(&report), Some((20, 0)));
+        report.display_window_ms = 0;
+        assert_eq!(output.sample(&report), None);
+        assert_eq!(output.actual_displayed(&report), None);
+    }
+}

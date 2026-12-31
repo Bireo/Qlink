@@ -1,11 +1,40 @@
 use super::Level;
 use std::time::{Duration, Instant};
 
-/// Additional evidence when available. A zero rate in a measured display
-/// window means no progress. Older viewers have no such window.
+/// Track whether this viewer has ever supplied actual display receipts.
+/// The existing wire format always reports a one-second measurement window,
+/// including for clients that can only confirm submission to the display layer.
+#[derive(Default)]
+pub struct OutputProgress {
+    display_observed: bool,
+}
+
+impl OutputProgress {
+    /// Keep raw display telemetry separate. A submission can guide quality on
+    /// a submission-only renderer, but must never be shown as displayed FPS.
+    pub fn sample(&mut self, t: &qlink_proto::control::TelemetryFeedback) -> Option<(u32, u32)> {
+        if t.display_window_ms == 0 {
+            return None;
+        }
+        self.display_observed |= t.displayed_fps > 0;
+        let output = if self.display_observed {
+            t.displayed_fps
+        } else {
+            t.submitted_fps
+        };
+        Some((t.rx_fps, output))
+    }
+
+    pub fn actual_displayed(&self, t: &qlink_proto::control::TelemetryFeedback) -> Option<u32> {
+        (self.display_observed && t.display_window_ms > 0).then_some(t.displayed_fps)
+    }
+}
+
+/// Additional evidence when available. A zero rate after a real display
+/// sample means no progress. Older viewers have no such window.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Delivery {
-    pub measured_fps: Option<(u32, u32)>, // complete frames, displayed frames
+    pub measured_fps: Option<(u32, u32)>, // complete frames, output progress
     pub stalled: bool,
     pub video_budget_kbps: Option<u32>, // after the controller's parity allowance
     pub delay_gradient_ms_per_s: f32,

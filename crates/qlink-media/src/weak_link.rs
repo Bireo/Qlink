@@ -116,7 +116,7 @@ impl Level {
 }
 
 mod recovery;
-pub use recovery::Delivery;
+pub use recovery::{Delivery, OutputProgress};
 
 #[derive(Default)]
 pub struct WeakLink {

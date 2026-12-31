@@ -3282,6 +3282,7 @@ async fn serve_peer(
     let mut feedback_epoch = 0u64;
     let mut burst_protection = qlink_media::feedback::BurstProtection::default();
     let mut weak_link = qlink_media::weak_link::WeakLink::default();
+    let mut output_progress = qlink_media::weak_link::OutputProgress::default();
     let mut manual_severe_streak: u8 = 0;
     let mut manual_congestion_ceil: Option<(u32, Instant)> = None;
     let mut last_manual_ramp = Instant::now() - Duration::from_secs(5);
@@ -6441,6 +6442,7 @@ async fn serve_peer(
                         );
                         // Keep raw loss for FEC. Promote only when the actual display and
                         // the post-parity controller budget support a higher tier.
+                        let measured_fps = output_progress.sample(&t);
                         let mut observe_weak_link = || weak_link.observe_with_delivery(
                             now_telem,
                             is_auto_q && !live_route.is_lan() && t.telemetry_schema_ver >= 2,
@@ -6449,7 +6451,7 @@ async fn serve_peer(
                             combined_queue_ms,
                             t.transport_sent_packets >= 10,
                             qlink_media::weak_link::Delivery {
-                                measured_fps: (t.display_window_ms > 0).then_some((t.rx_fps, t.displayed_fps)),
+                                measured_fps,
                                 stalled: genuine_local_decode_drops != 0 || t.dependency_drops != 0 || t.thermal_level >= 2,
                                 video_budget_kbps: sqc_dec.map(|decision| decision.video_bitrate_kbps),
                                 delay_gradient_ms_per_s: t.one_way_delay_gradient_ms,
@@ -6541,7 +6543,7 @@ async fn serve_peer(
                                 "rx_fps": t.rx_fps,
                                 "decoded_fps": t.decoded_fps,
                                 "submitted_fps": t.submitted_fps,
-                                "displayed_fps": (t.displayed_fps > 0).then_some(t.displayed_fps),
+                                "displayed_fps": output_progress.actual_displayed(&t),
                                 "merged_outputs": t.merged_outputs,
                                 "dependency_drops": t.dependency_drops,
                                 "confirmed_missing_shards": t.confirmed_missing_shards,

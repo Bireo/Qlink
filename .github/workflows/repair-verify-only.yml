@@ -95,7 +95,7 @@ jobs:
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
           Invoke-ReviewedRustTests qlink-proto lib "" 22
           Invoke-ReviewedRustTests qlink-media lib "" 180
-          Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 4
+          Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 5
           Invoke-ReviewedRustTests qlink-media "test:repair_accounting" "" 4
           Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
           Invoke-ReviewedRustTests qlink-net lib "connector::deferred_dns::tests::" 4
