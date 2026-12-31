@@ -1,0 +1,196 @@
+//! Manual stability check. Only synthetic compressed payloads, an in-memory
+//! account store and a loopback hub. No desktop, decoder or input injection.
+mod support;
+
+use qlink_core::host::{run_host_agent, HostAgentConfig};
+use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
+use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+fn param(key: &str, default: u32, min: u32, max: u32) -> u32 {
+    let n = std::env::var(key)
+        .map(|s| s.parse().expect("unsigned integer"))
+        .unwrap_or(default);
+    assert!((min..=max).contains(&n), "{key} must be in {min}..={max}");
+    n
+}
+
+fn percentiles(mut samples: Vec<u64>) -> Value {
+    samples.sort_unstable();
+    assert!(!samples.is_empty());
+    let p = |n: usize| samples[(samples.len() * n).div_ceil(100) - 1];
+    json!({"p50":p(50),"p95":p(95),"p99":p(99),"max":p(100)})
+}
+
+fn synthetic(id: u32, key: bool) -> Vec<u8> {
+    let len = if key {
+        16_384
+    } else {
+        3_000 + (id as usize * 271 % 5_000)
+    };
+    (0..len)
+        .map(|i| ((i * 17 + id as usize * 31) % 251) as u8)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual local media soak, requires an idle machine"]
+async fn loopback_media_progress() {
+    let secs = param("QLINK_SOAK_SECS", 60, 5, 7200);
+    let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 12);
+    let fps = param("QLINK_SOAK_FPS", 60, 15, 120);
+    let start = Instant::now();
+    let (addr, hub) = support::loopback_hub(true, 200).await;
+    let url = format!("ws://{}/ws", addr.ws_addr);
+    let host_id = DeviceIdentity::generate();
+    let viewer_id = DeviceIdentity::generate();
+    let (tx, mut rx) = mpsc::channel(4);
+    let grace = Duration::from_millis(1200);
+    let host = tokio::spawn(run_host_agent(
+        host_id.clone(),
+        HostAgentConfig {
+            hub_ws_url: url.clone(),
+            hostname: "soak".into(),
+            os_name: "test".into(),
+            p2p_grace: grace,
+        },
+        tx,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut rows = Vec::new();
+    for round in 0..rounds {
+        let relay = round % 2 == 1;
+        let expected = if relay {
+            RouteKind::RelayBackup
+        } else {
+            RouteKind::LanDirect
+        };
+        let connect = Instant::now();
+        let mut viewer = tokio::time::timeout(
+            Duration::from_secs(10),
+            ViewerSession::connect(
+                &viewer_id,
+                ViewerConnectOptions {
+                    hub_ws_url: url.clone(),
+                    stun_addr: Some(addr.stun_addr),
+                    target_device_id: host_id.device_id.clone(),
+                    force_relay: relay,
+                    allow_cf_relay: false,
+                    p2p_grace: grace,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut peer = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewer.path.route, expected);
+        assert_eq!(peer.path.route, expected);
+        let connected = Instant::now();
+        let run = Duration::from_secs(u64::from(secs));
+        let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(fps)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending = BTreeMap::new();
+        let mut lat = vec![];
+        let mut gaps = vec![];
+        let mut last_rx = connected;
+        let mut last_id = 0;
+        let mut sent = 0u32;
+        let mut first_us = None;
+        let mut lost = 0u32;
+        let mut payload_bytes = 0u64;
+        let mut requested_idr = false;
+        loop {
+            if connected.elapsed() >= run
+                && (pending.is_empty() || connected.elapsed() >= run + Duration::from_secs(1))
+            {
+                break;
+            }
+            assert!(
+                last_rx.elapsed() < Duration::from_secs(3),
+                "media stopped progressing"
+            );
+            tokio::select! {
+                _=tick.tick()=>{
+                    if connected.elapsed()>=run {continue;}
+                    let id=sent+1;
+                    let key=sent%fps==0 || std::mem::take(&mut requested_idr);
+                    let data=synthetic(id,key);
+                    let now=Instant::now();
+                    let queued=peer.send_video_frame(&data,FrameMeta{
+                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:sent.wrapping_mul(90_000/fps),
+                        keyframe:key,new_frame:true
+                    }).unwrap();
+                    assert!(queued>0);
+                    pending.insert(id,(now,data,key));
+                    sent=id;
+                }
+                frame=viewer.recv_video_frame()=>{
+                    let now=Instant::now();
+                    let frame=frame.expect("viewer closed");
+                    assert!(frame.frame_id>last_id,"duplicate or reversed output");
+                    last_id=frame.frame_id;
+                    let (tx_at,data,key)=pending.remove(&last_id).expect("unmatched frame");
+                    while pending.first_key_value().is_some_and(|(id,_)| *id<last_id) {
+                        pending.pop_first();
+                        lost+=1;
+                    }
+                    assert_eq!(frame.keyframe,key);
+                    assert!(frame.data.as_ref()==data.as_slice(),"mismatched payload for {last_id}");
+                    payload_bytes+=data.len() as u64;
+                    lat.push(now.duration_since(tx_at).as_micros() as u64);
+                    if first_us.is_some() {gaps.push(now.duration_since(last_rx).as_micros() as u64);}
+                    first_us.get_or_insert(now.duration_since(connect).as_micros() as u64);
+                    last_rx=now;
+                }
+                msg=peer.recv_control()=>{
+                    if let Some(qlink_proto::control::ControlPayload::RequestIdr(_))=msg.expect("host closed").payload {
+                        requested_idr=true;
+                    }
+                }
+            }
+        }
+        lost += pending.len() as u32;
+        let received = lat.len() as u32;
+        assert_eq!(sent, received + lost);
+        let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
+            "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
+            "sent":sent,"complete":received,"missing":lost,"verified_bytes":payload_bytes,
+            "send_to_complete_us":percentiles(lat),"complete_gap_us":percentiles(gaps)});
+        println!("SOAK {row}");
+        rows.push(row);
+        viewer.close();
+        peer.close();
+        drop((viewer, peer));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    host.abort();
+    hub.abort();
+    let _ = host.await;
+    let _ = hub.await;
+    let evidence = json!({"wall_ms":start.elapsed().as_millis() as u64,"sessions":rows});
+    if let Some(dir) = std::env::var_os("QLINK_EVIDENCE_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::path::PathBuf::from(dir).join(format!("soak-{rounds}x{secs}-{fps}fps.json"));
+        std::fs::write(out, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+    }
+    for r in &rows {
+        let complete = r["complete"].as_u64().unwrap();
+        let sent = r["sent"].as_u64().unwrap();
+        assert!(
+            100 * sent >= 90 * u64::from(fps * secs),
+            "source timer starved"
+        );
+        assert!(complete * 1000 >= sent * 995, "completion below 99.5%");
+        assert!(
+            r["complete_gap_us"]["max"].as_u64().unwrap() < 1_000_000,
+            "one-second media stall"
+        );
+    }
+}
