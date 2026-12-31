@@ -273,6 +273,42 @@ struct MacEncodedNALClassifier {
     }
 }
 
+// Pure startup policy; a failed prewarm instance is never submitted to the encoder.
+// Apple permits deferring preparation until the first encode; use a fresh identical
+// instance, and never call the fallback or the discard closure on the success path.
+enum MacVTSetup {
+    static func condition<Session>(_ initial: Session, configure: (Session) -> Void,
+                                   prewarm: (Session) -> Int32, discard: (Session) -> Void,
+                                   replace: () -> Session?, onFailure: (Int32) -> Void)
+        -> (session: Session, prewarmed: Bool)? {
+        configure(initial)
+        let status = prewarm(initial)
+        if status == 0 { return (initial, true) }
+        discard(initial)
+        onFailure(status)
+        guard let replacement = replace() else { return nil }
+        configure(replacement)
+        return (replacement, false)
+    }
+}
+
+struct MacVTBuildCooldown {
+    struct Target: Equatable {
+        let width, height: Int32
+        let codec: UInt32
+        let software: Bool
+    }
+    private var failedTarget: Target?
+    private var retryAt: TimeInterval = 0
+    func allows(_ target: Target, now: TimeInterval) -> Bool {
+        target != failedTarget || now >= retryAt
+    }
+    mutating func failed(_ target: Target, now: TimeInterval) {
+        failedTarget = target
+        retryAt = now + 0.5
+    }
+}
+
 /// Hardware VideoToolbox real-time low-latency H.264 / HEVC encoder producing Annex-B byte streams
 /// ready for `qlink_host_push_video_nalu_v2`.
 final class MacVideoToolboxEncoder {
@@ -283,6 +319,10 @@ final class MacVideoToolboxEncoder {
     private var bitrateKbps: UInt32 = 12_000
     private var fps: UInt32 = 60
     private var preferSoftwareEncoder: Bool = false
+    private var buildCooldown = MacVTBuildCooldown()
+    private var deferredBuildTarget: MacVTBuildCooldown.Target?
+    private var rejectedSettings: [String: OSStatus] = [:]
+    private var settingChanges: [String] = []
     private let lock = NSLock()
     // Separate callback state from session lock: VTCompleteFrames may synchronously drain callbacks.
     private let deliveryLock = NSLock()
@@ -336,9 +376,11 @@ final class MacVideoToolboxEncoder {
         self.bitrateKbps = max(800, min(60_000, bitrateKbps))
         self.fps = max(15, min(144, fps))
         if codecChanged {
+            buildCooldown = MacVTBuildCooldown()
             tearDownLocked()
         } else if let s = session {
             applyDynamicRatesLocked(s)
+            reportSettingChangesLocked()
         }
         lock.unlock()
     }
@@ -357,6 +399,7 @@ final class MacVideoToolboxEncoder {
 
     func activateCapture(_ scope: MacCaptureReceipt) {
         lock.lock()
+        buildCooldown = MacVTBuildCooldown()
         tearDownLocked()
         deliveryLock.lock()
         outputScope = scope
@@ -455,6 +498,17 @@ final class MacVideoToolboxEncoder {
             if status != noErr { MacHostDiagLog.write("VTCompressionSessionEncodeFrame sync err=\(status)") }
             finishEncoded(receipt: receipt, scope: scope, packet: nil, capDelta10us: 0, encDelta10us: 0)
         }
+        if let target = deferredBuildTarget {
+            if status != noErr {
+                // The fallback's first submission could not even be accepted. Retire it;
+                // never keep handing every new frame to the same failed allocation.
+                tearDownLocked()
+                buildCooldown.failed(target, now: ProcessInfo.processInfo.systemUptime)
+            } else if !infoFlags.contains(.frameDropped) {
+                // Accepted submission, not delivery. Only finishEncoded reports actual active codec.
+                deferredBuildTarget = nil
+            }
+        }
     }
 
     private func finishEncoded(receipt: MacEncodeReceipt, scope: MacCaptureReceipt,
@@ -485,6 +539,7 @@ final class MacVideoToolboxEncoder {
     }
 
     private func tearDownLocked() {
+        deferredBuildTarget = nil
         // Invalidate first, then drain; old callbacks cannot publish or rearm a replacement encoder.
         deliveryLock.lock()
         keyframeGate.resetEncoder()
@@ -499,110 +554,110 @@ final class MacVideoToolboxEncoder {
     }
 
     private func rebuildSessionLocked(width: Int32, height: Int32) {
+        let target = MacVTBuildCooldown.Target(width: width, height: height, codec: codecType, software: preferSoftwareEncoder)
+        guard buildCooldown.allows(target, now: ProcessInfo.processInfo.systemUptime) else { return }
         tearDownLocked()
-        var newSession: VTCompressionSession?
-        var activeCodec = codecType
-        var status: OSStatus = -1
-
-        if activeCodec == kCMVideoCodecType_HEVC && !preferSoftwareEncoder {
-            // Strictly require HW HEVC encoder so Intel/AMD Macs without HW HEVC never fall into slow SW x265.
-            let hevcHwSpec: [String: Any] = [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-                kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
-            ]
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: width,
-                height: height,
-                codecType: kCMVideoCodecType_HEVC,
-                encoderSpecification: hevcHwSpec as CFDictionary,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: nil,
-                outputCallback: nil,
-                refcon: nil,
-                compressionSessionOut: &newSession
-            )
-            if status != noErr || newSession == nil {
-                MacHostDiagLog.write("HW HEVC encode unavailable (status=\(status)), falling back to HW H.264")
-                newSession = nil
-                activeCodec = kCMVideoCodecType_H264
+        var selectedCodec = codecType
+        var selectedSpec: CFDictionary?
+        let hardware = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
+        ] as CFDictionary
+        let software = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false] as CFDictionary
+        func create() -> VTCompressionSession? {
+            var created: VTCompressionSession?
+            let status = VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: width, height: height,
+                codecType: selectedCodec, encoderSpecification: selectedSpec, imageBufferAttributes: nil,
+                compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &created)
+            guard status == noErr, let candidate = created else {
+                if let created { VTCompressionSessionInvalidate(created) }
+                MacHostDiagLog.write("VT creation rejected status=\(status) dimensions=\(width)x\(height)")
+                return nil
+            }
+            return candidate
+        }
+        // Preserve the existing creation-failure fallback order, including the final
+        // H.264 platform-default path. Never claim the implementation is hardware unless measured.
+        var initial: VTCompressionSession?
+        if selectedCodec == kCMVideoCodecType_HEVC && !preferSoftwareEncoder {
+            selectedSpec = hardware
+            initial = create()
+        }
+        if initial == nil {
+            selectedCodec = kCMVideoCodecType_H264
+            selectedSpec = preferSoftwareEncoder ? software : hardware
+            initial = create()
+            if initial == nil {
+                selectedSpec = nil
+                initial = create()
             }
         }
-
-        if newSession == nil {
-            let h264Spec: [String: Any] = preferSoftwareEncoder
-                ? [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false]
-                : [
-                    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
-                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
-                ]
-            status = VTCompressionSessionCreate(
-                allocator: kCFAllocatorDefault,
-                width: width,
-                height: height,
-                codecType: kCMVideoCodecType_H264,
-                encoderSpecification: h264Spec as CFDictionary,
-                imageBufferAttributes: nil,
-                compressedDataAllocator: nil,
-                outputCallback: nil,
-                refcon: nil,
-                compressionSessionOut: &newSession
-            )
-            if status != noErr || newSession == nil {
-                newSession = nil
-                status = VTCompressionSessionCreate(
-                    allocator: kCFAllocatorDefault,
-                    width: width,
-                    height: height,
-                    codecType: kCMVideoCodecType_H264,
-                    encoderSpecification: nil,
-                    imageBufferAttributes: nil,
-                    compressedDataAllocator: nil,
-                    outputCallback: nil,
-                    refcon: nil,
-                    compressionSessionOut: &newSession
-                )
-            }
-            if status == noErr {
-                activeCodec = kCMVideoCodecType_H264
-            }
-        }
-
-        guard status == noErr, let s = newSession else {
-            MacHostDiagLog.write("VTCompressionSessionCreate failed status=\(status) w=\(width) h=\(height) sw=\(preferSoftwareEncoder)")
+        guard let initial, let result = MacVTSetup.condition(initial, configure: { s in
+            self.rejectedSettings.removeAll(keepingCapacity: true)
+            self.configureSessionLocked(s, codec: selectedCodec)
+            self.reportSettingChangesLocked()
+        }, prewarm: { VTCompressionSessionPrepareToEncodeFrames($0) },
+           discard: { VTCompressionSessionInvalidate($0) }, replace: create,
+           onFailure: { status in
+               MacHostDiagLog.write("VT prewarm rejected status=\(status); retrying same codec policy with deferred allocation")
+           }) else {
+            buildCooldown.failed(target, now: ProcessInfo.processInfo.systemUptime)
             return
         }
 
-        codecType = activeCodec
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        // 零帧延迟队列：确保 VideoToolbox 立即吐出已编码帧以匹配端到端低延迟门禁
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
-        if activeCodec == kCMVideoCodecType_H264 {
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
-        } else {
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        }
-        applyDynamicRatesLocked(s)
-        VTCompressionSessionPrepareToEncodeFrames(s)
-        self.session = s
+        buildCooldown = MacVTBuildCooldown()
+        codecType = selectedCodec
+        self.session = result.session
+        deferredBuildTarget = result.prewarmed ? nil : MacVTBuildCooldown.Target(
+            width: width, height: height, codec: selectedCodec, software: preferSoftwareEncoder)
         self.width = width
         self.height = height
-        let codecName = activeCodec == kCMVideoCodecType_HEVC ? "hevc" : "h264"
-        MacHostDiagLog.write("VT session ready \(width)x\(height) codec=\(codecName) br=\(bitrateKbps)kbps fps=\(fps) sw=\(preferSoftwareEncoder)")
+        let codecName = selectedCodec == kCMVideoCodecType_HEVC ? "hevc" : "h264"
+        let allocation = result.prewarmed ? "prewarmed" : "deferred"
+        MacHostDiagLog.write("VT session configured \(width)x\(height) codec=\(codecName) allocation=\(allocation) requestedBr=\(bitrateKbps)kbps requestedFps=\(fps)")
+    }
+
+    private func setChecked(_ s: VTCompressionSession, key: CFString, value: CFTypeRef) {
+        let status = VTSessionSetProperty(s, key: key, value: value)
+        let name = key as String
+        if status == noErr {
+            if rejectedSettings.removeValue(forKey: name) != nil { settingChanges.append("\(name)=accepted") }
+        } else if rejectedSettings[name] != status {
+            rejectedSettings[name] = status
+            settingChanges.append("\(name)=\(status)")
+        }
+    }
+
+    private func reportSettingChangesLocked() {
+        guard !settingChanges.isEmpty else { return }
+        MacHostDiagLog.write("VT property status: " + settingChanges.joined(separator: ","))
+        settingChanges.removeAll(keepingCapacity: true)
+    }
+
+    private func configureSessionLocked(_ s: VTCompressionSession, codec activeCodec: CMVideoCodecType) {
+        setChecked(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        setChecked(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        // Request zero queued frames, without claiming measured device latency.
+        setChecked(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        setChecked(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        setChecked(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+        if activeCodec == kCMVideoCodecType_H264 {
+            setChecked(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            setChecked(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        } else {
+            setChecked(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        }
+        applyDynamicRatesLocked(s)
     }
 
     private func applyDynamicRatesLocked(_ s: VTCompressionSession) {
         let bps = Int(bitrateKbps) * 1000
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        setChecked(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
         // 1.0s window with 1.35x burst headroom keeps 20-60 Mbps motion crisp while bounding IDR spikes.
         let oneSecBytes = max(128_000, (bps / 8) * 135 / 100)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [oneSecBytes, 1.0] as CFArray)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int(fps)))
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int(fps) * 4))
+        setChecked(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [oneSecBytes, 1.0] as CFArray)
+        setChecked(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int(fps)))
+        setChecked(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int(fps) * 4))
     }
 
     private func encodedPacket(_ sampleBuffer: CMSampleBuffer) -> (codec: UInt8, independent: Bool, data: Data)? {

@@ -33,6 +33,30 @@ def main():
     display_source = (src / "H264DisplayLayerView.swift").read_text(encoding="utf-8")
     source += display_source[display_source.index("struct SubmittedVideoReceipt:"):display_source.index("/// Zero-copy Apple VideoToolbox")]
     source += block("private struct RendererCadence", "/// Thread-safe holder for high-frequency")
+    # Separate UI contract: source wiring only; do not count these as real rotations.
+    workspace = (src / "Remote/RemoteWorkspaceShell.swift").read_text(encoding="utf-8")
+    def function(name):
+        a = workspace.index("    private func " + name + "(")
+        return workspace[a:workspace.index("\n    }\n", a)]
+    entry = function("handleShellAppear")
+    manual = function("toggleOrientation")
+    resume = function("handleFirstVideoFrameChange")
+    rotation_contracts = {
+        "entry does not request rotation": "setLandscape(" not in entry and "preferredSessionLandscape" not in entry,
+        "entry observes actual orientation": "isCurrentWindowLandscape()" in entry and "store.isLandscape = actualLand" in entry,
+        "manual rotation remains explicit": "setLandscape(" in manual and "let nextLand = !QlinkOrientationManager.isCurrentWindowLandscape()" in manual,
+        "snapshot rotation only in resume": 0 <= resume.find("if store.backgroundSuspendState == .autoResuming")
+            < resume.find("if let snap = store.sessionSnapshot")
+            < resume.find("if !QlinkOrientationManager.isPad && snap.isLandscape !=")
+            < resume.find("setLandscape(snap.isLandscape)"),
+    }
+    for name, passed in rotation_contracts.items():
+        if not passed:
+            raise AssertionError(name)
+    print("4/4 orientation wiring checks (not an iPhone or iPad rotation test)")
+    overlay = (src / "LiquidGlass.swift").read_text(encoding="utf-8")
+    geom = overlay.index("    private enum StatusGeometry")
+    source += overlay[geom:overlay.index("    private struct StatusLayout: Layout", geom)]
     source += """
 @MainActor final class QlinkBridge {}
 @MainActor private func run() throws {
@@ -271,8 +295,37 @@ def main():
     check(parse(#"{"path":"/","entries":[],"error_kind":"permission_denied","error":"denied"}"#)?.error_kind == "permission_denied", "preserves denial")
     print("passed", n, "production-code assertions")
 }
+private func checkConnectingGeometry() {
+    var cases = 0
+    let heights: [CGFloat] = [88, 160, 270, 340, 665, 760, 1000]
+    let labels: [CGFloat] = [16, 32, 80]
+    for canvas in heights {
+        for text in labels {
+            for failed in [false, true] {
+                let icon: CGFloat = failed ? 44 : 34, indicator: CGFloat = failed ? 0 : 17, footer: CGFloat = failed ? 90 : 40
+                let s = [icon, text, indicator, footer].map { CGSize(width: 146, height: $0) }
+                let minimum = StatusGeometry.minimumHeight(s)
+                precondition(minimum == icon + 14 + text + indicator + 8 + footer)
+                let bounds = CGRect(x: 13, y: 31, width: 320, height: max(canvas, minimum))
+                let y = StatusGeometry.tops(in: bounds, sizes: s)
+                precondition(y.count == 4 && y[0] >= bounds.minY && y[3] + footer <= bounds.maxY)
+                precondition(y[0] + icon + 14 == y[1] && y[1] + text == y[2] && y[2] + indicator + 8 <= y[3])
+                let centered = bounds.midY - text / 2
+                if centered - icon - 14 >= bounds.minY && centered + text + indicator + 8 + footer <= bounds.maxY {
+                    precondition(y[1] + text / 2 == bounds.midY, "text must be at the safe stage midpoint")
+                }
+                if bounds.maxY - footer - 72 >= y[2] + indicator + 8 {
+                    precondition(y[3] == bounds.maxY - footer - 72, "retain existing spacious bottom margin")
+                }
+                cases += 1
+            }
+        }
+    }
+    precondition(cases == 42)
+    print("42/42 synthetic production geometry cases (not rendered screenshots)")
+}
 @main private struct Entry {
-    @MainActor static func main() throws { try run() }
+    @MainActor static func main() throws { try run(); checkConnectingGeometry() }
 }
 """
     if args.emit_only is not None:

@@ -1,9 +1,9 @@
 import AVFoundation
 import os
 
-/// Real-time lock-protected Float32 stereo PCM ring buffer for CoreAudio's pull render thread.
-/// Uses adaptive clock-drift linear resampling (0.992x..1.008x) around a 70ms target fill so
-/// PC-vs-iPhone crystal mismatch and 5G jitter NEVER trigger periodic silence-chop underruns!
+/// Serialized PCM writers publish into bounded preallocated slots. The CoreAudio pull
+/// never waits for them: it can keep playing its own ring while the next packet is being filled.
+/// The playout ring keeps the original 55ms adaptive fill target and 0.992x..1.008x drift range.
 private final class AudioRingBuffer {
     private let capacityFrames: Int
     private let primeFrames: Int        // 45ms initial cushion (>42ms 2+1 Opus XOR-FEC recovery span!)
@@ -15,7 +15,18 @@ private final class AudioRingBuffer {
 
     private let bufL: UnsafeMutablePointer<Float>
     private let bufR: UnsafeMutablePointer<Float>
-    private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
+    // Two stereo slots; after a swap the producer cannot touch the consumer's slot.
+    // Remaining packet lengths let the consumer apply the original trim/prime rules
+    // per packet even if multiple writes accumulated between hardware pulls.
+    private let stageL: UnsafeMutablePointer<Float>
+    private let stageR: UnsafeMutablePointer<Float>
+    private let stageRun: UnsafeMutablePointer<UInt16>
+    private let stageLock: UnsafeMutablePointer<os_unfair_lock>
+    private let resetGate: UnsafeMutablePointer<os_unfair_lock>
+    private var writerSlot = 0
+    private var stageStart = 0
+    private var stageCount = 0
+    private var stageDiscontinuity = false
 
     private var readPos: Int = 0
     private var writePos: Int = 0
@@ -41,18 +52,36 @@ private final class AudioRingBuffer {
         self.bufR = .allocate(capacity: capacityFrames)
         self.bufL.initialize(repeating: 0, count: capacityFrames)
         self.bufR.initialize(repeating: 0, count: capacityFrames)
-        self.lockPtr = .allocate(capacity: 1)
-        self.lockPtr.initialize(to: os_unfair_lock())
+        self.stageL = .allocate(capacity: capacityFrames * 2)
+        self.stageR = .allocate(capacity: capacityFrames * 2)
+        self.stageRun = .allocate(capacity: capacityFrames * 2)
+        self.stageL.initialize(repeating: 0, count: capacityFrames * 2)
+        self.stageR.initialize(repeating: 0, count: capacityFrames * 2)
+        self.stageRun.initialize(repeating: 0, count: capacityFrames * 2)
+        self.stageLock = .allocate(capacity: 1)
+        self.resetGate = .allocate(capacity: 1)
+        self.stageLock.initialize(to: os_unfair_lock())
+        self.resetGate.initialize(to: os_unfair_lock())
     }
 
     deinit {
         bufL.deallocate()
         bufR.deallocate()
-        lockPtr.deallocate()
+        stageL.deallocate()
+        stageR.deallocate()
+        stageRun.deallocate()
+        stageLock.deallocate()
+        resetGate.deallocate()
     }
 
     func reset() {
-        os_unfair_lock_lock(lockPtr)
+        // Only a reset may briefly suppress a pull, to prevent old-session audio leakage.
+        // Fixed order: resetGate -> stageLock. Writers never take resetGate.
+        os_unfair_lock_lock(resetGate)
+        os_unfair_lock_lock(stageLock)
+        stageStart = 0
+        stageCount = 0
+        stageDiscontinuity = false
         readPos = 0
         writePos = 0
         availableFrames = 0
@@ -64,7 +93,8 @@ private final class AudioRingBuffer {
         fadeOutRemaining = 0
         lastOutL = 0
         lastOutR = 0
-        os_unfair_lock_unlock(lockPtr)
+        os_unfair_lock_unlock(stageLock)
+        os_unfair_lock_unlock(resetGate)
     }
 
     /// Producer (called from Rust FFI thread): writes interleaved Int16 PCM into Float32 ring.
@@ -75,36 +105,94 @@ private final class AudioRingBuffer {
         let mask = capacityFrames - 1
         let scale: Float = 1.0 / 32768.0
 
-        os_unfair_lock_lock(lockPtr)
-        // If backlog grew past maxBufferedFrames (e.g. burst after network stall), advance
-        // readPos to trimTargetFrames with a 3ms micro-fade to stay in lip-sync with video.
-        if availableFrames + frameCount > maxBufferedFrames {
-            let targetKeep = max(0, trimTargetFrames - frameCount)
-            if availableFrames > targetKeep {
-                let drop = availableFrames - targetKeep
-                readPos = (readPos + drop) & mask
-                availableFrames -= drop
-                fracPos = 0.0
-                fadeInTotal = 144
-                fadeInRemaining = 144
-            }
-        }
-        // Hard safety guard if a single oversized chunk exceeds remaining capacity
-        let freeSpace = capacityFrames - availableFrames
-        let toWrite = min(frameCount, freeSpace)
-        let startOffset = frameCount - toWrite
-        var wp = writePos
-        for i in startOffset..<frameCount {
-            let base = i * ch
-            let l = Float(samples[base]) * scale
-            let r = (ch >= 2 && base + 1 < samples.count) ? (Float(samples[base + 1]) * scale) : l
-            bufL[wp] = l
-            bufR[wp] = r
-            wp = (wp + 1) & mask
-        }
-        writePos = wp
-        availableFrames += toWrite
+        os_unfair_lock_lock(stageLock)
+        defer { os_unfair_lock_unlock(stageLock) }
 
+        // If the consumer has not taken a whole slot's worth, keep the recent
+        // suffix rather than blocking, growing memory, or replaying a stale burst.
+        if frameCount > capacityFrames - stageCount {
+            let keep = min(stageCount, max(0, trimTargetFrames - frameCount))
+            stageStart = (stageStart + stageCount - keep) & mask
+            stageCount = keep
+            stageDiscontinuity = true
+        }
+        let toWrite = min(frameCount, capacityFrames - stageCount)
+        let base = writerSlot * capacityFrames
+        var pos = (stageStart + stageCount) & mask
+        for i in (frameCount - toWrite)..<frameCount {
+            let sample = i * ch
+            let l = Float(samples[sample]) * scale
+            stageL[base + pos] = l
+            stageR[base + pos] = ch == 2 ? Float(samples[sample + 1]) * scale : l
+            stageRun[base + pos] = UInt16(frameCount - i) // <= 16,384
+            pos = (pos + 1) & mask
+        }
+        stageCount += toWrite
+    }
+
+    /// Render-owned after a constant-time handoff. A busy writer postpones just
+    /// the handoff; it does not silence or invalidate the already buffered audio.
+    private func collectPublished() {
+        guard os_unfair_lock_trylock(stageLock) else { return }
+        let count = stageCount
+        let base = writerSlot * capacityFrames
+        var pos = stageStart
+        let discontinuity = stageDiscontinuity
+        if count > 0 {
+            writerSlot ^= 1
+            stageStart = 0
+            stageCount = 0
+            stageDiscontinuity = false
+        }
+        os_unfair_lock_unlock(stageLock)
+        guard count > 0 else { return }
+
+        if discontinuity {
+            readPos = writePos
+            availableFrames = 0
+            fracPos = 0
+            fadeInTotal = 144
+            fadeInRemaining = 144
+        }
+        let mask = capacityFrames - 1
+        var keepOld = availableFrames
+        var left = count
+        let start = pos
+        // Simulate packet boundaries first; copy only the final surviving suffix.
+        // If the rest fits under the soft cap, its individual boundaries cannot
+        // cause a trim or affect priming, so coalesce it in constant time.
+        while left > 0 {
+            let frames = availableFrames + left <= maxBufferedFrames
+                ? left : min(Int(stageRun[base + pos]), left)
+            if availableFrames + frames > maxBufferedFrames {
+                let keep = max(0, trimTargetFrames - frames)
+                if availableFrames > keep {
+                    keepOld -= min(keepOld, availableFrames - keep)
+                    availableFrames = keep
+                    fracPos = 0
+                    fadeInTotal = 144
+                    fadeInRemaining = 144
+                }
+            }
+            availableFrames += frames
+            updatePrimingAfterWrite()
+            pos = (pos + frames) & mask
+            left -= frames
+        }
+        readPos = (writePos - keepOld) & mask
+        var rest = availableFrames - keepOld
+        pos = (start + count - rest) & mask
+        while rest > 0 {
+            let n = min(rest, min(capacityFrames - pos, capacityFrames - writePos))
+            bufL.advanced(by: writePos).update(from: stageL.advanced(by: base + pos), count: n)
+            bufR.advanced(by: writePos).update(from: stageR.advanced(by: base + pos), count: n)
+            writePos = (writePos + n) & mask
+            pos = (pos + n) & mask
+            rest -= n
+        }
+    }
+
+    private func updatePrimingAfterWrite() {
         if !initialPrimed {
             if availableFrames >= primeFrames {
                 initialPrimed = true
@@ -121,13 +209,19 @@ private final class AudioRingBuffer {
             fadeInRemaining = fadeFrames
             fadeOutRemaining = 0
         }
-        os_unfair_lock_unlock(lockPtr)
     }
 
     /// Consumer (called on CoreAudio real-time I/O thread): zero allocations, zero Obj-C calls.
     func render(frameCount: Int, outL: UnsafeMutablePointer<Float>, outR: UnsafeMutablePointer<Float>?) {
+        guard frameCount > 0 else { return }
+        guard os_unfair_lock_trylock(resetGate) else {
+            // A concurrent reset invalidated all buffered data. Do not read it.
+            for i in 0..<frameCount { outL[i] = 0; outR?[i] = 0 }
+            return
+        }
+        defer { os_unfair_lock_unlock(resetGate) }
+        collectPublished()
         let mask = capacityFrames - 1
-        os_unfair_lock_lock(lockPtr)
 
         if !initialPrimed || wasDry || availableFrames == 0 {
             if initialPrimed {
@@ -155,7 +249,6 @@ private final class AudioRingBuffer {
             }
             lastOutL = lVal
             lastOutR = rVal
-            os_unfair_lock_unlock(lockPtr)
             return
         }
 
@@ -248,12 +341,10 @@ private final class AudioRingBuffer {
 
         lastOutL = lLast
         lastOutR = rLast
-        os_unfair_lock_unlock(lockPtr)
     }
 }
 
-/// Low-latency 48kHz Stereo PCM audio player using a pull-based AVAudioSourceNode + lock-free-style
-/// Float32 ring buffer with 60ms jitter pre-buffering and zero-click underrun ramping.
+/// Pull-based stereo PCM player with a preallocated, non-waiting render handoff.
 final class LowLatencyAudioEngine {
     private let engine = AVAudioEngine()
     private let ring = AudioRingBuffer(sampleRate: 48_000)
@@ -358,7 +449,7 @@ final class LowLatencyAudioEngine {
         }
     }
 
-    /// Non-blocking write safe to call directly from Rust FFI Tokio threads.
+    /// Producers serialize with other producers, not the CoreAudio render loop.
     func writePcm(sampleRate: UInt32, channels: UInt16, samples: [Int16]) {
         guard !samples.isEmpty else { return }
         ring.write(samples: samples, channels: Int(channels))
