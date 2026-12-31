@@ -22,6 +22,30 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 const NV12_RING_SLOTS: usize = 4;
 
+// D3D11 CopyResource returns void, so reject unsupported resource domains and
+// shapes explicitly instead of treating a skipped GPU copy as a fresh frame.
+fn same_device(a: &ID3D11Device, b: &ID3D11Device) -> Result<bool> {
+    if a.as_raw() == b.as_raw() {
+        return Ok(true);
+    }
+    Ok(a.cast::<windows::core::IUnknown>()?.as_raw()
+        == b.cast::<windows::core::IUnknown>()?.as_raw())
+}
+
+unsafe fn checked_frame_texture(
+    device: &ID3D11Device, tex: &ID3D11Texture2D,
+) -> Result<D3D11_TEXTURE2D_DESC> {
+    ensure!(same_device(device, &tex.GetDevice()?)?, "texture belongs to a different D3D11 device");
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    tex.GetDesc(&mut desc);
+    ensure!(
+        desc.MipLevels == 1 && desc.ArraySize == 1
+            && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0,
+        "frame texture must be single mip, single slice, non-multisampled"
+    );
+    Ok(desc)
+}
+
 /// RAII critical-section guard over `ID3D11Multithread` for multi-call 3D pipeline blocks
 /// (IA/VS/PS/RS/OM/Draw/unbind) on a shared `ID3D11DeviceContext`. Never hold across `Map(READ)`.
 struct MultithreadLockGuard(Option<ID3D11Multithread>);
@@ -1137,8 +1161,7 @@ impl FrameDiffPass {
         deadband: u8,
         allow_async_nonblocking: bool,
     ) -> Result<Option<u32>> {
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        src_tex.GetDesc(&mut src_desc);
+        let src_desc = checked_frame_texture(device, src_tex)?;
 
         let (srv, fallback_copy_tex): (ID3D11ShaderResourceView, Option<ID3D11Texture2D>) =
             if (src_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) != 0 {
@@ -1301,6 +1324,9 @@ pub struct GpuConverter {
     /// B1: GPU 异步围栏（替代 `render_desktop_to_nv12_surface` 热路径同步 `Flush()`）。
     fence: Option<(ID3D11DeviceContext4, ID3D11Fence)>,
     fence_seq: Cell<u64>,
+    // Failed same-device input wait must not turn into an apparently valid
+    // subsequent conversion. A fresh valid wait or owned CPU upload can recover.
+    input_fence_failed: Cell<bool>,
     /// Lazily allocated NV12 staging texture (synchronous exact readback).
     staging: RefCell<Option<ID3D11Texture2D>>,
     /// Lazily allocated 2-slot ping-pong NV12 staging ring for pipelined async cross-adapter readback
@@ -1728,6 +1754,7 @@ impl GpuConverter {
                 slot: Cell::new(0),
                 fence,
                 fence_seq: Cell::new(0),
+                input_fence_failed: Cell::new(false),
                 staging: RefCell::new(None),
                 staging_ring: RefCell::new(None),
                 cursor_staging: RefCell::new(None),
@@ -1756,6 +1783,7 @@ impl GpuConverter {
         deadband: u8,
         allow_async_nonblocking: bool,
     ) -> Result<Option<u32>> {
+        self.ensure_input_ready()?;
         if self.frame_diff_unavailable.get() {
             return Err(anyhow!("GPU 64x36 frame-diff pass unavailable"));
         }
@@ -1817,20 +1845,48 @@ impl GpuConverter {
     /// B1: 在 `GpuConverter` 所属上下文排队等待同设备上的 `ID3D11Fence`（0 CPU 阻塞）。
     /// 若 `QLINK_DISABLE_GPU_FENCE=1` 或围栏属于其他适配器设备（跨卡走 `CrossAdapterBridge`），安全忽略。
     pub fn wait_gpu_fence(&self, fence: &ID3D11Fence, value: u64) {
-        if value == 0 || crate::vram_ring::is_gpu_fence_disabled() {
+        if value == 0 {
             return;
         }
-        if let Some((ref ctx4, _)) = self.fence {
+        let result = (|| -> Result<bool> {
             unsafe {
-                if let Ok(f_dev) = fence.GetDevice() {
-                    if f_dev.as_raw() == self.device.as_raw() {
-                        let _ = ctx4.Wait(fence, value);
-                    }
+                // Other-device fences belong to the originating object's
+                // synchronization domain, never this converter's context.
+                if !same_device(&self.device, &fence.GetDevice()?)? {
+                    return Ok(false);
                 }
+                ensure!(value != u64::MAX, "invalid input fence generation");
+                // A previously issued fence is still a dependency even if the
+                // runtime kill-switch disables creation of new fence markers.
+                if let Some((ref ctx4, _)) = self.fence {
+                    ctx4.Wait(fence, value)?;
+                } else if let Ok(ctx4) = self.context.cast::<ID3D11DeviceContext4>() {
+                    ctx4.Wait(fence, value)?;
+                } else {
+                    // No wait-capable context. Accept only proven completion.
+                    ensure!(CrossAdapterBridge::fence_reached(fence.GetCompletedValue(), value)?,
+                        "input fence is not completed");
+                }
+                Ok(true)
+            }
+        })();
+        match result {
+            Ok(true) => self.input_fence_failed.set(false),
+            Ok(false) => {}
+            Err(e) => {
+                if !self.input_fence_failed.replace(true) {
+                    tracing::warn!(error = %e, "D3D11 input fence failed; rejecting GPU frame until synchronized");
+                }
+                self.has_clean_desktop.set(false);
+                self.reset_frame_diff_history();
             }
         }
     }
 
+    fn ensure_input_ready(&self) -> Result<()> {
+        ensure!(!self.input_fence_failed.get(), "D3D11 input synchronization failed");
+        Ok(())
+    }
     /// B1: 返回最近一次 `render_desktop_to_nv12_surface` 发出的 `ID3D11Fence` 信号值。
     pub fn last_output_fence(&self) -> Option<(&ID3D11Fence, u64)> {
         if crate::vram_ring::is_gpu_fence_disabled() {
@@ -1854,10 +1910,12 @@ impl GpuConverter {
         src_tex: &ID3D11Texture2D,
         sdr_white_nits: f32,
     ) -> Result<bool> {
+        self.ensure_input_ready()?;
         let (sw, sh, _, _) = self.dimensions;
+        self.has_clean_desktop.set(false);
         unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src_tex.GetDesc(&mut desc);
+            let desc = checked_frame_texture(&self.device, src_tex)?;
+            ensure!(src_tex.as_raw() != self.clean_desktop.as_raw(), "cannot copy frame texture to itself");
             ensure!(
                 desc.Width == sw && desc.Height == sh,
                 "DXGI texture {}x{} does not match converter source {}x{}",
@@ -1917,10 +1975,12 @@ impl GpuConverter {
     /// Must be on the same `ID3D11Device`, match `(sw, sh)`, and use an 8-bit BGRA-compatible format
     /// (prevents silent `CopyResource` no-ops on HDR/10-bit surfaces).
     pub fn upload_desktop_texture(&self, src_tex: &ID3D11Texture2D) -> Result<()> {
+        self.ensure_input_ready()?;
         let (sw, sh, _, _) = self.dimensions;
+        self.has_clean_desktop.set(false);
         unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src_tex.GetDesc(&mut desc);
+            let desc = checked_frame_texture(&self.device, src_tex)?;
+            ensure!(src_tex.as_raw() != self.clean_desktop.as_raw(), "cannot copy frame texture to itself");
             ensure!(
                 desc.Width == sw && desc.Height == sh,
                 "DXGI texture {}x{} does not match converter source {}x{}",
@@ -1967,6 +2027,7 @@ impl GpuConverter {
                 0,
             );
         }
+        self.input_fence_failed.set(false);
         self.has_clean_desktop.set(true);
         Ok(())
     }
@@ -1981,8 +2042,8 @@ impl GpuConverter {
         cursor: Option<(i32, i32, u32, u32, &[u8])>,
     ) -> Result<ID3D11Texture2D> {
         ensure!(
-            self.has_clean_desktop.get(),
-            "no desktop frame uploaded yet"
+            self.has_clean_desktop.get() && !self.input_fence_failed.get(),
+            "no valid synchronized frame uploaded yet"
         );
         let (sw, sh, dw, dh) = self.dimensions;
         unsafe {
@@ -2031,6 +2092,9 @@ impl GpuConverter {
     ) -> Result<()> {
         let (_, _, dw, dh) = self.dimensions;
         unsafe {
+            let desc = checked_frame_texture(&self.device, nv12_tex)?;
+            ensure!(desc.Width == dw && desc.Height == dh && desc.Format == DXGI_FORMAT_NV12,
+                "readback source must match converter NV12 output size and format");
             let mut staging_slot = self.staging.borrow_mut();
             if staging_slot.is_none() {
                 let td = D3D11_TEXTURE2D_DESC {
@@ -2096,6 +2160,9 @@ impl GpuConverter {
     ) -> Result<()> {
         let (_, _, dw, dh) = self.dimensions;
         unsafe {
+            let desc = checked_frame_texture(&self.device, nv12_tex)?;
+            ensure!(desc.Width == dw && desc.Height == dh && desc.Format == DXGI_FORMAT_NV12,
+                "readback source must match converter NV12 output size and format");
             let mut ring_slot = self.staging_ring.borrow_mut();
             if ring_slot.is_none() {
                 let td = D3D11_TEXTURE2D_DESC {
@@ -2838,6 +2905,92 @@ mod tests {
             ctx.Signal(&fence, 1)?;
             ctx.Flush();
             CrossAdapterBridge::drain_fence(&fence, 1, 2000)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_converter_rejects_unsynchronized_frames_and_recovers() -> Result<()> {
+        let gpu = GpuConverter::new(32, 32, 32, 32, None)?;
+        let pixels = vec![128u8; 32 * 32 * 4];
+        gpu.upload_desktop_bgra(&pixels, 32 * 4)?;
+        let known = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut expected = Vec::new();
+        gpu.readback_nv12_surface(&known, &mut expected)?;
+        let independent_source = gpu.clean_desktop_texture().clone();
+        let (ctx4, _) = gpu.fence.as_ref()
+            .ok_or_else(|| anyhow!("test requires D3D11 fences"))?;
+        unsafe {
+            // Reserve a local input fence, separate from the converter's own output timeline.
+            let dev: ID3D11Device5 = gpu.device().cast()?;
+            let mut input: Option<ID3D11Fence> = None;
+            dev.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut input)?;
+            let input = input.ok_or_else(|| anyhow!("missing local test input fence"))?;
+            gpu.wait_gpu_fence(&input, u64::MAX);
+            assert!(gpu.input_fence_failed.get());
+            assert!(!gpu.has_desktop_frame());
+            assert!(gpu.render_desktop_to_nv12_surface(None).is_err());
+            assert!(gpu.detect_frame_diff_64x36(&independent_source, DEFAULT_FRAME_DIFF_DEADBAND, false).is_err());
+            gpu.wait_gpu_fence(&input, 0);
+            assert!(gpu.input_fence_failed.get());
+            ctx4.Signal(&input, 1)?;
+            gpu.wait_gpu_fence(&input, 1);
+            assert!(!gpu.input_fence_failed.get());
+            // A queue wait makes subsequent work ordered, but does not fabricate a fresh frame.
+            assert!(!gpu.has_desktop_frame());
+            gpu.upload_desktop_bgra(&pixels, 32 * 4)?;
+            let out = gpu.render_desktop_to_nv12_surface(None)?;
+            let mut read = Vec::new();
+            gpu.readback_nv12_surface(&out, &mut read)?;
+            assert_eq!(read, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_converter_rejects_foreign_or_incompatible_textures() -> Result<()> {
+        let gpu = GpuConverter::new(32, 32, 32, 32, None)?;
+        let foreign = crate::mf_h264::create_shared_video_d3d11_device()?;
+        let make = |dev: &ID3D11Device, array: u32, mips: u32| -> Result<ID3D11Texture2D> {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: 32,
+                Height: 32,
+                MipLevels: mips,
+                ArraySize: array,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut t = None;
+            unsafe { dev.CreateTexture2D(&td, None, Some(&mut t))? };
+            t.ok_or_else(|| anyhow!("missing local fixture texture"))
+        };
+        let valid = make(gpu.device(), 1, 1)?;
+        let wrong_dev = make(foreign.device(), 1, 1)?;
+        let wrong_array = make(gpu.device(), 2, 1)?;
+        let wrong_mips = make(gpu.device(), 1, 2)?;
+        let pixels = vec![96u8; 32 * 32 * 4];
+        unsafe { gpu.context().UpdateSubresource(&valid, 0, None, pixels.as_ptr().cast(), 32 * 4, 0); }
+        gpu.upload_desktop_texture(&valid)?;
+        assert!(gpu.has_desktop_frame());
+        let frame = gpu.render_desktop_to_nv12_surface(None)?;
+        let mut read = vec![17u8];
+        assert!(gpu.readback_nv12_surface(&valid, &mut read).is_err());
+        assert_eq!(read, [17u8]);
+        assert!(gpu.readback_nv12_surface_pipelined(&valid, &mut read, true).is_err());
+        assert_eq!(read, [17u8]);
+        gpu.readback_nv12_surface(&frame, &mut read)?;
+        assert_eq!(read.len(), 32 * 32 * 3 / 2);
+        for invalid in [&wrong_dev, &wrong_array, &wrong_mips] {
+            assert!(gpu.upload_desktop_texture(invalid).is_err());
+            assert!(!gpu.has_desktop_frame());
+            assert!(gpu.render_desktop_to_nv12_surface(None).is_err());
+            assert!(gpu.upload_desktop_texture_hdr_aware(invalid, 240.0).is_err());
+            assert!(gpu.detect_frame_diff_64x36(invalid, DEFAULT_FRAME_DIFF_DEADBAND, false).is_err());
+            gpu.upload_desktop_texture(&valid)?;
+            assert!(gpu.has_desktop_frame());
         }
         Ok(())
     }

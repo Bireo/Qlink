@@ -492,6 +492,28 @@ fn confirm_slot_event(ev: HANDLE, timeout_ms: u32) -> Result<()> {
     Ok(())
 }
 
+/// A failed unregister is still an owned registration. Keep its owner alive
+/// and expose the failure to the caller rather than freeing the backing object.
+fn unregister_tracked_resources<T>(
+    resources: &mut HashMap<usize, T>,
+    mut unregister: impl FnMut(&T) -> NVENCSTATUS,
+) -> Result<()> {
+    let mut first_failure = None;
+    resources.retain(|_, resource| {
+        let status = unregister(resource);
+        if status != NV_ENC_SUCCESS {
+            first_failure.get_or_insert(status);
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(st) = first_failure {
+        return Err(anyhow!("nvEncUnregisterResource failed: {} ({st})", status_name(st)));
+    }
+    Ok(())
+}
+
 struct AsyncEncodeSlot {
     bitstream: NV_ENC_OUTPUT_PTR,
     event: HANDLE,
@@ -502,6 +524,109 @@ struct AsyncEncodeSlot {
     encode_ts: u64,
     in_flight: bool,
     qp_delta_map: Vec<i8>,
+}
+
+struct SessionGuard<'a> {
+    fns: &'a NV_ENCODE_API_FUNCTION_LIST,
+    enc: *mut c_void,
+    slots: Vec<AsyncEncodeSlot>,
+    disarm: bool,
+}
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarm && !self.enc.is_null() {
+            for slot in &mut self.slots {
+                if slot.registered {
+                    if let Some(unreg_ev) = self.fns.nvEncUnregisterAsyncEvent {
+                        let mut evp = NV_ENC_EVENT_PARAMS {
+                            version: NV_ENC_EVENT_PARAMS_VER,
+                            completionEvent: slot.event.0,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            let _ = unreg_ev(self.enc, &mut evp);
+                        }
+                    }
+                    slot.registered = false;
+                }
+                if !slot.event.is_invalid() && !slot.event.0.is_null() {
+                    unsafe {
+                        let _ = CloseHandle(slot.event);
+                    }
+                    slot.event = HANDLE::default();
+                }
+                if !slot.bitstream.is_null() {
+                    if let Some(destroy_bs) = self.fns.nvEncDestroyBitstreamBuffer {
+                        unsafe {
+                            let _ = destroy_bs(self.enc, slot.bitstream);
+                        }
+                    }
+                    slot.bitstream = std::ptr::null_mut();
+                }
+            }
+            if let Some(destroy) = self.fns.nvEncDestroyEncoder {
+                unsafe {
+                    let _ = destroy(self.enc);
+                }
+            }
+        }
+    }
+}
+
+impl SessionGuard<'_> {
+    fn allocate_slots(&mut self, async_initialized: bool) -> Result<()> {
+        let create_bs = self
+            .fns
+            .nvEncCreateBitstreamBuffer
+            .ok_or_else(|| anyhow!("nvEncCreateBitstreamBuffer missing"))?;
+        let reg_ev = self.fns.nvEncRegisterAsyncEvent;
+        for slot_i in 0..NVENC_ASYNC_SLOTS {
+            let mut bs_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
+                version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
+                ..Default::default()
+            };
+            let st = unsafe { create_bs(self.enc, &mut bs_params) };
+            if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
+                return Err(anyhow!(
+                    "nvEncCreateBitstreamBuffer(slot {slot_i}) failed: {} ({st})",
+                    status_name(st)
+                ));
+            }
+            self.slots.push(AsyncEncodeSlot {
+                bitstream: bs_params.bitstreamBuffer,
+                event: HANDLE::default(),
+                registered: false,
+                mapped_input: None,
+                user_tag: 0,
+                frame_idx: 0,
+                encode_ts: 0,
+                in_flight: false,
+                qp_delta_map: Vec::new(),
+            });
+            let slot = self.slots.last_mut().expect("just allocated slot");
+            if async_initialized {
+                let reg_fn = reg_ev.ok_or_else(|| anyhow!("nvEncRegisterAsyncEvent missing"))?;
+                let ev = unsafe { CreateEventW(None, false, false, None) }
+                    .map_err(|e| anyhow!("CreateEventW(slot {slot_i}) failed: {e}"))?;
+                slot.event = ev;
+                let mut ev_params = NV_ENC_EVENT_PARAMS {
+                    version: NV_ENC_EVENT_PARAMS_VER,
+                    completionEvent: ev.0,
+                    ..Default::default()
+                };
+                let ev_st = unsafe { reg_fn(self.enc, &mut ev_params) };
+                if ev_st != NV_ENC_SUCCESS {
+                    return Err(anyhow!(
+                        "nvEncRegisterAsyncEvent(slot {slot_i}) failed: {} ({ev_st})",
+                        status_name(ev_st)
+                    ));
+                }
+                slot.registered = true;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 struct NvencSessionState {
@@ -684,52 +809,6 @@ impl NvencEncoder {
 
         // Guard ensures all created async events, bitstream buffers, and `nvEncDestroyEncoder`
         // run cleanly if any subsequent setup step fails!
-        struct SessionGuard<'a> {
-            fns: &'a NV_ENCODE_API_FUNCTION_LIST,
-            enc: *mut c_void,
-            slots: Vec<AsyncEncodeSlot>,
-            disarm: bool,
-        }
-        impl Drop for SessionGuard<'_> {
-            fn drop(&mut self) {
-                if !self.disarm && !self.enc.is_null() {
-                    for slot in &mut self.slots {
-                        if slot.registered {
-                            if let Some(unreg_ev) = self.fns.nvEncUnregisterAsyncEvent {
-                                let mut evp = NV_ENC_EVENT_PARAMS {
-                                    version: NV_ENC_EVENT_PARAMS_VER,
-                                    completionEvent: slot.event.0,
-                                    ..Default::default()
-                                };
-                                unsafe {
-                                    let _ = unreg_ev(self.enc, &mut evp);
-                                }
-                            }
-                            slot.registered = false;
-                        }
-                        if !slot.event.is_invalid() && !slot.event.0.is_null() {
-                            unsafe {
-                                let _ = CloseHandle(slot.event);
-                            }
-                            slot.event = HANDLE::default();
-                        }
-                        if !slot.bitstream.is_null() {
-                            if let Some(destroy_bs) = self.fns.nvEncDestroyBitstreamBuffer {
-                                unsafe {
-                                    let _ = destroy_bs(self.enc, slot.bitstream);
-                                }
-                            }
-                            slot.bitstream = std::ptr::null_mut();
-                        }
-                    }
-                    if let Some(destroy) = self.fns.nvEncDestroyEncoder {
-                        unsafe {
-                            let _ = destroy(self.enc);
-                        }
-                    }
-                }
-            }
-        }
         let mut guard = SessionGuard {
             fns: &fns,
             enc: encoder,
@@ -1004,56 +1083,7 @@ impl NvencEncoder {
         let async_initialized = init_params.enableEncodeAsync == 1;
 
         // 5. 分配 3 槽可复用输出码流缓冲，并在 enableEncodeAsync=1 时为每槽创建并注册独立自动重置 Win32 Event
-        let create_bs = guard
-            .fns
-            .nvEncCreateBitstreamBuffer
-            .ok_or_else(|| anyhow!("nvEncCreateBitstreamBuffer missing"))?;
-        let reg_ev = guard.fns.nvEncRegisterAsyncEvent;
-        for slot_i in 0..NVENC_ASYNC_SLOTS {
-            let mut bs_params = NV_ENC_CREATE_BITSTREAM_BUFFER {
-                version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-                ..Default::default()
-            };
-            let st = unsafe { create_bs(encoder, &mut bs_params) };
-            if st != NV_ENC_SUCCESS || bs_params.bitstreamBuffer.is_null() {
-                return Err(anyhow!(
-                    "nvEncCreateBitstreamBuffer(slot {slot_i}) failed: {} ({st})",
-                    status_name(st)
-                ));
-            }
-            let mut slot = AsyncEncodeSlot {
-                bitstream: bs_params.bitstreamBuffer,
-                event: HANDLE::default(),
-                registered: false,
-                mapped_input: None,
-                user_tag: 0,
-                frame_idx: 0,
-                encode_ts: 0,
-                in_flight: false,
-                qp_delta_map: Vec::new(),
-            };
-            if async_initialized {
-                let reg_fn = reg_ev.ok_or_else(|| anyhow!("nvEncRegisterAsyncEvent missing"))?;
-                let ev = unsafe { CreateEventW(None, false, false, None) }
-                    .map_err(|e| anyhow!("CreateEventW(slot {slot_i}) failed: {e}"))?;
-                slot.event = ev;
-                let mut ev_params = NV_ENC_EVENT_PARAMS {
-                    version: NV_ENC_EVENT_PARAMS_VER,
-                    completionEvent: ev.0,
-                    ..Default::default()
-                };
-                let ev_st = unsafe { reg_fn(encoder, &mut ev_params) };
-                if ev_st != NV_ENC_SUCCESS {
-                    guard.slots.push(slot);
-                    return Err(anyhow!(
-                        "nvEncRegisterAsyncEvent(slot {slot_i}) failed: {} ({ev_st})",
-                        status_name(ev_st)
-                    ));
-                }
-                slot.registered = true;
-            }
-            guard.slots.push(slot);
-        }
+        guard.allocate_slots(async_initialized)?;
 
         guard.disarm = true;
         let slots = std::mem::take(&mut guard.slots);
@@ -1355,7 +1385,7 @@ impl NvencEncoder {
         if sess.registered_cache.len() >= MAX_REGISTERED_CACHE {
             // A cache miss must not unregister another queued picture's input.
             ensure!(sess.in_flight_order.is_empty(), "NVENC registration cache busy; drain pending outputs first");
-            Self::clear_registered_cache_locked(fns, encoder, sess);
+            Self::clear_registered_cache_locked(fns, encoder, sess)?;
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
@@ -1407,16 +1437,15 @@ impl NvencEncoder {
         fns: &NV_ENCODE_API_FUNCTION_LIST,
         encoder: *mut c_void,
         sess: &mut NvencSessionState,
-    ) {
-        if let Some(unreg) = fns.nvEncUnregisterResource {
-            for (_, entry) in sess.registered_cache.drain() {
-                unsafe {
-                    let _ = unreg(encoder, entry.registered);
-                }
-            }
-        } else {
-            sess.registered_cache.clear();
+    ) -> Result<()> {
+        if sess.registered_cache.is_empty() {
+            return Ok(());
         }
+        let unreg = fns.nvEncUnregisterResource
+            .ok_or_else(|| anyhow!("nvEncUnregisterResource missing"))?;
+        unregister_tracked_resources(&mut sess.registered_cache, |entry| unsafe {
+            unreg(encoder, entry.registered)
+        })
     }
 
     /// 在持有 `session` 锁的前提下完成已触发事件的异步槽：
@@ -2360,7 +2389,10 @@ impl VideoEncoder for NvencEncoder {
             }
         };
         // Unregister old-sized D3D11 textures before reinitializing internal NVENC surfaces.
-        Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess_guard);
+        if let Err(err) = Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess_guard) {
+            tracing::warn!(error = %err, "NVENC resolution reconfiguration deferred; resource still registered");
+            return false;
+        }
 
         let (ok, new_slice_cfg, cur_fps) = {
             let Ok(mut st_guard) = self.reconfig.lock() else {
@@ -2596,7 +2628,9 @@ impl Drop for NvencEncoder {
         // 先排空在飞异步编码（锁外等待事件 + 解除输入映射），再注销异步事件并释放 Win32 句柄与码流缓冲。
         let _ = self.drain_preserving_outputs(false);
         if let Ok(mut sess) = self.session.lock() {
-            Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess);
+            if let Err(err) = Self::clear_registered_cache_locked(&self.fns, self.encoder, &mut sess) {
+                tracing::warn!(error = %err, "NVENC teardown could not unregister all textures");
+            }
             for slot in &mut sess.slots {
                 if let Some(mapped) = slot.mapped_input.take() {
                     if let Some(unmap) = self.fns.nvEncUnmapInputResource {
@@ -3301,6 +3335,140 @@ mod tests {
             }
             None
         }
+    }
+
+    #[derive(Default)]
+    struct P5MockInit {
+        created: usize,
+        registered: usize,
+        unregistered: usize,
+        destroyed_buffers: usize,
+        destroyed_sessions: usize,
+        reject_registration_at: Option<usize>,
+    }
+
+    unsafe extern "system" fn p5_create_bitstream(
+        encoder: *mut c_void,
+        out: *mut NV_ENC_CREATE_BITSTREAM_BUFFER,
+    ) -> NVENCSTATUS {
+        let mock = unsafe { &mut *encoder.cast::<P5MockInit>() };
+        mock.created += 1;
+        unsafe { (*out).bitstreamBuffer = mock.created as NV_ENC_OUTPUT_PTR };
+        NV_ENC_SUCCESS
+    }
+
+    unsafe extern "system" fn p5_register_event(
+        encoder: *mut c_void,
+        event: *mut NV_ENC_EVENT_PARAMS,
+    ) -> NVENCSTATUS {
+        let mock = unsafe { &mut *encoder.cast::<P5MockInit>() };
+        if mock.reject_registration_at == Some(mock.registered + 1)
+            || unsafe { (*event).completionEvent.is_null() }
+        {
+            return NV_ENC_ERR_GENERIC;
+        }
+        mock.registered += 1;
+        NV_ENC_SUCCESS
+    }
+
+    unsafe extern "system" fn p5_unregister_event(
+        encoder: *mut c_void,
+        event: *mut NV_ENC_EVENT_PARAMS,
+    ) -> NVENCSTATUS {
+        let mock = unsafe { &mut *encoder.cast::<P5MockInit>() };
+        if unsafe { (*event).completionEvent.is_null() } {
+            return NV_ENC_ERR_INVALID_EVENT;
+        }
+        mock.unregistered += 1;
+        NV_ENC_SUCCESS
+    }
+
+    unsafe extern "system" fn p5_destroy_bitstream(
+        encoder: *mut c_void,
+        handle: NV_ENC_OUTPUT_PTR,
+    ) -> NVENCSTATUS {
+        let mock = unsafe { &mut *encoder.cast::<P5MockInit>() };
+        if handle.is_null() {
+            return NV_ENC_ERR_INVALID_PTR;
+        }
+        mock.destroyed_buffers += 1;
+        NV_ENC_SUCCESS
+    }
+
+    unsafe extern "system" fn p5_destroy_session(encoder: *mut c_void) -> NVENCSTATUS {
+        unsafe { (*encoder.cast::<P5MockInit>()).destroyed_sessions += 1 };
+        NV_ENC_SUCCESS
+    }
+
+    fn p5_mock_functions() -> NV_ENCODE_API_FUNCTION_LIST {
+        NV_ENCODE_API_FUNCTION_LIST {
+            nvEncCreateBitstreamBuffer: Some(p5_create_bitstream),
+            nvEncDestroyBitstreamBuffer: Some(p5_destroy_bitstream),
+            nvEncDestroyEncoder: Some(p5_destroy_session),
+            nvEncUnregisterAsyncEvent: Some(p5_unregister_event),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn p5_init_guard_retires_buffer_when_registration_api_missing() {
+        let mut mock = P5MockInit::default();
+        let fns = p5_mock_functions();
+        let mut guard = SessionGuard {
+            fns: &fns,
+            enc: (&mut mock as *mut P5MockInit).cast(),
+            slots: Vec::new(),
+            disarm: false,
+        };
+        assert!(guard.allocate_slots(true).is_err());
+        assert_eq!(guard.slots.len(), 1);
+        drop(guard);
+        assert_eq!(mock.created, 1);
+        assert_eq!(mock.destroyed_buffers, 1);
+        assert_eq!(mock.destroyed_sessions, 1);
+    }
+
+    #[test]
+    fn p5_init_guard_retires_partial_slot_set_on_registration_error() {
+        let mut mock = P5MockInit { reject_registration_at: Some(2), ..Default::default() };
+        let mut fns = p5_mock_functions();
+        fns.nvEncRegisterAsyncEvent = Some(p5_register_event);
+        let mut guard = SessionGuard {
+            fns: &fns,
+            enc: (&mut mock as *mut P5MockInit).cast(),
+            slots: Vec::new(),
+            disarm: false,
+        };
+        assert!(guard.allocate_slots(true).is_err());
+        assert_eq!(guard.slots.len(), 2);
+        drop(guard);
+        assert_eq!((mock.created, mock.registered), (2, 1));
+        assert_eq!((mock.destroyed_buffers, mock.unregistered), (2, 1));
+        assert_eq!(mock.destroyed_sessions, 1);
+    }
+
+    #[test]
+    fn p5_failed_unregister_preserves_owner_until_driver_ack() {
+        use std::cell::Cell;
+        struct Tracked<'a> { id: usize, drops: &'a Cell<usize> }
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) { self.drops.set(self.drops.get() + 1); }
+        }
+        let drops = Cell::new(0);
+        let mut resources = HashMap::from([
+            (1, Tracked { id: 1, drops: &drops }),
+            (2, Tracked { id: 2, drops: &drops }),
+        ]);
+        let result = unregister_tracked_resources(&mut resources, |r| {
+            if r.id == 2 { NV_ENC_ERR_GENERIC } else { NV_ENC_SUCCESS }
+        });
+        assert!(result.is_err());
+        assert_eq!(resources.len(), 1);
+        assert!(resources.contains_key(&2));
+        assert_eq!(drops.get(), 1);
+        assert!(unregister_tracked_resources(&mut resources, |_| NV_ENC_SUCCESS).is_ok());
+        assert!(resources.is_empty());
+        assert_eq!(drops.get(), 2);
     }
 
     #[test]

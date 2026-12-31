@@ -22,6 +22,13 @@ def ring(source):
     return match.group()
 
 
+def admission(source):
+    match = re.search(r"^private final class AudioPlaybackAdmission \{.*?^\}", source, re.S | re.M)
+    if not match:
+        raise ValueError("production audio admission not found")
+    return match.group()
+
+
 FIXTURE = r"""
 private extension AudioRingBuffer {
     func holdWriter(_ block: () -> Void) {
@@ -148,7 +155,62 @@ private func withGateHeld(_ hold: @escaping (@escaping () -> Void) -> Void, _ ru
         check(g.wait(timeout: .now() + 30) == .success, "concurrent writers and resets completed")
         race.reset()
         check(pull(race.render, 256).allSatisfy { $0 == 0 }, "final reset clear")
-        print("Apple production PCM ring: \(checks) deterministic/liveness checks passed plus local concurrency exercise; no device or latency benchmark")
+
+        // Use actual production admission, rings and its serial command queue.
+        // The synthetic backend observes graph intents but does not use any audio device.
+        let owner = AudioPlaybackAdmission()
+        var epochs = [UInt64]()
+        var buffers = [AudioRingBuffer]()
+        var commands = [String]()
+        func start(_ epoch: UInt64, _ ring: AudioRingBuffer) {
+            guard owner.isCurrent(epoch) else { return }
+            epochs.append(epoch); buffers.append(ring); commands.append("start")
+            owner.completeStart(epoch, success: true)
+        }
+        owner.write(samples: [Int16](repeating: -16_384, count: 3_000), channels: 1, start: start)
+        owner.queue.sync {
+            check(commands == ["start"], "one initial graph start")
+            check(pull(buffers[0].render, 480, right: false)[300] == -0.5, "old generation has its own PCM")
+        }
+        let oldEpoch = owner.queue.sync { epochs[0] }
+        let oldBuffer = owner.queue.sync { buffers[0] }
+        owner.queue.suspend()
+        owner.observeRunning { epoch in
+            if owner.isCurrent(epoch) { commands.append("stale-reset") }
+        }
+        owner.retire { commands.append("retire") }
+        owner.write(samples: [Int16](repeating: 16_384, count: 3_000), channels: 1, start: start)
+        owner.completeStart(oldEpoch, success: false) // completion from retired graph cannot reopen it
+        owner.write(samples: [Int16](repeating: 16_384, count: 960), channels: 1, start: start)
+        owner.observeRunning { _ in commands.append("not-running-yet") }
+        check(pull(oldBuffer.render, 512).allSatisfy { $0 == 0 }, "retirement silences old graph before queued stop")
+        owner.queue.resume()
+        owner.queue.sync {
+            check(commands == ["start", "retire", "start"], "stale events ignored and FIFO one replacement start")
+            check(epochs[0] != epochs[1] && buffers[0] !== buffers[1], "unique replacement ring ownership")
+            check(pull(buffers[1].render, 512, right: false)[300] == 0.5, "first new PCM survives asynchronous retirement")
+        }
+        owner.retire { commands.append("retire") }
+        owner.write(samples: packet, channels: 1) { epoch, _ in
+            commands.append("failed-start")
+            owner.completeStart(epoch, success: false)
+        }
+        owner.queue.sync {}
+        owner.write(samples: packet, channels: 1, start: start)
+        owner.queue.sync {
+            check(Array(commands.suffix(3)) == ["retire", "failed-start", "start"], "failed current start can retry on PCM")
+        }
+        owner.queue.suspend()
+        owner.retire { commands.append("retire") }
+        owner.write(samples: packet, channels: 1, start: start) // obsolete pending start
+        owner.retire { commands.append("retire") }
+        owner.write(samples: [Int16](repeating: 16_384, count: 3_000), channels: 1, start: start)
+        owner.queue.resume()
+        owner.queue.sync {
+            check(Array(commands.suffix(3)) == ["retire", "retire", "start"], "retirement cannot be reordered past a pending start")
+            check(pull(buffers.last!.render, 512, right: false)[300] == 0.5, "replacement buffers are not overwritten by pending start")
+        }
+        print("Apple production PCM ring and admission: \(checks) deterministic/liveness checks passed plus local concurrency exercise; no device or latency benchmark")
     }
 }
 """
@@ -159,7 +221,8 @@ def main():
     ap.add_argument("--emit-only", type=Path)
     ap.add_argument("--tsan", action="store_true")
     args = ap.parse_args()
-    production = ring((ROOT / SOURCE).read_text(encoding="utf-8"))
+    source = (ROOT / SOURCE).read_text(encoding="utf-8")
+    production = ring(source)
     baseline = ring(subprocess.check_output(["git", "show", f"{BASE}:{SOURCE}"], cwd=ROOT).decode())
     collector = production[production.index("private func collectPublished()"):production.index("private func updatePrimingAfterWrite()")]
     renderer = production[production.index("func render(frameCount:"):]
@@ -170,7 +233,7 @@ def main():
         raise SystemExit("audio pull must use preallocated handoff")
     print("Verified production render wiring (not a runtime result).", flush=True)
     src = ("import Foundation\nimport os\n" + baseline.replace("class AudioRingBuffer", "class BaselineAudioRingBuffer", 1)
-           + "\n" + production + "\n" + FIXTURE)
+           + "\n" + production + "\n" + admission(source) + "\n" + FIXTURE)
     if args.emit_only:
         args.emit_only.write_text(src, encoding="utf-8")
         print("Swift emitted; native compile/behavior NOT executed.")
