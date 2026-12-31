@@ -179,38 +179,20 @@ pub fn encode_frame_v2_with_mtu(
         return Err(format!("frame too large for FEC ({k}+{m} shards)"));
     }
 
-    // Zero-copy slice borrowing for all full shards: avoids `k` heap allocations and
-    // intermediate copies per frame (huge savings at 60-144 FPS, especially on LAN `m == 0`).
-    let mut tail_pad: Vec<u8> = Vec::new();
-    let mut data_slices: Vec<&[u8]> = Vec::with_capacity(k);
-    for i in 0..k {
-        let start = i * shard_len;
-        let end = (start + shard_len).min(frame.len());
-        if end.saturating_sub(start) == shard_len {
-            data_slices.push(&frame[start..end]);
-        } else {
-            tail_pad.clear();
-            tail_pad.resize(shard_len, 0);
-            if start < frame.len() {
-                tail_pad[..end - start].copy_from_slice(&frame[start..end]);
-            }
-            // Push placeholder; replaced with `&tail_pad[..]` right after loop (only last shard can be short).
-            data_slices.push(&[]);
-        }
-    }
-    if !tail_pad.is_empty() {
-        if let Some(slot) = data_slices.last_mut() {
-            if slot.is_empty() {
-                *slot = tail_pad.as_slice();
-            }
-        }
-    }
-
-    let parity_shards = if m > 0 {
-        reed_solomon_simd::encode(k, m, data_slices.iter().copied())
-            .map_err(|e| format!("RS-FEC encode failed (k={k}, m={m}, len={shard_len}): {e}"))?
+    // Only the final shard may need padding. Reuse the same wire serializer
+    // for data and parity without an intermediate Vec of shard buffers.
+    let data = frame.chunks_exact(shard_len);
+    let remainder = data.remainder();
+    let tail = (!remainder.is_empty()).then(|| {
+        let mut bytes = vec![0; shard_len];
+        bytes[..remainder.len()].copy_from_slice(remainder);
+        bytes
+    });
+    let mut encoder = if m == 0 {
+        None
     } else {
-        Vec::new()
+        Some(reed_solomon_simd::ReedSolomonEncoder::new(k, m, shard_len)
+            .map_err(|e| format!("RS-FEC setup failed (k={k}, m={m}, len={shard_len}): {e}"))?)
     };
 
     let flags = (if meta.keyframe { FLAG_KEYFRAME } else { 0 })
@@ -218,12 +200,7 @@ pub fn encode_frame_v2_with_mtu(
         | (if v2.protocol_v2 { v2.extra_flags } else { 0 });
 
     let mut out = Vec::with_capacity(k + m);
-    for (idx, shard) in data_slices
-        .iter()
-        .copied()
-        .chain(parity_shards.iter().map(Vec::as_slice))
-        .enumerate()
-    {
+    let mut emit = |idx: usize, shard: &[u8]| {
         let header = VideoShardHeader {
             codec: meta.codec,
             flags,
@@ -241,6 +218,18 @@ pub fn encode_frame_v2_with_mtu(
             session_clock_us: v2.session_clock_us,
         };
         out.push(header.encode_auto(shard));
+    };
+    for (idx, shard) in data.chain(tail.as_deref()).enumerate() {
+        if let Some(enc) = &mut encoder {
+            enc.add_original_shard(shard).map_err(|e| format!("RS-FEC shard failed: {e}"))?;
+        }
+        emit(idx, shard);
+    }
+    if let Some(mut encoder) = encoder {
+        let result = encoder.encode().map_err(|e| format!("RS-FEC encode failed: {e}"))?;
+        for (i, shard) in result.recovery_iter().enumerate() {
+            emit(k + i, shard);
+        }
     }
     Ok(out)
 }
@@ -287,6 +276,8 @@ struct IntraRefreshState {
     clean_frames_remaining: u32,
 }
 
+mod rs;
+
 struct FrameAssembly {
     meta: VideoShardHeader,
     shard_len: usize,
@@ -295,7 +286,7 @@ struct FrameAssembly {
     highest_shard_seen: usize,
     nack_sent_at: Option<Instant>,
     nack_rounds: u8,
-    data: BTreeMap<usize, Bytes>,
+    data: rs::DataShards,
     parity: BTreeMap<usize, Bytes>,
 }
 
@@ -310,6 +301,7 @@ struct FrameAssembly {
 ///   (`< 40ms`) and high-value IDR keyframes (`2.5×RTT`), never wasting bandwidth on unrescuable frames.
 /// - Phase C (Node C2): Dual-decodes `0x11` RS-FEC and `0x12` cross-frame sliding-window RLNC seamlessly.
 pub struct FecDecoder {
+    frame_buffers: rs::FrameBuffers,
     pending: BTreeMap<u32, FrameAssembly>,
     rlnc: SlidingRlncDecoder,
     deferred_p_frames: BTreeMap<u32, (ReconstructedFrame, Instant)>,
@@ -356,6 +348,7 @@ impl Default for FecDecoder {
 impl FecDecoder {
     pub fn new() -> Self {
         Self {
+            frame_buffers: rs::FrameBuffers::default(),
             pending: BTreeMap::new(),
             rlnc: SlidingRlncDecoder::new(),
             deferred_p_frames: BTreeMap::new(),
@@ -489,7 +482,8 @@ impl FecDecoder {
         let k = usize::from(assembly.meta.data_shards);
         let m = usize::from(assembly.meta.parity_shards);
         let total_received = assembly.data.len() + assembly.parity.len();
-        if total_received >= k {
+        // With no observed holes, only the expiration timer can detect a lost tail.
+        if total_received >= k || (!force_tail_check && assembly.highest_shard_seen + 1 == total_received) {
             return None;
         }
 
@@ -585,15 +579,7 @@ impl FecDecoder {
             let confirmed_excess = observed_holes.saturating_sub(m).max(1);
             (k.min(assembly.highest_shard_seen), (confirmed_excess + 1).clamp(1, 16))
         };
-        let mut missing = Vec::with_capacity(want);
-        for idx in 0..scan_end {
-            if !assembly.data.contains_key(&idx) {
-                missing.push(idx as u16);
-                if missing.len() >= want {
-                    break;
-                }
-            }
-        }
+        let missing: Vec<_> = assembly.data.missing(scan_end).take(want).map(|i| i as u16).collect();
         let nack = NackShardsDatagram::from_missing_indices(assembly.meta.frame_id, is_recovery, &missing)?;
         assembly.nack_sent_at = Some(now);
         assembly.nack_rounds = assembly.nack_rounds.saturating_add(1);
@@ -927,7 +913,9 @@ impl FecDecoder {
         let k = usize::from(hdr.data_shards);
         let m = usize::from(hdr.parity_shards);
         let idx = usize::from(hdr.shard_index);
-        if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty() {
+        if k == 0 || k + m > MAX_TOTAL_SHARDS || idx >= k + m || payload.is_empty()
+            || hdr.frame_byte_len == 0 || hdr.frame_byte_len as usize > k.saturating_mul(payload.len())
+        {
             return out;
         }
         if self
@@ -1012,13 +1000,14 @@ impl FecDecoder {
             highest_shard_seen: idx,
             nack_sent_at: None,
             nack_rounds: 0,
-            data: BTreeMap::new(),
+            data: rs::DataShards::default(),
             parity: BTreeMap::new(),
         });
 
         // Reject inconsistent shards for the same frame_id.
         if entry.meta.data_shards != hdr.data_shards
             || entry.meta.parity_shards != hdr.parity_shards
+            || entry.meta.frame_byte_len != hdr.frame_byte_len
             || entry.shard_len != payload.len()
         {
             return out;
@@ -1030,7 +1019,7 @@ impl FecDecoder {
         }
 
         if idx < k {
-            entry.data.entry(idx).or_insert(payload);
+            entry.data.insert(idx, payload, k);
         } else {
             entry.parity.entry(idx - k).or_insert(payload);
         }
@@ -1047,11 +1036,11 @@ impl FecDecoder {
         if total_received >= k {
             let assembly = self.pending.remove(&hdr.frame_id).unwrap();
             let missing_data: Vec<usize> = if assembly.data.len() < k {
-                (0..k).filter(|i| !assembly.data.contains_key(i)).collect()
+                assembly.data.missing(k).collect()
             } else {
                 Vec::new()
             };
-            if let Some((frame, recovered_shards)) = Self::finish(assembly, now) {
+            if let Some((frame, recovered_shards)) = self.finish(assembly, now) {
                 out.fec_recovered_shards += recovered_shards;
                 if !missing_data.is_empty() {
                     while self.verify_missing.len() >= 64 {
@@ -1440,7 +1429,7 @@ impl FecDecoder {
         out
     }
 
-    fn finish(assembly: FrameAssembly, completed_at: Instant) -> Option<(ReconstructedFrame, u32)> {
+    fn finish(&mut self, assembly: FrameAssembly, completed_at: Instant) -> Option<(ReconstructedFrame, u32)> {
         let k = usize::from(assembly.meta.data_shards);
         let m = usize::from(assembly.meta.parity_shards);
         let frame_len = assembly.meta.frame_byte_len as usize;
@@ -1450,51 +1439,8 @@ impl FecDecoder {
             .as_secs_f32()
             * 1000.0;
 
-        // Fast path: all K original data shards arrived intact -> zero RS math!
-        if assembly.data.len() == k {
-            let mut full = Vec::with_capacity(k * shard_len);
-            for i in 0..k {
-                full.extend_from_slice(assembly.data.get(&i)?);
-            }
-            full.truncate(frame_len);
-            return Some((
-                ReconstructedFrame {
-                    frame_id: assembly.meta.frame_id,
-                    codec: assembly.meta.codec,
-                    display_index: assembly.meta.display_index,
-                    rtp_ts_90k: assembly.meta.rtp_ts_90k,
-                    keyframe: assembly.meta.is_keyframe(),
-                    recovered_by_fec: false,
-                    data: Bytes::from(full),
-                    flags: assembly.meta.flags,
-                    protocol_v2: assembly.meta.protocol_v2,
-                    cap_delta_10us: assembly.meta.cap_delta_10us,
-                    enc_delta_10us: assembly.meta.enc_delta_10us,
-                    send_ts_ms_low: assembly.meta.send_ts_ms_low,
-                    session_clock_us: assembly.meta.session_clock_us,
-                    fec_span_ms,
-                },
-                0,
-            ));
-        }
-
-        // FEC recovery path: mathematically reconstruct missing data shards in 0 RTT.
         let missing_data = (k - assembly.data.len()) as u32;
-        let original_iter = assembly.data.iter().map(|(&i, b)| (i, b.as_ref()));
-        let recovery_iter = assembly.parity.iter().map(|(&i, b)| (i, b.as_ref()));
-        let restored = reed_solomon_simd::decode(k, m, original_iter, recovery_iter).ok()?;
-
-        let mut full = Vec::with_capacity(k * shard_len);
-        for i in 0..k {
-            if let Some(orig) = assembly.data.get(&i) {
-                full.extend_from_slice(orig);
-            } else if let Some(rec) = restored.get(&i) {
-                full.extend_from_slice(rec);
-            } else {
-                return None;
-            }
-        }
-        full.truncate(frame_len);
+        let data = assembly.data.assemble(&mut self.frame_buffers, &assembly.parity, k, m, shard_len, frame_len)?;
         Some((
             ReconstructedFrame {
                 frame_id: assembly.meta.frame_id,
@@ -1502,8 +1448,8 @@ impl FecDecoder {
                 display_index: assembly.meta.display_index,
                 rtp_ts_90k: assembly.meta.rtp_ts_90k,
                 keyframe: assembly.meta.is_keyframe(),
-                recovered_by_fec: true,
-                data: Bytes::from(full),
+                recovered_by_fec: missing_data != 0,
+                data,
                 flags: assembly.meta.flags,
                 protocol_v2: assembly.meta.protocol_v2,
                 cap_delta_10us: assembly.meta.cap_delta_10us,

@@ -540,7 +540,9 @@ pub fn stamp_wire_send_ts_ms_low(pkt: Bytes, origin: Instant, now: Instant) -> B
     if pkt[off] == be[0] && pkt[off + 1] == be[1] {
         return pkt;
     }
-    let mut mut_buf = BytesMut::from(pkt.as_ref());
+    // Unshared datagrams can be stamped in place. A NACK cache or another
+    // subscriber may still own the original, in which case copy on write.
+    let mut mut_buf = pkt.try_into_mut().unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
     mut_buf[off] = be[0];
     mut_buf[off + 1] = be[1];
     mut_buf.freeze()
@@ -2172,6 +2174,22 @@ mod tests {
         let repaired = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let repair_stamp = u16::from_be_bytes([repaired[26], repaired[27]]);
         assert!(repair_stamp >= first && repair_stamp <= origin.elapsed().as_millis() as u16);
+    }
+
+    #[test]
+    fn wire_stamp_preserves_cached_original_and_reuses_exclusive_packet() {
+        let origin = Instant::now();
+        let mut data = vec![0; 128];
+        data[0] = MEDIA_VIDEO_SHARD_V2;
+        let original = Bytes::from(data);
+        let stamped = stamp_wire_send_ts_ms_low(original.clone(), origin, origin + Duration::from_millis(15));
+        assert_eq!(&original[26..28], &[0, 0]);
+        assert_eq!(&stamped[26..28], &[0, 15]);
+        let ptr = original.as_ptr();
+        let unique = stamp_wire_send_ts_ms_low(original, origin, origin + Duration::from_millis(65_578));
+        assert_eq!(unique.as_ptr(), ptr);
+        assert_eq!(&unique[26..28], &[0, 42]);
+        assert_eq!(&unique[28..], &stamped[28..]);
     }
 
     #[test]
