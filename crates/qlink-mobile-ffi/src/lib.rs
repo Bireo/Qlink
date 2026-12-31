@@ -9,6 +9,10 @@
 //! in 0 RTT, decodes 48kHz stereo IMA-ADPCM audio into ready-to-play PCM i16 buffers, and
 //! provides non-blocking UI-thread-safe input injection.
 
+mod startup;
+#[cfg(test)]
+mod startup_e2e;
+
 use qlink_core::viewer::{
     viewer_connect_failure_retryable, ViewerConnectOptions, ViewerSession, VIEWER_CONNECT_BUDGET,
 };
@@ -361,6 +365,7 @@ fn mic_revoke_serializes_against_admitted_consumer_and_denies_replay() {
 #[derive(Clone)]
 struct TransportCommandLane {
     attempt: u64,
+    startup: Arc<startup::Startup>,
     // Only the opt-in diagnostics runner needs a second session and connection
     // reference. Production snapshots are also taken on every input event.
     #[cfg(feature = "dev-telemetry")]
@@ -374,12 +379,19 @@ struct TransportCommandLane {
     mic_generation: Arc<Mutex<MicGenerationGate>>,
 }
 impl TransportCommandLane {
-    fn new(attempt: u64)
+    #[cfg(test)]
+    fn new(attempt: u64) -> (Self, mpsc::Receiver<OutboundCmd>) {
+        Self::with_startup(attempt, Arc::new(startup::Startup::new(
+            tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET, true,
+        )))
+    }
+    fn with_startup(attempt: u64, startup: Arc<startup::Startup>)
         -> (Self, mpsc::Receiver<OutboundCmd>)
     {
         let (cmd_tx, cmd_rx) = mpsc::channel(512);
         (Self {
             attempt,
+            startup,
             #[cfg(feature = "dev-telemetry")]
             diagnostics: None,
             latency: None, local_drops: None,
@@ -1370,6 +1382,8 @@ pub unsafe extern "C" fn qlink_client_create(identity_path_utf8: *const c_char) 
         None => DeviceIdentity::generate(),
     };
 
+    // Unit fixtures only talk to in-process loopback hubs.
+    #[cfg(not(test))]
     // Warm public STUN DNS cache asynchronously at client creation so the very first mobile
     // connection starts with 0ms DNS latency instead of cold-resolving on the critical path.
     rt.spawn(async {
@@ -1766,6 +1780,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
 
     let mailbox = Arc::new(SessionCommandMailbox::new());
     let identity = client.identity.clone();
+    let expects_video = callbacks.on_video_frame.is_some();
+    let request_started = tokio::time::Instant::now();
     let live_cb = Arc::new(Mutex::new(Some(callbacks)));
     let live_conn: Arc<Mutex<Option<quinn::Connection>>> = Arc::new(Mutex::new(None));
     let live_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1831,7 +1847,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
         let user_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut reconnect_attempts = 0u32;
         let mut transport_attempt = 0u64;
-        let mut connect_deadline = tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET;
+        let mut connect_deadline = request_started + VIEWER_CONNECT_BUDGET;
+        let mut previous_user_wait = Duration::ZERO;
         let mut last_route_label: &str = "";
         let emit_lifecycle = |phase: &str, transport: u64, sid: Option<&str>| {
             if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) == connection_epoch {
@@ -1990,7 +2007,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 };
                 coord.set_route(b_route);
             }
-            let (mut lane, mut cmd_rx) = TransportCommandLane::new(transport_attempt);
+            let startup = Arc::new(startup::Startup::new(connect_deadline, expects_video));
+            let (mut lane, mut cmd_rx) =
+                TransportCommandLane::with_startup(transport_attempt, startup.clone());
             #[cfg(feature = "dev-telemetry")]
             {
                 lane.diagnostics = Some(Arc::new((session.session_id.clone(), session.conn.clone())));
@@ -2143,6 +2162,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let tx_local_id = local_device_id.clone();
             let tx_motion = task_motion.clone();
             let tx_user_disc = user_disconnected.clone();
+            let tx_startup = startup.clone();
             let outbound_task = rt_handle.spawn(async move {
                 // Fresh native writer, no receiver shared with earlier attempts.
                 let initial_quality = quality_rx.borrow_and_update().clone();
@@ -2275,6 +2295,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     } else if trimmed.eq_ignore_ascii_case("assist:off") {
                                         tx_session.set_bgp_assist_opt_in(false);
                                     }
+                                    if trimmed.eq_ignore_ascii_case("video:pause") || trimmed.eq_ignore_ascii_case("video:resume") {
+                                        tx_startup.set_video_paused(
+                                            trimmed.eq_ignore_ascii_case("video:pause"), tokio::time::Instant::now(),
+                                        );
+                                    }
                                     let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
                                 }
                                 #[cfg(feature = "dev-telemetry")]
@@ -2288,6 +2313,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     let _ = tx_session.send_control(ControlPayload::Annotation(ann)).await;
                                 }
                                 Some(OutboundCmd::AuthResponse(resp)) => {
+                                    tx_startup.set_user_wait(false, tokio::time::Instant::now());
                                     let _ = tx_session.send_control(ControlPayload::AuthResponse(resp)).await;
                                 }
                                 Some(OutboundCmd::Clipboard(mut text)) => {
@@ -2476,9 +2502,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 emit_event_json(&task_event_cb, &event);
             };
             let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
-
+            let first_output_timeout = startup.timeout();
+            tokio::pin!(first_output_timeout);
+            let mut startup_timed_out = false;
             loop {
                 tokio::select! {
+                    _ = &mut first_output_timeout => {
+                        startup_timed_out = true;
+                        break;
+                    }
                     ctrl = ctrl_rx.recv() => {
                         let Some(msg) = ctrl else { break };
                         match msg.payload {
@@ -2495,6 +2527,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     let resp = qlink_advanced::assist_auth::answer_challenge(&ch, &code);
                                     let _ = task_cmd_tx.try_send(OutboundCmd::AuthResponse(resp));
                                 } else {
+                                    startup.set_user_wait(true, tokio::time::Instant::now());
                                     emit_desktop_event(serde_json::json!({
                                         "type": "auth_challenge",
                                         "required": ch.required,
@@ -2519,6 +2552,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     });
                                 }
                                 if st.auth_accepted {
+                                    if auth_pending || auth_rejected {
+                                        startup.set_user_wait(false, tokio::time::Instant::now());
+                                    }
                                     auth_pending = false;
                                     auth_rejected = false; // same-transport retry may be genuinely accepted
                                     // A pre-auth host may ignore initial control requests. Re-send
@@ -2536,6 +2572,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     auth_rejected = true;
                                     let reported_challenge = task_pending_ch.lock().ok()
                                         .and_then(|g| g.as_ref().map(|pending| pending.generation)).unwrap_or(0);
+                                    if reported_challenge != 0 {
+                                        startup.set_user_wait(true, tokio::time::Instant::now());
+                                    }
                                     emit_desktop_event(serde_json::json!({
                                         "type": "auth_rejected",
                                         "message": st.auth_message,
@@ -2674,6 +2713,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                             let now_f = Instant::now();
                             if first_frame_at.is_none() {
                                 first_frame_at = Some(now_f);
+                                startup.first_complete(now_f.into());
                             }
                             if let Some(prev_f) = last_frame_at {
                                 let gap_ms = now_f.saturating_duration_since(prev_f).as_secs_f32() * 1000.0;
@@ -2758,7 +2798,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     _ = stats_tick.tick() => {
                         let secs = last_stats.elapsed().as_secs_f32();
                         if secs >= 0.45 {
-                            if connected_at.elapsed() >= Duration::from_secs(15) {
+                            let progress = startup.snapshot();
+                            let sample_at = tokio::time::Instant::now();
+                            if reconnect_attempts > 0 && progress.stable(
+                                sample_at,
+                                last_frame_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)),
+                            ) {
                                 reconnect_attempts = 0;
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
@@ -2770,7 +2815,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     connected_at.elapsed() >= Duration::from_millis(600),
                                     |t| t.elapsed() >= Duration::from_millis(1000),
                                 );
-                            if stalled && !auth_pending && !auth_rejected && !capture_blocked
+                            if stalled && !auth_pending && !auth_rejected && !capture_blocked && !progress.video_paused
                                 && last_stall_idr_at.elapsed() >= Duration::from_millis(900) {
                                 last_stall_idr_at = Instant::now();
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
@@ -2896,6 +2941,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "connection_epoch": connection_epoch,
                                 "transport_attempt": transport_attempt,
                                 "complete_video_received": first_frame_at.is_some(),
+                                "approval_wait_ms": (previous_user_wait + progress.waiting(sample_at)).as_millis() as u64,
+                                "request_to_complete_ms": first_frame_at.map(|t| t.saturating_duration_since(request_started.into_std()).as_millis() as u64),
+                                "request_to_ready_ms": progress.ready.map(|(t, _)| t.saturating_duration_since(request_started).as_millis() as u64),
+                                "ready_evidence": progress.ready.map(|(_, kind)| kind.label()),
                                 "first_complete_video_ms": first_frame_at.map(|t| t.saturating_duration_since(connected_at).as_millis() as u64),
                                 "complete_video_age_ms": last_frame_at.map(|t| t.elapsed().as_millis() as u64),
                                 "rx_queue_wait_ms": rx_queue_wait_ms,
@@ -3076,17 +3125,27 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 );
                 return;
             }
+            if startup_timed_out && !user_disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                let detail = if capture_blocked {
+                    "被控端暂时无法采集画面，等待首帧超时"
+                } else if first_frame_at.is_some() {
+                    "已收到视频，等待画面就绪超时"
+                } else {
+                    "已建立连接，等待视频首帧超时"
+                };
+                emit_state(&task_cb, QLINK_STATE_ERROR, last_route_label, detail);
+                return;
+            }
             if user_disconnected.load(std::sync::atomic::Ordering::Acquire)
                 || auth_rejected
                 || reconnect_attempts >= 5
             {
                 break;
             }
-            if reconnect_attempts == 0 {
-                // Established sessions are not time-limited. A new outage gets its own
-                // budget; short-lived reconnects share it rather than multiplying deadlines.
-                connect_deadline = tokio::time::Instant::now() + VIEWER_CONNECT_BUDGET;
-            }
+            let progress = startup.snapshot();
+            let ended = tokio::time::Instant::now();
+            previous_user_wait += progress.waiting(ended);
+            connect_deadline = progress.next_deadline(ended, reconnect_attempts);
             reconnect_attempts += 1;
             const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
             let wait_ms = DISCONNECT_BACKOFF_MS
@@ -7340,6 +7399,12 @@ pub unsafe extern "C" fn qlink_client_record_output_for_transport(
     connection_epoch: u64, transport_attempt: u64,
 ) {
     let Some(client) = client.as_ref() else { return; };
+    if matches!(event, startup::EXPECT_OUTPUT | startup::SURFACE_READY | startup::LAYER_SUBMITTED) {
+        with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+            lane.startup.feedback(event, tokio::time::Instant::now());
+        });
+        return;
+    }
     let tracker = with_scoped_transport(client, connection_epoch, transport_attempt, |lane| lane.latency.clone()).flatten();
     if let Some(tracker) = tracker {
         if let Ok(mut lt) = tracker.lock() {

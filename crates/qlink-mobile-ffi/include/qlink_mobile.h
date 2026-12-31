@@ -463,6 +463,9 @@ void qlink_client_request_codec_fallback_for_transport(
 
 /* Reports measured mobile hardware decode (`dec_ms`) and VSync/layer present (`present_ms`) latency. */
 void qlink_client_record_output(QlinkClient *client, uint32_t event, uint64_t age_ns);
+/* Scoped startup receipts (age_ns = 0): 5 opt in synchronously at CONNECTED,
+   6 Android matched render/texture ready, 7 Apple layer submission.
+   These events never increment rendered FPS. */
 void qlink_client_record_output_for_transport(
     QlinkClient *client, uint32_t event, uint64_t age_ns,
     uint64_t connection_epoch, uint64_t transport_attempt

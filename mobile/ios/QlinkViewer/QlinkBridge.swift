@@ -946,7 +946,12 @@ final class QlinkBridge: ObservableObject {
             video.enqueueAnnexB(data, keyframe: keyframe, rtpTs90k: ts90k, codec: codec, lane: lane)
         }
         let audio = audioEngine
-        cbBox.onTransportStarted = { lane in video.activateMediaLane(lane) }
+        cbBox.onTransportStarted = { lane in
+            lane.withHandle { h, epoch, attempt in
+                qlink_client_record_output_for_transport(h, 5, 0, epoch, attempt)
+            }
+            video.activateMediaLane(lane)
+        }
         cbBox.onTransportEnded = { [weak cbBox] in
             cbBox?.lastVideoFrameAt = .distantPast
             audio.resetForNewSession()
@@ -967,6 +972,10 @@ final class QlinkBridge: ObservableObject {
             }
         }
         video.onFirstFrameSubmitted = { [weak self] lane in
+            // AVSampleBufferDisplayLayer confirms submission, not physical scan-out.
+            lane.withHandle { h, epoch, attempt in
+                qlink_client_record_output_for_transport(h, 7, 0, epoch, attempt)
+            }
             Task { @MainActor in
                 guard let self, self.isConnected, lane.isActive,
                       self.videoController.hasSubmittedFrame(on: lane) else { return }

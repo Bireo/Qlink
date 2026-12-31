@@ -3964,6 +3964,11 @@ private fun RemoteVideoTouchStage(
                                 releaseSurfaceOnStop = true,
                                 onNeedIdr = { controller.decoderCallbacks.run(lease) { controller.nativeClient.decoderIdr(stamp) } },
                                 onFirstFrameReady = { source ->
+                                    // A matched render callback or texture acquisition is a
+                                    // readiness receipt, never an extra rendered-FPS sample.
+                                    controller.decoderCallbacks.run(lease) {
+                                        controller.nativeClient.decoderOutput(stamp, 6, 0L)
+                                    }
                                     activityRunMain(ctx) { controller.decoderCallbacks.run(lease) { latestOnFirstFrameReady(source) } }
                                 },
                                 onVideoAspectChanged = { aspect ->

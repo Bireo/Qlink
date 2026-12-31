@@ -146,7 +146,11 @@ class QlinkNative(identityPath: String?) {
     internal fun captureDecoderTransport(generation: Long): DecoderTransport? = withFeedbackHandle { h ->
         val epoch = nativeConnectionEpoch(h)
         val attempt = if (epoch > 0L) nativeTransportAttempt(h, epoch) else 0L
-        if (attempt > 0L) DecoderTransport(epoch, attempt, generation) else null
+        if (attempt > 0L) {
+            // Opt into a first-surface receipt before Rust sends the first frame.
+            nativeScopedOutput(h, 5, 0L, epoch, attempt)
+            DecoderTransport(epoch, attempt, generation)
+        } else null
     }
     internal fun stillCurrent(stamp: DecoderTransport) = withFeedbackHandle {
         nativeTransportAttempt(it, stamp.epoch) == stamp.attempt
