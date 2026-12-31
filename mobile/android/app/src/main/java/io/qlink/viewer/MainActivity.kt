@@ -1214,41 +1214,32 @@ private fun QlinkAndroidRoot(
     // Track real 5G/cellular transport state and forward network changes to native QUIC engine.
     // Handles onLost + waits/debounces until NET_CAPABILITY_VALIDATED before triggering reconnect.
     DisposableEffect(activity, nativeClient) {
-        nativeClient.setCellularNetwork(isCellularNetworkActive(activity))
         val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        // Snapshot once before registration. Callback events carry their own capabilities.
+        val initialNetwork = runCatching { cm?.activeNetwork }
+        val initialCaps = initialNetwork.getOrNull()?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
+        nativeClient.setCellularNetwork(initialCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true)
         val networkOwner = LifecycleCallbackFence()
         var registered = false
-        var initialized = false
-        var pendingNetworkChange = false
+        val networkState = DefaultNetworkState<Network>(
+            initiallyOffline = cm != null && initialNetwork.isSuccess && initialNetwork.getOrNull() == null
+        )
         var notifyJob: kotlinx.coroutines.Job? = null
-        var fallbackJob: kotlinx.coroutines.Job? = null
 
-        fun scheduleNotify(delayMs: Long = 280L) {
+        fun acceptNetworkEvent(event: () -> DefaultNetworkState.Change?) {
             if (!networkOwner.current()) return
-            notifyJob?.cancel()
-            fallbackJob?.cancel()
-            pendingNetworkChange = false
-            notifyJob = scope.launch {
-                delay(delayMs)
+            scope.launch {
                 if (!networkOwner.current()) return@launch
-                val cellular = isCellularNetworkActive(activity)
-                networkOwner.emit {
-                    nativeClient.setCellularNetwork(cellular)
-                    nativeClient.notifyNetworkChanged()
+                val change = event() ?: return@launch
+                notifyJob?.cancel()
+                change.cellular?.let { cell ->
+                    networkOwner.emit { nativeClient.setCellularNetwork(cell) }
                 }
-            }
-        }
-
-        fun scheduleFallbackIfUnvalidated() {
-            if (!networkOwner.current()) return
-            fallbackJob?.cancel()
-            fallbackJob = scope.launch {
-                delay(1_500L)
-                if (networkOwner.current() && pendingNetworkChange) {
-                    val activeNet = cm?.activeNetwork
-                    val caps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
-                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                        scheduleNotify(100L)
+                val timer = change.timer ?: return@launch
+                notifyJob = scope.launch {
+                    delay(timer.delayMs)
+                    networkOwner.emit {
+                        if (networkState.consume(timer)) nativeClient.notifyNetworkChanged()
                     }
                 }
             }
@@ -1256,47 +1247,18 @@ private fun QlinkAndroidRoot(
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (!networkOwner.current()) return
-                val caps = runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
-                val isCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    ?: isCellularNetworkActive(activity)
-                val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                scope.launch {
-                    if (!networkOwner.current()) return@launch
-                    networkOwner.emit { nativeClient.setCellularNetwork(isCell) }
-                    if (initialized) {
-                        if (validated) scheduleNotify(260L)
-                        else { pendingNetworkChange = true; scheduleFallbackIfUnvalidated() }
-                    }
-                    initialized = true
-                }
+                acceptNetworkEvent { networkState.available(network) }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (!networkOwner.current()) return
-                val isCell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                scope.launch {
-                    if (!networkOwner.current()) return@launch
-                    networkOwner.emit { nativeClient.setCellularNetwork(isCell) }
-                    if (initialized && pendingNetworkChange && validated) scheduleNotify(220L)
-                }
+                val cell = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                val internet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val valid = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                acceptNetworkEvent { networkState.capabilities(network, cell, internet, valid) }
             }
 
             override fun onLost(network: Network) {
-                if (!networkOwner.current()) return
-                val cellular = isCellularNetworkActive(activity)
-                val activeNet = runCatching { cm?.activeNetwork }.getOrNull()
-                val activeCaps = activeNet?.let { runCatching { cm?.getNetworkCapabilities(it) }.getOrNull() }
-                val replacementValidated = activeNet != null && activeNet != network &&
-                    activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-                scope.launch {
-                    if (!networkOwner.current()) return@launch
-                    networkOwner.emit { nativeClient.setCellularNetwork(cellular) }
-                    if (!initialized) return@launch
-                    if (replacementValidated) scheduleNotify(320L)
-                    else { pendingNetworkChange = true; scheduleFallbackIfUnvalidated() }
-                }
+                acceptNetworkEvent { networkState.lost(network) }
             }
         }
         if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1308,7 +1270,6 @@ private fun QlinkAndroidRoot(
         onDispose {
             networkOwner.retire()
             notifyJob?.cancel()
-            fallbackJob?.cancel()
             if (registered) runCatching { cm?.unregisterNetworkCallback(cb) }
         }
     }
@@ -1509,7 +1470,7 @@ private fun QlinkAndroidRoot(
         checkingUpdate = true
         scope.launch {
             runCatching {
-                AppUpdater.fetchLatestUpdate(hubHttp)
+                AppUpdater.fetchLatestUpdate()
             }.onSuccess { manifest ->
                 val latest = manifest.version.trim()
                 if (AppUpdater.isNewerVersion(latest, currentAppVersion)) {

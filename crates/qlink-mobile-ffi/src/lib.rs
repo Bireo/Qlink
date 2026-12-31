@@ -86,6 +86,7 @@ enum OutboundCmd {
     WheelFast(i16, i16),
     TouchFast(Vec<qlink_proto::media::TouchContact>),
     HostCommand(qlink_proto::control::HostCommand),
+    #[cfg(feature = "dev-telemetry")]
     QualityIntent(qlink_proto::control::QualityIntent),
     CodecFallback(qlink_proto::control::CodecFallback),
     Annotation(AnnotationEvent),
@@ -94,7 +95,6 @@ enum OutboundCmd {
     MicPcm(Vec<i16>),
     MicPcmForGeneration { generation: u64, samples: Vec<i16> },
     RequestIdr,
-    Disconnect,
 }
 
 #[derive(Default)]
@@ -361,8 +361,10 @@ fn mic_revoke_serializes_against_admitted_consumer_and_denies_replay() {
 #[derive(Clone)]
 struct TransportCommandLane {
     attempt: u64,
-    session_id: String,
-    conn: Option<quinn::Connection>,
+    // Only the opt-in diagnostics runner needs a second session and connection
+    // reference. Production snapshots are also taken on every input event.
+    #[cfg(feature = "dev-telemetry")]
+    diagnostics: Option<Arc<(String, quinn::Connection)>>,
     latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
     local_drops: Option<Arc<std::sync::atomic::AtomicU32>>,
     active: Arc<std::sync::atomic::AtomicBool>,
@@ -372,12 +374,15 @@ struct TransportCommandLane {
     mic_generation: Arc<Mutex<MicGenerationGate>>,
 }
 impl TransportCommandLane {
-    fn new(attempt: u64, session_id: String, conn: Option<quinn::Connection>)
+    fn new(attempt: u64)
         -> (Self, mpsc::Receiver<OutboundCmd>)
     {
         let (cmd_tx, cmd_rx) = mpsc::channel(512);
         (Self {
-            attempt, session_id, conn, latency: None, local_drops: None,
+            attempt,
+            #[cfg(feature = "dev-telemetry")]
+            diagnostics: None,
+            latency: None, local_drops: None,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             cmd_tx,
             motion: Arc::new(MotionCoalescer::default()),
@@ -444,11 +449,13 @@ fn cancel_autotest_if_owner(
     }
 }
 
+#[cfg(any(feature = "dev-telemetry", test))]
 struct AutoTestRunRetirement {
     owner: AutoTestOwner,
     stamp: (u64, u64),
     running: Arc<std::sync::atomic::AtomicBool>,
 }
+#[cfg(any(feature = "dev-telemetry", test))]
 impl Drop for AutoTestRunRetirement {
     fn drop(&mut self) {
         let mut current = self.owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -502,7 +509,7 @@ fn stale_transport_cannot_cancel_new_autotest_owner() {
 #[tokio::test]
 async fn transport_mailbox_retires_every_ephemeral_input_without_replay() {
     let mailbox = Arc::new(SessionCommandMailbox::new());
-    let (old, mut old_rx) = TransportCommandLane::new(1, "old-session".into(), None);
+    let (old, mut old_rx) = TransportCommandLane::new(1);
     mailbox.install(old.clone());
     assert!(old.cmd_tx.try_send(OutboundCmd::Input(InputEvent {
         event: Some(InputKind::MouseButton(MouseButton { button: 1, pressed: true, input_seq: 0 })),
@@ -526,7 +533,7 @@ async fn transport_mailbox_retires_every_ephemeral_input_without_replay() {
 
     // Simulate the old writer being cancelled with the retired transport.
     old_rx.close();
-    let (new, mut new_rx) = TransportCommandLane::new(2, "new-session".into(), None);
+    let (new, mut new_rx) = TransportCommandLane::new(2);
     mailbox.install(new.clone());
     assert!(mailbox.retire(Some(1)).is_none()); // late teardown can't unpublish attempt 2
     assert_eq!(mailbox.snapshot().unwrap().attempt, 2);
@@ -556,13 +563,13 @@ async fn durable_quality_is_latest_per_user_request_not_replayed_input() {
     };
     mailbox.set_quality(intent(30));
     mailbox.set_quality(intent(60));
-    let (one, _) = TransportCommandLane::new(1, "old".into(), None);
+    let (one, _) = TransportCommandLane::new(1);
     mailbox.install(one);
     let mut observer = mailbox.quality.subscribe();
     assert_eq!(observer.borrow_and_update().as_ref().unwrap().max_fps, 60);
     assert!(mailbox.retire(Some(1)).is_some());
     mailbox.set_quality(intent(45)); // user changed selection while retrying
-    let (two, mut receiver) = TransportCommandLane::new(2, "new".into(), None);
+    let (two, mut receiver) = TransportCommandLane::new(2);
     mailbox.install(two);
     assert!(observer.changed().await.is_ok());
     assert_eq!(observer.borrow_and_update().as_ref().unwrap().max_fps, 45);
@@ -867,6 +874,7 @@ impl<C: Clone, S> FileConnPool<C, S> {
         (AcquireStep::Leader { id, start_gen, tx }, evicted)
     }
 
+    #[cfg(test)]
     async fn get_or_dial<Check, Evict, Dial, Fut>(
         &self,
         key: &str,
@@ -1291,7 +1299,7 @@ fn with_scoped_transport<T>(
 #[cfg(test)]
 #[test]
 fn transport_stamp_rejects_older_request_and_attempt_without_new_counter_mutation() {
-    let (mut old, _) = TransportCommandLane::new(1, "old".into(), None);
+    let (mut old, _) = TransportCommandLane::new(1);
     old.local_drops = Some(Arc::new(std::sync::atomic::AtomicU32::new(7)));
     old.latency = Some(Arc::new(Mutex::new(qlink_media::telemetry::SegmentedLatencyTracker::default())));
     let mailbox = SessionCommandMailbox::new();
@@ -1299,7 +1307,7 @@ fn transport_stamp_rejects_older_request_and_attempt_without_new_counter_mutatio
     assert!(matches_transport_stamp(42, 42, &old, 1));
     mailbox.retire(Some(1));
     assert!(!matches_transport_stamp(42, 42, &old, 1));
-    let (mut new, _) = TransportCommandLane::new(2, "new".into(), None);
+    let (mut new, _) = TransportCommandLane::new(2);
     new.local_drops = Some(Arc::new(std::sync::atomic::AtomicU32::new(0)));
     new.latency = Some(Arc::new(Mutex::new(qlink_media::telemetry::SegmentedLatencyTracker::default())));
     mailbox.install(new.clone());
@@ -1982,9 +1990,11 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 };
                 coord.set_route(b_route);
             }
-            let (mut lane, mut cmd_rx) = TransportCommandLane::new(
-                transport_attempt, session.session_id.clone(), Some(session.conn.clone()),
-            );
+            let (mut lane, mut cmd_rx) = TransportCommandLane::new(transport_attempt);
+            #[cfg(feature = "dev-telemetry")]
+            {
+                lane.diagnostics = Some(Arc::new((session.session_id.clone(), session.conn.clone())));
+            }
             lane.latency = Some(session.latency_tracker());
             lane.local_drops = Some(session.local_drop_counter());
             let task_cmd_tx = lane.cmd_tx.clone();
@@ -2267,6 +2277,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                     }
                                     let _ = tx_session.send_control(ControlPayload::HostCommand(hc)).await;
                                 }
+                                #[cfg(feature = "dev-telemetry")]
                                 Some(OutboundCmd::QualityIntent(qi)) => {
                                     let _ = tx_session.send_control(ControlPayload::QualityIntent(qi)).await;
                                 }
@@ -2367,7 +2378,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                         })).await;
                                     }
                                 }
-                                Some(OutboundCmd::Disconnect) | None => {
+                                None => {
                                     tx_user_disc.store(true, std::sync::atomic::Ordering::Release);
                                     tx_session.close();
                                     break;
@@ -3848,8 +3859,9 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         let Some(active) = guard.as_ref() else { return -1; };
         let current = active.mailbox.current.lock().unwrap_or_else(|e| e.into_inner());
         let Some(lane) = current.as_ref().filter(|lane| lane.is_active()) else { return -1; };
-        let conn_opt = lane.conn.clone().filter(|c| c.close_reason().is_none());
-        if lane.session_id.is_empty() || conn_opt.is_none() { return -1; }
+        let Some((session_id, connection)) = lane.diagnostics.as_deref() else { return -1; };
+        if session_id.is_empty() || connection.close_reason().is_some() { return -1; }
+        let conn_opt = Some(connection.clone());
         if client.auto_test_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return -2;
         }
@@ -3864,7 +3876,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
         (
             lane.cmd_tx.clone(),
             lane.motion.clone(),
-            lane.session_id.clone(),
+            session_id.clone(),
             active.hub_ws_url.clone(),
             active.raw_target_device_id.clone(),
             active.force_relay,
@@ -6571,7 +6583,7 @@ fn scoped_mic_abi_rejects_retired_attempt_and_request_and_preserves_original_lan
     let old_pcm = [10i16, 11, 12, 13];
     let new_pcm = [20i16, 21, 22, 23];
     let mailbox = Arc::new(SessionCommandMailbox::new());
-    let (old_lane, mut old_rx) = TransportCommandLane::new(7, "synthetic-old".into(), None);
+    let (old_lane, mut old_rx) = TransportCommandLane::new(7);
     mailbox.install(old_lane.clone());
     unsafe {
         let c = &*client;
@@ -6594,7 +6606,7 @@ fn scoped_mic_abi_rejects_retired_attempt_and_request_and_preserves_original_lan
 
         // Retry in original request replaces the transport; old callback
         // must not move a single PCM chunk into the replacement mailbox.
-        let (new_lane, mut new_rx) = TransportCommandLane::new(8, "synthetic-retry".into(), None);
+        let (new_lane, mut new_rx) = TransportCommandLane::new(8);
         mailbox.install(new_lane.clone());
         assert!(!old_lane.is_active());
         assert_eq!(qlink_client_send_mic_pcm_for_transport(client, old_pcm.as_ptr(), old_pcm.len(), 42, 7), 1);
