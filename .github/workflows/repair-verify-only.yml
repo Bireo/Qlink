@@ -464,6 +464,7 @@ jobs:
           python3 -B mobile/ios/Tests/mic_generation_contracts.py
           python3 -B mobile/ios/Tests/apple_media_clock_contracts.py
           python3 -B mobile/ios/Tests/apple_audio_ring_contracts.py
+          python3 -I -B mobile/ios/Tests/apple_keychain_write_contracts.py --swift
           python3 -B mobile/ios/Tests/check_update_release_trust.py
       - name: Core linking and actual unsigned iPhone/iPad SDK compile
         shell: bash

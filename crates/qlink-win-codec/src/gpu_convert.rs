@@ -3024,6 +3024,50 @@ mod tests {
     }
 
     #[test]
+    fn local_gpu_bt601_half_scale_gray_ramps_match_cpu_reference() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        // None selects D3D11 hardware. This is an offscreen hardware test:
+        // missing device, unsupported video processor, or failed readback is an error.
+        let (sw, sh, dw, dh) = (256u32, 128u32, 128u32, 64u32);
+        let gpu = GpuConverter::new(sw, sh, dw, dh, None)?;
+        let stride = sw as usize * 4 + 32;
+        let y_len = (dw * dh) as usize;
+        let mut bgra = vec![0xa5u8; stride * sh as usize];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for flip_x in [false, true] {
+            for y in 0..sh {
+                for x in 0..sw {
+                    let sx = if flip_x { sw - 1 - x } else { x };
+                    let gray = ((sx + 2 * y) / 2) as u8;
+                    let p = y as usize * stride + x as usize * 4;
+                    bgra[p..p + 4].copy_from_slice(&[gray, gray, gray, 255]);
+                }
+            }
+            crate::color::bgra_to_nv12(&bgra, sw, sh, stride, dw, dh, &mut expected);
+            gpu.convert(&bgra, stride, &mut actual)?;
+            assert_eq!(actual.len(), y_len * 3 / 2);
+            assert_eq!(expected.len(), actual.len());
+            // A full two-axis ramp rules out an all-black/flat or stale reference.
+            let dark_x = if flip_x { dw as usize - 1 } else { 0 };
+            let light_x = dw as usize - 1 - dark_x;
+            assert!(expected[dark_x] <= 18 && expected[y_len - dw as usize + light_x] >= 231);
+            for (i, (&got, &want)) in actual[..y_len].iter().zip(&expected[..y_len]).enumerate() {
+                // Endpoint-aligned (CPU) versus center-sampled (driver) 2:1
+                // filters differ by up to half a source pixel per axis. The ramp
+                // changes <=1 code/pixel per axis; allow 4 codes including CSC rounding.
+                assert!(got.abs_diff(want) <= 4,
+                    "half-scale Y at ({},{}), flip_x={flip_x}: GPU={got}, CPU={want}",
+                    i % dw as usize, i / dw as usize);
+            }
+            assert!(expected[y_len..].iter().all(|&b| b == 128));
+            assert!(actual[y_len..].iter().all(|&b| b.abs_diff(128) <= 4),
+                "half-scale grayscale acquired chroma, flip_x={flip_x}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_gpu_bt709_patterned_luma_matches_cpu_reference() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         // Intentionally 1:1: different resampling kernels must not be judged as

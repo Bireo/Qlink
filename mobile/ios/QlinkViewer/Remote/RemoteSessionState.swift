@@ -46,9 +46,8 @@ enum QlinkKeychainStore {
         if updateStatus == errSecSuccess {
             return true
         }
-        if updateStatus != errSecItemNotFound {
-            SecItemDelete(baseQuery as CFDictionary)
-        }
+        // An uncertain update result does not mean the existing credential is absent.
+        guard updateStatus == errSecItemNotFound else { return false }
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -743,8 +742,10 @@ final class RemoteSessionStore: ObservableObject {
         let legacyKey = (deviceId?.isEmpty == false)
             ? "\(Self.legacyUnlockPwdPrefix)\(deviceId!)"
             : Self.legacyUnlockPwdDefaultKey
-        _ = QlinkKeychainStore.saveString(password, account: account)
-        defaults.removeObject(forKey: legacyKey)
+        // Keep the legacy copy if the replacement could not be saved.
+        if QlinkKeychainStore.saveString(password, account: account) {
+            defaults.removeObject(forKey: legacyKey)
+        }
     }
 
     private func loadAutoUnlockMemory(for cleanId: String) {
