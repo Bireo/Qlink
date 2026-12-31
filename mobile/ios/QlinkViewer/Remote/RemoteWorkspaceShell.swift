@@ -2576,7 +2576,12 @@ struct IOSRemoteWorkspaceShell: View {
                     videoAndOverlaysStage(
                         hudTopPad: hudTopPad,
                         hudLeadPad: hudLeadPad,
-                        zoomTrailPad: zoomTrailPad
+                        zoomTrailPad: zoomTrailPad,
+                        // The stage already excludes the reserved rail, bar and optional notch margins.
+                        connectingInsets: EdgeInsets(top: max(0, safeInsets.top - notchTop),
+                                                     leading: max(0, safeInsets.leading - notchLead),
+                                                     bottom: max(0, safeInsets.bottom - bottomBarTotalReserve),
+                                                     trailing: max(0, safeInsets.trailing - videoTrailPad))
                     )
                         .padding(.leading, notchLead)
                         .padding(.trailing, videoTrailPad)
@@ -3979,14 +3984,8 @@ struct IOSRemoteWorkspaceShell: View {
             store.isLandscape = actualLand
         }
         interfaceOrientation = Self.currentInterfaceOrientation()
-        // Restore persisted user landscape preference when entering a remote session on iPhone.
-        if !QlinkOrientationManager.isPad && store.preferredSessionLandscape && !actualLand {
-            QlinkOrientationManager.setLandscape(true) { settledLand in
-                if store.isLandscape != settledLand {
-                    store.isLandscape = settledLand
-                }
-            }
-        }
+        // Observe the current window on entry. Only a manual toggle or a same-session
+        // resume may request a rotation; a preference from a prior session must not.
         liveAspect = videoController.videoAspect
         videoController.onVideoAspectChanged = { aspect in
             liveAspect = aspect
@@ -4408,7 +4407,8 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
-    private func videoAndOverlaysStage(hudTopPad: CGFloat, hudLeadPad: CGFloat, zoomTrailPad: CGFloat) -> some View {
+    private func videoAndOverlaysStage(hudTopPad: CGFloat, hudLeadPad: CGFloat, zoomTrailPad: CGFloat,
+                                       connectingInsets: EdgeInsets) -> some View {
         GeometryReader { geo in
             let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
             let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
@@ -4796,6 +4796,7 @@ struct IOSRemoteWorkspaceShell: View {
                                 onToggleRelayReconnect(store.forceRelayBoost)
                             }
                         },
+                        contentInsets: connectingInsets,
                         onExit: performExit
                     )
                     .opacity(store.isExiting ? 0 : 1)

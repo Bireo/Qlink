@@ -8,13 +8,45 @@ import android.os.Process
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
+
+// The worker thread is the sole owner of this sink, including disposal.
+internal interface PcmPlaybackSink {
+    val underrunCount: Int
+    fun write(pcm: ShortArray, offset: Int, count: Int): Int
+    fun startIfNeeded()
+    fun dispose()
+}
+
+private class AndroidPcmPlaybackSink(private val track: AudioTrack) : PcmPlaybackSink {
+    override val underrunCount: Int get() =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) track.underrunCount else 0
+    override fun write(pcm: ShortArray, offset: Int, count: Int): Int =
+        track.write(pcm, offset, count, AudioTrack.WRITE_NON_BLOCKING)
+    override fun startIfNeeded() {
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+    }
+    override fun dispose() {
+        // stop() on a streaming track drains queued audio; do not play a retired session's tail.
+        try {
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+        } finally {
+            track.release()
+        }
+    }
+}
 
 /**
  * 低延迟 48kHz 立体声 16-bit PCM AudioTrack 播放器（API 26+ 支持 `PERFORMANCE_MODE_LOW_LATENCY`，
  * 并在 ROM 不兼容或写入异常时自动回退至 `PERFORMANCE_MODE_NONE`），搭配 2 帧首帧预缓冲、
  * 6 帧队列上限与 3ms de-click 淡入斜坡，兼顾超低音频延迟与无爆音体验。
  */
-class LowLatencyAudioPlayer {
+class LowLatencyAudioPlayer internal constructor(
+    private val sinkFactory: ((Int, Int) -> PcmPlaybackSink)?
+) {
+    constructor() : this(null)
+
     private data class PcmChunk(val sampleRate: Int, val channels: Int, val pcm: ShortArray)
 
     companion object {
@@ -24,34 +56,35 @@ class LowLatencyAudioPlayer {
         private const val TARGET_TRACK_BYTES = 26880 // ~140ms @ 48kHz stereo 16-bit (HyperOS safe)
     }
 
-    private var track: AudioTrack? = null
+    // Accessed only by the audio worker; release() never touches a live track.
+    private var track: PcmPlaybackSink? = null
     private val queueLock = Object()
     private val queue = ArrayDeque<PcmChunk>(6)
     private val running = AtomicBoolean(false)
     private val retired = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
     private var worker: Thread? = null
-    @Volatile
-    private var needsFadeIn = true
+    private val needsFadeIn = AtomicBoolean(true)
     @Volatile
     private var primed = false
-    @Volatile
     private var forceStandardPerfMode = false
     private var lastWriteNs: Long = 0L
     private var lastUnderrunCount: Int = 0
 
     fun resetForNewSession() {
-        generation.incrementAndGet()
         synchronized(queueLock) {
+            if (retired.get()) return
+            generation.incrementAndGet()
+            LockSupport.unpark(worker)
             queue.clear()
             primed = false
-            needsFadeIn = true
+            needsFadeIn.set(true)
             queueLock.notifyAll()
         }
     }
 
     fun writePcm(sampleRate: Int, channels: Int, pcm: ShortArray) {
-        if (pcm.isEmpty()) return
+        if (pcm.isEmpty() || channels !in 1..2 || sampleRate <= 0 || pcm.size % channels != 0) return
         synchronized(queueLock) {
             if (retired.get()) return
             ensureStarted()
@@ -59,12 +92,12 @@ class LowLatencyAudioPlayer {
                 while (queue.size >= TRIM_TARGET_CHUNKS) {
                     queue.pollFirst()
                 }
-                needsFadeIn = true
+                needsFadeIn.set(true)
             }
             queue.addLast(PcmChunk(sampleRate, channels, pcm))
             if (!primed && queue.size >= PRIME_CHUNKS) {
                 primed = true
-                needsFadeIn = true
+                needsFadeIn.set(true)
             }
             if (primed) {
                 queueLock.notifyAll()
@@ -74,7 +107,7 @@ class LowLatencyAudioPlayer {
 
     private fun ensureStarted() {
         if (running.compareAndSet(false, true)) {
-            worker = Thread({ playLoop() }, "qlink-audio-out").apply {
+            worker = Thread({ try { playLoop() } finally { releaseTrack() } }, "qlink-audio-out").apply {
                 isDaemon = true
                 start()
             }
@@ -94,23 +127,24 @@ class LowLatencyAudioPlayer {
             val chunk: PcmChunk? = synchronized(queueLock) {
                 while (running.get() && (!primed || queue.isEmpty()) && generation.get() == activeGen) {
                     try {
-                        queueLock.wait(40)
+                        queueLock.wait()
                     } catch (_: InterruptedException) {
                         return@synchronized null
                     }
                 }
                 if (!running.get() || generation.get() != activeGen) null else queue.pollFirst()
             }
-            if (chunk == null) continue
+            if (chunk == null || !running.get() || generation.get() != activeGen) continue
             runCatching {
                 val created = (track == null)
-                val t = track ?: createTrack(chunk.sampleRate, chunk.channels).also {
+                val t = track ?: (sinkFactory?.invoke(chunk.sampleRate, chunk.channels)
+                    ?: AndroidPcmPlaybackSink(createTrack(chunk.sampleRate, chunk.channels))).also {
                     track = it
-                    lastUnderrunCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) it.underrunCount else 0
+                    lastUnderrunCount = it.underrunCount
                 }
                 val nowNs = System.nanoTime()
                 val genuineGap = lastWriteNs > 0L && (nowNs - lastWriteNs) >= 150_000_000L
-                val hwUnderrun = if (!created && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val hwUnderrun = if (!created) {
                     val cur = t.underrunCount
                     val happened = cur > lastUnderrunCount
                     lastUnderrunCount = cur
@@ -118,8 +152,7 @@ class LowLatencyAudioPlayer {
                 } else {
                     false
                 }
-                val applyFade = needsFadeIn || created || genuineGap || hwUnderrun
-                needsFadeIn = false
+                val applyFade = needsFadeIn.getAndSet(false) || created || genuineGap || hwUnderrun
                 if (applyFade) {
                     val ch = maxOf(1, chunk.channels)
                     val rampFrames = minOf(144, chunk.pcm.size / ch) // 3ms smooth de-click ramp
@@ -131,36 +164,47 @@ class LowLatencyAudioPlayer {
                         }
                     }
                 }
-                // Write blocking on dedicated audio thread; start playback only AFTER the first chunk
-                // is written into the pre-buffered AudioTrack so hardware never starts dry.
-                val written = t.write(chunk.pcm, 0, chunk.pcm.size, AudioTrack.WRITE_BLOCKING)
-                if (written < 0) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !forceStandardPerfMode) {
-                        forceStandardPerfMode = true
+                var offset = 0
+                var lastProgress = System.nanoTime()
+                // AudioTrack.write(short[]) counts samples, not bytes. Retain the unwritten tail.
+                // Non-blocking writes let this same owner cancel instead of racing release().
+                while (offset < chunk.pcm.size && running.get() && generation.get() == activeGen) {
+                    val remaining = chunk.pcm.size - offset
+                    val n = t.write(chunk.pcm, offset, remaining)
+                    if (n < 0 || n > remaining || n % chunk.channels != 0) {
+                        throw IllegalStateException("AudioTrack write failed: $n")
                     }
-                    releaseTrack()
-                    synchronized(queueLock) {
-                        primed = false
-                        needsFadeIn = true
+                    if (n == 0) {
+                        // A full device buffer is ordinary backpressure, not a successful write.
+                        // This watchdog is for a persistently non-advancing sink, not a latency target.
+                        if (System.nanoTime() - lastProgress >= 500_000_000L) {
+                            throw IllegalStateException("AudioTrack made no progress")
+                        }
+                        // Estimate when room for the remaining frames becomes available.
+                        // Avoid polling a full track every few ms for a regular 20 ms PCM chunk.
+                        val audioNs = remaining.toLong() * 1_000_000_000L /
+                            (chunk.sampleRate.toLong() * chunk.channels)
+                        LockSupport.parkNanos(audioNs.coerceIn(2_000_000L, 20_000_000L))
+                        continue
                     }
-                    return@runCatching
+                    if (offset == 0 && running.get() && generation.get() == activeGen) t.startIfNeeded()
+                    offset += n
+                    lastProgress = System.nanoTime()
+                    lastWriteNs = lastProgress
                 }
-                if (t.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    t.play()
-                }
-                lastWriteNs = System.nanoTime()
             }.onFailure {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !forceStandardPerfMode) {
-                    forceStandardPerfMode = true
-                }
+                // Retired generations must not change the next session's mode or queue.
                 releaseTrack()
+                lastWriteNs = 0L
                 synchronized(queueLock) {
-                    primed = false
-                    needsFadeIn = true
+                    if (running.get() && generation.get() == activeGen) {
+                        forceStandardPerfMode = true
+                        primed = queue.size >= PRIME_CHUNKS
+                        needsFadeIn.set(true)
+                    }
                 }
             }
         }
-        releaseTrack()
     }
 
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack {
@@ -205,11 +249,9 @@ class LowLatencyAudioPlayer {
     }
 
     private fun releaseTrack() {
-        track?.let {
-            runCatching { it.stop() }
-            runCatching { it.release() }
-        }
+        val old = track
         track = null
+        runCatching { old?.dispose() }
     }
 
     fun release() {
@@ -220,12 +262,8 @@ class LowLatencyAudioPlayer {
             queue.clear()
             primed = false
             queueLock.notifyAll()
+            LockSupport.unpark(worker)
+            worker = null
         }
-        val t = worker
-        worker = null
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(150) }
-        }
-        releaseTrack()
     }
 }

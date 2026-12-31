@@ -128,7 +128,10 @@ fun BlackConnectingOverlay(
             .background(Color.Black.copy(alpha = if (awaitingSurfaceFrame) 0.85f else 1f)),
     ) {
         Column(
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier.align(Alignment.Center)
+                // Use the visible canvas even when the video is full-bleed. Insets
+                // consumed by the parent stage are not applied a second time.
+                .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars)),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Canvas(modifier = Modifier.size(34.dp)) {
@@ -276,7 +279,10 @@ fun BlackHostUpdateOverlay(
             .background(Color.Black),
     ) {
         Column(
-            modifier = Modifier.align(Alignment.Center),
+            modifier = Modifier.align(Alignment.Center)
+                // Use the visible canvas even when the video is full-bleed. Insets
+                // consumed by the parent stage are not applied a second time.
+                .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars)),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(

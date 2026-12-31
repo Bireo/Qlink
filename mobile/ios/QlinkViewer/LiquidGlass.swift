@@ -550,14 +550,24 @@ struct IOSBlackConnectingOverlay: View {
     var stageIndex: Int = -1
     var showReconnect: Bool = false
     var onReconnect: (() -> Void)? = nil
+    var contentInsets = EdgeInsets()
     let onExit: () -> Void
     @State private var spinning = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            VStack(spacing: 0) {
-                Spacer()
+            ViewThatFits(in: .vertical) {
+                statusContent
+                ScrollView(.vertical, showsIndicators: false) { statusContent }
+            }
+            .padding(contentInsets)
+        }
+    }
+
+    private var statusContent: some View {
+        StatusLayout {
+            ZStack {
                 if showReconnect {
                     Image(systemName: "wifi.exclamationmark")
                         .font(.system(size: 24, weight: .semibold))
@@ -584,14 +594,15 @@ struct IOSBlackConnectingOverlay: View {
                         spinning = false
                     }
                 }
+            }
 
-                Text(statusText.isEmpty ? "连接信令服务..." : statusText)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 14)
-                    .padding(.horizontal, 28)
+            Text(statusText.isEmpty ? "连接信令服务..." : statusText)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.86))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
 
+            VStack(spacing: 0) {
                 if stageIndex >= 0 && !showReconnect {
                     HStack(spacing: 6) {
                         ForEach(0..<5, id: \.self) { idx in
@@ -609,31 +620,69 @@ struct IOSBlackConnectingOverlay: View {
                     .padding(.top, 12)
                     .animation(.easeInOut(duration: 0.22), value: stageIndex)
                 }
+            }
 
-                Spacer()
-
-                VStack(spacing: 10) {
-                    if showReconnect, let onReconnect {
-                        Button(action: onReconnect) {
-                            Text("重新连接")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 136, height: 40)
-                                .background(Color(red: 0.0, green: 0.48, blue: 1.0), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button(action: onExit) {
-                        Text("退出远控")
+            VStack(spacing: 10) {
+                if showReconnect, let onReconnect {
+                    Button(action: onReconnect) {
+                        Text("重新连接")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 136, height: 40)
-                            .background(Color(white: 0.22), in: Capsule())
+                            .background(Color(red: 0.0, green: 0.48, blue: 1.0), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.bottom, 72)
+
+                Button(action: onExit) {
+                    Text("退出远控")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 136, height: 40)
+                        .background(Color(white: 0.22), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // Status text, not the combined height of the spinner and buttons, is the anchor.
+    // The footer can move toward the bottom in short windows before scrolling is needed.
+    private enum StatusGeometry {
+        static func minimumHeight(_ sizes: [CGSize]) -> CGFloat {
+            sizes.reduce(CGFloat.zero) { $0 + $1.height } + 14 + 8
+        }
+
+        static func tops(in bounds: CGRect, sizes s: [CGSize]) -> [CGFloat] {
+            let lastTextTop = bounds.maxY - s[1].height - s[2].height - 8 - s[3].height
+            let textTop = min(max(bounds.midY - s[1].height / 2, bounds.minY + s[0].height + 14), lastTextTop)
+            let indicatorTop = textTop + s[1].height
+            let footerTop = max(indicatorTop + s[2].height + 8, bounds.maxY - 72 - s[3].height)
+            return [textTop - 14 - s[0].height, textTop, indicatorTop, footerTop]
+        }
+    }
+
+    private struct StatusLayout: Layout {
+        private func sizes(_ subviews: Subviews, width: CGFloat) -> [CGSize] {
+            let fit = ProposedViewSize(width: width, height: nil)
+            return subviews.map { $0.sizeThatFits(fit) }
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+                ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+            let s = sizes(subviews, width: width)
+            let minHeight = StatusGeometry.minimumHeight(s)
+            let height = proposal.height.flatMap { $0.isFinite ? $0 : nil } ?? minHeight
+            return CGSize(width: width, height: max(height, minHeight))
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let s = sizes(subviews, width: bounds.width)
+            let tops = StatusGeometry.tops(in: bounds, sizes: s)
+            let fit = ProposedViewSize(width: bounds.width, height: nil)
+            for (row, top) in zip(subviews, tops) {
+                row.place(at: CGPoint(x: bounds.midX, y: top), anchor: .top, proposal: fit)
             }
         }
     }

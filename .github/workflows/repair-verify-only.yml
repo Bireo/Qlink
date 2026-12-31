@@ -327,7 +327,16 @@ jobs:
           cases = [c for p in paths for c in ET.parse(p).getroot().iter("testcase")]
           identities = {(c.get("classname"), c.get("name")) for c in cases}
           assert len(cases) == len(identities), "Duplicate JUnit case identifiers"
-          assert len(cases) == 118, f"Expected 118 frozen Android unit tests, got {len(cases)}"
+          audio_cases = {name for cls, name in identities if cls == "io.qlink.viewer.PcmPlaybackOwnershipTest"}
+          assert audio_cases == {
+              "shortWritesAdvanceByAcceptedShortsAndZeroPreservesOffset",
+              "retireDuringWriteDoesNotWaitForOrDisposeFromCaller",
+              "resetCancelsOldTailAndDisposesBeforeNewSink",
+              "deadSinkAfterPartialTransferNeverReplaysAcceptedAudio",
+              "zeroProgressNeitherStartsPlaybackNorHoldsFailedTrackForever",
+              "malformedFramesCannotPrimeOrReachHardware",
+          }, f"Missing or unexpected audio cases: {audio_cases}"
+          assert len(cases) == 124 and len(cases) - len(audio_cases) == 118, f"Expected 118 frozen plus 6 audio tests, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
@@ -408,6 +417,7 @@ jobs:
           python3 -B mobile/ios/Tests/apple_candidate_contracts.py
           python3 -B mobile/ios/Tests/mic_generation_contracts.py
           python3 -B mobile/ios/Tests/apple_media_clock_contracts.py
+          python3 -B mobile/ios/Tests/apple_audio_ring_contracts.py
           python3 -B mobile/ios/Tests/check_update_release_trust.py
       - name: Core linking and actual unsigned iPhone/iPad SDK compile
         shell: bash
@@ -473,19 +483,22 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
+      - name: VideoToolbox setup and bounded retry policy fixture
+        run: python3 -B apps/macos/Tests/check_vt_setup.py
       - name: Scoped file authorization on the native macOS filesystem
         shell: bash
         run: |
           set -euo pipefail
           for selector in scoped_file::tests:: file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation; do
             expected=11
-            args=()
+            # Keep the array nonempty for macOS system Bash with nounset.
+            args=(--test-threads=1)
             if [[ "$selector" == file_transfer::* ]]; then expected=1; args+=(--exact); fi
             output="$(cargo test --locked -p qlink-tools --lib "$selector" -- --list "${args[@]}")"
             printf '%s\n' "$output"
             count="$(grep -Ec '^.+: test$' <<< "$output")"
             test "$count" = "$expected"
-            cargo test --locked -p qlink-tools --lib "$selector" -- --test-threads=1 "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
+            cargo test --locked -p qlink-tools --lib "$selector" -- "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
             grep -Eq "^test result: ok\. $expected passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/qlink-scoped-$expected.log"
           done
       - name: Link universal native core and compile application and test target
