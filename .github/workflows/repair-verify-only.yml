@@ -94,7 +94,9 @@ jobs:
           }
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
           Invoke-ReviewedRustTests qlink-proto lib "" 22
-          Invoke-ReviewedRustTests qlink-media lib "" 178
+          Invoke-ReviewedRustTests qlink-media lib "" 180
+          Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 4
+          Invoke-ReviewedRustTests qlink-media "test:repair_accounting" "" 4
           Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
           Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 7
           Invoke-ReviewedRustTests qlink-hub lib "update_tests::legacy_" 2
@@ -164,6 +166,8 @@ jobs:
 
           # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
           # production service, real devices, shell commands or broadcast are exercised.
+          Invoke-ReviewedRustTests qlink-mobile-ffi lib "startup::tests::" 6
+          Invoke-ReviewedRustTests qlink-mobile-ffi lib "startup_e2e::loopback_first_output_obeys_one_real_deadline_at_the_c_abi" 1 -Exact
           $ffiTests = @(
             "transport_mailbox_retires_every_ephemeral_input_without_replay",
             "pty_request_tickets_preserve_caller_order_and_reject_legacy_interference",
@@ -222,6 +226,8 @@ jobs:
           }
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::interaction_backlog_keeps_click_position_and_drag_sequence" 1 -Exact
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "capture_progress::tests::" 6
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::c1_c2_host_status_metadata_and_black_frame_backoff" 1 -Exact
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 13
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 11
           # Phase4 local timing/ownership fixtures. Do not run GPU-required tests on cloud.
