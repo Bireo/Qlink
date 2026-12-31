@@ -1440,7 +1440,8 @@ impl GdiCapturer {
     }
 
     /// Fast strided check returning `true` if sampled BGRA pixels are completely black (R=G=B=0).
-    /// Used by the all-path black-frame watchdog to detect dead GDI BitBlt / Winlogon access loss.
+    /// A black image is valid content and cannot establish capture failure.
+    #[cfg(test)]
     pub fn is_bgra_all_black(bytes: &[u8]) -> bool {
         if bytes.len() < 4 {
             return false;

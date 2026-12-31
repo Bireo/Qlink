@@ -11,6 +11,8 @@ mod capture;
 #[cfg(windows)]
 mod audio_registry;
 mod capture_registry;
+#[cfg(any(windows, test))]
+mod capture_progress;
 mod host_status_truth;
 #[cfg(windows)]
 mod low_rendition_gate;
@@ -329,9 +331,9 @@ fn is_winlogon_access_denied(err_text: &str) -> bool {
         || lower.contains("拒绝访问")
 }
 
-/// Exponential backoff duration (`1s -> 2s -> 5s`) for all-path black-frame recovery watchdog.
-/// Removes the legacy `recoveries < 3` hard cap so prolonged desktop/DWM stalls always recover.
-fn black_frame_backoff_duration(recovery_attempt: u32) -> Duration {
+/// Retry delay for a producer that has stopped publishing encoded frames.
+#[cfg(any(windows, test))]
+fn output_retry_delay(recovery_attempt: u32) -> Duration {
     match recovery_attempt {
         0 | 1 => Duration::from_secs(1),
         2 => Duration::from_secs(2),
@@ -4421,29 +4423,9 @@ async fn serve_peer(
                         // to WinSta0\Default) and send fresh IDR so lock screen appears in <300ms!
                         reload_capture_flag.store(true, Ordering::Release);
                         force_idr_flag.store(true, Ordering::Release);
-                        if !now_locked {
-                            // Unlock transition (Winlogon -> Default): two-stage verification at
-                            // 300ms + 900ms so any zombie black-screen surface after DWM desktop
-                            // teardown is caught and rebuilt immediately!
-                            let rc_flag = reload_capture_flag.clone();
-                            let idr_flag = force_idr_flag.clone();
-                            let idr_bytes_ref = producer_ctrl.last_idr_bytes.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                                rc_flag.store(true, Ordering::Release);
-                                idr_flag.store(true, Ordering::Release);
-                                tokio::time::sleep(Duration::from_millis(600)).await;
-                                let idr_sz = idr_bytes_ref.load(Ordering::Acquire);
-                                if idr_sz == 0 || idr_sz <= 4_096 {
-                                    tracing::warn!(
-                                        idr_bytes = idr_sz,
-                                        "Post-unlock 900ms stage-2 check detected tiny/missing IDR; forcing second capture reload"
-                                    );
-                                    rc_flag.store(true, Ordering::Release);
-                                    idr_flag.store(true, Ordering::Release);
-                                }
-                            });
-                        }
+                        // One scoped rebind is sufficient. The producer owns liveness
+                        // checks, including probes after an unlock. Delayed detached
+                        // tasks could otherwise reload a different, healthy display.
                         let st_now = stream_state_rx.borrow().clone();
                         let hs = build_host_status(&st_now, &producer_ctrl);
                         last_capture_blocked_reason = hs.capture_blocked_reason.clone();
@@ -9980,8 +9962,7 @@ fn run_win_capture_encode_loop(
     let mut last_gdi_res_check = Instant::now();
     let mut last_topo_check = Instant::now();
     let mut wgc_zero_frame_retries: u32 = 0;
-    let mut black_idr_since: Option<Instant> = None;
-    let mut black_recoveries: u32 = 0;
+    let mut output_watch = capture_progress::OutputWatchdog::default();
     let mut force_dxgi_reload = false;
     let mut wgc_static_gate = StaticDesktopGate::default();
     let mut last_republish_at = Instant::now() - Duration::from_secs(2);
@@ -10114,10 +10095,12 @@ fn run_win_capture_encode_loop(
     let mut baseline_frame_seq = frame_seq.load(Ordering::Acquire);
     while !stop.load(Ordering::Relaxed) {
         let has_direct_subscribers = capture_reg.has_subscribers(disp_key, tier);
+        let mut monitor_output = false;
         if has_direct_subscribers {
             empty_since = None;
         } else {
             first_frame_wd.reset();
+            output_watch = capture_progress::OutputWatchdog::default();
             hdr_vram_disabled = false;
             dxgi_retry_interval = Duration::from_secs(3);
             ctrl.first_frame_diagnostic.clear();
@@ -10151,9 +10134,14 @@ fn run_win_capture_encode_loop(
                     }
                 }
             }
-            let lock_or_desktop_blocked =
-                (system_ops::is_workstation_locked() && !service_win::is_running_as_system())
-                    || current_desktop_blocked_reason() == "winlogon_requires_service";
+            let service_required =
+                system_ops::is_workstation_locked() && !service_win::is_running_as_system();
+            let service_block_reported = current_desktop_blocked_reason() == "winlogon_requires_service";
+            if service_required && !service_block_reported {
+                set_desktop_blocked_reason("winlogon_requires_service");
+            }
+            let lock_or_desktop_blocked = service_required || service_block_reported;
+            monitor_output = first_frame_wd.first_valid_frame_emitted && !lock_or_desktop_blocked;
             match first_frame_wd.poll(Instant::now(), true, lock_or_desktop_blocked) {
                 FirstFrameWatchdogAction::None | FirstFrameWatchdogAction::ClearBlockedReason => {}
                 FirstFrameWatchdogAction::TriggerPhysicalGdiSwFallback => {
@@ -10178,9 +10166,9 @@ fn run_win_capture_encode_loop(
                         target_display.store(phys_disp, Ordering::Relaxed);
                         capturer = new_cap;
                         capturer_opened_at = Instant::now();
+                        output_watch.rearm();
                         capturer_delivered_real_frame = false;
                         wgc_zero_frame_retries = 0;
-                        black_idr_since = None;
                         wgc_static_gate.reset();
                         last_idr_bytes.store(0, Ordering::Release);
                         headroom_fps_cap.store(0, Ordering::Release);
@@ -10295,12 +10283,15 @@ fn run_win_capture_encode_loop(
             // switching onto a broken virtual display auto-recovers back to physical primary
             // instead of stalling forever, while healthy displays immediately get HW/zero-copy.
             first_frame_wd.reset_for_display_switch();
+            monitor_output = false;
+            output_watch = capture_progress::OutputWatchdog::default();
             ctrl.first_frame_diagnostic.clear();
             baseline_frame_seq = frame_seq.load(Ordering::Acquire);
             hdr_vram_disabled = false;
             dxgi_retry_interval = Duration::from_secs(3);
         } else if explicit_reload {
             first_frame_wd.clear_sw_fallback();
+            output_watch.rearm();
             hdr_vram_disabled = false;
             dxgi_retry_interval = Duration::from_secs(3);
         }
@@ -10366,6 +10357,7 @@ fn run_win_capture_encode_loop(
                 active_disp = want_disp;
                 capturer = fresh_cap;
                 capturer_opened_at = Instant::now();
+                output_watch.rearm();
                 capturer_delivered_real_frame = false;
                 update_capture_label(&capturer);
                 cur_rect = capturer.rect();
@@ -10552,9 +10544,9 @@ fn run_win_capture_encode_loop(
 
         if capturer_replaced {
             capturer_opened_at = Instant::now();
+            output_watch.rearm();
             capturer_delivered_real_frame = false;
             wgc_zero_frame_retries = 0;
-            black_idr_since = None;
             wgc_static_gate.reset();
             last_idr_bytes.store(0, Ordering::Release);
             headroom_fps_cap.store(0, Ordering::Release);
@@ -10978,6 +10970,33 @@ fn run_win_capture_encode_loop(
             last_damage_at.elapsed(),
             route_is_metered,
         );
+        // Never treat an IDR size, pixel color, quiet desktop or a lock
+        // transition as an encoder failure. Poll once per producer.
+        match output_watch.poll(
+            Instant::now(),
+            monitor_output,
+            frame_seq.load(Ordering::Acquire),
+            keepalive_iv.max(frame_interval),
+        ) {
+            capture_progress::Action::None => {}
+            capture_progress::Action::RequestIdr => {
+                force_idr.store(true, Ordering::Release);
+            }
+            capture_progress::Action::Reload(attempt) => {
+                tracing::warn!(
+                    display = active_disp,
+                    capture = capturer.mode_label(),
+                    attempt,
+                    "No encoded progress after a fresh submission and IDR probe"
+                );
+                if matches!(capturer, capture::WinCapturer::Wgc(_)) && attempt >= 2 {
+                    force_dxgi_reload = true;
+                }
+                reload_capture.store(true, Ordering::Release);
+                force_idr.store(true, Ordering::Release);
+                continue;
+            }
+        }
         let wait_ms = if capturer.is_gdi() {
             let delay = cadence.delay(Instant::now());
             if !delay.is_zero() {
@@ -11100,56 +11119,9 @@ fn run_win_capture_encode_loop(
                     let cur_delta_bytes = delta_frame_bytes.load(Ordering::Acquire);
                     let cur_idr_bytes = last_idr_bytes.load(Ordering::Acquire);
 
-                    // All-Path Black-Frame Watchdog (WGC + DXGI):
-                    // A real desktop IDR compresses to >=15KB, whereas a zombie all-black #000000
-                    // surface compresses its IDR to <=4KB. Uses exponential backoff (1s -> 2s -> 5s)
-                    // with NO `recoveries < 3` hard cap so prolonged Winlogon/DWM stalls always heal.
-                    let locked_now = system_ops::is_workstation_locked();
-                    if (!locked_now || service_win::is_running_as_system())
-                        && capturer_opened_at.elapsed() >= Duration::from_millis(900)
-                        && cur_idr_bytes > 0
-                        && cur_idr_bytes <= 4_096
-                        && cur_delta_bytes <= 512
-                    {
-                        let since = *black_idr_since.get_or_insert(now);
-                        let backoff = black_frame_backoff_duration(black_recoveries);
-                        if since.elapsed() >= backoff {
-                            black_recoveries = black_recoveries.saturating_add(1);
-                            black_idr_since = None;
-                            tracing::warn!(
-                                capture = capturer.mode_label(),
-                                idr_bytes = cur_idr_bytes,
-                                delta_bytes = cur_delta_bytes,
-                                recovery_attempt = black_recoveries,
-                                backoff_ms = backoff.as_millis() as u64,
-                                "All-path black-frame watchdog detected tiny IDR (<=4KB); refreshing InputDesktop & rebuilding capturer+encoder"
-                            );
-                            if let Some(binding) = input_desktop.as_mut() {
-                                let _ = binding.refresh();
-                            } else {
-                                input_desktop = desktop::InputDesktop::new().ok();
-                            }
-                            if matches!(capturer, capture::WinCapturer::Wgc(_)) && black_recoveries >= 2 {
-                                force_dxgi_reload = true;
-                            }
-                            reload_capture.store(true, Ordering::Release);
-                            force_idr.store(true, Ordering::Release);
-                            continue;
-                        }
-                    } else if locked_now
-                        && !service_win::is_running_as_system()
-                        && cur_idr_bytes > 0
-                        && cur_idr_bytes <= 4_096
-                    {
-                        set_desktop_blocked_reason("winlogon_requires_service");
-                    } else {
-                        black_idr_since = None;
-                        if cur_idr_bytes > 8_000 {
-                            black_recoveries = 0;
-                            set_desktop_blocked_reason("");
-                        }
-                    }
-
+                    // Sizes inform static-content pacing only. Even a normal desktop
+                    // can compress to a few hundred bytes.
+                    output_watch.submitted(now);
                     let has_pending_ltr = pending_ltr_invalidate
                         .lock()
                         .is_ok_and(|q| !q.is_empty());
@@ -11274,6 +11246,7 @@ fn run_win_capture_encode_loop(
                             rate_limiter.record_emitted_with_interval(now, republish_pace);
                             cadence.started(capture_started, republish_pace);
                             last_emit = now;
+                            output_watch.submitted(now);
                             last_republish_at = now;
                         }
                     }
@@ -11296,19 +11269,10 @@ fn run_win_capture_encode_loop(
                             continue;
                         }
                     }
-                    // Post-Modeset Dead-Capture Watchdog (both DXGI and WGC):
-                    // 1. If 0 real frames arrived within 1.2s of open -> recover backend.
-                    // 2. Even if 1 transitional modeset frame arrived (`capturer_delivered_real_frame`),
-                    //    if we are within 5s of open AND `last_damage_at` has been frozen >=1.8s on a
-                    //    freshly reopened capturer -> force reopen once (kills the 28s `sr:off` freeze!).
-                    let post_modeset_stuck = matches!(capturer, capture::WinCapturer::Wgc(_))
-                        && capturer_opened_at.elapsed() >= Duration::from_millis(1800)
-                        && capturer_opened_at.elapsed() <= Duration::from_millis(5000)
-                        && last_damage_at.elapsed() >= Duration::from_millis(1800)
-                        && wgc_zero_frame_retries == 0;
-                    if (!capturer_delivered_real_frame
-                        && capturer_opened_at.elapsed() >= Duration::from_millis(1200))
-                        || post_modeset_stuck
+                    // A quiet desktop after a valid first frame is expected.
+                    // Topology failures above and zero frames on open remain distinct.
+                    if !capturer_delivered_real_frame
+                        && capturer_opened_at.elapsed() >= Duration::from_millis(1200)
                     {
                         let was_wgc = matches!(capturer, capture::WinCapturer::Wgc(_));
                         tracing::warn!(
@@ -11351,6 +11315,7 @@ fn run_win_capture_encode_loop(
                         if let Ok(new_cap) = recovered {
                             capturer = new_cap;
                             capturer_opened_at = Instant::now();
+                            output_watch.rearm();
                             capturer_delivered_real_frame = false;
                             headroom_fps_cap.store(0, Ordering::Release);
                             user_fps_epoch.fetch_add(1, Ordering::Release);
@@ -11502,6 +11467,7 @@ fn run_win_capture_encode_loop(
                                 rate_limiter.record_emitted_with_interval(now, republish_pace);
                                 cadence.started(capture_started, republish_pace);
                                 last_emit = now;
+                                output_watch.submitted(now);
                                 last_republish_at = now;
                             }
                         }
@@ -11543,6 +11509,7 @@ fn run_win_capture_encode_loop(
                     if let Some(new_cap) = reopened {
                         capturer = new_cap;
                         capturer_opened_at = Instant::now();
+                        output_watch.rearm();
                         capturer_delivered_real_frame = false;
                         update_capture_label(&capturer);
                         cur_rect = capturer.rect();
@@ -11617,7 +11584,6 @@ fn run_win_capture_encode_loop(
         // FALLBACK PATH: GDI (UAC / RDP / Winlogon / headless) or single-thread fallback
         // =========================================================================
         let mut used_vram_path = false;
-        let mut gdi_frame_all_black = false;
         let mut drop_fallback_gpu = false;
         let captured = match (&mut capturer, fallback_gpu.as_ref()) {
             (capture::WinCapturer::Gdi(gdi), Some(gpu)) => {
@@ -11628,7 +11594,6 @@ fn run_win_capture_encode_loop(
                 // runaway from 15.6 Mbps @ 60fps down to <0.15 Mbps keepalive!)
                 match gdi.capture_slice_if_changed() {
                     Ok(Some(slice)) => {
-                        gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(slice);
                         if gpu.upload_desktop_bgra(slice, gdi_stride).is_ok() {
                             used_vram_path = true;
                             true
@@ -11659,7 +11624,6 @@ fn run_win_capture_encode_loop(
                             // directly into CPU `last_frame` so lock screen NEVER hangs 0 frames!
                             gdi.reset_frame_hash();
                             if let Ok(f) = gdi.capture() {
-                                gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                                 last_frame = Some(f);
                                 drop_fallback_gpu = true;
                                 used_vram_path = false;
@@ -11671,7 +11635,6 @@ fn run_win_capture_encode_loop(
                     }
                     Err(_) => {
                         if let Ok(f) = gdi.capture() {
-                            gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                             last_frame = Some(f);
                             true
                         } else {
@@ -11688,7 +11651,6 @@ fn run_win_capture_encode_loop(
                 // fallback): avoid burning full-FPS CPU SW encode when screen pixels are unchanged.
                 match gdi.capture_slice_if_changed() {
                     Ok(Some(slice)) => {
-                        gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(slice);
                         last_frame = Some(capture::CapturedFrame {
                             width: gdi_w,
                             height: gdi_h,
@@ -11703,8 +11665,6 @@ fn run_win_capture_encode_loop(
                         } else {
                             gdi.reset_frame_hash();
                             if let Ok(f) = gdi.capture() {
-                                gdi_frame_all_black =
-                                    capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                                 last_frame = Some(f);
                                 true
                             } else {
@@ -11714,7 +11674,6 @@ fn run_win_capture_encode_loop(
                     }
                     Err(_) => {
                         if let Ok(f) = gdi.capture() {
-                            gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                             last_frame = Some(f);
                             true
                         } else {
@@ -11725,7 +11684,6 @@ fn run_win_capture_encode_loop(
             }
             _ => match capturer.acquire_next(wait_ms) {
                 Ok(Some(f)) => {
-                    gdi_frame_all_black = capture::GdiCapturer::is_bgra_all_black(&f.bgra);
                     last_frame = Some(f);
                     true
                 }
@@ -11733,8 +11691,6 @@ fn run_win_capture_encode_loop(
                     if last_frame.is_none() {
                         if let Ok(mut gdi) = capture::GdiCapturer::open_display(active_disp) {
                             if let Ok(seed) = gdi.capture() {
-                                gdi_frame_all_black =
-                                    capture::GdiCapturer::is_bgra_all_black(&seed.bgra);
                                 last_frame = Some(seed);
                                 true
                             } else {
@@ -11834,47 +11790,10 @@ fn run_win_capture_encode_loop(
             }
         }
 
-        // All-path black-frame & Winlogon access-denied watchdog for GDI / fallback capture:
-        // When `black_idr_since` is already armed, consecutive identical black frames return
-        // `Ok(None)` (`captured == false`) from hash-dedup; still evaluate the backoff timer
-        // unconditionally so recovery fires on time without waiting for `keepalive_iv`.
         let locked_now = system_ops::is_workstation_locked();
-        if captured && !gdi_frame_all_black {
-            black_idr_since = None;
-            black_recoveries = 0;
-            if !first_frame_wd.diagnostic_reported {
-                set_desktop_blocked_reason("");
-            }
-        } else if (captured && gdi_frame_all_black) || black_idr_since.is_some() {
-            if locked_now && !service_win::is_running_as_system() {
-                set_desktop_blocked_reason("winlogon_requires_service");
-                black_idr_since = None;
-            } else {
-                let now = Instant::now();
-                let since = *black_idr_since.get_or_insert(now);
-                let backoff = black_frame_backoff_duration(black_recoveries);
-                if since.elapsed() >= backoff {
-                    black_recoveries = black_recoveries.saturating_add(1);
-                    black_idr_since = None;
-                    tracing::warn!(
-                        capture = capturer.mode_label(),
-                        locked = locked_now,
-                        recovery_attempt = black_recoveries,
-                        backoff_ms = backoff.as_millis() as u64,
-                        "GDI/fallback black-frame watchdog sampled all-zero pixels; refreshing InputDesktop & rebuilding capturer"
-                    );
-                    if let Some(binding) = input_desktop.as_mut() {
-                        let _ = binding.refresh();
-                    } else {
-                        input_desktop = desktop::InputDesktop::new().ok();
-                    }
-                    reload_capture.store(true, Ordering::Release);
-                    force_idr.store(true, Ordering::Release);
-                    continue;
-                }
-            }
+        if captured && !locked_now && !first_frame_wd.diagnostic_reported {
+            set_desktop_blocked_reason("");
         }
-
         let capture_done = Instant::now();
         let cap_delta_10us = qlink_proto::media::us_to_10us(
             capture_done.saturating_duration_since(capture_started).as_micros() as u64,
@@ -12017,6 +11936,7 @@ fn run_win_capture_encode_loop(
             res
         };
 
+        output_watch.submitted(encode_started);
         match encode_res {
             Ok(packets) => {
                 let completed_at = Instant::now();
@@ -12060,37 +11980,6 @@ fn run_win_capture_encode_loop(
                     last_emit = completed_at;
                     consecutive_encode_errors = 0;
                     consecutive_empty_zero_copy = 0;
-                    // Also check encoded IDR size for GDI all-path black-frame watchdog:
-                    let cur_idr_sz = last_idr_bytes.load(Ordering::Acquire);
-                    if (!locked_now || service_win::is_running_as_system())
-                        && capturer_opened_at.elapsed() >= Duration::from_millis(900)
-                        && cur_idr_sz > 0
-                        && cur_idr_sz <= 4_096
-                        && delta_frame_bytes.load(Ordering::Acquire) <= 512
-                    {
-                        let since = *black_idr_since.get_or_insert(completed_at);
-                        let backoff = black_frame_backoff_duration(black_recoveries);
-                        if since.elapsed() >= backoff {
-                            black_recoveries = black_recoveries.saturating_add(1);
-                            black_idr_since = None;
-                            tracing::warn!(
-                                idr_bytes = cur_idr_sz,
-                                recovery_attempt = black_recoveries,
-                                "GDI/fallback encoded tiny IDR (<=4KB); refreshing InputDesktop & rebuilding capturer+encoder"
-                            );
-                            if let Some(binding) = input_desktop.as_mut() {
-                                let _ = binding.refresh();
-                            } else {
-                                input_desktop = desktop::InputDesktop::new().ok();
-                            }
-                            reload_capture.store(true, Ordering::Release);
-                            force_idr.store(true, Ordering::Release);
-                        }
-                    } else if cur_idr_sz > 8_000 {
-                        black_idr_since = None;
-                        black_recoveries = 0;
-                        set_desktop_blocked_reason("");
-                    }
                 } else if used_vram_path && encoder.is_zero_copy() {
                     consecutive_empty_zero_copy = consecutive_empty_zero_copy.saturating_add(1);
                     if consecutive_empty_zero_copy >= 5 {
@@ -14263,12 +14152,12 @@ mod tests {
 
     #[test]
     fn c1_c2_host_status_metadata_and_black_frame_backoff() {
-        // Exponential backoff progression (1s -> 2s -> 5s, no hard cap at 3)
-        assert_eq!(black_frame_backoff_duration(0), Duration::from_secs(1));
-        assert_eq!(black_frame_backoff_duration(1), Duration::from_secs(1));
-        assert_eq!(black_frame_backoff_duration(2), Duration::from_secs(2));
-        assert_eq!(black_frame_backoff_duration(3), Duration::from_secs(5));
-        assert_eq!(black_frame_backoff_duration(10), Duration::from_secs(5));
+        // Delays for an unanswered output probe. The monitor also bounds retries.
+        assert_eq!(output_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(output_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(output_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(output_retry_delay(3), Duration::from_secs(5));
+        assert_eq!(output_retry_delay(10), Duration::from_secs(5));
 
         // Access-denied detection for Winlogon
         assert!(is_winlogon_access_denied("OpenInputDesktop failed: Access is denied. (0x80070005)"));
