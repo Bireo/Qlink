@@ -544,6 +544,15 @@ struct NetworkSignalBarsView: View {
     }
 }
 
+// Use only space that is neither visible chrome nor a hardware safe inset.
+enum WaitingStatusGeometry {
+    static func centerShift(trailingReserve: CGFloat, bottomReserve: CGFloat,
+                            safeTrailing: CGFloat, safeBottom: CGFloat) -> CGSize {
+        CGSize(width: max(0, trailingReserve - safeTrailing) / 2,
+               height: max(0, bottomReserve - safeBottom) / 2)
+    }
+}
+
 /// Exact Image-2 pure-black connecting overlay with rotating white dual-arc spinner, small Chinese status, & "退出远控" pill.
 struct IOSBlackConnectingOverlay: View {
     let statusText: String
@@ -551,6 +560,7 @@ struct IOSBlackConnectingOverlay: View {
     var showReconnect: Bool = false
     var onReconnect: (() -> Void)? = nil
     var contentInsets = EdgeInsets()
+    var statusCenterShift = CGSize.zero
     let onExit: () -> Void
     @State private var spinning = false
 
@@ -566,7 +576,7 @@ struct IOSBlackConnectingOverlay: View {
     }
 
     private var statusContent: some View {
-        StatusLayout {
+        StatusLayout(statusCenterShift: statusCenterShift) {
             ZStack {
                 if showReconnect {
                     Image(systemName: "wifi.exclamationmark")
@@ -653,6 +663,12 @@ struct IOSBlackConnectingOverlay: View {
             sizes.reduce(CGFloat.zero) { $0 + $1.height } + 14 + 8
         }
 
+        static func visualShift(requested: CGSize, tops: [CGFloat], sizes: [CGSize]) -> CGSize {
+            // In a very short or scrolling viewport retain the existing footer clearance.
+            let spare = max(0, tops[3] - (tops[2] + sizes[2].height + 8))
+            return CGSize(width: requested.width, height: min(requested.height, spare))
+        }
+
         static func tops(in bounds: CGRect, sizes s: [CGSize]) -> [CGFloat] {
             let lastTextTop = bounds.maxY - s[1].height - s[2].height - 8 - s[3].height
             let textTop = min(max(bounds.midY - s[1].height / 2, bounds.minY + s[0].height + 14), lastTextTop)
@@ -663,6 +679,7 @@ struct IOSBlackConnectingOverlay: View {
     }
 
     private struct StatusLayout: Layout {
+        let statusCenterShift: CGSize
         private func sizes(_ subviews: Subviews, width: CGFloat) -> [CGSize] {
             let fit = ProposedViewSize(width: width, height: nil)
             return subviews.map { $0.sizeThatFits(fit) }
@@ -681,8 +698,12 @@ struct IOSBlackConnectingOverlay: View {
             let s = sizes(subviews, width: bounds.width)
             let tops = StatusGeometry.tops(in: bounds, sizes: s)
             let fit = ProposedViewSize(width: bounds.width, height: nil)
-            for (row, top) in zip(subviews, tops) {
-                row.place(at: CGPoint(x: bounds.midX, y: top), anchor: .top, proposal: fit)
+            let shift = StatusGeometry.visualShift(requested: statusCenterShift, tops: tops, sizes: s)
+            for (index, pair) in zip(subviews, tops).enumerated() {
+                // The fourth row contains the buttons. Never move their rendered or hit-test bounds.
+                let dx = index < 3 ? shift.width : 0
+                let dy = index < 3 ? shift.height : 0
+                pair.0.place(at: CGPoint(x: bounds.midX + dx, y: pair.1 + dy), anchor: .top, proposal: fit)
             }
         }
     }
