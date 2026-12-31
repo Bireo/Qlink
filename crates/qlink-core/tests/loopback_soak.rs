@@ -7,6 +7,7 @@ use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -42,6 +43,8 @@ async fn loopback_media_progress() {
     let secs = param("QLINK_SOAK_SECS", 60, 5, 7200);
     let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 12);
     let fps = param("QLINK_SOAK_FPS", 60, 15, 120);
+    // Optional idle tail for an external handle / memory sampler.
+    let drain_secs = param("QLINK_SOAK_DRAIN_SECS", 0, 0, 180);
     let start = Instant::now();
     let (addr, hub) = support::loopback_hub(true, 200).await;
     let url = format!("ws://{}/ws", addr.ws_addr);
@@ -93,6 +96,10 @@ async fn loopback_media_progress() {
         assert_eq!(viewer.path.route, expected);
         assert_eq!(peer.path.route, expected);
         let connected = Instant::now();
+        // The datagram receive task owns the other strong references. Never
+        // keep the session alive with the probe itself.
+        let latency = Arc::downgrade(&viewer.latency_tracker());
+        let local_drops = Arc::downgrade(&viewer.local_drop_counter());
         let run = Duration::from_secs(u64::from(secs));
         let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(fps)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -159,28 +166,50 @@ async fn loopback_media_progress() {
         lost += pending.len() as u32;
         let received = lat.len() as u32;
         assert_eq!(sent, received + lost);
+        let totals = viewer.net_metrics().shard_totals;
+        let close_at = Instant::now();
+        viewer.close();
+        peer.close();
+        drop((viewer, peer));
+        let released = tokio::time::timeout(Duration::from_secs(3), async {
+            while latency.upgrade().is_some() || local_drops.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let release_us = close_at.elapsed().as_micros() as u64;
         let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
             "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
+            "reader_released":released,"reader_release_observed_us":release_us,
+            "last_published_totals":{"confirmed_missing":totals.confirmed_missing,
+                "expired_missing":totals.expired_missing,"unverified":totals.unverified,
+                "unknown_frame_gaps":totals.unknown_frame_gaps},
             "sent":sent,"complete":received,"missing":lost,"verified_bytes":payload_bytes,
             "send_to_complete_us":percentiles(lat),"complete_gap_us":percentiles(gaps)});
         println!("SOAK {row}");
         rows.push(row);
-        viewer.close();
-        peer.close();
-        drop((viewer, peer));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pause = Duration::from_millis(500).saturating_sub(close_at.elapsed());
+        tokio::time::sleep(pause).await;
     }
     host.abort();
     hub.abort();
     let _ = host.await;
     let _ = hub.await;
-    let evidence = json!({"wall_ms":start.elapsed().as_millis() as u64,"sessions":rows});
+    let active_ms = start.elapsed().as_millis() as u64;
+    if drain_secs > 0 {
+        println!("SOAK idle tail {drain_secs}s after all sessions closed");
+        tokio::time::sleep(Duration::from_secs(drain_secs.into())).await;
+    }
+    let evidence = json!({"wall_ms":start.elapsed().as_millis() as u64,"active_ms":active_ms,
+        "drain_secs":drain_secs,"sessions":rows});
     if let Some(dir) = std::env::var_os("QLINK_EVIDENCE_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
         let out = std::path::PathBuf::from(dir).join(format!("soak-{rounds}x{secs}-{fps}fps.json"));
         std::fs::write(out, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
     }
     for r in &rows {
+        assert_eq!(r["reader_released"], true, "receiver retained after close");
         let complete = r["complete"].as_u64().unwrap();
         let sent = r["sent"].as_u64().unwrap();
         assert!(

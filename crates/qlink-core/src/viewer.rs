@@ -4,7 +4,10 @@
 //! (LAN -> Public IPv6 -> IPv4 P2P -> Relay Backup), establishes E2EE mutual-auth QUIC,
 //! reconstructs RS-FEC video frames in 0 RTT, and reports telemetry + IDR requests.
 
+mod reception;
+
 pub use crate::attempt::ViewerConnectAttempt;
+pub use reception::ShardTotals;
 
 use crate::assist::{
     BgpAssistChannel, ASSIST_TYPE_DATAGRAM, ASSIST_TYPE_STATE_HINT,
@@ -249,6 +252,7 @@ pub struct AudioDatagram {
 /// Unified 3-domain viewer network/drop snapshot shared by Desktop HUD & Mobile FFI.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewerNetMetrics {
+    pub shard_totals: ShardTotals,
     pub transport_loss_percent: f32,
     pub fec_unrecoverable_percent: f32,
     pub fec_unrecoverable_frames: u32,
@@ -2731,6 +2735,7 @@ impl ViewerSession {
             let mut rx_bytes_delta: u64 = 0;
             let mut fec_rec: u32 = 0;
             let mut confirmed_fec_lost: u32 = 0;
+            let mut shard_totals = ShardTotals::default();
             // Strictly separated 3-domain telemetry counters (never mix local drops into network loss):
             let mut dependency_drops = 0u32;
             let mut net_dropped_frames: u32 = 0;
@@ -2800,6 +2805,7 @@ impl ViewerSession {
                             delay_grad.observe_packet(send_ts_ms_low, recv_mono_low, Instant::now());
                         }
                         let out = decoder.push_datagram(bytes, Instant::now());
+                        shard_totals.observe(&out);
                         // Phase 2.1 + P4: Immediately dispatch 14B 0x24 R9-gated selective shard NACKs
                         // (and mirror over `0x06` BGP Assist when Direct P2P/4G is degraded so Host
                         // retransmits up to 2x faster on cross-ISP/4G links!).
@@ -2864,6 +2870,7 @@ impl ViewerSession {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         decoder.set_ltr_enabled(viewer_ltr_enabled());
                         let out = decoder.expire(Instant::now());
+                        shard_totals.observe(&out);
                         for nack in out.nack_requests {
                             let encoded = nack.encode();
                             if let Some(ref assist) = dg_assist {
@@ -3043,18 +3050,9 @@ impl ViewerSession {
                             // drops into 13-23% synthetic N/30 transport loss during low-FPS stalls!).
                             let total_frames_1s = sum_frames.saturating_add(sum_net_drop);
                             let total_dl_shards_1s = sum_rx_shards.saturating_add(sum_lost_shards);
-                            // Require >= 40 shards/s before reporting shard-ratio loss so static
-                            // desktop keepalives (10-15 shards/s) never amplify 1-2 reordered
-                            // shards into fake 8%-18.2% loss spikes!
-                            let transport_loss_percent = if total_dl_shards_1s >= 40 {
-                                ((sum_lost_shards as f32 / total_dl_shards_1s as f32) * 100.0)
-                                    .clamp(0.0, 100.0)
-                            } else if sum_net_drop > 0 && total_dl_shards_1s >= 10 {
-                                ((sum_lost_shards as f32 / total_dl_shards_1s as f32) * 100.0)
-                                    .clamp(0.0, 100.0)
-                            } else {
-                                0.0
-                            };
+                            let transport_loss_percent = reception::shard_loss_percent(
+                                sum_lost_shards, total_dl_shards_1s, sum_net_drop,
+                            );
                             let fec_unrecoverable_percent = if sum_net_drop == 0 || total_frames_1s == 0 {
                                 0.0
                             } else {
@@ -3085,6 +3083,7 @@ impl ViewerSession {
                             let total_dl_shards = total_dl_shards_1s;
                             if let Ok(mut nm) = dg_net_metrics.lock() {
                                 *nm = ViewerNetMetrics {
+                                    shard_totals,
                                     transport_loss_percent,
                                     fec_unrecoverable_percent,
                                     fec_unrecoverable_frames: net_dropped_frames,
@@ -4320,6 +4319,8 @@ impl ViewerSession {
 
         let dg_conn = conn.clone();
         let fb_tx = out_tx.clone();
+        let net_metrics = Arc::new(Mutex::new(ViewerNetMetrics::default()));
+        let dg_net_metrics = net_metrics.clone();
         let dg_latency = latency.clone();
         tokio::spawn(async move {
             let mut decoder = FecDecoder::new();
@@ -4330,6 +4331,8 @@ impl ViewerSession {
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             let mut last_idr_req = Instant::now();
             let mut last_frame_id: u32 = 0;
+            let mut shard_totals = ShardTotals::default();
+            let mut published_totals = ShardTotals::default();
 
             let _ = fb_tx.try_send(ControlMessage {
                 seq: 0,
@@ -4353,6 +4356,7 @@ impl ViewerSession {
                             continue;
                         }
                         let out = decoder.push_datagram(bytes, Instant::now());
+                        shard_totals.observe(&out);
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
@@ -4394,6 +4398,15 @@ impl ViewerSession {
                         decoder.set_rtt_ms(dg_conn.rtt().as_secs_f64() * 1000.0);
                         decoder.set_ltr_enabled(viewer_ltr_enabled());
                         let out = decoder.expire(Instant::now());
+                        shard_totals.observe(&out);
+                        // This direct-LAN path has no periodic feedback sender.
+                        // Publish changed totals on the timer, never lock per packet.
+                        if published_totals != shard_totals {
+                            if let Ok(mut nm) = dg_net_metrics.lock() {
+                                nm.shard_totals = shard_totals;
+                                published_totals = shard_totals;
+                            }
+                        }
                         for nack in out.nack_requests {
                             let _ = dg_conn.send_datagram(nack.encode());
                         }
@@ -4455,7 +4468,7 @@ impl ViewerSession {
             video_rx,
             audio_rx,
             latency,
-            net_metrics: Arc::new(Mutex::new(ViewerNetMetrics::default())),
+            net_metrics,
             _attempt: None,
             external_local_drops: Arc::new(AtomicU32::new(0)),
             thermal_level: Arc::new(AtomicU32::new(0)),

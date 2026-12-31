@@ -102,6 +102,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 7
           Invoke-ReviewedRustTests qlink-hub lib "update_tests::legacy_" 2
           Invoke-ReviewedRustTests qlink-core lib "host::handover_tests::" 3
+          Invoke-ReviewedRustTests qlink-core lib "viewer::reception::tests::" 2
           Invoke-ReviewedRustTests qlink-core lib "host::relay_negotiation_tests::host_registries_share_live_sessions_and_release_idle_identities" 1 -Exact
 
           # Exact, reviewed Phase2 transport/security tests. These use pure state
