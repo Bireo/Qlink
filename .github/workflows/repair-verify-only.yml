@@ -356,7 +356,9 @@ jobs:
               "softwareAndSecureCodecsNeverBecomeHardwareByVendorName",
               "knownSlowDisplayNeverRoundedUpToSixty",
           }, f"Missing or unexpected codec-capabilities cases: {codec_caps_cases}"
-          assert len(cases) == 130 and len(cases) - len(audio_cases) - len(codec_caps_cases) == 118, f"Expected 118 frozen plus 6 audio and 6 codec cases, got {len(cases)}"
+          progress_cases = {name for cls, name in identities if cls == "io.qlink.viewer.DownloadProgressDisplayTest"}
+          assert progress_cases == {"incompleteNeverShowsOneHundredPercent", "unknownEmptyAndBoundedProgressKeepTheirSemantics"}, f"Missing progress-display cases: {progress_cases}"
+          assert len(cases) == 132 and len(cases) - len(audio_cases) - len(codec_caps_cases) - len(progress_cases) == 118, f"Expected 118 frozen plus 6 audio, 6 codec and 2 progress cases, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
@@ -561,6 +563,7 @@ jobs:
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testViewerUiConfigToolbarCompletenessAndFourPresets \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testHostUpdateVersionAndUnsolicitedStatusGuards \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testMacThemeResolutionInLightAndDarkSystemAppearance \
             -only-testing:QlinkMacTests/MacFirstFramePresentationTests \
             test-without-building
           xcrun xcresulttool get test-results summary --path "$result" > "$RUNNER_TEMP/qlink-mac-verify-summary.json"
@@ -568,7 +571,7 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               summary = json.load(f)
-          expected = 16 # 5 chosen feature tests + 11 terminal/assist XCTest cases
+          expected = 17 # 6 chosen feature tests + 11 existing XCTest cases
           assert summary.get("totalTestCount") == expected == summary.get("passedTests"), "Missing or unexpectedly filtered macOS tests"
           assert summary.get("failedTests") == 0 and summary.get("skippedTests") == 0, "Failed or skipped macOS tests"
           print(f"macOS actual unit tests: {expected}, 0 failures/skips.")

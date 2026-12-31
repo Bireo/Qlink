@@ -53,21 +53,22 @@ struct MacDevMonitorView: View {
     @ObservedObject private var telemetryStore: QlinkTelemetryStore
     @ObservedObject var hostManager: MacHostManager
     @ObservedObject var account: MacAccountStore
-    let palette: QPalette
+    @Environment(\.colorScheme) private var systemColorScheme
+    private var palette: QPalette {
+        QPalette(isDark: account.themeMode.resolvesDark(systemIsDark: systemColorScheme == .dark))
+    }
     var onClose: (() -> Void)? = nil
 
     init(
         bridge: QlinkBridge,
         hostManager: MacHostManager,
         account: MacAccountStore,
-        palette: QPalette,
         onClose: (() -> Void)? = nil
     ) {
         self.bridge = bridge
         self._telemetryStore = ObservedObject(wrappedValue: bridge.telemetryStore)
         self.hostManager = hostManager
         self.account = account
-        self.palette = palette
         self.onClose = onClose
     }
 

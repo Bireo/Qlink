@@ -63,7 +63,14 @@ sealed class UpdateDownloadState {
         val totalBytes: Long,
     ) : UpdateDownloadState() {
         val progress: Float?
-            get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
+            get() = when {
+                totalBytes <= 0L -> null
+                downloadedBytes <= 0L -> 0f
+                downloadedBytes >= totalBytes -> 1f
+                // A rounded Float can equal 1 even when one or more bytes are missing.
+                else -> (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat()
+                    .coerceAtMost(Math.nextDown(1f))
+            }
     }
     data object Verifying : UpdateDownloadState()
     data class ReadyToInstall(val apkFile: File) : UpdateDownloadState()

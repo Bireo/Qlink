@@ -3068,6 +3068,40 @@ mod tests {
     }
 
     #[test]
+    fn local_gpu_bt709_equal_luma_chroma_updates_across_frames() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let (w, h) = (96usize, 64usize);
+        let gpu = GpuConverter::new_bt709(w as u32, h as u32, w as u32, h as u32, None)?;
+        // These uniform synthetic BGRA colors all round to Y=63 under
+        // limited-range BT.709. A<->B changes Cr only; B<->C changes Cb only.
+        // Reuse one converter and output buffer so a stale plane cannot pass
+        // merely because the luma and output length still look correct.
+        let colors = [
+            ([0u8, 0, 255, 255], [63u8, 102, 240]),
+            ([0, 76, 0, 255], [63, 102, 98]),
+            ([255, 50, 0, 255], [63, 223, 98]),
+        ];
+        let mut nv12 = Vec::new();
+        for (frame, i) in [0usize, 1, 2, 1, 0].into_iter().enumerate() {
+            let (bgra, expected) = colors[i];
+            gpu.convert(&bgra.repeat(w * h), w * 4, &mut nv12)?;
+            assert_eq!(nv12.len(), w * h * 3 / 2);
+            let (y, uv) = nv12.split_at(w * h);
+            for (name, plane, step, code) in [
+                ("Y", y, 1, expected[0]),
+                ("Cb", uv, 2, expected[1]),
+                ("Cr", &uv[1..], 2, expected[2]),
+            ] {
+                for (sample, &value) in plane.iter().step_by(step).enumerate() {
+                    assert!(value.abs_diff(code) <= 3,
+                        "frame {frame} {name}[{sample}]: got {value}, expected {code}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_gpu_bt709_saturated_tiles_match_known_nv12_codes() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         // Local offscreen fixture, no captured pixels. At 1:1 this isolates

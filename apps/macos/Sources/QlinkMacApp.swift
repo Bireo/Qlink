@@ -66,11 +66,7 @@ private struct MacRootView: View {
     @State private var splashProgress: Double = 0.25
 
     private var resolvedIsDark: Bool {
-        switch account.themeMode {
-        case .light: return false
-        case .dark: return true
-        case .system: return systemColorScheme == .dark
-        }
+        account.themeMode.resolvesDark(systemIsDark: systemColorScheme == .dark)
     }
 
     private var preferredScheme: ColorScheme? {
@@ -164,7 +160,7 @@ private struct MacRootView: View {
                 forceRelay: false
             )
         case .devMonitor:
-            MacDevMonitorView(bridge: bridge, hostManager: hostManager, account: account, palette: palette)
+            MacDevMonitorView(bridge: bridge, hostManager: hostManager, account: account)
         case .remoteCapsule:
             MacRemoteWindowView(
                 bridge: bridge,
@@ -381,12 +377,10 @@ struct QlinkMacApp: App {
         .defaultSize(width: 860, height: 560)
 
         WindowGroup("Qlink 开发者监测台", id: "dev-monitor") {
-            let palette = QPalette(isDark: coordinator.account.themeMode == .dark)
             MacDevMonitorView(
                 bridge: coordinator.bridge,
                 hostManager: coordinator.hostManager,
-                account: coordinator.account,
-                palette: palette
+                account: coordinator.account
             )
         }
         .defaultSize(width: 900, height: 600)
