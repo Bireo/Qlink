@@ -238,7 +238,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:security
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test scripts/directory-request-epoch.test.mjs scripts/control-directory-eligibility.test.mjs
+          node --test scripts/directory-request-epoch.test.mjs scripts/control-directory-eligibility.test.mjs scripts/serial-poll.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

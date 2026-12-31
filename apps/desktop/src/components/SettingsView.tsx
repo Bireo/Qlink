@@ -76,7 +76,6 @@ import {
 
 export { DEFAULT_PREFS };
 export type { Prefs, ThemeMode, CloseAction };
-export { AccountSecurityView } from "./AccountSecurityView";
 
 export type SettingsTab = "general" | "control" | "network";
 

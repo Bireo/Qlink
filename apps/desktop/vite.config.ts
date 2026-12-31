@@ -70,8 +70,36 @@ function qlinkSecurityBuildPlugin(): Plugin {
   };
 }
 
+// Validate Rollup's actual import graph. A static re-export can otherwise
+// silently bring a whole route back into the startup or settings bundle.
+function verifyPanelChunks(): Plugin {
+  return {
+    name: "qlink-check-panel-chunks",
+    apply: "build",
+    generateBundle(_, bundle) {
+      const chunks = Object.values(bundle).filter(chunk => chunk.type === "chunk");
+      const panels = ["FileTransferView", "SettingsView", "AccountSecurityView"].map(name => {
+        const item = chunks.find(chunk => chunk.facadeModuleId?.split("\\").join("/").endsWith("/" + name + ".tsx"));
+        if (!item?.isDynamicEntry) this.error(name + " must load on demand");
+        return item.fileName;
+      });
+      for (const root of chunks.filter(item => item.isEntry || panels.includes(item.fileName))) {
+        const visited = new Set<string>([root.fileName]);
+        const dependencies = [...root.imports];
+        for (const file of dependencies) {
+          if (visited.has(file)) continue;
+          if (panels.includes(file)) this.error(root.name + " eagerly imports " + file);
+          visited.add(file);
+          const target = bundle[file];
+          if (target?.type === "chunk") dependencies.push(...target.imports);
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), qlinkSecurityBuildPlugin()],
+  plugins: [react(), qlinkSecurityBuildPlugin(), verifyPanelChunks()],
   clearScreen: false,
   build: {
     sourcemap: false,

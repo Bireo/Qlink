@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import QRCode from "qrcode";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { serialPoll } from "../utils/serialPoll";
 import {
   AccountUser,
   DEFAULT_HUB_HTTP,
@@ -80,8 +80,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [showServerModal, setShowServerModal] = useState(false);
   const [serverDraft, setServerDraft] = useState(hubHttp);
 
-  const [qrId, setQrId] = useState<string | null>(null);
-  const [qrSecret, setQrSecret] = useState<string | null>(null);
+  const [qrGeneration, setQrGeneration] = useState(0);
+  const completeQr = useRef(onSuccess);
+  useLayoutEffect(() => { completeQr.current = onSuccess; }, [onSuccess]);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [qrState, setQrState] = useState<"loading" | "pending" | "scanned" | "expired">("loading");
 
@@ -109,46 +110,56 @@ export const LoginView: React.FC<LoginViewProps> = ({
     return () => clearTimeout(t);
   }, [cooldown]);
 
-  const loadFreshQr = useCallback(async () => {
+  // Keep creation, rendering and polling in the same generation. Switching
+  // servers, refreshing or leaving the view retires every pending callback.
+  const loadFreshQr = () => setQrGeneration(current => current + 1);
+  useLayoutEffect(() => {
+    let active = true;
+    let stop: (() => void) | undefined;
     setQrState("loading");
-    try {
-      const created = await hubQrCreate(hubHttp, hostname || "Windows", "Windows");
-      const dataUrl = await QRCode.toDataURL(created.qr_uri, {
-        width: 176,
-        margin: 1,
-        color: { dark: "#111318", light: "#FFFFFF" },
-      });
-      setQrId(created.qr_id);
-      setQrSecret(created.poll_secret);
-      setQrDataUrl(dataUrl);
-      setQrState("pending");
-    } catch {
-      setQrState("expired");
-    }
-  }, [hubHttp, hostname]);
-
-  useEffect(() => {
-    void loadFreshQr();
-  }, [loadFreshQr]);
-
-  useEffect(() => {
-    if (!qrId || !qrSecret || qrState === "expired" || qrState === "loading") return;
-    const timer = setInterval(async () => {
+    setQrDataUrl(null);
+    async function prepare() {
       try {
-        const st = await hubQrStatus(hubHttp, qrId, qrSecret);
-        if (st.status === "scanned") {
-          setQrState("scanned");
-        } else if (st.status === "expired") {
-          setQrState("expired");
-        } else if (st.status === "confirmed" && st.token && st.user) {
-          onSuccess(st.token, st.user);
-        }
+        const [{ default: qr }, created] = await Promise.all([
+          import("qrcode"),
+          hubQrCreate(hubHttp, hostname || "Windows", "Windows"),
+        ]);
+        if (!active) return;
+        const dataUrl = await qr.toDataURL(created.qr_uri, {
+          width: 176,
+          margin: 1,
+          color: { dark: "#111318", light: "#FFFFFF" },
+        });
+        if (!active) return;
+        setQrDataUrl(dataUrl);
+        setQrState("pending");
+        stop = serialPoll(
+          () => hubQrStatus(hubHttp, created.qr_id, created.poll_secret),
+          st => {
+            if (st.status === "expired") {
+              setQrState("expired");
+              return "stop";
+            }
+            if (st.status === "confirmed" && st.token && st.user) {
+              completeQr.current(st.token, st.user);
+              return "stop";
+            }
+            if (st.status === "scanned") setQrState("scanned");
+            return "again";
+          },
+          1500,
+        );
       } catch {
-        // retry on next tick
+        if (active) setQrState("expired");
       }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [hubHttp, qrId, qrSecret, qrState, onSuccess]);
+    }
+    // A discarded first mount in React's StrictMode should not issue a request.
+    queueMicrotask(() => { if (active) void prepare(); });
+    return () => {
+      active = false;
+      stop?.();
+    };
+  }, [hubHttp, hostname, qrGeneration]);
 
   const switchMode = (next: AuthMode) => {
     setMode(next);
@@ -406,7 +417,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             title="点击二维码刷新"
             onClick={() => {
               if (qrState !== "loading") {
-                void loadFreshQr();
+                loadFreshQr();
                 onToast("正在刷新登录二维码...");
               }
             }}
@@ -417,13 +428,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
             ) : (
               <div className="qr-placeholder">
                 <ArcSpinnerSvg size={22} color="#007AFF" />
-              </div>
-            )}
-
-            {qrState === "loading" && qrDataUrl && (
-              <div className="qr-overlay">
-                <ArcSpinnerSvg size={22} color="#007AFF" />
-                <span>生成二维码...</span>
               </div>
             )}
 
@@ -445,7 +449,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   className="qr-refresh-pill"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void loadFreshQr();
+                    loadFreshQr();
                   }}
                 >
                   点击刷新

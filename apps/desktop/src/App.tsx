@@ -98,18 +98,13 @@ import {
   QlinkUpdateModal,
   QuickLaunchModal,
 } from "./components/DesktopOverlays";
-import { FileTransferView } from "./components/FileTransferView";
 import { LoginView } from "./components/LoginView";
-import {
-  AccountSecurityView,
-  DEFAULT_PREFS,
-  Prefs,
-  SettingsTab,
-  SettingsView,
-} from "./components/SettingsView";
+import type { SettingsTab } from "./components/SettingsView";
 import {
   ActivityNotice,
   AssistAuthMode,
+  DEFAULT_PREFS,
+  type Prefs,
   QuickLaunchItem,
   RecentAssistConnection,
   SavedPartnerFavorite,
@@ -129,6 +124,24 @@ import {
   serializeSafeKeymapJson,
 } from "./utils/security";
 import type { HostLaunchOptions } from "./api/hub";
+
+// Keep login, the device list, drag/drop ownership and the lock screen eager.
+// Panel resources are packaged locally and loaded when that route is entered.
+function lazyPanel<P extends object>(load: () => Promise<React.ComponentType<P>>) {
+  return lazy<React.ComponentType<P>>(async () => {
+    try {
+      return { default: await load() };
+    } catch {
+      return {
+        default: () => <div className="empty-state" role="alert">页面资源加载失败，请重启客户端后再试。</div>,
+      };
+    }
+  });
+}
+
+const FileTransferView = lazyPanel(() => import("./components/FileTransferView").then(m => m.FileTransferView));
+const SettingsView = lazyPanel(() => import("./components/SettingsView").then(m => m.SettingsView));
+const AccountSecurityView = lazyPanel(() => import("./components/AccountSecurityView").then(m => m.AccountSecurityView));
 
 type RouteView =
   | { kind: "device"; deviceId: string }
@@ -2820,25 +2833,27 @@ export default function App() {
                   </div>
                 ) : route.kind === "files" ? (
                   /* ==================== VIEW: DEDICATED SIDEBAR FILE TRANSFER ==================== */
-                  <FileTransferView
-                    devices={devices}
-                    localDeviceId={localInfo?.device_id}
-                    authToken={token}
-                    selectedDeviceId={route.deviceId || fileTransferDeviceId}
-                    onSelectDevice={(id) => {
-                      setFileTransferDeviceId(id);
-                      setRoute(current => current.kind === "files" && current.deviceId !== id
-                        ? { kind: "files", deviceId: id }
-                        : current);
-                    }}
-                    initialRemoteDir={route.initialDir}
-                    prefs={prefs}
-                    dropHover={dropHover}
-                    pendingDrop={pendingDrop}
-                    onConsumePendingDrops={() => setPendingDrop(null)}
-                    onToast={showToast}
-                    onPushNotice={pushNotice}
-                  />
+                  <Suspense fallback={<div className="empty-state" role="status">正在加载…</div>}>
+                    <FileTransferView
+                      devices={devices}
+                      localDeviceId={localInfo?.device_id}
+                      authToken={token}
+                      selectedDeviceId={route.deviceId || fileTransferDeviceId}
+                      onSelectDevice={(id) => {
+                        setFileTransferDeviceId(id);
+                        setRoute(current => current.kind === "files" && current.deviceId !== id
+                          ? { kind: "files", deviceId: id }
+                          : current);
+                      }}
+                      initialRemoteDir={route.initialDir}
+                      prefs={prefs}
+                      dropHover={dropHover}
+                      pendingDrop={pendingDrop}
+                      onConsumePendingDrops={() => setPendingDrop(null)}
+                      onToast={showToast}
+                      onPushNotice={pushNotice}
+                    />
+                  </Suspense>
                 ) : route.kind === "all" ? (
                   /* ==================== VIEW: ALL DEVICES ==================== */
                   <div>
@@ -3566,65 +3581,69 @@ export default function App() {
                 </div>
               ) : route.kind === "account-security" ? (
                 /* ==================== VIEW: ACCOUNT & SECURITY ==================== */
-                <AccountSecurityView
-                  prefs={prefs}
-                  user={user}
-                  token={token}
-                  localInfo={localInfo}
-                  onUpdatePrefs={updatePrefs}
-                  onToggleAllowHost={toggleAllowHost}
-                  onLockNow={() => setIsClientLocked(true)}
-                  onUserUpdated={(updatedUser, nextToken) => {
-                    setUser(updatedUser);
-                    localStorage.setItem("qlink_user_v3", JSON.stringify(updatedUser));
-                    const effToken = nextToken || token;
-                    if (effToken) {
-                      void native
-                        .saveAuthSession(effToken, updatedUser, prefsRef.current.hubHttp)
-                        .catch(() => {});
-                    }
-                    if (nextToken) {
-                      localStorage.setItem("qlink_token_v3", nextToken);
-                      setToken(nextToken);
-                    }
-                  }}
-                  onLoggedOut={() => void handleLogout()}
-                  onRefreshLocal={refreshLocalInfo}
-                  onToast={showToast}
-                />
+                <Suspense fallback={<div className="empty-state" role="status">正在加载…</div>}>
+                  <AccountSecurityView
+                    prefs={prefs}
+                    user={user}
+                    token={token}
+                    localInfo={localInfo}
+                    onUpdatePrefs={updatePrefs}
+                    onToggleAllowHost={toggleAllowHost}
+                    onLockNow={() => setIsClientLocked(true)}
+                    onUserUpdated={(updatedUser, nextToken) => {
+                      setUser(updatedUser);
+                      localStorage.setItem("qlink_user_v3", JSON.stringify(updatedUser));
+                      const effToken = nextToken || token;
+                      if (effToken) {
+                        void native
+                          .saveAuthSession(effToken, updatedUser, prefsRef.current.hubHttp)
+                          .catch(() => {});
+                      }
+                      if (nextToken) {
+                        localStorage.setItem("qlink_token_v3", nextToken);
+                        setToken(nextToken);
+                      }
+                    }}
+                    onLoggedOut={() => void handleLogout()}
+                    onRefreshLocal={refreshLocalInfo}
+                    onToast={showToast}
+                  />
+                </Suspense>
               ) : (
                 /* ==================== VIEW: SETTINGS (3 Clean Tabs) ==================== */
-                <SettingsView
-                  prefs={prefs}
-                  user={user}
-                  token={token}
-                  localInfo={localInfo}
-                  allowPureRelay={allowPureRelay}
-                  allowCfRelay={allowCfRelay}
-                  onAllowPureRelayChanged={setAllowPureRelay}
-                  onAllowCfRelayChanged={setAllowCfRelay}
-                  initialTab={route.kind === "settings" ? route.tab : "general"}
-                  onUpdatePrefs={updatePrefs}
-                  onResetDefaults={() => {
-                    localStorage.removeItem("qlink_prefs_v5");
-                    localStorage.removeItem("qlink_prefs_v4");
-                    prefsRef.current = DEFAULT_PREFS;
-                    setPrefs(DEFAULT_PREFS);
-                    void native.setPreventSleep(DEFAULT_PREFS.preventSleep).catch(() => {});
-                    void native.setCloseAction(DEFAULT_PREFS.closeAction).catch(() => {});
-                    void native.setWindowCompact(false).catch(() => {});
-                    void (async () => {
-                      await native.refreshAssistCode().catch(() => {});
-                      await applyHostPrefs(DEFAULT_PREFS);
-                    })();
-                    showToast("已恢复默认设置并重新同步被控服务");
-                  }}
-                  onRefreshLocal={refreshLocalInfo}
-                  onOpenUpdater={(manifest, currentVersion, autoStart = false) =>
-                    setUpdateDialog({ manifest, currentVersion, autoStart })
-                  }
-                  onToast={showToast}
-                />
+                <Suspense fallback={<div className="empty-state" role="status">正在加载…</div>}>
+                  <SettingsView
+                    prefs={prefs}
+                    user={user}
+                    token={token}
+                    localInfo={localInfo}
+                    allowPureRelay={allowPureRelay}
+                    allowCfRelay={allowCfRelay}
+                    onAllowPureRelayChanged={setAllowPureRelay}
+                    onAllowCfRelayChanged={setAllowCfRelay}
+                    initialTab={route.kind === "settings" ? route.tab : "general"}
+                    onUpdatePrefs={updatePrefs}
+                    onResetDefaults={() => {
+                      localStorage.removeItem("qlink_prefs_v5");
+                      localStorage.removeItem("qlink_prefs_v4");
+                      prefsRef.current = DEFAULT_PREFS;
+                      setPrefs(DEFAULT_PREFS);
+                      void native.setPreventSleep(DEFAULT_PREFS.preventSleep).catch(() => {});
+                      void native.setCloseAction(DEFAULT_PREFS.closeAction).catch(() => {});
+                      void native.setWindowCompact(false).catch(() => {});
+                      void (async () => {
+                        await native.refreshAssistCode().catch(() => {});
+                        await applyHostPrefs(DEFAULT_PREFS);
+                      })();
+                      showToast("已恢复默认设置并重新同步被控服务");
+                    }}
+                    onRefreshLocal={refreshLocalInfo}
+                    onOpenUpdater={(manifest, currentVersion, autoStart = false) =>
+                      setUpdateDialog({ manifest, currentVersion, autoStart })
+                    }
+                    onToast={showToast}
+                  />
+                </Suspense>
               )}
               </div>
             </main>

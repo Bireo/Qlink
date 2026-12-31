@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from "react";
-import QRCode from "qrcode";
 import {
   AnimatedCheckSvg,
   AnimatedCountdownRing,
@@ -154,11 +153,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
       return;
     }
     let cancelled = false;
-    void QRCode.toDataURL(totpUri, {
+    setTotpQrUrl(null);
+    void import("qrcode").then(({ default: qr }) => qr.toDataURL(totpUri, {
       width: 148,
       margin: 1,
       color: { dark: "#111827", light: "#ffffff" },
-    })
+    }))
       .then((url) => {
         if (!cancelled) setTotpQrUrl(url);
       })
