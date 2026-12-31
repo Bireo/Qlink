@@ -3024,6 +3024,58 @@ mod tests {
     }
 
     #[test]
+    fn local_gpu_bt709_patterned_luma_matches_cpu_reference() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        // Intentionally 1:1: different resampling kernels must not be judged as
+        // color errors. The fixture uses only owned synthetic pixels and requires
+        // a D3D11 hardware device (no silent skip if unavailable).
+        let (w, h) = (256u32, 128u32);
+        let gpu = GpuConverter::new_bt709(w, h, w, h, None)?;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let gray = if y < h / 2 {
+                    // Full 0..255 grayscale in both directions catches range,
+                    // gradient and row-order mistakes.
+                    if (y / 16) % 2 == 0 { x as u8 } else { (255 - x) as u8 }
+                } else {
+                    // Repeated one-pixel vertical/horizontal strokes on a
+                    // light background expose luma smearing or misalignment.
+                    let sx = x % 16;
+                    let sy = y % 16;
+                    if sx == 2 || sx == 10 || ((sy == 3 || sy == 8) && (2..=10).contains(&sx)) {
+                        16u8
+                    } else {
+                        239u8
+                    }
+                };
+                bgra.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        let mut expected = Vec::new();
+        crate::color::bgra_to_nv12_bt709(&bgra, w, h, (w * 4) as usize, w, h, &mut expected);
+        let mut actual = Vec::new();
+        gpu.convert(&bgra, (w * 4) as usize, &mut actual)?;
+        let y_len = (w * h) as usize;
+        assert_eq!(actual.len(), y_len * 3 / 2);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!((expected[0], expected[(w - 1) as usize]), (16, 235));
+        for (i, (&got, &want)) in actual[..y_len].iter().zip(&expected[..y_len]).enumerate() {
+            // Allow integer/hardware rounding differences, but not lost
+            // contrast, incorrect nominal range or displaced strokes.
+            assert!(got.abs_diff(want) <= 4,
+                "BT.709 luma mismatch at ({},{}): GPU={got} CPU={want}",
+                i % w as usize, i / w as usize);
+        }
+        assert!(expected[y_len..].iter().all(|&v| v == 128));
+        for (i, &got) in actual[y_len..].iter().enumerate() {
+            assert!(got.abs_diff(128) <= 4,
+                "neutral grayscale produced chroma at byte {i}: {got}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vram_cursor_compositing_leaves_zero_trails_across_moves() -> Result<()> {
         crate::mf_h264::ensure_mf_started()?;
         let gpu = GpuConverter::new(320, 240, 320, 240, None)?;

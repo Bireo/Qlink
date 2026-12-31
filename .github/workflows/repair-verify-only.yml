@@ -344,7 +344,16 @@ jobs:
               "zeroProgressNeitherStartsPlaybackNorHoldsFailedTrackForever",
               "malformedFramesCannotPrimeOrReachHardware",
           }, f"Missing or unexpected audio cases: {audio_cases}"
-          assert len(cases) == 124 and len(cases) - len(audio_cases) == 118, f"Expected 118 frozen plus 6 audio tests, got {len(cases)}"
+          codec_caps_cases = {name for cls, name in identities if cls == "io.qlink.viewer.CodecCapabilitiesPolicyTest"}
+          assert codec_caps_cases == {
+              "axisMaximaAreNotAValidPairWithoutDriverEvidence",
+              "supportsRotatedAndNonstandardInputWithoutShrinkingIt",
+              "missingOrContradictoryCapsOmitOptionalHints",
+              "errorOnOnePairDoesNotHideSupportedSmallerPair",
+              "softwareAndSecureCodecsNeverBecomeHardwareByVendorName",
+              "knownSlowDisplayNeverRoundedUpToSixty",
+          }, f"Missing or unexpected codec-capabilities cases: {codec_caps_cases}"
+          assert len(cases) == 130 and len(cases) - len(audio_cases) - len(codec_caps_cases) == 118, f"Expected 118 frozen plus 6 audio and 6 codec cases, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
