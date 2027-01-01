@@ -24,7 +24,7 @@ const NV12_RING_SLOTS: usize = 4;
 
 // D3D11 CopyResource returns void, so reject unsupported resource domains and
 // shapes explicitly instead of treating a skipped GPU copy as a fresh frame.
-fn same_device(a: &ID3D11Device, b: &ID3D11Device) -> Result<bool> {
+pub(crate) fn same_device(a: &ID3D11Device, b: &ID3D11Device) -> Result<bool> {
     if a.as_raw() == b.as_raw() {
         return Ok(true);
     }
@@ -32,7 +32,7 @@ fn same_device(a: &ID3D11Device, b: &ID3D11Device) -> Result<bool> {
         == b.cast::<windows::core::IUnknown>()?.as_raw())
 }
 
-unsafe fn checked_frame_texture(
+pub(crate) unsafe fn checked_frame_texture(
     device: &ID3D11Device, tex: &ID3D11Texture2D,
 ) -> Result<D3D11_TEXTURE2D_DESC> {
     ensure!(same_device(device, &tex.GetDevice()?)?, "texture belongs to a different D3D11 device");
@@ -640,6 +640,9 @@ float3 linear_to_srgb(float3 c) {
 
 float4 PSMain(VSOut inp) : SV_Target {
     float4 s = hdrTex.Sample(linSamp, inp.uv);
+    // BGRX and BGRA belong to different DXGI format families. Preserve
+    // the encoded SDR values and explicitly supply opaque alpha.
+    if (mode == 2) return float4(s.rgb, 1.0);
     float3 lin709;
     if (mode == 0) {
         // Windows scRGB FP16: 1.0 = 80 nits; normalize by sdr_white_nits so SDR desktop white maps cleanly to ~1.0
@@ -802,6 +805,7 @@ impl HdrToneMapPass {
         let mode: u32 = match src_desc.Format {
             DXGI_FORMAT_R16G16B16A16_FLOAT => 0,
             DXGI_FORMAT_R10G10B10A2_UNORM => 1,
+            DXGI_FORMAT_B8G8R8X8_UNORM => 2,
             other => return Err(anyhow!("unsupported HDR format for VRAM tone-map: {other:?}")),
         };
 
@@ -1901,7 +1905,8 @@ impl GpuConverter {
 
     /// Phase 3A: Zero-copy VRAM desktop upload with **in-VRAM HDR 10-bit / FP16 Tone-Map Shader**!
     ///
-    /// - Standard 8-bit BGRA desktop (`B8G8R8A8_UNORM`, `_SRGB`, `B8G8R8X8_UNORM`) -> direct `CopyResource`.
+    /// - Standard 8-bit BGRA desktop (`B8G8R8A8_UNORM`, `_SRGB`) -> direct `CopyResource`.
+    /// - BGRX -> opaque BGRA via the same shader pass, without HDR processing.
     /// - HDR desktop (`R16G16B16A16_FLOAT` scRGB or `R10G10B10A2_UNORM` HDR10 PQ) -> executes pure D3D11
     ///   HLSL Pixel Shader in VRAM directly into `clean_desktop` RTV (ZERO CPU readback!).
     /// Returns `Ok(true)` if HDR Tone-Map ran, `Ok(false)` for standard SDR BGRA8 copy.
@@ -1926,13 +1931,13 @@ impl GpuConverter {
             );
             match desc.Format {
                 DXGI_FORMAT_B8G8R8A8_UNORM
-                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                | DXGI_FORMAT_B8G8R8X8_UNORM => {
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
                     self.context.CopyResource(&self.clean_desktop, src_tex);
                     self.has_clean_desktop.set(true);
                     Ok(false)
                 }
-                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM => {
+                DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_B8G8R8X8_UNORM => {
                     let mut pass_slot = self.hdr_tonemap.borrow_mut();
                     if pass_slot.is_none() {
                         *pass_slot = Some(HdrToneMapPass::new(&self.device, &self.clean_desktop)?);
@@ -1950,7 +1955,7 @@ impl GpuConverter {
                         sdr_white_nits,
                     )?;
                     self.has_clean_desktop.set(true);
-                    Ok(true)
+                    Ok(desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM)
                 }
                 other => Err(anyhow!(
                     "DXGI texture format {:?} is neither BGRA8 nor supported HDR (FP16 / R10G10B10A2)",
@@ -1989,13 +1994,11 @@ impl GpuConverter {
                 sw,
                 sh
             );
+            if desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM {
+                return self.upload_desktop_texture_hdr_aware(src_tex, 80.0).map(|_| ());
+            }
             ensure!(
-                matches!(
-                    desc.Format,
-                    DXGI_FORMAT_B8G8R8A8_UNORM
-                        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                        | DXGI_FORMAT_B8G8R8X8_UNORM
-                ),
+                matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
                 "DXGI texture format {:?} is not BGRA8-compatible for CopyResource",
                 desc.Format
             );
@@ -2783,6 +2786,13 @@ impl CrossAdapterBridge {
         src_bgra: &ID3D11Texture2D,
         f: impl FnOnce(&ID3D11Texture2D) -> Result<R>,
     ) -> Result<R> {
+        // CopyResource has no HRESULT. Reject stale capture textures before
+        // advancing either adapter's generation or acquiring a keyed slot.
+        let desc = unsafe { checked_frame_texture(&self.src_dev, src_bgra)? };
+        ensure!(desc.Width == self.width && desc.Height == self.height,
+            "cross-adapter capture dimensions changed");
+        ensure!(matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+            "cross-adapter input must be a BGRA8 ring texture");
         // Serialize ownership/generation publication across the whole transfer, including
         // kill-switch transitions. The normal host has one bridge owner.
         let mut legacy_guard = self.legacy_mutex_slot.lock()

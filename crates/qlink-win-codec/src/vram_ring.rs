@@ -325,9 +325,8 @@ impl ConsumedVramSlot {
 
     /// 返回当前槽位对应的 GPU 异步围栏与单调序号（`QLINK_DISABLE_GPU_FENCE=1` 或硬件不支持时返回 `None`）。
     pub fn fence_sync(&self) -> Option<(&ID3D11Fence, u64)> {
-        if is_gpu_fence_disabled() {
-            return None;
-        }
+        // A mode change only affects future publications. A slot that
+        // already carries a marker must retain it until the final reader.
         match (&self.fence, self.fence_val) {
             (Some(f), v) if v > 0 => Some((f, v)),
             _ => None,
@@ -335,14 +334,27 @@ impl ConsumedVramSlot {
     }
 
     /// 在目标 `ID3D11DeviceContext` 上执行 GPU 端 `Wait` 排队，无 CPU 阻塞。
-    pub fn wait_on_context(&self, ctx: &ID3D11DeviceContext) {
-        if let Some((fence, val)) = self.fence_sync() {
-            if let Ok(ctx4) = ctx.cast::<ID3D11DeviceContext4>() {
-                unsafe {
-                    let _ = ctx4.Wait(fence, val);
+    pub fn wait_on_context(&self, ctx: &ID3D11DeviceContext) -> Result<()> {
+        let Some((fence, value)) = self.fence_sync() else {
+            return Ok(());
+        };
+        unsafe {
+            if ctx.as_raw() == self.ring.context.as_raw() {
+                if let Some((ctx4, _)) = &self.ring.fence {
+                    ctx4.Wait(fence, value)?;
+                    return Ok(());
                 }
             }
+            ensure!(crate::gpu_convert::same_device(&self.ring.device, &ctx.GetDevice()?)?,
+                "capture fence must be waited on the source device");
+            if let Ok(ctx4) = ctx.cast::<ID3D11DeviceContext4>() {
+                ctx4.Wait(fence, value)?;
+            } else {
+                let completed = fence.GetCompletedValue();
+                ensure!(completed != u64::MAX && completed >= value, "capture fence is incomplete");
+            }
         }
+        Ok(())
     }
 }
 
@@ -367,7 +379,7 @@ impl Drop for ConsumedVramSlot {
                         pending.ring_seq = seq;
                         inner.slots[idx].state = SlotState::LatestReady;
                         inner.slots[idx].seq = seq;
-                        inner.slots[idx].fence_val = 0;
+                        inner.slots[idx].fence_val = inner.last_valid_fence_val;
                         inner.slots[idx].meta = Some(pending.clone());
                         inner.latest_slot = Some(idx);
                         inner.last_valid_meta = Some(pending);
@@ -471,6 +483,64 @@ impl VramInputRing {
         self.inner.lock().unwrap().last_valid_slot.is_some()
     }
 
+    fn begin_write(&self, meta: &mut CapturedSlotMeta) -> Result<(usize, ID3D11Texture2D)> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.shutdown {
+            return Err(anyhow!("VramInputRing is shut down"));
+        }
+        let free_idx = inner
+            .find_free_slot()
+            .ok_or_else(|| anyhow!("all 4 VramInputRing slots locked"))?;
+        if inner.slots[free_idx].state == SlotState::LatestReady {
+            if let Some(stolen_meta) = inner.slots[free_idx].meta.take() {
+                if stolen_meta.force_idr {
+                    meta.force_idr = true;
+                }
+                meta.merge_dirty_rects_from(&stolen_meta);
+            }
+            inner.slots[free_idx].fence_val = 0;
+            inner.stats.frames_superseded += 1;
+            if inner.latest_slot == Some(free_idx) {
+                inner.latest_slot = None;
+            }
+        }
+        if inner.last_valid_slot == Some(free_idx) {
+            inner.last_valid_slot = None;
+            inner.last_valid_meta = None;
+            inner.last_valid_fence_val = 0;
+        }
+        inner.slots[free_idx].state = SlotState::Filling;
+        Ok((free_idx, inner.slots[free_idx].tex.clone()))
+    }
+
+    // Complete the GPU submission while the producer still owns the slot.
+    // A failed signal must never be published as an unfenced frame.
+    fn submit_write(&self, slot_idx: usize) -> Result<u64> {
+        let submitted = (|| -> Result<u64> {
+            let mut value = 0;
+            unsafe {
+                if let Some((ctx, fence)) = &self.fence {
+                    if !is_gpu_fence_disabled() {
+                        value = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
+                        ctx.Signal(fence, value)?;
+                    }
+                }
+                self.context.Flush();
+                if value == 0 {
+                    self.device.GetDeviceRemovedReason()?;
+                }
+            }
+            Ok(value)
+        })();
+        if submitted.is_err() {
+            let mut inner = self.inner.lock().unwrap();
+            inner.slots[slot_idx].state = SlotState::Free;
+            inner.slots[slot_idx].meta = None;
+            inner.slots[slot_idx].fence_val = 0;
+        }
+        submitted
+    }
+
     /// One-shot CPU BGRA upload (e.g. GDI static-desktop initial seed) into a free VRAM ring slot.
     pub fn publish_bgra_cpu_seed(
         &self,
@@ -478,38 +548,14 @@ impl VramInputRing {
         stride: usize,
         mut meta: CapturedSlotMeta,
     ) -> Result<()> {
-        let min_len = stride * (self.height as usize);
+        let row_bytes = self.width as usize * 4;
+        ensure!(stride >= row_bytes && stride <= u32::MAX as usize, "invalid BGRA row pitch");
+        let min_len = stride.checked_mul(self.height.saturating_sub(1) as usize)
+            .and_then(|n| n.checked_add(row_bytes))
+            .ok_or_else(|| anyhow!("BGRA seed dimensions overflow"))?;
         ensure!(bgra.len() >= min_len, "BGRA seed buffer too small");
-        let (slot_idx, dst_tex) = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.shutdown {
-                return Err(anyhow!("VramInputRing is shut down"));
-            }
-            let free_idx = inner
-                .find_free_slot()
-                .ok_or_else(|| anyhow!("all 4 VramInputRing slots locked"))?;
-            if inner.slots[free_idx].state == SlotState::LatestReady {
-                if let Some(stolen_meta) = inner.slots[free_idx].meta.take() {
-                    if stolen_meta.force_idr {
-                        meta.force_idr = true;
-                    }
-                    meta.merge_dirty_rects_from(&stolen_meta);
-                }
-                inner.slots[free_idx].fence_val = 0;
-                inner.stats.frames_superseded += 1;
-                if inner.latest_slot == Some(free_idx) {
-                    inner.latest_slot = None;
-                }
-            }
-            if inner.last_valid_slot == Some(free_idx) {
-                inner.last_valid_slot = None;
-                inner.last_valid_meta = None;
-                inner.last_valid_fence_val = 0;
-            }
-            inner.slots[free_idx].state = SlotState::Filling;
-            (free_idx, inner.slots[free_idx].tex.clone())
-        };
-        let fence_val = unsafe {
+        let (slot_idx, dst_tex) = self.begin_write(&mut meta)?;
+        unsafe {
             self.context.UpdateSubresource(
                 &dst_tex,
                 0,
@@ -518,44 +564,10 @@ impl VramInputRing {
                 stride as u32,
                 0,
             );
-            let fv = if !is_gpu_fence_disabled() {
-                if let Some((ref ctx4, ref fence)) = self.fence {
-                    let val = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
-                    if ctx4.Signal(fence, val).is_ok() {
-                        val
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            // Always submit UpdateSubresource + Signal non-blockingly so cross-device/NVENC
-            // consumers immediately observe the uploaded slot without waiting for lazy flush.
-            self.context.Flush();
-            fv
-        };
-        meta.hdr_tonemapped = false;
-        let mut inner = self.inner.lock().unwrap();
-        if inner.pending_republish.take().is_some_and(|p| p.force_idr) {
-            meta.force_idr = true;
         }
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        meta.ring_seq = seq;
-        inner.slots[slot_idx].state = SlotState::LatestReady;
-        inner.slots[slot_idx].seq = seq;
-        inner.slots[slot_idx].fence_val = fence_val;
-        inner.slots[slot_idx].meta = Some(meta.clone());
-        inner.latest_slot = Some(slot_idx);
-        inner.last_valid_slot = Some(slot_idx);
-        inner.last_valid_meta = Some(meta);
-        inner.last_valid_fence_val = fence_val;
-        inner.stats.frames_produced += 1;
-        self.ready_cv.notify_one();
-        Ok(())
+        let fence_val = self.submit_write(slot_idx)?;
+        meta.hdr_tonemapped = false;
+        self.finish_write(slot_idx, fence_val, meta, 0)
     }
 
     /// Zero-copy static-desktop / cursor-only / forced-IDR re-emit of the last valid VRAM slot!
@@ -576,6 +588,7 @@ impl VramInputRing {
                 meta.ring_seq = seq;
                 inner.slots[idx].state = SlotState::LatestReady;
                 inner.slots[idx].seq = seq;
+                inner.slots[idx].fence_val = inner.last_valid_fence_val;
                 inner.slots[idx].meta = Some(meta.clone());
                 inner.latest_slot = Some(idx);
                 inner.last_valid_meta = Some(meta);
@@ -621,96 +634,42 @@ impl VramInputRing {
         src_tex: &ID3D11Texture2D,
         mut meta: CapturedSlotMeta,
     ) -> Result<u64> {
+        let desc = unsafe { crate::gpu_convert::checked_frame_texture(&self.device, src_tex)? };
+        ensure!(desc.Width == self.width && desc.Height == self.height,
+            "VramInputRing dimension mismatch: got {}x{}, expected {}x{}",
+            desc.Width, desc.Height, self.width, self.height);
+        ensure!(matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+            "VramInputRing direct copy requires BGRA8 (got {:?}); use publish_with_hdr_fallback", desc.Format);
         // 1. Pick a Free slot (never touching a slot marked `InUseByEncoder`!)
-        let (slot_idx, dst_tex) = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.shutdown {
-                return Err(anyhow!("VramInputRing is shut down"));
-            }
-            let free_idx = inner
-                .find_free_slot()
-                .ok_or_else(|| anyhow!("all 4 VramInputRing slots unexpectedly locked"))?;
-            if inner.slots[free_idx].state == SlotState::LatestReady {
-                if let Some(stolen_meta) = inner.slots[free_idx].meta.take() {
-                    if stolen_meta.force_idr {
-                        meta.force_idr = true;
-                    }
-                    meta.merge_dirty_rects_from(&stolen_meta);
-                }
-                inner.slots[free_idx].fence_val = 0;
-                inner.stats.frames_superseded += 1;
-                if inner.latest_slot == Some(free_idx) {
-                    inner.latest_slot = None;
-                }
-            }
-            if inner.last_valid_slot == Some(free_idx) {
-                inner.last_valid_slot = None;
-                inner.last_valid_meta = None;
-                inner.last_valid_fence_val = 0;
-            }
-            inner.slots[free_idx].state = SlotState::Filling;
-            (free_idx, inner.slots[free_idx].tex.clone())
-        };
+        let (slot_idx, dst_tex) = self.begin_write(&mut meta)?;
 
         // 2. Ultra-short D3D11 copy outside ring mutex (<0.3ms R12 redline!)
         let t_copy = Instant::now();
-        let fence_val = unsafe {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            src_tex.GetDesc(&mut desc);
-            if desc.Width != self.width || desc.Height != self.height {
-                let mut inner = self.inner.lock().unwrap();
-                inner.slots[slot_idx].state = SlotState::Free;
-                return Err(anyhow!(
-                    "VramInputRing dimension mismatch: got {}x{}, expected {}x{}",
-                    desc.Width,
-                    desc.Height,
-                    self.width,
-                    self.height
-                ));
-            }
-            match desc.Format {
-                DXGI_FORMAT_B8G8R8A8_UNORM
-                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                | DXGI_FORMAT_B8G8R8X8_UNORM => {
-                    self.context.CopyResource(&dst_tex, src_tex);
-                    let fv = if !is_gpu_fence_disabled() {
-                        if let Some((ref ctx4, ref fence)) = self.fence {
-                            let val = self.next_fence_val.fetch_add(1, Ordering::Relaxed);
-                            if ctx4.Signal(fence, val).is_ok() {
-                                val
-                            } else {
-                                0
-                            }
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    // Always submit CopyResource + Signal non-blockingly so cross-device/NVENC
-                    // consumers immediately observe the freshly copied desktop slot.
-                    self.context.Flush();
-                    meta.hdr_tonemapped = false;
-                    fv
-                }
-                _ => {
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.slots[slot_idx].state = SlotState::Free;
-                    return Err(anyhow!(
-                        "VramInputRing direct copy requires BGRA8 (got {:?}); use publish_with_hdr_tonemap",
-                        desc.Format
-                    ));
-                }
-            }
-        };
+        unsafe { self.context.CopyResource(&dst_tex, src_tex) };
+        let fence_val = self.submit_write(slot_idx)?;
         let copy_us = t_copy.elapsed().as_micros() as u64;
         if meta.cap_delta_10us == 0 {
             let total_cap_us = meta.capture_started.elapsed().as_micros() as u64;
             meta.cap_delta_10us = ((total_cap_us + 5) / 10).min(u16::MAX as u64) as u16;
         }
 
-        // 3. Publish as `LatestReady` and wake Encode consumer thread immediately
+        self.finish_write(slot_idx, fence_val, meta, copy_us)?;
+        Ok(copy_us)
+    }
+
+    fn finish_write(
+        &self,
+        slot_idx: usize,
+        fence_val: u64,
+        mut meta: CapturedSlotMeta,
+        copy_us: u64,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.shutdown {
+            inner.slots[slot_idx].state = SlotState::Free;
+            return Err(anyhow!("VramInputRing shut down during publication"));
+        }
         if inner.pending_republish.take().is_some_and(|p| p.force_idr) {
             meta.force_idr = true;
         }
@@ -743,7 +702,7 @@ impl VramInputRing {
         inner.stats.last_capture_copy_us = copy_us;
         inner.stats.max_capture_copy_us = inner.stats.max_capture_copy_us.max(copy_us);
         self.ready_cv.notify_one();
-        Ok(copy_us)
+        Ok(())
     }
 
     /// Producer helper that handles BOTH standard BGRA8 AND HDR 10-bit/FP16 textures via `GpuConverter`'s
@@ -761,8 +720,8 @@ impl VramInputRing {
             desc.Format,
             DXGI_FORMAT_B8G8R8A8_UNORM
                 | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                | DXGI_FORMAT_B8G8R8X8_UNORM
         ) {
+            meta.hdr_tonemapped = false;
             return self.publish_bgra_texture(src_tex, meta);
         }
         let t0 = Instant::now();
@@ -785,6 +744,9 @@ impl VramInputRing {
         let mut inner = self.inner.lock().unwrap();
         let deadline = Instant::now() + timeout;
         loop {
+            if inner.shutdown {
+                return None;
+            }
             if let Some(idx) = inner.latest_slot.take() {
                 if inner.slots[idx].state == SlotState::LatestReady {
                     inner.slots[idx].state = SlotState::InUseByEncoder;
@@ -801,9 +763,6 @@ impl VramInputRing {
                         meta,
                     });
                 }
-            }
-            if inner.shutdown {
-                return None;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -888,9 +847,20 @@ impl VramInputRing {
             slot_idx: idx,
         };
         unsafe {
-            if !is_gpu_fence_disabled() && fence_val > 0 {
-                if let Some((ref ctx4, ref fence)) = self.fence {
-                    let _ = ctx4.Wait(fence, fence_val);
+            let Ok(desc) = crate::gpu_convert::checked_frame_texture(&self.device, dst_tex) else {
+                return SnapshotLatestOutcome::Shutdown;
+            };
+            if desc.Width != self.width || desc.Height != self.height
+                || !matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            {
+                return SnapshotLatestOutcome::Shutdown;
+            }
+            if fence_val > 0 {
+                let Some((ctx4, fence)) = &self.fence else {
+                    return SnapshotLatestOutcome::Shutdown;
+                };
+                if ctx4.Wait(fence, fence_val).is_err() {
+                    return SnapshotLatestOutcome::Shutdown;
                 }
             }
             self.context.CopyResource(dst_tex, &src_tex);
@@ -1132,7 +1102,7 @@ mod tests {
             assert!(fv > prev_fv, "fence value must strictly increase ({fv} <= {prev_fv})");
             prev_fv = fv;
             gpu.wait_gpu_fence(f, fv);
-            slot.wait_on_context(gpu.context());
+            slot.wait_on_context(gpu.context())?;
             let _nv12 = gpu.render_bgra_texture_to_nv12_surface(slot.texture(), None)?;
             assert!(gpu.last_output_fence().is_some());
         }
@@ -1150,7 +1120,7 @@ mod tests {
             assert!(fv > prev_fv, "fence value must strictly increase ({fv} <= {prev_fv})");
             prev_fv = fv;
             gpu.wait_gpu_fence(f, fv);
-            slot.wait_on_context(gpu.context());
+            slot.wait_on_context(gpu.context())?;
             let _nv12 = gpu.render_bgra_texture_to_nv12_surface(slot.texture(), None)?;
             assert!(gpu.last_output_fence().is_some());
         }

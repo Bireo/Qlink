@@ -7264,6 +7264,7 @@ struct AsyncSlotPoolState {
 #[cfg(windows)]
 struct AsyncSlotPool {
     state: std::sync::Mutex<AsyncSlotPoolState>,
+    reaper_stopped: AtomicBool,
     cv: std::sync::Condvar,
 }
 
@@ -7293,6 +7294,7 @@ impl Drop for AsyncSlotPermit {
 impl AsyncSlotPool {
     fn new(max_slots: usize) -> Arc<Self> {
         Arc::new(Self {
+            reaper_stopped: AtomicBool::new(false),
             state: std::sync::Mutex::new(AsyncSlotPoolState {
                 in_flight: 0,
                 max_slots: max_slots.max(1),
@@ -7308,15 +7310,18 @@ impl AsyncSlotPool {
         stop_global: &AtomicBool,
     ) -> Option<AsyncSlotPermit> {
         let mut guard = self.state.lock().ok()?;
-        while guard.draining || guard.in_flight >= guard.max_slots {
-            if stop_local.load(Ordering::Relaxed) || stop_global.load(Ordering::Relaxed) {
+        loop {
+            if self.reaper_stopped.load(Ordering::Acquire)
+                || stop_local.load(Ordering::Relaxed)
+                || stop_global.load(Ordering::Relaxed)
+            {
                 return None;
+            }
+            if !guard.draining && guard.in_flight < guard.max_slots {
+                break;
             }
             let (g, _) = self.cv.wait_timeout(guard, Duration::from_millis(20)).ok()?;
             guard = g;
-        }
-        if stop_local.load(Ordering::Relaxed) || stop_global.load(Ordering::Relaxed) {
-            return None;
         }
         guard.in_flight += 1;
         Some(AsyncSlotPermit {
@@ -7332,18 +7337,28 @@ impl AsyncSlotPool {
         }
     }
 
-    fn drain_all(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.draining = true;
-            while guard.in_flight > 0 {
-                let Ok((g, _)) = self.cv.wait_timeout(guard, Duration::from_millis(50)) else {
-                    return;
-                };
-                guard = g;
-            }
-            guard.draining = false;
-            self.cv.notify_all();
+    fn drain_all(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        // The reaper waits up to two seconds per slot. Never reconfigure an
+        // encoder that still owns a surface after a lost completion event.
+        let budget = Duration::from_millis(2100 * guard.max_slots as u64);
+        let start = Instant::now();
+        guard.draining = true;
+        while guard.in_flight > 0
+            && !self.reaper_stopped.load(Ordering::Acquire)
+            && start.elapsed() < budget
+        {
+            let Ok((g, _)) = self.cv.wait_timeout(guard, Duration::from_millis(50)) else {
+                return false;
+            };
+            guard = g;
         }
+        let drained = guard.in_flight == 0 && !self.reaper_stopped.load(Ordering::Acquire);
+        guard.draining = false;
+        self.cv.notify_all();
+        drained
     }
 
     fn in_flight_count(&self) -> usize {
@@ -7653,16 +7668,51 @@ impl Drop for ReaperSlotGuard {
 }
 
 #[cfg(windows)]
+type ReapQueue = Arc<(std::sync::Mutex<std::collections::VecDeque<ReapJob>>, std::sync::Condvar)>;
+
+#[cfg(windows)]
+struct ReaperExit(Arc<AsyncSlotPool>);
+
+#[cfg(windows)]
+impl Drop for ReaperExit {
+    fn drop(&mut self) {
+        self.0.reaper_stopped.store(true, Ordering::Release);
+        self.0.notify_all();
+    }
+}
+
+// The consumer must be stopped even if spawning the producer fails, or
+// the producer unwinds before reaching its normal shutdown path.
+#[cfg(windows)]
+struct BitstreamReaper {
+    queue: ReapQueue,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for BitstreamReaper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.queue.1.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
 fn spawn_nvenc_bitstream_reaper(
     reaper_enc: Arc<std::sync::Mutex<Box<dyn qlink_win_codec::codec::VideoEncoder>>>,
     reaper_pool: Arc<AsyncSlotPool>,
     reaper_post: Arc<PostEncodeFanoutCtx>,
-    reaper_q: Arc<(std::sync::Mutex<std::collections::VecDeque<ReapJob>>, std::sync::Condvar)>,
+    reaper_q: ReapQueue,
     reaper_stop: Arc<AtomicBool>,
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
     Ok(std::thread::Builder::new()
         .name("qlink-nvenc-reaper".into())
         .spawn(move || {
+            let _exit = ReaperExit(reaper_pool.clone());
             // 绑定 MMCSS "Games"，锁外执行 WaitForSingleObject 后持短 session_lock 取流扇出。
             let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
             'reaper_loop: loop {
@@ -7704,6 +7754,9 @@ fn spawn_nvenc_bitstream_reaper(
                         };
                         enc.finish_async_slot(job.slot_idx)
                     };
+                    if reaper_stop.load(Ordering::Acquire) {
+                        continue;
+                    }
                     match finish_res {
                         Ok(packets) => {
                             reaper_post.handle_packets(
@@ -7722,16 +7775,11 @@ fn spawn_nvenc_bitstream_reaper(
                         }
                     }
                 } else {
-                    if let Ok(mut enc) = reaper_enc.lock() {
-                        enc.abort_async_slot(job.slot_idx);
-                    }
-                    reaper_post.handle_error(
-                        "NVENC-Async",
-                        &anyhow::anyhow!(
-                            "NvencBitstreamReaper WaitForSingleObject failed/timed out: 0x{:x}",
-                            wait_rc.0
-                        ),
-                    );
+                    // A late completion can still reference this mapping and
+                    // event. Leave both owned by the retiring NVENC session.
+                    tracing::warn!(slot = job.slot_idx, result = wait_rc.0,
+                        "Lost NVENC completion, retiring encoder");
+                    break;
                 }
             }
         })?)
@@ -7897,9 +7945,32 @@ fn resolve_frame_cursor_ownership(
     }
 }
 
-/// Phase 3A.3 (R12) + Phase 3B (R13/R14): Dedicated OS encode thread consuming from a 4-slot `VramInputRing`.
-/// Keeps Capture thread D3D11 immediate context lock `< 0.3ms` while overlapping GPU color
-/// conversion (`VideoProcessorBlt`, BT.709 Studio) and isolated Native NVENC ULL (or MF HEVC/AV1/H.264).
+/// Device retry policy shared by the ring and single-threaded encoder paths.
+#[cfg(windows)]
+#[derive(Default)]
+struct GpuRecovery {
+    retry_at: Option<Instant>,
+    last_failure: Option<Instant>,
+    failures: u32,
+}
+
+#[cfg(windows)]
+impl GpuRecovery {
+    fn cool_down(&mut self) {
+        let now = Instant::now();
+        if self.last_failure.is_some_and(|at| now.duration_since(at) > Duration::from_secs(90)) {
+            self.failures = 0;
+        }
+        let delay = Duration::from_secs((3u64 << self.failures.min(4)).min(30));
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = Some(now);
+        self.retry_at = Some(now + delay);
+        tracing::warn!(retry_ms = delay.as_millis() as u64,
+            "GPU pipeline unavailable, using software H.264 until device retry");
+    }
+}
+
+/// Dedicated encode thread consuming the capture device’s VRAM ring.
 #[cfg(windows)]
 struct VramEncodeWorker {
     ring: Arc<qlink_win_codec::vram_ring::VramInputRing>,
@@ -7977,7 +8048,7 @@ impl VramEncodeWorker {
             && want_codec == qlink_win_codec::codec::VideoCodecKind::Hevc
             && src_w == enc_w
             && src_h == enc_h;
-        let (mut encoder, applied_fps) = open_negotiated_video_encoder(
+        let (mut encoder, mut applied_fps) = open_negotiated_video_encoder(
             want_codec,
             enc_w,
             enc_h,
@@ -8027,7 +8098,7 @@ impl VramEncodeWorker {
                         if encoder.is_chroma_444() {
                             // Cross-adapter 4:4:4 requires a dGPU BGRA surface via CrossAdapterBridge;
                             // gracefully reopen in 4:2:0 so we never feed an iGPU texture into a dGPU encoder.
-                            if let Ok((enc420, _)) = open_negotiated_video_encoder(
+                            let (enc420, fps420) = open_negotiated_video_encoder(
                                 want_codec,
                                 enc_w,
                                 enc_h,
@@ -8038,9 +8109,10 @@ impl VramEncodeWorker {
                                 allow_sw_fallback,
                                 false,
                                 is_lan,
-                            ) {
-                                encoder = enc420;
-                            }
+                            )?;
+                            anyhow::ensure!(!enc420.is_chroma_444(), "cross-adapter bridge requires 4:2:0 fallback");
+                            encoder = enc420;
+                            applied_fps = fps420;
                         }
                         qlink_win_codec::gpu_convert::GpuConverter::new_with_colorspace(
                             src_w,
@@ -8155,13 +8227,18 @@ impl VramEncodeWorker {
             ));
         let stop_reaper = Arc::new(AtomicBool::new(false));
 
-        let mut reaper_handle = Some(spawn_nvenc_bitstream_reaper(
+        let reaper_handle = spawn_nvenc_bitstream_reaper(
             encoder_shared.clone(),
             slot_pool.clone(),
             post_ctx.clone(),
             reap_queue.clone(),
             stop_reaper.clone(),
-        )?);
+        )?;
+        let reaper = BitstreamReaper {
+            queue: reap_queue.clone(),
+            stop: stop_reaper,
+            handle: Some(reaper_handle),
+        };
 
         let ring_for_enc = ring.clone();
         let stop_local_for_enc = stop_local.clone();
@@ -8175,6 +8252,7 @@ impl VramEncodeWorker {
         let handle = std::thread::Builder::new()
             .name("qlink-win-encode".into())
             .spawn(move || {
+                let _reaper = reaper;
                 // Register with MMCSS "Games" (below "Pro Audio" so `audiodg.exe` / audio threads keep priority).
                 let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Games");
                 let mut gpu_nv12 = Vec::new();
@@ -8208,47 +8286,28 @@ impl VramEncodeWorker {
                 while !stop_global.load(Ordering::Relaxed)
                     && !stop_local_for_enc.load(Ordering::Relaxed)
                 {
+                    if slot_pool_for_enc.reaper_stopped.load(Ordering::Acquire)
+                        || vram_fatal_for_enc.load(Ordering::Acquire)
+                        || post_ctx.fallback_to_mf_requested.load(Ordering::Acquire)
+                    {
+                        vram_fatal_for_enc.store(true, Ordering::Release);
+                        break;
+                    }
                     if post_ctx.disable_zero_copy_requested.swap(false, Ordering::AcqRel) {
-                        slot_pool_for_enc.drain_all();
+                        if cross_bridge.is_some() || chroma_444_active {
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            break;
+                        }
+                        if !slot_pool_for_enc.drain_all() {
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            break;
+                        }
                         if let Ok(mut enc) = encoder_shared.lock() {
                             tracing::warn!(
                                 encoder = %enc.name(),
                                 "Zero-copy encode produced 12 consecutive empty outputs; switching to compact NV12 readback"
                             );
                             enc.disable_zero_copy();
-                        }
-                    }
-                    if post_ctx.fallback_to_mf_requested.swap(false, Ordering::AcqRel) {
-                        slot_pool_for_enc.drain_all();
-                        let br_now = target_bitrate.load(Ordering::Relaxed);
-                        tracing::warn!(
-                            "Async encoder failed 3x consecutively; falling back to software H.264 MFT"
-                        );
-                        if let Ok(fallback_enc) = qlink_win_codec::mf_h264::MfH264Encoder::new(
-                            cur_enc_w,
-                            cur_enc_h,
-                            cur_fps,
-                            br_now,
-                            false,
-                        ) {
-                            let fb_fps = fallback_enc.fps.min(cur_fps);
-                            let st = ActiveStreamState {
-                                fps: fb_fps,
-                                bitrate_kbps: br_now,
-                                width: cur_enc_w,
-                                height: cur_enc_h,
-                                encoder_name: fallback_enc.name.clone(),
-                                encoder_hw: fallback_enc.is_hardware,
-                                codec_name: fallback_enc.codec.label().to_string(),
-                            };
-                            if let Ok(mut enc) = encoder_shared.lock() {
-                                *enc = Box::new(fallback_enc);
-                            }
-                            last_bitrate = br_now;
-                            force_idr.store(true, Ordering::Release);
-                            if *stream_state_tx.borrow() != st {
-                                let _ = stream_state_tx.send(st);
-                            }
                         }
                     }
 
@@ -8265,7 +8324,10 @@ impl VramEncodeWorker {
                         .and_then(|mut g| g.take())
                     {
                         // 先排空全部在飞异步槽（未持有 session_lock），再安全热重配分辨率。
-                        slot_pool_for_enc.drain_all();
+                        if !slot_pool_for_enc.drain_all() {
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            break;
+                        }
                         let d3d_dev = encode_gpu.device().clone();
                         let new_min_qp = target_min_qp.load(Ordering::Relaxed).clamp(1, 46);
                         let new_max_qp = target_max_qp.load(Ordering::Relaxed).clamp(new_min_qp, 51);
@@ -8277,13 +8339,15 @@ impl VramEncodeWorker {
                             Some(&d3d_dev),
                             color_mode,
                         );
-                        let reconf_res = encoder_shared.lock().ok().and_then(|mut enc| {
-                            if enc.reconfigure_resolution(new_w, new_h, new_br, new_min_qp, new_max_qp) {
-                                Some((enc.name().to_string(), enc.is_hardware(), enc.codec().label().to_string()))
-                            } else {
-                                None
-                            }
-                        });
+                        let reconf_res = new_gpu_res.as_ref().ok()
+                            .and_then(|_| encoder_shared.lock().ok())
+                            .and_then(|mut enc| {
+                                if enc.reconfigure_resolution(new_w, new_h, new_br, new_min_qp, new_max_qp) {
+                                    Some((enc.name().to_string(), enc.is_hardware(), enc.codec().label().to_string()))
+                                } else {
+                                    None
+                                }
+                            });
                         match (new_gpu_res, reconf_res) {
                             (Ok(new_gpu), Some((enc_name_raw, enc_hw, codec_lbl))) => {
                                 encode_gpu = new_gpu;
@@ -8326,6 +8390,8 @@ impl VramEncodeWorker {
                             }
                             _ => {
                                 needs_rebuild_for_enc.store(true, Ordering::Release);
+                                force_idr.store(true, Ordering::Release);
+                                break;
                             }
                         }
                     }
@@ -8377,7 +8443,10 @@ impl VramEncodeWorker {
                         )
                     {
                         // 先在 encoder_shared 锁外排空所有 Reaper 在飞帧，再短暂持锁更新码率/QP/切片。
-                        slot_pool_for_enc.drain_all();
+                        if !slot_pool_for_enc.drain_all() {
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            break;
+                        }
                         let br_changed = new_br != last_bitrate;
                         let (accepted, enc_info, drained_after_rc) = {
                             let Ok(mut enc) = encoder_shared.lock() else {
@@ -8469,7 +8538,10 @@ impl VramEncodeWorker {
                     if let Some(bad_ts) = pending_bad_ts {
                         let single_viewer = post_ctx.capture_reg.total_subscriber_count() <= 1;
                         if single_viewer && !qlink_win_codec::nvenc::is_ltr_disabled() {
-                            slot_pool_for_enc.drain_all();
+                            if !slot_pool_for_enc.drain_all() {
+                                vram_fatal_for_enc.store(true, Ordering::Release);
+                                break;
+                            }
                             let (ok, drained_after_ltr) = encoder_shared
                                 .lock()
                                 .ok()
@@ -8570,6 +8642,12 @@ impl VramEncodeWorker {
                                                  encode_gpu: &mut qlink_win_codec::gpu_convert::GpuConverter|
                      -> bool {
                         tracing::warn!(error = %err, "{reason}");
+                        force_idr.store(true, Ordering::Release);
+                        if enc_is_444 {
+                            // A 4:4:4 dGPU encoder cannot consume the source adapter's BGRA.
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            return false;
+                        }
                         *cross_bridge = None;
                         gpu_static_gate.reset();
                         *has_encoded_any_frame = false;
@@ -8599,13 +8677,23 @@ impl VramEncodeWorker {
                         }
                     };
 
+                    // The fence was signalled by the capture device. Only the
+                    // bridge's source context can wait on it across adapters.
+                    let source_ctx = match &cross_bridge {
+                        Some(bridge) => bridge.src_context(),
+                        None => encode_gpu.context(),
+                    };
+                    if let Err(error) = slot.wait_on_context(source_ctx) {
+                        tracing::warn!(%error, "Capture fence wait failed, retiring worker");
+                        vram_fatal_for_enc.store(true, Ordering::Release);
+                        force_idr.store(true, Ordering::Release);
+                        break;
+                    }
+
                     // C4-1: Same-GPU 64x36 VRAM block-diff static gate (runs BEFORE NVENC slot
                     // reservation / VideoProcessorBlt / NVENC encode). Uses non-blocking ping-pong
                     // in active motion (!was_static) and exact sync readback in static mode (0ms wakeup).
                     if cross_bridge.is_none() {
-                        if let Some((f, v)) = slot.fence_sync() {
-                            encode_gpu.wait_gpu_fence(f, v);
-                        }
                         let was_static = gpu_static_gate.in_static;
                         match encode_gpu.detect_frame_diff_64x36(
                             slot.texture(),
@@ -8645,14 +8733,6 @@ impl VramEncodeWorker {
                             drop(slot);
                             break;
                         };
-
-                        // B1: 在同设备或跨卡桥接路径上将 `VramInputRing` 生产者围栏同步至 GPU 端队列。
-                        if let Some((f, v)) = slot.fence_sync() {
-                            encode_gpu.wait_gpu_fence(f, v);
-                        }
-                        if let Some(ref bridge) = cross_bridge {
-                            slot.wait_on_context(bridge.src_context());
-                        }
 
                         let cursor_opt = if slot.meta.cursor_baked_needed {
                             slot.meta
@@ -8790,7 +8870,9 @@ impl VramEncodeWorker {
                                             });
                                             cv.notify_one();
                                         } else {
-                                            drop(permit);
+                                            // The session still owns this pending slot.
+                                            vram_fatal_for_enc.store(true, Ordering::Release);
+                                            break;
                                         }
                                     }
                                     Ok(qlink_win_codec::codec::AsyncSubmitOutcome::Immediate(packets)) => {
@@ -8850,13 +8932,10 @@ impl VramEncodeWorker {
 
                     // 同步安全回退路径（4:4:4 经 CrossAdapterBridge 直送 dgpu_bgra / QLINK_DISABLE_NVENC_ASYNC=1 / MF）：
                     if slot_pool_for_enc.in_flight_count() > 0 {
-                        slot_pool_for_enc.drain_all();
-                    }
-                    if let Some((f, v)) = slot.fence_sync() {
-                        encode_gpu.wait_gpu_fence(f, v);
-                    }
-                    if let Some(ref bridge) = cross_bridge {
-                        slot.wait_on_context(bridge.src_context());
+                        if !slot_pool_for_enc.drain_all() {
+                            vram_fatal_for_enc.store(true, Ordering::Release);
+                            break;
+                        }
                     }
 
                     let mut sync_cross_static_skipped = false;
@@ -9107,17 +9186,6 @@ impl VramEncodeWorker {
                     }
                 }
 
-                // 退出前先安全通知 Reaper 排空并 join，确保 0 线程与句柄残留。
-                {
-                    let (ref lock, ref cv) = *reap_queue;
-                    if let Ok(_q) = lock.lock() {
-                        stop_reaper.store(true, Ordering::Release);
-                        cv.notify_all();
-                    }
-                }
-                if let Some(rh) = reaper_handle.take() {
-                    let _ = rh.join();
-                }
             })?;
 
         Ok(Self {
@@ -9932,6 +10000,7 @@ fn run_win_capture_encode_loop(
     let mut need_bitrate_reconfig = false;
     let mut last_bitrate_rebuild = Instant::now() - Duration::from_secs(5);
     let mut hdr_vram_disabled = false;
+    let mut gpu_recovery = GpuRecovery::default();
     let mut wait_idr_after_drop = false;
     let mut dxgi_retry_interval = Duration::from_secs(3);
     let mut last_gdi_res_check = Instant::now();
@@ -10252,7 +10321,16 @@ fn run_win_capture_encode_loop(
 
         let want_disp = target_display.load(Ordering::Relaxed);
         let display_switched = want_disp != active_disp;
-        let explicit_reload = reload_capture.swap(false, Ordering::AcqRel);
+        let requested_reload = reload_capture.swap(false, Ordering::AcqRel);
+        if display_switched || requested_reload {
+            gpu_recovery = GpuRecovery::default();
+        }
+        let retry_gpu = !first_frame_wd.sw_fallback_active
+            && gpu_recovery.retry_at.is_some_and(|at| Instant::now() >= at);
+        if retry_gpu {
+            gpu_recovery.retry_at = None;
+        }
+        let explicit_reload = requested_reload || retry_gpu;
         if display_switched {
             // Re-arm watchdog and release any prior SW/GDI lock when switching displays so
             // switching onto a broken virtual display auto-recovers back to physical primary
@@ -10271,7 +10349,23 @@ fn run_win_capture_encode_loop(
             dxgi_retry_interval = Duration::from_secs(3);
         }
 
-        let sw_fallback_active = first_frame_wd.sw_fallback_active;
+        // A failed resize asks for a new encoder on the current device.
+        // A lost worker, fence or completion requires a fresh device as well.
+        let mut worker_rebuild = false;
+        let mut gpu_fault = false;
+        if let Some(w) = vram_worker.as_ref() {
+            worker_rebuild = w.needs_rebuild.swap(false, Ordering::AcqRel);
+            let exited = w.handle.as_ref().is_some_and(|thread| thread.is_finished());
+            gpu_fault = !display_switched && !explicit_reload
+                && (w.vram_fatal.load(Ordering::Acquire) || (exited && !worker_rebuild));
+            if gpu_fault {
+                gpu_recovery.cool_down();
+                force_idr.store(true, Ordering::Release);
+                output_watch.rearm();
+            }
+            need_bitrate_reconfig |= worker_rebuild || gpu_fault;
+        }
+        let sw_fallback_active = first_frame_wd.sw_fallback_active || gpu_recovery.retry_at.is_some();
         let prefer_hw_now = cfg.prefer_hw && !sw_fallback_active;
         let vram_disabled_now = hdr_vram_disabled || sw_fallback_active;
         let weak_limit = ctrl.current_weak_limit();
@@ -10283,7 +10377,7 @@ fn run_win_capture_encode_loop(
             thermal_fps_cap.load(Ordering::Acquire),
         );
         let want_codec = if sw_fallback_active {
-            active_codec
+            VideoCodecKind::H264
         } else {
             VideoCodecKind::from_wire_u8(negotiated_codec.load(Ordering::Acquire))
                 .unwrap_or(VideoCodecKind::H264)
@@ -10295,16 +10389,6 @@ fn run_win_capture_encode_loop(
             peer_hevc_444_decode.load(Ordering::Acquire)
         };
         let mut capturer_replaced = false;
-
-        if let Some(ref w) = vram_worker {
-            if w.vram_fatal.load(Ordering::Acquire) {
-                hdr_vram_disabled = true;
-                need_bitrate_reconfig = true;
-            }
-            if w.needs_rebuild.swap(false, Ordering::AcqRel) {
-                need_bitrate_reconfig = true;
-            }
-        }
 
         // ANTI-VIDEO-DEATH SELF-HEAL GUARD:
         // `rebuild_pipeline` drops old encoders before creating new ones. If a transient DWM modeset
@@ -10444,6 +10528,10 @@ fn run_win_capture_encode_loop(
                 active_disp = want_disp;
                 capturer = new_cap;
                 capturer_replaced = true;
+            } else if retry_gpu {
+                // Keep the working software path during a failed automatic probe.
+                gpu_recovery.cool_down();
+                continue;
             } else if explicit_reload {
                 // Never silently drop a failed explicit reload during DWM modeset: re-arm for next tick!
                 if prefer_dxgi_now {
@@ -10452,6 +10540,11 @@ fn run_win_capture_encode_loop(
                 reload_capture.store(true, Ordering::Release);
                 waiter.sleep_for(Duration::from_millis(80));
                 continue;
+            }
+        } else if gpu_fault {
+            if let Ok(gdi) = capture::GdiCapturer::open_display(active_disp) {
+                capturer = capture::WinCapturer::Gdi(gdi);
+                capturer_replaced = true;
             }
         } else if capturer.is_gdi()
             && !sw_fallback_active
@@ -10796,6 +10889,8 @@ fn run_win_capture_encode_loop(
                 && want_444 == active_hevc_444
                 && !was_bitrate_only;
             if resolution_only_change
+                && !vram_disabled_now
+                && !worker_rebuild
                 && vram_worker
                     .as_ref()
                     .is_some_and(|w| w.request_hot_resize(want_ew, want_eh, base_cur_fps, br_now))
@@ -10813,6 +10908,7 @@ fn run_win_capture_encode_loop(
                 );
             } else {
             let keep_hw_only = prefer_hw_now
+                && !worker_rebuild
                 && vram_worker
                     .as_ref()
                     .map(|w| w.active_is_hw)
@@ -11836,8 +11932,7 @@ fn run_win_capture_encode_loop(
         };
         cadence.started(capture_started, frame_interval);
         let encode_started = Instant::now();
-        let encode_res = if used_vram_path {
-            let gpu = fallback_gpu.as_ref().unwrap();
+        let encode_res = if let Some(gpu) = fallback_gpu.as_ref().filter(|_| used_vram_path) {
             let cursor_opt = if bake_cursor {
                 cursor_overlay.current_cursor_for_monitor(cur_rect.0, cur_rect.1)
             } else {
@@ -12023,7 +12118,12 @@ fn run_win_capture_encode_loop(
                                 last_emit = now;
                             }
                         }
+                        if encoder.is_hardware() && cfg.prefer_hw {
+                            gpu_recovery.cool_down();
+                        }
                         *encoder = Box::new(fb_enc);
+                        active_codec = VideoCodecKind::H264;
+                        active_hevc_444 = false;
                         enc_fps = cur_fps;
                         last_bitrate = br_now;
                         consecutive_encode_errors = 0;
