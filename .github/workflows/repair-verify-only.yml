@@ -166,6 +166,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-tools lib "terminal::cancel_safe_terminal_tests::" 2
           Invoke-ReviewedRustTests qlink-tools lib "scoped_file::tests::" 11
           Invoke-ReviewedRustTests qlink-tools lib "file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation" 1 -Exact
+          Invoke-ReviewedRustTests qlink-tools "test:file_pause" "" 8
 
           # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
           # production service, real devices, shell commands or broadcast are exercised.
@@ -236,6 +237,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 11
           # Phase4 local timing/ownership fixtures. Do not run GPU-required tests on cloud.
           Invoke-ReviewedRustTests qlink-win-codec lib "timer::leases::tests::" 7
+          Invoke-ReviewedRustTests qlink-win-codec lib "color::tests::offline_bt" 2
           Invoke-ReviewedRustTests qlink-win-codec lib "gpu_convert::tests::fence_completion_and_keyed_wait_require_positive_evidence" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
