@@ -1,6 +1,14 @@
-//! Fast integer BGRA <-> NV12 color conversion & nearest/box downscaling (BT.601 studio range).
+//! BGRA <-> NV12 conversion for legacy BT.601 and v2 BT.709 streams.
 //!
 //! Operates directly on packed 32-bit BGRA (DXGI / Win32 DIB layout) and NV12 (Y plane + interleaved UV plane).
+
+#[cfg(target_arch = "x86_64")]
+#[path = "color/avx2.rs"]
+mod avx2;
+#[path = "color/packed.rs"]
+mod packed;
+#[path = "color/scale.rs"]
+mod scale;
 
 /// Ensures even dimensions (H.264 4:2:0 requires width & height divisible by 2).
 pub fn align_even(w: u32, h: u32) -> (u32, u32) {
@@ -18,139 +26,9 @@ pub fn bgra_to_nv12(
     dst_h: u32,
     nv12_out: &mut Vec<u8>,
 ) {
-    let (dw, dh) = align_even(dst_w, dst_h);
-    let y_size = (dw * dh) as usize;
-    let uv_size = y_size / 2;
-    nv12_out.resize(y_size + uv_size, 0);
-
-    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
-    let dw_u = dw as usize;
-    let dh_u = dh as usize;
-    let sw_u = src_w as usize;
-    let sh_u = src_h as usize;
-
-    // Fast path: 1:1 no scaling
-    if sw_u == dw_u && sh_u == dh_u {
-        for row in (0..dh_u).step_by(2) {
-            let r0 = &src[row * src_stride..row * src_stride + dw_u * 4];
-            let r1 = &src[(row + 1) * src_stride..(row + 1) * src_stride + dw_u * 4];
-            let (y0, y1) = y_plane[row * dw_u..(row + 2) * dw_u].split_at_mut(dw_u);
-            let uv = &mut uv_plane[(row / 2) * dw_u..(row / 2 + 1) * dw_u];
-
-            for col in (0..dw_u).step_by(2) {
-                let i0 = col * 4;
-                let i1 = i0 + 4;
-
-                let (b00, g00, r00) = (r0[i0] as i32, r0[i0 + 1] as i32, r0[i0 + 2] as i32);
-                let (b01, g01, r01) = (r0[i1] as i32, r0[i1 + 1] as i32, r0[i1 + 2] as i32);
-                let (b10, g10, r10) = (r1[i0] as i32, r1[i0 + 1] as i32, r1[i0 + 2] as i32);
-                let (b11, g11, r11) = (r1[i1] as i32, r1[i1 + 1] as i32, r1[i1 + 2] as i32);
-
-                y0[col] = rgb_to_y(r00, g00, b00);
-                y0[col + 1] = rgb_to_y(r01, g01, b01);
-                y1[col] = rgb_to_y(r10, g10, b10);
-                y1[col + 1] = rgb_to_y(r11, g11, b11);
-
-                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                uv[col] = rgb_to_u(r_avg, g_avg, b_avg);
-                uv[col + 1] = rgb_to_v(r_avg, g_avg, b_avg);
-            }
-        }
-        return;
-    }
-
-    // Scaled path: fast fixed-point 2x2 bilinear interpolation for crisp text & UI edges
-    let step_x = ((sw_u.saturating_sub(1)) << 16) / dw_u.saturating_sub(1).max(1);
-    let step_y = ((sh_u.saturating_sub(1)) << 16) / dh_u.saturating_sub(1).max(1);
-    let max_x = sw_u.saturating_sub(1);
-    let max_y = sh_u.saturating_sub(1);
-
-    #[inline(always)]
-    fn sample_bilinear(
-        row_a: &[u8],
-        row_b: &[u8],
-        x0: usize,
-        x1: usize,
-        fx: i32,
-        fy: i32,
-    ) -> (i32, i32, i32) {
-        let ifx = 256 - fx;
-        let ify = 256 - fy;
-        let w00 = (ifx * ify) >> 8;
-        let w01 = (fx * ify) >> 8;
-        let w10 = (ifx * fy) >> 8;
-        let w11 = 256 - w00 - w01 - w10;
-        let i0 = x0 * 4;
-        let i1 = x1 * 4;
-        let b = (row_a[i0] as i32 * w00
-            + row_a[i1] as i32 * w01
-            + row_b[i0] as i32 * w10
-            + row_b[i1] as i32 * w11
-            + 128)
-            >> 8;
-        let g = (row_a[i0 + 1] as i32 * w00
-            + row_a[i1 + 1] as i32 * w01
-            + row_b[i0 + 1] as i32 * w10
-            + row_b[i1 + 1] as i32 * w11
-            + 128)
-            >> 8;
-        let r = (row_a[i0 + 2] as i32 * w00
-            + row_a[i1 + 2] as i32 * w01
-            + row_b[i0 + 2] as i32 * w10
-            + row_b[i1 + 2] as i32 * w11
-            + 128)
-            >> 8;
-        (r, g, b)
-    }
-
-    for row in (0..dh_u).step_by(2) {
-        let fy0_fp = row * step_y;
-        let sy0_a = (fy0_fp >> 16).min(max_y);
-        let sy0_b = (sy0_a + 1).min(max_y);
-        let wy0 = ((fy0_fp >> 8) & 0xFF) as i32;
-
-        let fy1_fp = (row + 1) * step_y;
-        let sy1_a = (fy1_fp >> 16).min(max_y);
-        let sy1_b = (sy1_a + 1).min(max_y);
-        let wy1 = ((fy1_fp >> 8) & 0xFF) as i32;
-
-        let r0a = &src[sy0_a * src_stride..];
-        let r0b = &src[sy0_b * src_stride..];
-        let r1a = &src[sy1_a * src_stride..];
-        let r1b = &src[sy1_b * src_stride..];
-        let (y0, y1) = y_plane[row * dw_u..(row + 2) * dw_u].split_at_mut(dw_u);
-        let uv = &mut uv_plane[(row / 2) * dw_u..(row / 2 + 1) * dw_u];
-
-        for col in (0..dw_u).step_by(2) {
-            let fx0_fp = col * step_x;
-            let sx0_a = (fx0_fp >> 16).min(max_x);
-            let sx0_b = (sx0_a + 1).min(max_x);
-            let wx0 = ((fx0_fp >> 8) & 0xFF) as i32;
-
-            let fx1_fp = (col + 1) * step_x;
-            let sx1_a = (fx1_fp >> 16).min(max_x);
-            let sx1_b = (sx1_a + 1).min(max_x);
-            let wx1 = ((fx1_fp >> 8) & 0xFF) as i32;
-
-            let (r00, g00, b00) = sample_bilinear(r0a, r0b, sx0_a, sx0_b, wx0, wy0);
-            let (r01, g01, b01) = sample_bilinear(r0a, r0b, sx1_a, sx1_b, wx1, wy0);
-            let (r10, g10, b10) = sample_bilinear(r1a, r1b, sx0_a, sx0_b, wx0, wy1);
-            let (r11, g11, b11) = sample_bilinear(r1a, r1b, sx1_a, sx1_b, wx1, wy1);
-
-            y0[col] = rgb_to_y(r00, g00, b00);
-            y0[col + 1] = rgb_to_y(r01, g01, b01);
-            y1[col] = rgb_to_y(r10, g10, b10);
-            y1[col + 1] = rgb_to_y(r11, g11, b11);
-
-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-            uv[col] = rgb_to_u(r_avg, g_avg, b_avg);
-            uv[col + 1] = rgb_to_v(r_avg, g_avg, b_avg);
-        }
-    }
+    packed::encode::<false>(
+        src, (src_w, src_h), src_stride, align_even(dst_w, dst_h), nv12_out,
+    );
 }
 
 /// Converts NV12 (`y_stride` bytes per row, UV plane starting at `uv_offset`) into tightly-packed 32-bit BGRA.
@@ -162,33 +40,7 @@ pub fn nv12_to_bgra(
     uv_offset: usize,
     bgra_out: &mut Vec<u8>,
 ) {
-    let w = width as usize;
-    let h = height as usize;
-    bgra_out.resize(w * h * 4, 255);
-
-    for row in 0..h {
-        let y_row = &nv12[row * y_stride..];
-        let uv_row = &nv12[uv_offset + (row / 2) * y_stride..];
-        let dst_row = &mut bgra_out[row * w * 4..(row + 1) * w * 4];
-
-        for col in 0..w {
-            let y = (y_row[col] as i32 - 16).max(0);
-            let uv_idx = col & !1;
-            let u = uv_row[uv_idx] as i32 - 128;
-            let v = uv_row[uv_idx + 1] as i32 - 128;
-
-            let c = 298 * y;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-
-            let p = col * 4;
-            dst_row[p] = b;
-            dst_row[p + 1] = g;
-            dst_row[p + 2] = r;
-            dst_row[p + 3] = 255;
-        }
-    }
+    packed::decode::<false, false>(nv12, width, height, y_stride, uv_offset, bgra_out);
 }
 
 #[inline(always)]
@@ -233,43 +85,9 @@ pub fn bgra_to_nv12_bt709(
     dst_h: u32,
     nv12_out: &mut Vec<u8>,
 ) {
-    let (dw_u32, dh_u32) = align_even(dst_w, dst_h);
-    let dw = dw_u32 as usize;
-    let dh = dh_u32 as usize;
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let y_size = dw * dh;
-    let uv_size = y_size / 2;
-    nv12_out.resize(y_size + uv_size, 128);
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return;
-    }
-    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
-    for row in (0..dh).step_by(2) {
-        let sy0 = (row * sh / dh).min(sh - 1);
-        let sy1 = ((row + 1) * sh / dh).min(sh - 1);
-        let srow0 = &src[sy0 * src_stride..];
-        let srow1 = &src[sy1 * src_stride..];
-        let (y0, y1) = y_plane[row * dw..(row + 2) * dw].split_at_mut(dw);
-        let uv = &mut uv_plane[(row / 2) * dw..(row / 2 + 1) * dw];
-        for col in (0..dw).step_by(2) {
-            let sx0 = (col * sw / dw).min(sw - 1) * 4;
-            let sx1 = ((col + 1) * sw / dw).min(sw - 1) * 4;
-            let (b00, g00, r00) = (srow0[sx0] as i32, srow0[sx0 + 1] as i32, srow0[sx0 + 2] as i32);
-            let (b01, g01, r01) = (srow0[sx1] as i32, srow0[sx1 + 1] as i32, srow0[sx1 + 2] as i32);
-            let (b10, g10, r10) = (srow1[sx0] as i32, srow1[sx0 + 1] as i32, srow1[sx0 + 2] as i32);
-            let (b11, g11, r11) = (srow1[sx1] as i32, srow1[sx1 + 1] as i32, srow1[sx1 + 2] as i32);
-            y0[col] = rgb_to_y_bt709(r00, g00, b00);
-            y0[col + 1] = rgb_to_y_bt709(r01, g01, b01);
-            y1[col] = rgb_to_y_bt709(r10, g10, b10);
-            y1[col + 1] = rgb_to_y_bt709(r11, g11, b11);
-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-            uv[col] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
-            uv[col + 1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
-        }
-    }
+    packed::encode::<true>(
+        src, (src_w, src_h), src_stride, align_even(dst_w, dst_h), nv12_out,
+    );
 }
 
 /// Converts BT.709 Studio Range NV12 to tightly-packed 32-bit BGRA.
@@ -281,26 +99,35 @@ pub fn nv12_to_bgra_bt709(
     uv_offset: usize,
     bgra_out: &mut Vec<u8>,
 ) {
-    let w = width as usize;
-    let h = height as usize;
-    bgra_out.resize(w * h * 4, 255);
-    for row in 0..h {
-        let y_row = &nv12[row * y_stride..];
-        let uv_row = &nv12[uv_offset + (row / 2) * y_stride..];
-        let dst_row = &mut bgra_out[row * w * 4..(row + 1) * w * 4];
-        for col in 0..w {
-            let y = (y_row[col] as f32 - 16.0).max(0.0) * (255.0 / 219.0);
-            let uv_idx = col & !1;
-            let u = (uv_row[uv_idx] as f32 - 128.0) * (255.0 / 224.0);
-            let v = (uv_row[uv_idx + 1] as f32 - 128.0) * (255.0 / 224.0);
-            let r = (y + 1.5748 * v).round().clamp(0.0, 255.0) as u8;
-            let g = (y - 0.187324 * u - 0.468124 * v).round().clamp(0.0, 255.0) as u8;
-            let b = (y + 1.8556 * u).round().clamp(0.0, 255.0) as u8;
-            let p = col * 4;
-            dst_row[p] = b;
-            dst_row[p + 1] = g;
-            dst_row[p + 2] = r;
-            dst_row[p + 3] = 255;
+    packed::decode::<true, false>(nv12, width, height, y_stride, uv_offset, bgra_out);
+}
+
+/// Decodes v2 full-range NV12 into opaque BGRA.
+pub fn nv12_to_bgra_bt709_full(
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: usize,
+    uv_offset: usize,
+    bgra_out: &mut Vec<u8>,
+) {
+    packed::decode::<true, true>(nv12, width, height, y_stride, uv_offset, bgra_out);
+}
+
+/// Converts packed DXGI AYUV ([V, U, Y, A]) to display BGRA.
+pub(crate) fn ayuv_to_bgra<const HD: bool, const FULL: bool>(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    out: &mut Vec<u8>,
+) {
+    let bytes = width * 4;
+    out.resize(bytes * height, 255);
+    for (row, dst) in out.chunks_exact_mut(bytes).enumerate() {
+        let line = &src[row * pitch..][..bytes];
+        for (from, to) in line.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            to.copy_from_slice(&packed::pixel::<HD, FULL>(from[2], from[1], from[0]));
         }
     }
 }

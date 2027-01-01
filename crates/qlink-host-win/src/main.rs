@@ -7253,6 +7253,26 @@ fn open_negotiated_video_encoder(
     )
 }
 
+#[cfg(windows)]
+fn encode_cpu_desktop(
+    encoder: &mut dyn qlink_win_codec::codec::VideoEncoder,
+    frame: &capture::CapturedFrame,
+    size: (u32, u32),
+    v2_color: bool,
+    nv12: &mut Vec<u8>,
+    idr: bool,
+) -> anyhow::Result<Vec<qlink_win_codec::mf_h264::EncodedPacket>> {
+    if !v2_color {
+        return encoder.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, idr);
+    }
+    // Match the GPU processor's studio-range matrix when a DXGI session
+    // moves to GDI or the software encoder mid-stream.
+    qlink_win_codec::color::bgra_to_nv12_bt709(
+        &frame.bgra, frame.width, frame.height, frame.stride, size.0, size.1, nv12,
+    );
+    encoder.encode_nv12_buffer(nv12, idr)
+}
+
 /// Node B2：NVENC 异步槽位池（严格限制 `in_flight < max_slots <= 3`，在 `GpuConverter::render_*` 之前预占）。
 #[cfg(windows)]
 struct AsyncSlotPoolState {
@@ -11977,7 +11997,7 @@ fn run_win_capture_encode_loop(
                         }
                     }
                     if let Some(ref frame) = last_frame {
-                        encoder.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, do_idr)
+                        encode_cpu_desktop(encoder.as_mut(), frame, (enc_w, enc_h), active_v2_color, &mut gpu_nv12, do_idr)
                     } else {
                         Err(e)
                     }
@@ -11999,7 +12019,7 @@ fn run_win_capture_encode_loop(
             } else {
                 None
             };
-            let res = encoder.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, do_idr);
+            let res = encode_cpu_desktop(encoder.as_mut(), frame, (enc_w, enc_h), active_v2_color, &mut gpu_nv12, do_idr);
             if let Some(patch) = saved_patch {
                 cursor::FrameCursorOverlay::restore_patch(patch, &mut frame.bgra, frame.stride);
             }
@@ -12092,7 +12112,7 @@ fn run_win_capture_encode_loop(
                         publish_fallback_state(&fb_enc, fb_enc.fps.min(cur_fps), br_now, enc_w, enc_h);
                         // Encode the waiting `last_frame` right away so lock screen never waits another tick!
                         if let Some(ref frame) = last_frame {
-                            if let Ok(pkts) = fb_enc.encode_bgra(&frame.bgra, frame.width, frame.height, frame.stride, true) {
+                            if let Ok(pkts) = encode_cpu_desktop(&mut fb_enc, frame, (enc_w, enc_h), active_v2_color, &mut gpu_nv12, true) {
                                 let now = Instant::now();
                                 let wc = fb_enc.codec.to_wire_u8();
                                 for pkt in pkts {

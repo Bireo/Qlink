@@ -5,11 +5,12 @@
 //! compatible with Windows, Android MediaCodec, and iOS VideoToolbox.
 
 use crate::codec::{ensure_hevc_idr_has_param_sets, VideoCodecKind, VideoDecoder, VideoEncoder};
-use crate::color::{align_even, bgra_to_nv12, nv12_to_bgra};
+use crate::color::{align_even, bgra_to_nv12, nv12_to_bgra, nv12_to_bgra_bt709, nv12_to_bgra_bt709_full};
+use crate::gpu_convert::ColorSpaceMode;
 use anyhow::{anyhow, Result};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use windows::core::{Interface, GUID, VARIANT};
-use windows::Win32::Foundation::{E_NOTIMPL, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
     D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
     D3D_FEATURE_LEVEL_11_0,
@@ -31,7 +32,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC,
@@ -1397,6 +1399,7 @@ pub struct GpuDecodedSurface {
     pub color_flags: u8,
     /// True when delivered over v2 (`0x11`) where BT.709 Studio is the default color baseline.
     pub protocol_v2: bool,
+    _lease: Arc<()>,
     texture: ID3D11Texture2D,
     y_srv: Option<ID3D11ShaderResourceView>,
     uv_srv: Option<ID3D11ShaderResourceView>,
@@ -1458,7 +1461,7 @@ struct Nv12SrvSlot {
 struct GpuNv12Ring {
     ctx: ID3D11DeviceContext,
     slots: Vec<Nv12SrvSlot>,
-    ring_cursor: usize,
+    available: SurfaceSlots,
     dst_w: u32,
     dst_h: u32,
 }
@@ -1525,7 +1528,7 @@ impl GpuNv12Ring {
         Ok(Self {
             ctx: ctx.clone(),
             slots,
-            ring_cursor: 0,
+            available: SurfaceSlots::default(),
             dst_w: w,
             dst_h: h,
         })
@@ -1535,9 +1538,8 @@ impl GpuNv12Ring {
         &mut self,
         dxva_tex: &ID3D11Texture2D,
         subresource: u32,
-    ) -> GpuDecodedSurface {
-        let slot_idx = self.ring_cursor;
-        self.ring_cursor = (self.ring_cursor + 1) % self.slots.len();
+    ) -> Option<GpuDecodedSurface> {
+        let (slot_idx, lease) = self.available.acquire()?;
         let slot = &self.slots[slot_idx];
         let src_box = D3D11_BOX {
             left: 0,
@@ -1557,8 +1559,9 @@ impl GpuNv12Ring {
             subresource,
             Some(&src_box),
         );
-        self.ctx.Flush();
-        GpuDecodedSurface {
+        // Presentation is queued on this same immediate context.
+        Some(GpuDecodedSurface {
+            _lease: lease,
             width: self.dst_w,
             height: self.dst_h,
             format: GpuSurfaceFormat::Nv12,
@@ -1568,7 +1571,7 @@ impl GpuNv12Ring {
             y_srv: Some(slot.y_srv.clone()),
             uv_srv: Some(slot.uv_srv.clone()),
             bgra_srv: None,
-        }
+        })
     }
 }
 
@@ -1590,6 +1593,27 @@ impl DecodedOutput {
 
 const GPU_DECODE_RING_SLOTS: usize = 3;
 
+// An OS presenter can hold its current frame across multiple decode ticks.
+// Permit reuse only after all clones of that frame have been released.
+#[derive(Default)]
+struct SurfaceSlots {
+    leases: [Arc<()>; GPU_DECODE_RING_SLOTS],
+    cursor: usize,
+}
+
+impl SurfaceSlots {
+    fn acquire(&mut self) -> Option<(usize, Arc<()>)> {
+        for _ in 0..self.leases.len() {
+            let i = self.cursor;
+            self.cursor = (i + 1) % self.leases.len();
+            if Arc::get_mut(&mut self.leases[i]).is_some() {
+                return Some((i, self.leases[i].clone()));
+            }
+        }
+        None
+    }
+}
+
 struct GpuNv12ToBgra {
     video_dev: ID3D11VideoDevice,
     video_ctx: ID3D11VideoContext,
@@ -1603,8 +1627,8 @@ struct GpuNv12ToBgra {
         ID3D11VideoProcessorOutputView,
         Option<ID3D11ShaderResourceView>,
     )>,
-    ring_cursor: usize,
-    bgra_staging: ID3D11Texture2D,
+    available: SurfaceSlots,
+    bgra_staging: Option<ID3D11Texture2D>,
     src_w: u32,
     src_h: u32,
     dst_w: u32,
@@ -1619,7 +1643,7 @@ impl GpuNv12ToBgra {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
-        bt709: bool,
+        color: ColorSpaceMode,
     ) -> Result<Self> {
         let video_dev: ID3D11VideoDevice = dev.cast()?;
         let video_ctx: ID3D11VideoContext = ctx.cast()?;
@@ -1647,19 +1671,27 @@ impl GpuNv12ToBgra {
             vc1.VideoProcessorSetStreamColorSpace1(
                 &processor,
                 0,
-                if bt709 {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                } else {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                match color {
+                    ColorSpaceMode::Bt601Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+                    ColorSpaceMode::Bt709Studio => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    ColorSpaceMode::Bt709Full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
                 },
             );
             vc1.VideoProcessorSetOutputColorSpace1(
                 &processor,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
+        } else {
+            use windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_COLOR_SPACE;
+            let matrix = u32::from(color != ColorSpaceMode::Bt601Studio);
+            let range = if color == ColorSpaceMode::Bt709Full { 2 } else { 1 };
+            video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (matrix << 2) | (range << 4) });
+            video_ctx.VideoProcessorSetOutputColorSpace(&processor,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 });
         }
 
-        let mut rt_desc = D3D11_TEXTURE2D_DESC {
+        let rt_desc = D3D11_TEXTURE2D_DESC {
             Width: dst_w,
             Height: dst_h,
             MipLevels: 1,
@@ -1700,14 +1732,6 @@ impl GpuNv12ToBgra {
             bgra_ring.push((bgra_rt, bgra_rt_view, bgra_srv));
         }
 
-        rt_desc.Usage = D3D11_USAGE_STAGING;
-        rt_desc.BindFlags = 0;
-        rt_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let mut bgra_staging = None;
-        dev.CreateTexture2D(&rt_desc, None, Some(&mut bgra_staging))?;
-        let bgra_staging =
-            bgra_staging.ok_or_else(|| anyhow!("CreateTexture2D(BGRA staging) returned None"))?;
-
         Ok(Self {
             video_dev,
             video_ctx,
@@ -1715,8 +1739,8 @@ impl GpuNv12ToBgra {
             enumerator,
             processor,
             bgra_ring,
-            ring_cursor: 0,
-            bgra_staging,
+            available: SurfaceSlots::default(),
+            bgra_staging: None,
             src_w,
             src_h,
             dst_w,
@@ -1730,7 +1754,7 @@ impl GpuNv12ToBgra {
         &mut self,
         nv12_tex: &ID3D11Texture2D,
         subresource: u32,
-    ) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>)> {
+    ) -> Result<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>, Arc<()>)> {
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -1764,8 +1788,8 @@ impl GpuNv12ToBgra {
         self.video_ctx
             .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rc));
 
-        let slot = self.ring_cursor;
-        self.ring_cursor = (self.ring_cursor + 1) % self.bgra_ring.len();
+        let (slot, lease) = self.available.acquire()
+            .ok_or_else(|| anyhow!("all BGRA presentation slots are still in use"))?;
         let (ref out_tex, ref out_view, ref out_srv) = self.bgra_ring[slot];
 
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
@@ -1786,9 +1810,7 @@ impl GpuNv12ToBgra {
             .VideoProcessorBlt(&self.processor, out_view, 0, &streams);
         let _drop_in_view = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
         blt_res?;
-        // Submit immediately to GPU command queue so presenter thread sees it right away
-        self.ctx.Flush();
-        Ok((out_tex.clone(), out_srv.clone()))
+        Ok((out_tex.clone(), out_srv.clone(), lease))
     }
 
     unsafe fn convert_nv12_surface_to_bgra(
@@ -1797,16 +1819,31 @@ impl GpuNv12ToBgra {
         subresource: u32,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        let (bgra_rt, _) = self.convert_nv12_surface_to_vram(nv12_tex, subresource)?;
-        self.ctx.CopyResource(&self.bgra_staging, &bgra_rt);
+        let (bgra_rt, _, _lease) = self.convert_nv12_surface_to_vram(nv12_tex, subresource)?;
+        if self.bgra_staging.is_none() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            bgra_rt.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            self.ctx.GetDevice()?.CreateTexture2D(&desc, None, Some(&mut self.bgra_staging))?;
+        }
+        let staging = self.bgra_staging.as_ref()
+            .ok_or_else(|| anyhow!("CreateTexture2D(BGRA staging) returned None"))?;
+        self.ctx.CopyResource(staging, &bgra_rt);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         self.ctx
-            .Map(&self.bgra_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let row_bytes = (self.dst_w as usize) * 4;
         let total_bytes = row_bytes * (self.dst_h as usize);
         out.resize(total_bytes, 255);
         let src_pitch = mapped.RowPitch as usize;
         let src_base = mapped.pData as *const u8;
+        if src_base.is_null() || src_pitch < row_bytes {
+            self.ctx.Unmap(staging, 0);
+            return Err(anyhow!("invalid mapped BGRA row pitch"));
+        }
         if src_pitch == row_bytes {
             std::ptr::copy_nonoverlapping(src_base, out.as_mut_ptr(), total_bytes);
         } else {
@@ -1818,7 +1855,7 @@ impl GpuNv12ToBgra {
                 );
             }
         }
-        self.ctx.Unmap(&self.bgra_staging, 0);
+        self.ctx.Unmap(staging, 0);
         Ok(())
     }
 }
@@ -1833,6 +1870,8 @@ pub struct MfH264Decoder {
     gpu_nv12_to_bgra: Option<GpuNv12ToBgra>,
     prefer_nv12_srv: bool,
     nv12_srv_unsupported: bool,
+    color: ColorSpaceMode,
+    spare_output: Option<IMFSample>,
     pub codec: VideoCodecKind,
     pub name: String,
     pub is_hardware: bool,
@@ -1861,9 +1900,21 @@ impl MfH264Decoder {
         codec: VideoCodecKind,
         shared_d3d11: Option<&SharedD3d11Device>,
     ) -> Result<Self> {
+        Self::open_decoder(codec, shared_d3d11, true)
+    }
+
+    pub(crate) fn new_software(codec: VideoCodecKind) -> Result<Self> {
+        Self::open_decoder(codec, None, false)
+    }
+
+    fn open_decoder(
+        codec: VideoCodecKind,
+        shared_d3d11: Option<&SharedD3d11Device>,
+        allow_dxva: bool,
+    ) -> Result<Self> {
         ensure_mf_started()?;
         let in_subtype = codec.mf_subtype();
-        let enum_flags = if codec == VideoCodecKind::H264 {
+        let enum_flags = if !allow_dxva || codec == VideoCodecKind::H264 {
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER
         } else {
             MFT_ENUM_FLAG_HARDWARE
@@ -1880,7 +1931,7 @@ impl MfH264Decoder {
             );
             let mut last_err = format!("no {} Media Foundation decoder MFT found", codec.label());
             for (mft, name, _is_async) in candidates {
-                match Self::configure_mft(codec, mft, name.clone(), shared_d3d11) {
+                match Self::configure_mft(codec, mft, name.clone(), shared_d3d11, allow_dxva) {
                     Ok(dec) => {
                         tracing::info!(
                             codec = codec.label(),
@@ -1925,6 +1976,7 @@ impl MfH264Decoder {
         mft: IMFTransform,
         name: String,
         shared_d3d11: Option<&SharedD3d11Device>,
+        allow_dxva: bool,
     ) -> Result<Self> {
         // 0. Attach a D3D11 DXGI Device Manager BEFORE setting media types so Microsoft's inbox
         //    H.264 Decoder MFT unlocks GPU DXVA/D3D11 hardware decoding (NVDEC / AMD VCN / Intel QSV)!
@@ -1939,7 +1991,7 @@ impl MfH264Decoder {
             .and_then(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).ok())
             .unwrap_or(0)
             != 0;
-        if d3d11_aware {
+        if allow_dxva && d3d11_aware {
             let dev_ctx: Option<(ID3D11Device, ID3D11DeviceContext)> =
                 if let Some(shared) = shared_d3d11 {
                     let d = shared.device().clone();
@@ -2026,6 +2078,12 @@ impl MfH264Decoder {
             gpu_nv12_to_bgra: None,
             prefer_nv12_srv: true,
             nv12_srv_unsupported: false,
+            color: if codec == VideoCodecKind::H264 {
+                ColorSpaceMode::Bt601Studio
+            } else {
+                ColorSpaceMode::Bt709Studio
+            },
+            spare_output: None,
             codec,
             name,
             is_hardware,
@@ -2067,9 +2125,12 @@ impl MfH264Decoder {
         let (mt, is_ayuv) = chosen
             .or_else(|| ayuv_candidate.map(|m| (m, true)))
             .ok_or_else(|| anyhow!("Video decoder did not offer NV12 or AYUV output"))?;
-        self.is_ayuv = is_ayuv;
-
         self.mft.SetOutputType(0, &mt, 0)?;
+        self.is_ayuv = is_ayuv;
+        self.spare_output = None;
+        self.gpu_nv12_ring = None;
+        self.gpu_nv12_to_bgra = None;
+        self.nv12_srv_unsupported = false;
         if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
             let (w, h) = unpack_u64(packed);
             self.width = w;
@@ -2087,6 +2148,8 @@ impl MfH264Decoder {
             .is_ok()
             && area.Area.cx > 0
             && area.Area.cy > 0
+            && area.Area.cx as u32 <= self.width
+            && area.Area.cy as u32 <= self.height
         {
             self.width = area.Area.cx as u32;
             self.height = area.Area.cy as u32;
@@ -2099,23 +2162,29 @@ impl MfH264Decoder {
             } else {
                 self.width as usize
             });
-        self.stride = default_stride.max(self.width as usize);
+        let row_bytes = if is_ayuv {
+            self.width as usize * 4
+        } else {
+            (self.width as usize).next_multiple_of(2)
+        };
+        self.stride = default_stride.max(row_bytes);
         let info = self.mft.GetOutputStreamInfo(0)?;
         self.mft_provides_samples =
             (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0
                 || (info.dwFlags & (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)) != 0;
-        let min_bytes = if is_ayuv {
-            self.stride * self.coded_height.max(self.height) as usize
-        } else {
-            self.stride * self.coded_height.max(self.height) as usize * 3 / 2
-        };
-        self.out_buf_size = info.cbSize.max(min_bytes as u32);
+        let height = self.coded_height.max(self.height) as usize;
+        let rows = if is_ayuv { height } else { height + height.div_ceil(2) };
+        let min_bytes = self.stride.checked_mul(rows)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("invalid decoder output dimensions"))?;
+        self.out_buf_size = info.cbSize.max(min_bytes);
         Ok(())
     }
 
     pub fn flush(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
     }
 
@@ -2134,7 +2203,7 @@ impl MfH264Decoder {
         recycle: &mut Option<Vec<u8>>,
     ) -> Result<Vec<DecodedFrame>> {
         unsafe {
-            let samples = self.decode_to_samples(annex_b, rtp_ts_90k)?;
+            let samples = self.decode_to_samples(annex_b, i64::from(rtp_ts_90k) * 1000 / 9, false)?;
             let mut frames = Vec::with_capacity(samples.len());
             for s in samples {
                 if let Some(frame) = self.sample_to_bgra(&s, recycle)? {
@@ -2155,7 +2224,7 @@ impl MfH264Decoder {
         recycle: &mut Option<Vec<u8>>,
     ) -> Result<Vec<DecodedOutput>> {
         unsafe {
-            let samples = self.decode_to_samples(annex_b, rtp_ts_90k)?;
+            let samples = self.decode_to_samples(annex_b, i64::from(rtp_ts_90k) * 1000 / 9, false)?;
             let mut outputs = Vec::with_capacity(samples.len());
             for s in samples {
                 if let Some(gpu) = self.sample_to_gpu_surface(&s) {
@@ -2171,33 +2240,46 @@ impl MfH264Decoder {
     unsafe fn decode_to_samples(
         &mut self,
         annex_b: &[u8],
-        rtp_ts_90k: u32,
+        time_hns: i64,
+        latest_only: bool,
     ) -> Result<Vec<IMFSample>> {
         let sample = MFCreateSample()?;
-        let mem_buf = MFCreateMemoryBuffer(annex_b.len() as u32)?;
+        let size = u32::try_from(annex_b.len())?;
+        let mem_buf = MFCreateMemoryBuffer(size)?;
         let mut ptr = std::ptr::null_mut();
         mem_buf.Lock(&mut ptr, None, None)?;
         std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, annex_b.len());
         mem_buf.Unlock()?;
-        mem_buf.SetCurrentLength(annex_b.len() as u32)?;
+        mem_buf.SetCurrentLength(size)?;
         sample.AddBuffer(&mem_buf)?;
-        sample.SetSampleTime(i64::from(rtp_ts_90k) * 1000 / 9)?;
+        sample.SetSampleTime(time_hns)?;
 
+        let mut samples = Vec::new();
         if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
             if e.code() != MF_E_NOTACCEPTING {
                 return Err(anyhow!("Decoder ProcessInput failed: {e}"));
             }
+            // NOTACCEPTING leaves the input unconsumed. Drain first and
+            // resubmit exactly that access unit to preserve the reference chain.
+            self.pull_samples(&mut samples, latest_only)?;
+            self.mft.ProcessInput(0, &sample, 0)?;
         }
+        self.pull_samples(&mut samples, latest_only)?;
+        Ok(samples)
+    }
 
-        let mut samples = Vec::new();
+    unsafe fn pull_samples(&mut self, samples: &mut Vec<IMFSample>, latest_only: bool) -> Result<()> {
         for _ in 0..8 {
             let mut out_sample = if self.mft_provides_samples {
                 None
+            } else if let Some(sample) = self.spare_output.take() {
+                sample.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                sample.SetSampleTime(-1)?;
+                Some(sample)
             } else {
-                let s = MFCreateSample()?;
-                let b = MFCreateMemoryBuffer(self.out_buf_size.max(4096))?;
-                s.AddBuffer(&b)?;
-                Some(s)
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&MFCreateMemoryBuffer(self.out_buf_size.max(4096))?)?;
+                Some(sample)
             };
             let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -2213,17 +2295,30 @@ impl MfH264Decoder {
             match res {
                 Ok(()) => {
                     let Some(s) = sample_opt else { break };
+                    if latest_only {
+                        let older = samples.pop();
+                        if !self.mft_provides_samples {
+                            self.spare_output = older;
+                        }
+                    }
                     samples.push(s);
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // Samples allocated using the previous stride cannot be
+                    // interpreted using the new aperture and output format.
+                    samples.clear();
                     self.select_nv12_output()?;
-                    continue;
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    if !self.mft_provides_samples {
+                        self.spare_output = sample_opt;
+                    }
+                    break;
+                }
                 Err(e) => return Err(anyhow!("Decoder ProcessOutput failed: {e}")),
             }
         }
-        Ok(samples)
+        Ok(())
     }
 
     unsafe fn sample_to_gpu_surface(&mut self, sample: &IMFSample) -> Option<GpuDecodedSurface> {
@@ -2248,9 +2343,18 @@ impl MfH264Decoder {
         let mut td = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut td);
 
+        if td.Width < self.width || td.Height < self.height || td.MipLevels != 1
+            || subres >= td.ArraySize || td.SampleDesc.Count != 1
+            || !crate::gpu_convert::same_device(dev, &tex.GetDevice().ok()?).ok()?
+        {
+            return None;
+        }
+
         // Primary path (R3): CopySubresourceRegion DXVA DPB -> own 3-slot NV12 SRV ring!
         // Saves 62.5% VRAM bandwidth vs BGRA and immediately returns the DXVA DPB sample.
-        if self.prefer_nv12_srv && !self.nv12_srv_unsupported && td.Format == DXGI_FORMAT_NV12 {
+        if self.prefer_nv12_srv && !self.nv12_srv_unsupported && td.Format == DXGI_FORMAT_NV12
+            && self.width % 2 == 0 && self.height % 2 == 0
+        {
             let need_nv12_rebuild = self
                 .gpu_nv12_ring
                 .as_ref()
@@ -2276,7 +2380,7 @@ impl MfH264Decoder {
                 }
             }
             if let Some(ref mut ring) = self.gpu_nv12_ring {
-                return Some(ring.copy_from_dxva(&tex, subres));
+                return ring.copy_from_dxva(&tex, subres);
             }
         }
 
@@ -2288,7 +2392,6 @@ impl MfH264Decoder {
                 || c.dst_h != self.height
         });
         if need_rebuild {
-            let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
             self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                 dev,
                 ctx,
@@ -2296,18 +2399,19 @@ impl MfH264Decoder {
                 td.Height,
                 self.width,
                 self.height,
-                use_bt709,
+                self.color,
             )
             .ok();
         }
         let conv = self.gpu_nv12_to_bgra.as_mut()?;
-        let (bgra_tex, bgra_srv) = conv.convert_nv12_surface_to_vram(&tex, subres).ok()?;
+        let (bgra_tex, bgra_srv, lease) = conv.convert_nv12_surface_to_vram(&tex, subres).ok()?;
         Some(GpuDecodedSurface {
             width: self.width,
             height: self.height,
             format: GpuSurfaceFormat::Bgra,
             color_flags: 0,
             protocol_v2: false,
+            _lease: lease,
             texture: bgra_tex,
             y_srv: None,
             uv_srv: None,
@@ -2325,12 +2429,9 @@ impl MfH264Decoder {
         }
         let needed = (self.width as usize) * (self.height as usize) * 4;
         let take_bgra = |recycle: &mut Option<Vec<u8>>| -> Vec<u8> {
-            let mut v = recycle.take().unwrap_or_else(|| Vec::with_capacity(needed));
-            v.clear();
-            if v.capacity() < needed {
-                v.reserve(needed - v.capacity());
-            }
-            v
+            // Every converter overwrites all pixels. Preserve length as well
+            // as capacity so a recycled UHD buffer is not cleared every frame.
+            recycle.take().unwrap_or_else(|| Vec::with_capacity(needed))
         };
 
         // Fast GPU Path: when DXVA/D3D11 hardware decoding is active, the decoded NV12 frame lives
@@ -2355,7 +2456,6 @@ impl MfH264Decoder {
                                     || c.dst_h != self.height
                             });
                             if need_rebuild {
-                                let use_bt709 = td.Format == DXGI_FORMAT_AYUV || self.codec != VideoCodecKind::H264;
                                 self.gpu_nv12_to_bgra = GpuNv12ToBgra::new(
                                     dev,
                                     ctx,
@@ -2363,7 +2463,7 @@ impl MfH264Decoder {
                                     td.Height,
                                     self.width,
                                     self.height,
-                                    use_bt709,
+                                    self.color,
                                 )
                                 .ok();
                             }
@@ -2387,105 +2487,86 @@ impl MfH264Decoder {
             }
         }
 
-        // Software / non-DXGI fallback (supports both NV12 4:2:0 and AYUV 4:4:4 cleanly!)
         let buf = sample.ConvertToContiguousBuffer()?;
+        let width = self.width as usize;
+        let height = self.height as usize;
         let coded_h = self.coded_height.max(self.height) as usize;
-        if self.is_ayuv {
-            // AYUV memory layout per pixel (4 bytes): [V, U, Y, A] (BT.709 Studio)
-            let convert_ayuv_rows = |src: &[u8], stride: usize, w: u32, h: u32, out: &mut Vec<u8>| {
-                out.resize((w as usize) * (h as usize) * 4, 255);
-                for y in 0..h as usize {
-                    let row = &src[y * stride..y * stride + (w as usize) * 4];
-                    let dst = &mut out[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
-                    for (px_in, px_out) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                        let v = (px_in[0] as f32 - 128.0) * (255.0 / 224.0);
-                        let u = (px_in[1] as f32 - 128.0) * (255.0 / 224.0);
-                        let yv = (px_in[2] as f32 - 16.0) * (255.0 / 219.0);
-                        let r = (yv + 1.5748 * v).round().clamp(0.0, 255.0) as u8;
-                        let g = (yv - 0.187324 * u - 0.468124 * v).round().clamp(0.0, 255.0) as u8;
-                        let b = (yv + 1.8556 * u).round().clamp(0.0, 255.0) as u8;
-                        px_out[0] = b;
-                        px_out[1] = g;
-                        px_out[2] = r;
-                        px_out[3] = 255;
-                    }
-                }
-            };
-            if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
-                let mut scan0 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
-                    let stride = pitch.unsigned_abs() as usize;
-                    if stride >= (self.width as usize) * 4 {
-                        let slice = std::slice::from_raw_parts(scan0, stride * (self.height as usize));
-                        let mut bgra = take_bgra(recycle);
-                        convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
-                        let _ = buf2d.Unlock2D();
-                        return Ok(Some(DecodedFrame {
-                            width: self.width,
-                            height: self.height,
-                            bgra,
-                        }));
-                    }
-                    let _ = buf2d.Unlock2D();
-                }
+        let row_bytes = if self.is_ayuv { width * 4 } else { width.next_multiple_of(2) };
+        let convert = |src: &[u8], pitch: usize, recycle: &mut Option<Vec<u8>>| -> Option<DecodedFrame> {
+            if pitch < row_bytes {
+                return None;
             }
-            let mut ptr = std::ptr::null_mut();
-            let mut cur_len = 0u32;
-            buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
-            let stride = self.stride.max((self.width as usize) * 4);
-            let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-            if stride * (self.height as usize) <= slice.len() {
-                let mut bgra = take_bgra(recycle);
-                convert_ayuv_rows(slice, stride, self.width, self.height, &mut bgra);
-                buf.Unlock()?;
-                return Ok(Some(DecodedFrame {
-                    width: self.width,
-                    height: self.height,
-                    bgra,
-                }));
+            let last_row = if self.is_ayuv { height - 1 } else { coded_h + (height - 1) / 2 };
+            let required = pitch.checked_mul(last_row)?.checked_add(row_bytes)?;
+            if required > src.len() {
+                return None;
             }
-            buf.Unlock()?;
-            return Ok(None);
-        }
-        // Try IMF2DBuffer first for exact pitch, else fall back to contiguous Lock
-        if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
+            let mut bgra = take_bgra(recycle);
+            if self.is_ayuv {
+                use crate::color::ayuv_to_bgra;
+                let convert = match self.color {
+                    ColorSpaceMode::Bt601Studio => ayuv_to_bgra::<false, false>,
+                    ColorSpaceMode::Bt709Studio => ayuv_to_bgra::<true, false>,
+                    ColorSpaceMode::Bt709Full => ayuv_to_bgra::<true, true>,
+                };
+                convert(src, width, height, pitch, &mut bgra);
+            } else {
+                let convert = match self.color {
+                    ColorSpaceMode::Bt601Studio => nv12_to_bgra,
+                    ColorSpaceMode::Bt709Studio => nv12_to_bgra_bt709,
+                    ColorSpaceMode::Bt709Full => nv12_to_bgra_bt709_full,
+                };
+                convert(src, self.width, self.height, pitch, pitch * coded_h, &mut bgra);
+            }
+            Some(DecodedFrame { width: self.width, height: self.height, bgra })
+        };
+
+        // Lock2DSize exposes the actual allocation bounds. A negative pitch
+        // points scanline zero at the far end, so use the contiguous MF view
+        // for those buffers instead of walking forward from scanline zero.
+        if let Ok(buf2d) = buf.cast::<IMF2DBuffer2>() {
             let mut scan0 = std::ptr::null_mut();
-            let mut pitch = 0i32;
-            if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
-                let stride = pitch.unsigned_abs() as usize;
-                let total = stride * coded_h * 3 / 2;
-                let slice = std::slice::from_raw_parts(scan0, total);
-                let uv_off = stride * coded_h;
-                let mut bgra = take_bgra(recycle);
-                nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
-                let _ = buf2d.Unlock2D();
-                return Ok(Some(DecodedFrame {
-                    width: self.width,
-                    height: self.height,
-                    bgra,
-                }));
+            let mut pitch = 0;
+            let mut start = std::ptr::null_mut();
+            let mut len = 0;
+            if buf2d.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut len).is_ok() {
+                let frame = if !start.is_null() && pitch > 0 && len != 0 {
+                    (scan0 as usize).checked_sub(start as usize)
+                        .filter(|&offset| offset < len as usize)
+                        .and_then(|offset| {
+                            let memory = std::slice::from_raw_parts(start, len as usize);
+                            convert(&memory[offset..], pitch as usize, recycle)
+                        })
+                } else {
+                    None
+                };
+                buf2d.Unlock2D()?;
+                if frame.is_some() {
+                    return Ok(frame);
+                }
             }
         }
         let mut ptr = std::ptr::null_mut();
-        let mut cur_len = 0u32;
-        buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
-        let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-        let stride = self.stride.max(self.width as usize);
-        let uv_off = stride * coded_h;
-        if uv_off + stride * (self.height as usize / 2) <= slice.len() {
-            let mut bgra = take_bgra(recycle);
-            nv12_to_bgra(slice, self.width, self.height, stride, uv_off, &mut bgra);
-            buf.Unlock()?;
-            return Ok(Some(DecodedFrame {
-                width: self.width,
-                height: self.height,
-                bgra,
-            }));
-        }
+        let mut len = 0;
+        buf.Lock(&mut ptr, None, Some(&mut len))?;
+        let frame = if ptr.is_null() || len == 0 {
+            None
+        } else {
+            let bytes = std::slice::from_raw_parts(ptr, len as usize);
+            let stride = self.stride.max(row_bytes);
+            convert(bytes, stride, recycle).or_else(|| {
+                // Only accept a packed fallback when MF actually reports the
+                // contiguous length, never reinterpret a truncated padded frame.
+                let rows = if self.is_ayuv { coded_h } else { coded_h + coded_h.div_ceil(2) };
+                if stride != row_bytes && row_bytes.checked_mul(rows) == Some(bytes.len()) {
+                    convert(bytes, row_bytes, recycle)
+                } else {
+                    None
+                }
+            })
+        };
         buf.Unlock()?;
-        let _ = E_NOTIMPL;
-        Ok(None)
+        Ok(frame)
     }
 }
 
@@ -2579,6 +2660,39 @@ impl VideoDecoder for MfH264Decoder {
 
     fn flush(&mut self) {
         MfH264Decoder::flush(self);
+    }
+
+    fn decode_latest(
+        &mut self,
+        bitstream: &[u8],
+        pts_us: u64,
+        color: ColorSpaceMode,
+        zero_copy: bool,
+        recycle: &mut Option<Vec<u8>>,
+    ) -> Result<Option<(DecodedOutput, u64)>> {
+        if color != self.color {
+            self.gpu_nv12_to_bgra = None;
+            self.color = color;
+        }
+        let time_hns = i64::try_from(pts_us.saturating_mul(10))?;
+        unsafe {
+            let Some(sample) = self.decode_to_samples(bitstream, time_hns, true)?.pop() else {
+                return Ok(None);
+            };
+            let output_us = sample.GetSampleTime().ok()
+                .and_then(|ts| u64::try_from(ts).ok())
+                .map(|ts| ts / 10)
+                .unwrap_or(pts_us);
+            let gpu = if zero_copy { self.sample_to_gpu_surface(&sample) } else { None };
+            let picture = match gpu {
+                Some(surface) => Some(DecodedOutput::Gpu(surface)),
+                None => self.sample_to_bgra(&sample, recycle)?.map(DecodedOutput::Cpu),
+            };
+            if !self.mft_provides_samples && self.spare_output.is_none() {
+                self.spare_output = Some(sample);
+            }
+            Ok(picture.map(|picture| (picture, output_us)))
+        }
     }
 
     fn decode_annex_b_zero_copy(

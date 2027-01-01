@@ -1115,8 +1115,16 @@ async fn main() -> Result<()> {
             let mut last_kf_idr_req = Instant::now() - Duration::from_secs(2);
             let mut fed_since_output: u32 = 0;
             let mut last_output_at = Instant::now();
-            let mut zero_copy_stalls: u32 = 0;
-            let mut force_cpu_decode = false;
+            #[cfg(windows)]
+            let mut decoder_failures = 0u32;
+            #[cfg(windows)]
+            let mut prefer_software = false;
+            #[cfg(windows)]
+            let mut retry_hardware_at: Option<Instant> = None;
+            #[cfg(windows)]
+            let mut retry_after = Duration::from_secs(6);
+            #[cfg(windows)]
+            let mut next_open_at = Instant::now();
             let mut last_size = (0u32, 0u32);
             let mut video_clock = decode_session::Unwrap32::default();
             let mut use_video_microseconds: Option<bool> = None;
@@ -1136,7 +1144,20 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 if active_decode_epoch != incoming_epoch {
+                    #[cfg(windows)]
+                    {
+                        // Reuse a prewarmed decoder only on the first connection.
+                        if active_decode_epoch != 0 {
+                            decoder = None;
+                        }
+                        decoder_failures = 0;
+                        prefer_software = false;
+                        retry_hardware_at = None;
+                        retry_after = Duration::from_secs(6);
+                        next_open_at = Instant::now();
+                    }
                     active_decode_epoch = incoming_epoch;
+                    last_kf_idr_req = Instant::now() - Duration::from_secs(2);
                     waiting_keyframe = true;
                     fed_since_output = 0;
                     last_output_at = Instant::now();
@@ -1144,12 +1165,7 @@ async fn main() -> Result<()> {
                     video_clock = decode_session::Unwrap32::default();
                     use_video_microseconds = None;
                     last_size = (0, 0);
-                    zero_copy_stalls = 0;
                     consecutive_av_drops = 0;
-                    #[cfg(windows)]
-                    if let Some(dec) = decoder.as_mut() {
-                        dec.flush();
-                    }
                 }
                 let mut overflowed = false;
                 let mut push_checked = |unit: ReconstructedFrame| {
@@ -1241,45 +1257,65 @@ async fn main() -> Result<()> {
                         else {
                             return None;
                         };
-                        let need_switch = decoder
-                            .as_ref()
-                            .is_none_or(|d| d.codec() != incoming_codec);
-                        if need_switch {
-                            tracing::info!(
-                                codec = incoming_codec.label(),
-                                "Hot-switching hardware video decoder to match negotiated Host codec"
-                            );
-                            match qlink_win_codec::codec::open_video_decoder_for_codec(
-                                incoming_codec,
-                                if force_cpu_decode { None } else { shared_d3d11_for_dec.as_ref() },
-                            ) {
-                                Ok(new_dec) => {
+                        let need_switch = decoder.as_ref().is_none_or(|d| d.codec() != incoming_codec);
+                        let now = Instant::now();
+                        let retry_due = retry_hardware_at.is_some_and(|at| now >= at);
+                        if !unit.keyframe && (waiting_keyframe || need_switch || retry_due) {
+                            let interval = if waiting_keyframe || need_switch {
+                                Duration::from_millis(350)
+                            } else {
+                                Duration::from_secs(2)
+                            };
+                            if last_kf_idr_req.elapsed() >= interval {
+                                last_kf_idr_req = now;
+                                let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
+                                // A requested keyframe normally arrives after this tick.
+                                // Keep the probe armed until that keyframe is received.
+                            }
+                            if waiting_keyframe || need_switch {
+                                waiting_keyframe = true;
+                                return None;
+                            }
+                        }
+                        if unit.keyframe && (need_switch || retry_due) {
+                            use qlink_win_codec::codec::{open_software_video_decoder, open_video_decoder_for_codec};
+                            if now < next_open_at {
+                                return None;
+                            }
+                            let open_hw = || open_video_decoder_for_codec(incoming_codec, shared_d3d11_for_dec.as_ref());
+                            let open_sw = || open_software_video_decoder(incoming_codec);
+                            let selected = if prefer_software && !retry_due {
+                                open_sw().or_else(|_| open_hw())
+                            } else {
+                                open_hw().or_else(|_| open_sw())
+                            };
+                            match selected {
+                                Ok(new_dec) if need_switch || new_dec.is_hardware() => {
+                                    prefer_software = !new_dec.is_hardware();
+                                    retry_hardware_at = prefer_software.then_some(now + retry_after);
                                     decoder = Some(new_dec);
                                     waiting_keyframe = true;
-                                    fed_since_output = 0;
-                                    last_output_at = Instant::now();
+                                    decoder_failures = 0;
                                 }
-                                Err(e) => {
-                                    tracing::error!(
-                                        codec = incoming_codec.label(),
-                                        error = %e,
-                                        "Failed to hot-switch decoder for incoming codec"
-                                    );
+                                Err(error) if need_switch => {
+                                    tracing::warn!(codec = incoming_codec.label(), %error, "Decoder open failed");
+                                    waiting_keyframe = true;
+                                    next_open_at = now + Duration::from_millis(350);
+                                    if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
+                                        last_kf_idr_req = now;
+                                        let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
+                                    }
                                     return None;
+                                }
+                                _ => {
+                                    // Keep decoding the keyframe on the live software decoder.
+                                    retry_after = (retry_after * 2).min(Duration::from_secs(60));
+                                    retry_hardware_at = Some(now + retry_after);
                                 }
                             }
                         }
                         let dec = decoder.as_mut()?;
                         if waiting_keyframe {
-                            if !unit.keyframe {
-                                // Actively re-request IDR every 350ms while waiting for a keyframe so
-                                // infinite-GOP / Intra-Refresh Hosts NEVER leave Viewer frozen at high FPS!
-                                if last_kf_idr_req.elapsed() >= Duration::from_millis(350) {
-                                    last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
-                                }
-                                return None;
-                            }
                             waiting_keyframe = false;
                             fed_since_output = 0;
                             last_output_at = Instant::now();
@@ -1299,118 +1335,87 @@ async fn main() -> Result<()> {
                             let prefer_nv12 = w.is_nv12_shader_active() || last_size == (0, 0);
                             dec.set_prefer_nv12_srv(prefer_nv12);
                         }
-                        let use_zero_copy = !force_cpu_decode
+                        let use_zero_copy = dec.is_hardware()
                             && shared_d3d11_for_dec.is_some()
                             && gui_for_dec.as_ref().is_some_and(|w| w.is_dxgi_zero_copy() || last_size == (0, 0));
-                        let decoded_opt = if use_zero_copy {
-                            match dec.decode_annex_b_zero_copy(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
-                                Ok(pics) => {
-                                    let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
-                                    let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
-                                    let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
-                                    let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
-                                    dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
-                                    if let Ok(slot) = latency_slot_for_dec.lock() {
-                                        if live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) == active_decode_epoch {
-                                            if let Some(ref lt) = *slot {
-                                                if let Ok(mut g) = lt.lock() {
-                                                    g.record_decode_ms(dec_ms);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    pics.into_iter().last().map(|out| match out {
-                                        qlink_win_codec::mf_h264::DecodedOutput::Gpu(s) => {
-                                            qlink_win_codec::mf_h264::DecodedOutput::Gpu(
-                                                s.with_color_info(frame_flags, unit.protocol_v2),
-                                            )
-                                        }
-                                        cpu => cpu,
-                                    })
-                                }
-                                Err(e) => {
-                                    tracing::warn!(codec = incoming_codec.label(), error = %e, "Zero-copy decode error; requesting IDR");
-                                    waiting_keyframe = true;
-                                    dec.flush();
-                                    last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
-                                    None
-                                }
-                            }
+                        use qlink_win_codec::gpu_convert::ColorSpaceMode;
+                        let color = if frame_flags & qlink_proto::media::FLAG_BT709_FULL != 0 {
+                            ColorSpaceMode::Bt709Full
+                        } else if unit.protocol_v2 {
+                            ColorSpaceMode::Bt709Studio
                         } else {
-                            match dec.decode_annex_b_with_recycle(&unit.data, unit.rtp_ts_90k, &mut recycle_bgra) {
-                                Ok(pics) => {
-                                    let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
-                                    let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
-                                    let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
-                                    let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
-                                    dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
-                                    // 软解回退路径同步写入分段延迟遥测，保证 HUD 与分段统计真实准确
-                                    if let Ok(slot) = latency_slot_for_dec.lock() {
-                                        if live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) == active_decode_epoch {
-                                            if let Some(ref lt) = *slot {
-                                                if let Ok(mut g) = lt.lock() {
-                                                    g.record_decode_ms(dec_ms);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    pics.into_iter().last().map(qlink_win_codec::mf_h264::DecodedOutput::Cpu)
-                                }
-                                Err(e) => {
-                                    tracing::warn!(codec = incoming_codec.label(), error = %e, "Decode error; requesting IDR");
-                                    waiting_keyframe = true;
-                                    dec.flush();
-                                    last_kf_idr_req = Instant::now();
-                                    let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
-                                    None
-                                }
-                            }
+                            ColorSpaceMode::Bt601Studio
                         };
-
-                        if decoded_opt.is_some() {
-                            fed_since_output = 0;
-                            zero_copy_stalls = 0;
-                            last_output_at = Instant::now();
-                        } else {
-                            fed_since_output = fed_since_output.saturating_add(1);
-                            let stalled_elapsed = last_output_at.elapsed();
-                            let decoder_stalled = (fed_since_output >= 6
-                                && stalled_elapsed >= Duration::from_millis(1200))
-                                || (fed_since_output >= 2
-                                    && stalled_elapsed >= Duration::from_millis(2200));
-                            if decoder_stalled {
-                                tracing::warn!(
-                                    codec = incoming_codec.label(),
-                                    fed_since_output,
-                                    elapsed_ms = stalled_elapsed.as_millis() as u64,
-                                    use_zero_copy,
-                                    "Decoder produced 0 outputs; flushing & requesting fresh IDR"
-                                );
-                                dec.flush();
-                                waiting_keyframe = true;
-                                fed_since_output = 0;
-                                last_output_at = Instant::now();
-                                last_kf_idr_req = Instant::now();
-                                let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
-                                if use_zero_copy {
-                                    zero_copy_stalls = zero_copy_stalls.saturating_add(1);
-                                    if zero_copy_stalls >= 3 {
-                                        tracing::warn!(
-                                            codec = incoming_codec.label(),
-                                            "Zero-copy DXVA decoder stalled repeated times; falling back to CPU decode path"
-                                        );
-                                        force_cpu_decode = true;
-                                        decoder = qlink_win_codec::codec::open_video_decoder_for_codec(
-                                            incoming_codec,
-                                            None,
-                                        )
-                                        .ok();
+                        let decoded = dec.decode_latest(
+                            &unit.data, candidate_pts_us, color, use_zero_copy, &mut recycle_bgra,
+                        );
+                        if live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) != active_decode_epoch {
+                            return None;
+                        }
+                        if decoded.is_ok() {
+                            let dec_ms = dec_t0.elapsed().as_secs_f32() * 1000.0;
+                            let ms_tenths = (dec_ms * 10.0).round().clamp(1.0, 5000.0) as u32;
+                            let prev = dec_ms_tenths_for_dec.load(std::sync::atomic::Ordering::Relaxed);
+                            let smooth = if prev == 0 { ms_tenths } else { (prev * 3 + ms_tenths) / 4 };
+                            dec_ms_tenths_for_dec.store(smooth, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(slot) = latency_slot_for_dec.lock() {
+                                if let Some(ref lt) = *slot {
+                                    if let Ok(mut g) = lt.lock() {
+                                        g.record_decode_ms(dec_ms);
                                     }
                                 }
                             }
                         }
-                        decode_session::PhaseCandidate::from_decode(decoded_opt, candidate_pts_us)
+                        match decoded {
+                            Ok(Some((picture, pts_us))) => {
+                                fed_since_output = 0;
+                                decoder_failures = 0;
+                                last_output_at = Instant::now();
+                                use qlink_win_codec::mf_h264::DecodedOutput;
+                                let picture = match picture {
+                                    DecodedOutput::Gpu(surface) => DecodedOutput::Gpu(
+                                        surface.with_color_info(frame_flags, unit.protocol_v2),
+                                    ),
+                                    cpu => cpu,
+                                };
+                                return decode_session::PhaseCandidate::from_decode(Some(picture), pts_us);
+                            }
+                            Ok(None) => {
+                                fed_since_output = fed_since_output.saturating_add(1);
+                                let elapsed = last_output_at.elapsed();
+                                let stalled = (fed_since_output >= 8 && elapsed >= Duration::from_millis(400))
+                                    || (fed_since_output >= 2 && elapsed >= Duration::from_millis(1100));
+                                if !stalled {
+                                    return None;
+                                }
+                                tracing::warn!(fed_since_output, "No output from video decoder");
+                            }
+                            Err(error) => {
+                                tracing::warn!(codec = incoming_codec.label(), %error, "Video decode failed");
+                            }
+                        }
+                        decoder_failures = decoder_failures.saturating_add(1);
+                        waiting_keyframe = true;
+                        fed_since_output = 0;
+                        last_output_at = Instant::now();
+                        if decoder_failures >= 2 {
+                            if dec.is_hardware() {
+                                prefer_software = true;
+                                retry_hardware_at = Some(Instant::now() + retry_after);
+                                retry_after = (retry_after * 2).min(Duration::from_secs(60));
+                            } else {
+                                prefer_software = false;
+                                retry_hardware_at = None;
+                            }
+                            decoder = None;
+                        } else {
+                            dec.flush();
+                        }
+                        if last_kf_idr_req.elapsed() >= Duration::from_millis(150) {
+                            last_kf_idr_req = Instant::now();
+                            let _ = idr_req_tx.try_send((active_decode_epoch, unit.frame_id));
+                        }
+                        None
                     });
                     if active_decode_epoch != live_epoch_for_dec.load(std::sync::atomic::Ordering::Acquire) {
                         scheduler.clear();

@@ -404,6 +404,26 @@ pub trait VideoDecoder: Send {
     fn is_hardware(&self) -> bool;
     fn is_nv12_srv_active(&self) -> bool;
     fn set_prefer_nv12_srv(&mut self, enable: bool);
+
+    /// Viewer path. Feed every reference frame, returning only the newest
+    /// decoded picture and its presentation timestamp in microseconds.
+    fn decode_latest(
+        &mut self,
+        bitstream: &[u8],
+        pts_us: u64,
+        color: crate::gpu_convert::ColorSpaceMode,
+        zero_copy: bool,
+        recycle: &mut Option<Vec<u8>>,
+    ) -> Result<Option<(DecodedOutput, u64)>> {
+        let _ = color;
+        let ts = (pts_us.saturating_mul(9) / 100) as u32;
+        let pic = if zero_copy {
+            self.decode_annex_b_zero_copy(bitstream, ts, recycle)?.pop()
+        } else {
+            self.decode_annex_b_with_recycle(bitstream, ts, recycle)?.pop().map(DecodedOutput::Cpu)
+        };
+        Ok(pic.map(|frame| (frame, pts_us)))
+    }
     fn flush(&mut self);
     fn decode_annex_b_zero_copy(
         &mut self,
@@ -1141,6 +1161,12 @@ pub fn open_video_decoder_for_codec(
 ) -> Result<Box<dyn VideoDecoder>> {
     let dec = MfH264Decoder::new_for_codec(codec, shared_d3d11)?;
     Ok(Box::new(dec))
+}
+
+/// Disable DXVA explicitly. A missing shared device alone would let the
+/// decoder allocate another D3D11 device on the same failed adapter.
+pub fn open_software_video_decoder(codec: VideoCodecKind) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(MfH264Decoder::new_software(codec)?))
 }
 
 /// Node D3-Strip：Opt-in 4-Strip 模式门控胶水（默认关闭，保持单实例 `4-Slice` 0 开销、0 行为变更）。

@@ -59,8 +59,8 @@ pub struct AudioClockReceipt {
     pub wall_us: u64,
 }
 
-/// This input estimate travels with the selected decode-call result, never a later
-/// input that produced no picture. It is not the decoder's output sample PTS.
+/// The selected picture carries the decoder output timestamp. When MF
+/// omits it, the timestamp of the producing decode call is the fallback.
 pub struct PhaseCandidate<P> {
     pub picture: P,
     pub input_us: u64,
