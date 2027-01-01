@@ -88,6 +88,7 @@ class H264SurfaceDecoder(
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
     private var hasOutputFormatAspect: Boolean = false
+    @Volatile private var aspectReported = false
     @Volatile
     private var pendingCodecReset: Boolean = false
 
@@ -148,6 +149,7 @@ class H264SurfaceDecoder(
             configuredWidth = width.coerceAtLeast(320)
             configuredHeight = height.coerceAtLeast(240)
             hasOutputFormatAspect = false
+            aspectReported = false
             pendingCodecReset = false
             lastIdrReqMs = 0L
             pendingQueue.clear()
@@ -658,7 +660,8 @@ class H264SurfaceDecoder(
     private fun updateAspectIfChanged(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         val nextAspect = w.toFloat() / h.toFloat()
-        if (kotlin.math.abs(videoAspect - nextAspect) > 0.005f) {
+        if (!aspectReported || kotlin.math.abs(videoAspect - nextAspect) > 0.005f) {
+            aspectReported = true
             videoAspect = nextAspect
             onVideoAspectChanged?.invoke(nextAspect)
         }

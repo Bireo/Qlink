@@ -2083,8 +2083,7 @@ private fun NetworkStatusSubPage(controller: RemoteSessionController, scrollStat
             RemoteCardGroup {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.SignalCellularAlt, contentDescription = null, tint = RemoteColors.OnlineGreen, modifier = Modifier.size(20.dp))
-                        Text("网络延时：${t.rttMs.toInt()} ms", color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                        RemoteSignalBars(controller, showLatency = true)
                     }
                     Spacer(Modifier.height(4.dp))
                     NetKv("帧延时", t.estimatedFrameDelayText)

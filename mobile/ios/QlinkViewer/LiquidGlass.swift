@@ -513,13 +513,14 @@ struct UuMouseButtonIcon: View {
 struct NetworkSignalBarsView: View {
     let connected: Bool
     let rttMs: Float
+    var lossPct: Float = 0
 
     private var activeBars: Int {
-        guard connected else { return 1 }
-        if rttMs <= 0 || rttMs < 35 { return 4 }
-        if rttMs < 85 { return 3 }
-        if rttMs < 160 { return 2 }
-        return 1
+        guard connected, rttMs.isFinite, rttMs > 0, rttMs < 3_600_000 else { return 0 }
+        if rttMs >= 160 || lossPct >= 8 { return 1 }
+        if rttMs >= 85 || lossPct >= 3 { return 2 }
+        if rttMs >= 35 || lossPct >= 1 { return 3 }
+        return 4
     }
 
     private var barColor: Color {

@@ -686,6 +686,7 @@ struct IOSRemoteWorkspaceShell: View {
     @State private var keyboardAnchorY: CGFloat?
     @State private var keyboardScreenFrame: CGRect = .null
     @State private var liveAspect: CGFloat = 16.0 / 9.0
+    @State private var orientationChosen = false
     @State private var stageSize: CGSize = QlinkOrientationManager.currentWindowBounds().size
     @State private var interfaceOrientation: UIInterfaceOrientation = Self.currentInterfaceOrientation()
     @State private var resetZoomTick: Int = 0
@@ -803,6 +804,7 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     private func toggleOrientation() {
+        orientationChosen = true
         drawerDismissToken &+= 1
         drawerDismissing = false
         drawerDragging = false
@@ -2538,7 +2540,9 @@ struct IOSRemoteWorkspaceShell: View {
                     || isCaptureBlockedByWinlogonService
                     || store.showGuideOverlay
                     || store.backgroundSuspendState != .active
-                let showControlBars = !hideOverlayChrome && !store.viewOnly && !store.toolbarCollapsed && !store.showKeyboard && !imeActive && !store.showKeymapEditor
+                let showControlBars = bridge.isConnected && bridge.hasFirstVideoFrame
+                    && !hideOverlayChrome && !store.viewOnly && !store.toolbarCollapsed
+                    && !store.showKeyboard && !imeActive && !store.showKeymapEditor
                 let bottomBarContentH: CGFloat = isPad ? 52 : 44
                 let rightRailContentW: CGFloat = isPad ? 58 : 48
                 let bottomReserve: CGFloat = (!effectiveLandscape && showControlBars) ? bottomBarContentH : 0
@@ -3142,10 +3146,11 @@ struct IOSRemoteWorkspaceShell: View {
                 // Req 6 & Item 3: Pure Circular Draggable Floating Toolbar Button
                 // Shown in either orientation whenever the toolbar is collapsed, keyboard/IME is open, or in Watch-Only Mode.
                 if !hideOverlayChrome && (store.toolbarCollapsed || store.showKeyboard || imeActive || store.viewOnly) && !store.showKeymapEditor && !store.showDrawer && bridge.isConnected && bridge.hasFirstVideoFrame {
+                    let keyboardCover = imeKeyboardHeight + (store.showKeyboard ? customKeyboardHeight + 8 : 0)
                     let orbSafeInsets = EdgeInsets(
-                        top: effectiveLandscape ? max(safeInsets.top, 68) : safeInsets.top,
+                        top: effectiveLandscape ? max(safeInsets.top, 48) : safeInsets.top,
                         leading: safeInsets.leading,
-                        bottom: safeInsets.bottom,
+                        bottom: max(safeInsets.bottom, keyboardCover),
                         trailing: safeInsets.trailing
                     )
                     GeometryReader { orbGeo in
@@ -3989,9 +3994,8 @@ struct IOSRemoteWorkspaceShell: View {
             store.isLandscape = actualLand
         }
         interfaceOrientation = Self.currentInterfaceOrientation()
-        // Observe the current window on entry. Only a manual toggle or a same-session
-        // resume may request a rotation; a preference from a prior session must not.
         liveAspect = videoController.videoAspect
+        if bridge.hasFirstVideoFrame { orientForFirstPicture() }
         videoController.onVideoAspectChanged = { aspect in
             liveAspect = aspect
         }
@@ -4093,8 +4097,17 @@ struct IOSRemoteWorkspaceShell: View {
         }
     }
 
+    private func orientForFirstPicture() {
+        guard !orientationChosen, !store.isExiting else { return }
+        orientationChosen = true
+        guard store.sessionSnapshot == nil, store.backgroundSuspendState == .active,
+              !store.isPipMode, !store.showKeyboard else { return }
+        QlinkOrientationManager.orientForDesktop(aspect: videoController.videoAspect)
+    }
+
     private func handleFirstVideoFrameChange(_ ready: Bool) {
         if ready {
+            orientForFirstPicture()
             firstFrameStallReason = nil
             firstFrameAutoFallbackTried = false
             syncHostCursorVisibility()
@@ -4699,14 +4712,24 @@ struct IOSRemoteWorkspaceShell: View {
                 if bridge.isConnected
                     && bridge.hasFirstVideoFrame
                     && hudTelemetryReady
-                    && store.showDesktopNetworkHud
+                    && !store.isPipMode
                     && !store.hostUpdateActive
                     && !isCaptureBlockedByWinlogonService
                     && !store.showGuideOverlay
                     && store.backgroundSuspendState == .active {
-                    IOSRemoteNetworkHudView(bridge: bridge, store: store)
-                        .padding(.leading, hudLeadPad)
-                        .padding(.top, hudTopPad)
+                    Group {
+                        if store.showDesktopNetworkHud {
+                            IOSRemoteNetworkHudView(bridge: bridge, store: store)
+                        } else {
+                            IOSRemoteLinkSignal(bridge: bridge, telemetryStore: bridge.telemetryStore)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(.black.opacity(0.50), in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .padding(.leading, hudLeadPad)
+                    .padding(.top, hudTopPad)
                 }
 
                 // Ultra-compact translucent Zoom Reset Pill tucked in top-end safe corner, auto-dimming to 0.38 after 2s idle

@@ -2,6 +2,30 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct IOSRemoteLinkSignal: View {
+    @ObservedObject var bridge: QlinkBridge
+    @ObservedObject var telemetryStore: QlinkTelemetryStore
+    var showLatency = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let sample = telemetryStore.telemetry
+            let age = Date().timeIntervalSince(bridge.lastTelemetryAt)
+            let fresh = bridge.isConnected && age >= 0 && age < 3
+                && sample.rttMs.isFinite && sample.rttMs > 0 && sample.rttMs < 3_600_000
+            let label = fresh ? String(format: "网络延时 %.0f ms", sample.rttMs) : "网络延时 —"
+            HStack(spacing: 8) {
+                NetworkSignalBarsView(connected: fresh, rttMs: sample.rttMs, lossPct: sample.lossPct)
+                if showLatency {
+                    Text(label).font(.system(size: 15.5, weight: .bold)).foregroundStyle(.white)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(label))
+        }
+    }
+}
+
 /// Top-left stacked monospace telemetry HUD matching Image 6 (tap to toggle compact/full).
 struct IOSRemoteNetworkHudView: View {
     @ObservedObject var bridge: QlinkBridge
@@ -396,7 +420,10 @@ struct IOSFloatingControlOrb: View {
         if ud.object(forKey: storageKeyX) != nil && ud.object(forKey: storageKeyY) != nil {
             let x = CGFloat(ud.double(forKey: storageKeyX))
             let y = CGFloat(ud.double(forKey: storageKeyY))
-            posNorm = CGPoint(x: min(0.95, max(0.05, x)), y: min(0.92, max(0.08, y)))
+            posNorm = CGPoint(
+                x: x.isFinite ? min(1, max(0, x)) : 0.91,
+                y: y.isFinite ? min(1, max(0, y)) : 0.14
+            )
         } else {
             posNorm = isLandscape ? CGPoint(x: 0.93, y: 0.84) : CGPoint(x: 0.91, y: 0.14)
         }
@@ -424,9 +451,9 @@ struct IOSFloatingControlOrb: View {
     var body: some View {
         let w = max(1, canvasSize.width)
         let h = max(1, canvasSize.height)
-        let minX = safeInsets.leading + 28
+        let minX = min(safeInsets.leading + 28, max(0, w - 28))
         let maxX = max(minX, w - safeInsets.trailing - 28)
-        let minY = safeInsets.top + 30
+        let minY = min(safeInsets.top + 30, max(0, h - 30))
         let maxY = max(minY, h - safeInsets.bottom - 30)
         let displayedNorm: CGPoint = {
             if avoidKeyboardBottom {
@@ -562,6 +589,10 @@ struct IOSFloatingControlOrb: View {
             maxMovePt = 0
         }
         .onChange(of: isLandscape) { _ in
+            armTask?.cancel()
+            isTouching = false
+            isDragArmed = false
+            dragOffset = .zero
             kbTempPosNorm = nil
             loadSavedPosition()
         }

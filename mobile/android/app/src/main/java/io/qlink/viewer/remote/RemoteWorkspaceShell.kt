@@ -174,8 +174,11 @@ fun RemoteWorkspaceShell(
     var cursorY by remember { mutableFloatStateOf(0.5f) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
-    var decoderAspect by remember { mutableFloatStateOf(16f / 9f) }
-    var hasDecoderAspect by remember { mutableStateOf(false) }
+    var decoderAspect by remember(controller.decoderTransport) { mutableFloatStateOf(16f / 9f) }
+    var hasDecoderAspect by remember(controller.decoderTransport) { mutableStateOf(false) }
+    var orientationChosen by androidx.compose.runtime.saveable.rememberSaveable(targetId) {
+        mutableStateOf(isDormantSuspended || isAutoResuming)
+    }
 
     // Preserve local zoom when only the encoder resolution changes.
     var prevStreamDims by remember { mutableStateOf(0 to 0) }
@@ -905,8 +908,8 @@ fun RemoteWorkspaceShell(
     }
 
     fun toggleOrientation() {
+        orientationChosen = true
         val nextLand = !controller.isLandscape
-        controller.isLandscape = nextLand
         runCatching {
             activity.requestedOrientation = if (nextLand) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1141,6 +1144,20 @@ fun RemoteWorkspaceShell(
         it.width.coerceAtLeast(1).toFloat() / it.height.coerceAtLeast(1).toFloat()
     } ?: (16f / 9f)
     val effectiveAspect = if (hasDecoderAspect) decoderAspect else fallbackAspect
+    LaunchedEffect(targetId, hasFirstVideoFrame, hasDecoderAspect, isActivityResumed, isInAndroidPip) {
+        if (orientationChosen || !hasFirstVideoFrame || !isActivityResumed || isInAndroidPip ||
+            !isConnected || controller.isExiting || isDormantSuspended || isAutoResuming
+        ) return@LaunchedEffect
+        if (!hasDecoderAspect && activeDisp == null) return@LaunchedEffect
+        orientationChosen = true
+        if (effectiveAspect > 1.05f &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !activity.isInMultiWindowMode)
+        ) {
+            // Trust the measured window for layout even when Android declines
+            // rotation on large screens, foldables or a fixed-orientation display.
+            runCatching { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
+        }
+    }
 
     val shellDensity = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -1729,6 +1746,7 @@ fun RemoteWorkspaceShell(
             FloatingControlOrb(
                 isLandscape = controller.isLandscape,
                 avoidKeyboardBottom = controller.showKeyboard || imeVisible,
+                keyboardOverlapPx = occludedKeyboardPx,
                 onExpandToolbar = {
                     if (controller.showKeyboard || imeVisible) {
                         dismissSoftKeyboard()
@@ -3960,7 +3978,15 @@ private fun RemoteVideoTouchStage(
                             } else {
                                 runCatching { boundSurface?.release() }
                             }
-                            val surface = AndroidSurface(st)
+                            val surface = runCatching { AndroidSurface(st) }.getOrNull()
+                            if (surface == null || !surface.isValid) {
+                                surface?.release()
+                                boundSurface = null
+                                boundTexture = null
+                                controller.decoderCallbacks.detach(lease)
+                                boundLease = null
+                                return
+                            }
                             boundTexture = st
                             boundSurface = surface
                             val dec = H264SurfaceDecoder(
@@ -4019,7 +4045,9 @@ private fun RemoteVideoTouchStage(
                             }
 
                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                                if (boundTexture === st) boundDecoder?.onSurfaceTextureUpdated(st.timestamp)
+                                if (boundTexture !== st) return
+                                val timestamp = runCatching { st.timestamp }.getOrNull() ?: return
+                                boundDecoder?.onSurfaceTextureUpdated(timestamp)
                             }
                         }
 
@@ -4484,7 +4512,6 @@ private fun RemoteVideoTouchStage(
         if (!controller.isPipMode &&
             isConnected &&
             hasFirstVideoFrame &&
-            controller.showDesktopNetworkHud &&
             !controller.showKeymapEditor &&
             !controller.mouseButtonsEditMode
         ) {
@@ -4493,10 +4520,16 @@ private fun RemoteVideoTouchStage(
                     .align(Alignment.TopStart)
                     .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout)),
             ) {
-                RemoteNetworkHudOverlay(
-                    controller = controller,
-                    isConnected = isConnected,
-                )
+                if (controller.showDesktopNetworkHud) {
+                    RemoteNetworkHudOverlay(controller = controller, isConnected = isConnected)
+                } else {
+                    RemoteSignalBars(
+                        controller,
+                        modifier = Modifier.padding(start = 8.dp, top = 6.dp)
+                            .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
 

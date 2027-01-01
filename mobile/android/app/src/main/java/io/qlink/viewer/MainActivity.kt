@@ -1808,7 +1808,7 @@ private fun QlinkAndroidRoot(
         remoteController.forceRelayBoost = false
         if (remoteController.isLandscape) {
             remoteController.isLandscape = false
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            runCatching { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
         }
         activeRemoteTargetId = null
 
@@ -1828,7 +1828,7 @@ private fun QlinkAndroidRoot(
             isConnected = false
             hasFirstVideoFrame = false
             remoteController.isExiting = false
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            runCatching { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
             return
         }
         scope.launch {
@@ -1838,7 +1838,7 @@ private fun QlinkAndroidRoot(
                 isConnected = false
                 hasFirstVideoFrame = false
                 remoteController.isExiting = false
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                runCatching { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
             }
         }
     }

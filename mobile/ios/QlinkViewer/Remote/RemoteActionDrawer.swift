@@ -1674,12 +1674,7 @@ struct IOSRemoteActionDrawerHost: View {
             ScrollView {
                 VStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 8) {
-                            NetworkSignalBarsView(connected: bridge.isConnected, rttMs: t.rttMs)
-                            Text(fresh && t.rttMs.isFinite && t.rttMs > 0 ? String(format: "网络延时：%.0f ms", t.rttMs) : "网络延时：—")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
+                        IOSRemoteLinkSignal(bridge: bridge, telemetryStore: telemetryStore, showLatency: true)
                         .padding(.bottom, 4)
                         kv("估算帧延时", fresh && t.displayFrameDelayMs.isFinite && t.displayFrameDelayMs > 0 ? String(format: "%.1f ms", t.displayFrameDelayMs) : "—")
                         if fresh && t.segmentedSumMs > 0.1 {

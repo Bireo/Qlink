@@ -38,7 +38,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -95,13 +98,36 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-// Anchor the label (not the spinner + label + dots as a block) in the safe viewport.
-// The child includes its unconsumed system insets. In short windows do not move it
-// above the canvas. Delegating horizontal placement preserves the original RTL behavior.
-private class WaitingLabelAlignment(private val upwardPx: Int) : Alignment {
-    override fun align(size: IntSize, space: IntSize, layoutDirection: LayoutDirection): IntOffset {
-        val centered = Alignment.Center.align(size, space, layoutDirection)
-        return IntOffset(centered.x, (centered.y - upwardPx).coerceAtLeast(0))
+// Measure both blocks against the same safe viewport. When the window is
+// too short for both, scrolling keeps each action reachable.
+@Composable
+private fun WaitingViewport(
+    modifier: Modifier,
+    upwardPx: Int,
+    content: @Composable () -> Unit,
+) {
+    BoxWithConstraints(
+        modifier.windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars)),
+    ) {
+        val viewport = maxHeight
+        Layout(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = viewport),
+            content = content,
+        ) { children, constraints ->
+            val loose = constraints.copy(minWidth = 0, minHeight = 0)
+            val status = children[0].measure(loose)
+            val actions = children[1].measure(loose)
+            val gap = 12.dp.roundToPx()
+            val height = maxOf(constraints.minHeight, status.height + gap + actions.height)
+            val width = constraints.maxWidth
+            val statusY = ((height - status.height) / 2 - upwardPx)
+                .coerceIn(0, height - actions.height - gap - status.height)
+            val actionsY = maxOf(statusY + status.height + gap, height - actions.height - 68.dp.roundToPx())
+            layout(width, height) {
+                status.placeRelative((width - status.width) / 2, statusY)
+                actions.placeRelative((width - actions.width) / 2, actionsY)
+            }
+        }
     }
 }
 
@@ -140,19 +166,13 @@ fun BlackConnectingOverlay(
         val below = if (showReconnect) 0 else labelGap.roundToPx() + dotsHeight.roundToPx()
         ((above - below) / 2f).roundToInt()
     }
-    val labelAlignment = remember(upwardPx) { WaitingLabelAlignment(upwardPx) }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            // Keep the TextureView composited while it acquires the first frame.
+    WaitingViewport(
+        modifier = modifier.fillMaxSize()
             .background(Color.Black.copy(alpha = if (awaitingSurfaceFrame) 0.85f else 1f)),
+        upwardPx = upwardPx,
     ) {
         Column(
-            modifier = Modifier.align(labelAlignment)
-                // Use the visible canvas even when the video is full-bleed. Insets
-                // consumed by the parent stage are not applied a second time.
-                .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars)),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Canvas(modifier = Modifier.size(spinnerSize)) {
@@ -222,10 +242,6 @@ fun BlackConnectingOverlay(
         }
 
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 68.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -459,6 +475,61 @@ fun BlackHostUpdateOverlay(
 /**
  * Top-left stacked monospace telemetry HUD matching Image 6 (tap to toggle compact/full).
  */
+@Composable
+internal fun RemoteSignalBars(
+    controller: RemoteSessionController,
+    showLatency: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val stats = controller.telemetry
+    val updated = controller.lastTelemetryAtMs
+    var expired by remember(updated) { mutableStateOf(false) }
+    LaunchedEffect(updated) {
+        val age = System.currentTimeMillis() - updated
+        if (age in 0L..3000L) delay(3001L - age)
+        expired = true
+    }
+    val rtt = stats.rttMs
+    val fresh = !expired && updated > 0L && System.currentTimeMillis() - updated in 0L..3000L &&
+        rtt.isFinite() && rtt > 0f && rtt < 3_600_000f
+    val loss = stats.lossPct.takeIf { it.isFinite() } ?: 0f
+    val bars = when {
+        !fresh -> 0
+        rtt >= 160f || loss >= 8f -> 1
+        rtt >= 85f || loss >= 3f -> 2
+        rtt >= 35f || loss >= 1f -> 3
+        else -> 4
+    }
+    val tint = when (bars) {
+        4 -> RemoteColors.OnlineGreen
+        3 -> Color(0xFF85D93D)
+        2 -> Color(0xFFFF9E0A)
+        else -> Color(0xFFFF453A)
+    }
+    val label = if (fresh) "网络延时 ${rtt.roundToInt()} ms" else "网络延时 —"
+    Row(
+        modifier = modifier.semantics(mergeDescendants = true) { contentDescription = label },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Canvas(Modifier.size(19.dp, 16.dp)) {
+            val step = size.width / 5f
+            for (i in 0 until 4) {
+                val h = size.height * (7f + 3f * i) / 16f
+                drawRoundRect(
+                    color = if (i < bars) tint else Color.White.copy(alpha = 0.32f),
+                    topLeft = Offset(i * step * 1.36f, size.height - h),
+                    size = Size(step * 0.84f, h),
+                    cornerRadius = CornerRadius(1.dp.toPx()),
+                )
+            }
+        }
+        if (showLatency) {
+            Text(label, color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
 @Composable
 fun RemoteNetworkHudOverlay(
     controller: RemoteSessionController,
@@ -1468,6 +1539,7 @@ private fun VisualScrollSliderTrack(
 @Composable
 fun FloatingControlOrb(
     isLandscape: Boolean = false,
+    keyboardOverlapPx: Int = 0,
     avoidKeyboardBottom: Boolean = false,
     onExpandToolbar: () -> Unit,
     onInteraction: () -> Unit = {},
@@ -1483,8 +1555,12 @@ fun FloatingControlOrb(
     val defaultX = if (isLandscape) 0.93f else 0.91f
     val defaultY = if (isLandscape) 0.84f else 0.14f
 
-    var posXNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyX, defaultX).coerceIn(0f, 1f)) }
-    var posYNorm by remember(isLandscape) { mutableFloatStateOf(prefs.getFloat(keyY, defaultY).coerceIn(0f, 1f)) }
+    fun saved(key: String, fallback: Float): Float {
+        val value = runCatching { prefs.getFloat(key, fallback) }.getOrDefault(fallback)
+        return if (value.isFinite()) value.coerceIn(0f, 1f) else fallback
+    }
+    var posXNorm by remember(isLandscape) { mutableFloatStateOf(saved(keyX, defaultX)) }
+    var posYNorm by remember(isLandscape) { mutableFloatStateOf(saved(keyY, defaultY)) }
     var keyboardOverrideYNorm by remember(isLandscape) { mutableStateOf<Float?>(null) }
     LaunchedEffect(avoidKeyboardBottom) {
         if (!avoidKeyboardBottom) {
@@ -1498,8 +1574,8 @@ fun FloatingControlOrb(
         else -> posYNorm.coerceAtMost(avoidCapY)
     }
 
-    val animX = remember { Animatable(posXNorm) }
-    val animY = remember { Animatable(targetYNorm) }
+    val animX = remember(isLandscape) { Animatable(posXNorm) }
+    val animY = remember(isLandscape) { Animatable(targetYNorm) }
     var dragXNorm by remember(isLandscape) { mutableFloatStateOf(posXNorm) }
     var dragYNorm by remember(isLandscape) { mutableFloatStateOf(targetYNorm) }
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
@@ -1511,7 +1587,7 @@ fun FloatingControlOrb(
     val safeLeftPx = safeInsets.getLeft(density, layoutDirection).toFloat()
     val safeRightPx = safeInsets.getRight(density, layoutDirection).toFloat()
     val safeTopPx = safeInsets.getTop(density).toFloat()
-    val safeBottomPx = safeInsets.getBottom(density).toFloat()
+    val safeBottomPx = maxOf(safeInsets.getBottom(density), keyboardOverlapPx).toFloat()
     val hitSizePx = with(density) { 48.dp.toPx() }
     val edgePadPx = with(density) { 12.dp.toPx() }
     val dragSlopPx = with(density) { 8.dp.toPx() }
@@ -1561,9 +1637,9 @@ fun FloatingControlOrb(
         label = "orb_idle_alpha",
     )
 
-    fun minLeft(w: Float, sL: Float): Float = sL + edgePadPx
+    fun minLeft(w: Float, sL: Float): Float = minOf(sL + edgePadPx, (w - hitSizePx).coerceAtLeast(0f))
     fun maxLeft(w: Float, sL: Float, sR: Float): Float = (w - sR - hitSizePx - edgePadPx).coerceAtLeast(minLeft(w, sL))
-    fun minTop(h: Float, sT: Float): Float = sT + edgePadPx
+    fun minTop(h: Float, sT: Float): Float = minOf(sT + edgePadPx, (h - hitSizePx).coerceAtLeast(0f))
     fun maxTop(h: Float, sT: Float, sB: Float): Float = (h - sB - hitSizePx - edgePadPx).coerceAtLeast(minTop(h, sT))
 
     Box(
@@ -1589,7 +1665,7 @@ fun FloatingControlOrb(
             modifier = Modifier
                 .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
                 .size(48.dp)
-                .pointerInput(isLandscape) {
+                .pointerInput(isLandscape, containerSize, avoidKeyboardBottom) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startKeyX = curKeyX

@@ -79,7 +79,7 @@ final class QlinkPointerLockManager: ObservableObject {
 }
 
 /// Global programmatic orientation manager for Qlink iOS / iPadOS.
-/// - iPhone: Portrait on Home; explicit Portrait / Landscape toggle inside Remote Session.
+/// - iPhone: portrait on Home and follow the first desktop frame on entry.
 /// - iPad: Native free rotation (Portrait, UpsideDown, LandscapeLeft, LandscapeRight) across both Home and Remote Session.
 @MainActor
 final class QlinkOrientationManager {
@@ -88,11 +88,33 @@ final class QlinkOrientationManager {
     }
 
     static var mask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+    private static var orientationRequest: UInt64 = 0
+
+    static var activeScene: UIWindowScene? {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        return windows.first { $0.activationState == .foregroundActive && $0.windows.contains(where: { $0.isKeyWindow }) }
+            ?? windows.first { $0.activationState == .foregroundActive }
+            ?? windows.first { $0.activationState == .foregroundInactive }
+    }
+
+    static func orientForDesktop(aspect: CGFloat) {
+        guard aspect.isFinite, aspect > 1.05, let scene = activeScene else { return }
+        if isPad {
+            // Leave split windows and Stage Manager under the user's control.
+            let window = currentWindowBounds().size
+            let display = scene.screen.bounds.size
+            guard abs(min(window.width, window.height) - min(display.width, display.height)) < 2,
+                  abs(max(window.width, window.height) - max(display.width, display.height)) < 2,
+                  window.height > window.width else { return }
+        }
+        setLandscape(true)
+    }
 
     @MainActor
     static func currentWindowBounds() -> CGRect {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let win = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        let scene = activeScene
+        let win = scene?.windows.first(where: { $0.isKeyWindow }) ?? scene?.windows.first
         if let bounds = win?.bounds, bounds.width > 0, bounds.height > 0 {
             return bounds
         }
@@ -111,6 +133,8 @@ final class QlinkOrientationManager {
         completion: ((Bool) -> Void)? = nil,
         onRejected: (() -> Void)? = nil
     ) {
+        orientationRequest &+= 1
+        let request = orientationRequest
         let target: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         let beforeLand = isCurrentWindowLandscape()
         // On iPad, always keep `.all` supported so physical rotation & Stage Manager never lock up,
@@ -118,23 +142,19 @@ final class QlinkOrientationManager {
         mask = isPad ? .all : target
         var reportedRejected = false
         let notifyRejected: @MainActor () -> Void = {
-            guard !reportedRejected else { return }
+            guard request == orientationRequest, !reportedRejected else { return }
             reportedRejected = true
             onRejected?()
         }
         if #available(iOS 16.0, *) {
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            if scenes.isEmpty {
-                notifyRejected()
-            }
-            for windowScene in scenes {
+            if let windowScene = activeScene {
                 windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                 let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
                 windowScene.requestGeometryUpdate(prefs) { _ in
-                    Task { @MainActor in
-                        notifyRejected()
-                    }
+                    Task { @MainActor in notifyRejected() }
                 }
+            } else {
+                notifyRejected()
             }
         } else if !isPad {
             let val = landscape ? UIInterfaceOrientation.landscapeRight.rawValue : UIInterfaceOrientation.portrait.rawValue
@@ -142,6 +162,7 @@ final class QlinkOrientationManager {
             UIViewController.attemptRotationToDeviceOrientation()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard request == orientationRequest else { return }
             let settledLand = isCurrentWindowLandscape()
             completion?(settledLand)
             if landscape != beforeLand && settledLand != landscape {
@@ -152,6 +173,7 @@ final class QlinkOrientationManager {
 
     @MainActor
     static func resetToHomeDefault() {
+        orientationRequest &+= 1
         if isPad {
             mask = .all
             if #available(iOS 16.0, *) {
