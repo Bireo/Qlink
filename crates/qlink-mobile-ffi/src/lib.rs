@@ -4541,16 +4541,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                         let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(conn);
                         let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                             let now = Instant::now();
-                            coord_c.lock().map(|mut c| {
-                                let lan_ok = c.route()
-                                    == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                                    && !c.snapshot(now).bulk_paused;
-                                if is_bulk_alpn && lan_ok {
-                                    Duration::ZERO
-                                } else {
-                                    c.bulk_pace_delay(bytes, now)
-                                }
-                            }).unwrap_or(Duration::ZERO)
+                            coord_c.lock().map(|mut c| c.file_pace_delay(bytes, now, is_bulk_alpn)).unwrap_or(Duration::ZERO)
                         });
                         // 32 x 16 KiB rapid small-file burst (tests stream creation & metadata throughput)
                         let small_local = work_dir.join("qlink_at3_16k.bin");
@@ -4655,16 +4646,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     let is_bulk_alpn = qlink_net::identity::is_bulk_v2_connection(conn);
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                         let now = Instant::now();
-                        coord_c.lock().map(|mut c| {
-                            let lan_ok = c.route()
-                                == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                                && !c.snapshot(now).bulk_paused;
-                            if is_bulk_alpn && lan_ok {
-                                Duration::ZERO
-                            } else {
-                                c.bulk_pace_delay(bytes, now)
-                            }
-                        }).unwrap_or(Duration::ZERO)
+                        coord_c.lock().map(|mut c| c.file_pace_delay(bytes, now, is_bulk_alpn)).unwrap_or(Duration::ZERO)
                     });
                     // Spawn concurrent video-health sampler while 64 MiB upload+download runs!
                     let stage_exp_flags_start = qlink_proto::exp_flags::ExpFlagTriggerSnapshot::capture();
@@ -4894,12 +4876,7 @@ pub unsafe extern "C" fn qlink_client_start_auto_test(client: *mut QlinkClient) 
                     }
                     let pacer: qlink_tools::BulkPaceFn = Arc::new(move |bytes: usize| {
                         let now = Instant::now();
-                        coord_c.lock().map(|mut c| {
-                            let lan_ok = c.route()
-                                == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                                && !c.snapshot(now).bulk_paused;
-                            if is_bulk_alpn && lan_ok { Duration::ZERO } else { c.bulk_pace_delay(bytes, now) }
-                        }).unwrap_or(Duration::ZERO)
+                        coord_c.lock().map(|mut c| c.file_pace_delay(bytes, now, is_bulk_alpn)).unwrap_or(Duration::ZERO)
                     });
                     let bt0 = Instant::now();
                     let ok = matches!(
@@ -6451,16 +6428,7 @@ pub unsafe extern "C" fn qlink_client_file_upload_for_tools_generation(
                 let now = Instant::now();
                 coord
                     .lock()
-                    .map(|mut c| {
-                        let lan_ok = c.route()
-                            == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                            && !c.snapshot(now).bulk_paused;
-                        if is_bulk_alpn && lan_ok {
-                            Duration::ZERO
-                        } else {
-                            c.bulk_pace_delay(bytes, now)
-                        }
-                    })
+                    .map(|mut c| c.file_pace_delay(bytes, now, is_bulk_alpn))
                     .unwrap_or(Duration::ZERO)
             }) as qlink_tools::BulkPaceFn
         });

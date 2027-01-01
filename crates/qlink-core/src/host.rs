@@ -752,6 +752,11 @@ impl HostVideoSender {
             .store(eff_fps, AtomicOrdering::Relaxed);
     }
 
+    /// The activity hint is shared only with this viewer's file connection.
+    pub fn set_bulk_activity(&self, activity: Arc<qlink_media::link_coordinator::BulkActivity>) {
+        self.pacer.set_bulk_activity(activity);
+    }
+
     /// C1: Synchronizes single-loop wire rate budget (`kbps`) across `MediaFriendlyCc` and `MicroPacer`.
     pub fn sync_single_loop_cc_budget(&self, wire_kbps: u32) {
         if let Some(ref bridge) = self.cc_bridge {

@@ -503,16 +503,7 @@ pub async fn run_pc_autotest(ctx: PcAutoTestContext) {
             let now = Instant::now();
             coord_c
                 .lock()
-                .map(|mut c| {
-                    let lan_ok = c.route()
-                        == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                        && !c.snapshot(now).bulk_paused;
-                    if is_bulk_alpn && lan_ok {
-                        Duration::ZERO
-                    } else {
-                        c.bulk_pace_delay(bytes, now)
-                    }
-                })
+                .map(|mut c| c.file_pace_delay(bytes, now, is_bulk_alpn))
                 .unwrap_or(Duration::ZERO)
         })
     };

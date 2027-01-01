@@ -8,7 +8,41 @@
 //!   (LAN 25ms / P2P 60ms / Relay 120ms).
 //! - Hard Relay bulk ceiling of 2,000 kbps so Relay bandwidth is reserved for interactive control.
 
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+/// Shared only by the file sender and the video pacer for one viewer. Video
+/// never has to take the file-transfer lock. The short tail covers gaps
+/// between chunks and expires even when a transfer is cancelled.
+pub struct BulkActivity {
+    origin: Instant,
+    until_us: AtomicU64,
+}
+
+impl BulkActivity {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            until_us: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_us(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin).as_micros() as u64
+    }
+
+    fn mark(&self, now: Instant) {
+        let until = self.elapsed_us(now).saturating_add(INTERACTIVE_SPIKE_PAUSE.as_micros() as u64);
+        self.until_us.store(until, Ordering::Relaxed);
+    }
+
+    pub(crate) fn active(&self, now: Instant) -> bool {
+        self.elapsed_us(now) < self.until_us.load(Ordering::Relaxed)
+    }
+}
 
 /// Real-time kill-switch check for `QLINK_DISABLE_BULK_LEDBAT` (no `OnceLock` cache).
 #[inline]
@@ -98,6 +132,7 @@ pub struct LinkCoordinatorSnapshot {
 /// Uses LEDBAT-style delta-RTT (`rtt - base_rtt`) scavenger control so concurrent bulk transfers
 /// ALWAYS leave >=30% link headroom for interactive video & input on weak Wi-Fi / 5G uplinks.
 pub struct LinkCoordinator {
+    activity: Arc<BulkActivity>,
     route: RouteBudgetKind,
     bw_est_kbps: u32,
     interactive_demand_kbps: u32,
@@ -116,6 +151,7 @@ impl LinkCoordinator {
             .round()
             .clamp(0.0, cap as f32) as u32;
         Self {
+            activity: Arc::new(BulkActivity::new()),
             route,
             bw_est_kbps: initial_bw_kbps,
             interactive_demand_kbps: 0,
@@ -129,6 +165,9 @@ impl LinkCoordinator {
     }
 
     pub fn set_route(&mut self, route: RouteBudgetKind) {
+        if self.route != route {
+            self.reset_baseline();
+        }
         self.route = route;
         self.bulk_quota_kbps = self.bulk_quota_kbps.min(route.bulk_ceiling_kbps());
     }
@@ -141,6 +180,12 @@ impl LinkCoordinator {
     pub fn reset_baseline(&mut self) {
         self.base_rtt_ms = 0.0;
         self.pause_until = None;
+        self.next_bulk_send_at = None;
+        self.activity.until_us.store(0, Ordering::Relaxed);
+    }
+
+    pub fn bulk_activity(&self) -> Arc<BulkActivity> {
+        Arc::clone(&self.activity)
     }
 
     /// True if an interactive video/input session reported telemetry within the last 3 seconds.
@@ -251,11 +296,7 @@ impl LinkCoordinator {
                 self.bulk_quota_kbps = throttled.min(cut).max(min_floor_kbps as u32);
             } else if rtt_queue_ms <= clean_q_ms {
                 if has_capacity_est {
-                    let cur = self.bulk_quota_kbps.max(min_floor_kbps as u32);
-                    let ramped = (((cur as f32) * 1.25).round() as u32)
-                        .max(residual_cap)
-                        .min(residual_cap);
-                    self.bulk_quota_kbps = ramped;
+                    self.bulk_quota_kbps = residual_cap;
                 } else {
                     let cur = self.bulk_quota_kbps.max(min_floor_kbps as u32);
                     let grown = (((cur as f32) * 1.30).round() as u32)
@@ -317,31 +358,51 @@ impl LinkCoordinator {
         self.bulk_quota_kbps
     }
 
-    /// Computes how long a bulk stream should sleep before sending `chunk_bytes`.
-    /// Returns `Duration::ZERO` when permitted immediately; during an interactive pause returns
-    /// remaining pause duration so bulk yields to video/input cleanly.
+    /// Isolated LAN file transfers may use the full link while video is idle.
+    /// Once interactive feedback arrives, share the same budget as other routes.
+    pub fn file_pace_delay(&mut self, bytes: usize, now: Instant, isolated: bool) -> Duration {
+        if isolated && self.route == RouteBudgetKind::LanDirect
+            && !self.is_interactive_active(now) && !self.snapshot(now).bulk_paused
+        {
+            return Duration::ZERO;
+        }
+        self.bulk_pace_delay(bytes, now)
+    }
+
+    /// Reserve a slot before sleeping. A pause shifts the first slot to its
+    /// end; concurrent senders must not all wake with the same reservation.
     pub fn bulk_pace_delay(&mut self, chunk_bytes: usize, now: Instant) -> Duration {
-        if let Some(until) = self.pause_until {
-            if now < until {
-                return until.saturating_duration_since(now);
+        if chunk_bytes == 0 {
+            return Duration::ZERO;
+        }
+        if !is_bulk_ledbat_disabled() {
+            self.activity.mark(now);
+        }
+        let earliest = match self.pause_until {
+            Some(until) if now < until => until,
+            _ => {
+                self.pause_until = None;
+                now
             }
-            self.pause_until = None;
-        }
-        let quota_kbps = self.bulk_quota_kbps;
-        if quota_kbps == 0 {
-            return Duration::from_millis(50);
-        }
-        let bits = (chunk_bytes as u64).saturating_mul(8);
-        let tx_us = bits
-            .saturating_mul(1_000)
-            .checked_div(u64::from(quota_kbps))
-            .unwrap_or(10_000)
-            .min(500_000);
-        let slot = Duration::from_micros(tx_us.max(50));
-        let base = self.next_bulk_send_at.map_or(now, |t| t.max(now));
-        let wait = base.saturating_duration_since(now);
-        self.next_bulk_send_at = Some(base + slot);
-        wait
+        };
+        // The absolute-latency controller can publish zero even when a
+        // caller has no way to retry a reservation. Preserve its 50 ms probe
+        // delay but space concurrent probes at the minimum route budget.
+        let (earliest, quota_kbps) = if self.bulk_quota_kbps == 0 {
+            let floor = residual_bulk_budget_kbps(self.route, 0, 0);
+            (earliest.max(now + Duration::from_millis(50)), floor)
+        } else {
+            (earliest, self.bulk_quota_kbps)
+        };
+        // A 32 KiB chunk needs 655.36 ms at the 400 kbps relay floor.
+        // Rounding down or truncating at 500 ms would exceed the allocation.
+        let slot_us = (chunk_bytes as u64)
+            .saturating_mul(8_000)
+            .div_ceil(u64::from(quota_kbps))
+            .max(50);
+        let base = self.next_bulk_send_at.map_or(earliest, |t| t.max(earliest));
+        self.next_bulk_send_at = base.checked_add(Duration::from_micros(slot_us));
+        base.saturating_duration_since(now)
     }
 
     pub fn snapshot(&self, now: Instant) -> LinkCoordinatorSnapshot {
@@ -411,6 +472,110 @@ mod tests {
         let q_a = lc2.update_delta_rtt(6_000, 6_000, 80.0, t0);
         let q_b = lc2.update_delta_rtt(6_000, 6_000, 80.0, t0 + Duration::from_millis(200));
         assert!(q_b > q_a && q_b >= 3_000, "clean queue must probe upward, got {q_a} -> {q_b}");
+    }
+
+    #[test]
+    fn transfer_activity_is_scoped_expires_and_resets_with_the_route() {
+        let _lock = BULK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = BulkLedbatEnvGuard::set(None);
+        let mut a = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 24_000);
+        let b = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 24_000);
+        let signal = a.bulk_activity();
+        let other = b.bulk_activity();
+        let now = Instant::now();
+        assert!(!signal.active(now));
+        assert_eq!(a.bulk_pace_delay(0, now), Duration::ZERO);
+        assert!(!signal.active(now));
+        assert_eq!(a.bulk_pace_delay(4096, now), Duration::ZERO);
+        assert!(signal.active(now));
+        assert!(!other.active(now));
+        assert!(!signal.active(now + INTERACTIVE_SPIKE_PAUSE));
+        a.bulk_pace_delay(4096, now + Duration::from_millis(205));
+        assert!(signal.active(now + Duration::from_millis(210)));
+        a.set_route(RouteBudgetKind::RelayBackup);
+        assert!(!signal.active(now + Duration::from_millis(210)));
+        assert_eq!(a.bulk_pace_delay(4096, now + Duration::from_millis(210)), Duration::ZERO);
+    }
+
+    #[test]
+    fn short_pause_reserves_distinct_slots_and_low_rate_chunks_are_fully_charged() {
+        let _lock = BULK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = BulkLedbatEnvGuard::set(None);
+        let mut c = LinkCoordinator::new(RouteBudgetKind::RelayBackup, 1_000);
+        let now = Instant::now();
+        assert_eq!(c.snapshot(now).bulk_quota_kbps, 400);
+        assert_eq!(c.bulk_pace_delay(32_768, now), Duration::ZERO);
+        assert_eq!(c.bulk_pace_delay(32_768, now), Duration::from_micros(655_360));
+        c.reset_baseline();
+        // A short pause must not deliver all pending chunks in a burst.
+        c.update_delta_rtt(2000, 1500, 10., now);
+        c.update_delta_rtt(2000, 1500, 60., now);
+        let first = c.bulk_pace_delay(4096, now);
+        let second = c.bulk_pace_delay(4096, now);
+        assert_eq!(first, Duration::from_millis(200));
+        assert!(second >= first + Duration::from_millis(80));
+        c.reset_baseline();
+        assert_eq!(c.bulk_pace_delay(4096, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn zero_quota_probes_cannot_share_the_same_wake_time() {
+        let _lock = BULK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = BulkLedbatEnvGuard::set(None);
+        let mut c = LinkCoordinator::new(RouteBudgetKind::RelayBackup, 0);
+        let now = Instant::now();
+        assert_eq!(c.bulk_pace_delay(32_768, now), Duration::from_millis(50));
+        assert_eq!(c.bulk_pace_delay(32_768, now), Duration::from_micros(705_360));
+        c.reset_baseline();
+        assert_eq!(c.update(400, 400, 150., now), 0);
+        assert_eq!(c.bulk_pace_delay(4096, now), INTERACTIVE_SPIKE_PAUSE);
+        assert_eq!(c.bulk_pace_delay(4096, now), INTERACTIVE_SPIKE_PAUSE + Duration::from_micros(81_920));
+    }
+
+    #[test]
+    fn isolated_lan_bypasses_only_outside_a_live_interactive_session() {
+        let _lock = BULK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = BulkLedbatEnvGuard::set(None);
+        let mut c = LinkCoordinator::new(RouteBudgetKind::LanDirect, 100_000);
+        let now = Instant::now();
+        assert_eq!(c.file_pace_delay(32_768, now, true), Duration::ZERO);
+        assert_eq!(c.file_pace_delay(32_768, now, true), Duration::ZERO);
+        assert!(!c.bulk_activity().active(now));
+        c.update_delta_rtt(100_000, 20_000, 2., now);
+        assert_eq!(c.file_pace_delay(32_768, now, true), Duration::ZERO);
+        assert!(c.file_pace_delay(32_768, now, true) > Duration::ZERO);
+        assert!(c.bulk_activity().active(now));
+        let later = now + Duration::from_secs(4);
+        assert_eq!(c.file_pace_delay(32_768, later, true), Duration::ZERO);
+        assert_eq!(c.file_pace_delay(32_768, later, true), Duration::ZERO);
+    }
+
+    #[test]
+    fn competing_file_traffic_only_spreads_direct_delta_frames_for_the_same_viewer() {
+        use crate::pacer::MicroPacer;
+        use bytes::Bytes;
+        let _lock = BULK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = BulkLedbatEnvGuard::set(None);
+        let mut c = LinkCoordinator::new(RouteBudgetKind::DirectP2p, 24000);
+        let pacer = MicroPacer::new(Arc::new(|_| {}));
+        pacer.set_bulk_activity(c.bulk_activity());
+        let run = |id, kf, lan, relay, hotspot| {
+            let frame = vec![Bytes::from_static(&[8; 900]); 104];
+            let _ = pacer.enqueue_frame_routed_checked_with_hotspot(
+                id, kf, frame, 15000, 22., lan, relay, hotspot, 60,
+            );
+            let _ = pacer.flush_stale_non_inflight();
+            pacer.stats().concurrent_bulk_frames
+        };
+        assert_eq!(run(1, false, false, false, false), 0);
+        c.bulk_pace_delay(4096, Instant::now());
+        assert_eq!(run(2, false, false, false, false), 1);
+        assert_eq!(run(3, false, true, false, false), 2);
+        assert_eq!(run(4, true, false, false, false), 2);
+        assert_eq!(run(5, false, false, true, false), 2);
+        assert_eq!(run(6, false, false, false, true), 2);
+        c.reset_baseline();
+        assert_eq!(run(7, false, false, false, false), 2);
     }
 
     static BULK_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -655,6 +655,7 @@ async fn run_concurrent_quic_preemption_case(
 
     // Media sender task: 60 fps interactive datagrams smoothed via production MicroPacer,
     // surging bitrate halfway through
+    let activity = coordinator.lock().unwrap().bulk_activity();
     let media_rate_tx = media_rate_kbps.clone();
     let media_bridge_tx = media_bridge.clone();
     let media_done_tx = bulk_done.clone();
@@ -663,13 +664,12 @@ async fn run_concurrent_quic_preemption_case(
     let rtt_ms = (one_way_prop_ms as f64) * 2.0;
     let media_send_task = tokio::task::spawn_blocking(move || {
         let frame_timer = HiresFrameTimer::new();
-        let pacer = MicroPacer::new(Arc::new(move |pkt| {
-            let _ = media_cli_conn.send_datagram(pkt);
-        }));
+        let (mut sent, sink) = pacing_receipts::sender(media_cli_conn);
+        let pacer = MicroPacer::new(sink);
+        pacer.set_bulk_activity(activity);
         pacer.sync_single_loop_budget_kbps(media_low_kbps);
         let t_start = Instant::now();
         let mut frame_idx = 0u64;
-        let mut sent = Vec::with_capacity(360);
         while !media_done_tx.load(Ordering::Acquire) && t_start.elapsed() < Duration::from_secs(6) {
             if t_start.elapsed() >= Duration::from_millis(350) {
                 media_rate_tx.store(media_surge_kbps, Ordering::Release);
@@ -691,7 +691,7 @@ async fn run_concurrent_quic_preemption_case(
                 pacing_receipts::tag(&mut pkt, frame_idx, s, shards);
                 frame_shards.push(Bytes::from(pkt));
             }
-            sent.push(Instant::now());
+            sent.push(shards);
             pacer.enqueue_frame_routed(
                 frame_idx as u32,
                 false,
@@ -1020,19 +1020,19 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
     });
 
     // Host (Server) sends 60 fps interactive media datagrams via MicroPacer
+    let activity = coordinator.lock().unwrap().bulk_activity();
     let media_rate_tx = media_rate_kbps.clone();
     let media_bridge_tx = media_bridge.clone();
     let media_done_tx = bulk_done.clone();
     let rtt_ms = (one_way_prop_ms as f64) * 2.0;
     let media_send_task = tokio::task::spawn_blocking(move || {
         let frame_timer = HiresFrameTimer::new();
-        let pacer = MicroPacer::new(Arc::new(move |pkt| {
-            let _ = media_srv_conn.send_datagram(pkt);
-        }));
+        let (mut sent, sink) = pacing_receipts::sender(media_srv_conn);
+        let pacer = MicroPacer::new(sink);
+        pacer.set_bulk_activity(activity);
         pacer.sync_single_loop_budget_kbps(media_low_kbps);
         let t_start = Instant::now();
         let mut frame_idx = 0u64;
-        let mut sent = Vec::with_capacity(360);
         while !media_done_tx.load(Ordering::Acquire) && t_start.elapsed() < Duration::from_secs(6) {
             if t_start.elapsed() >= Duration::from_millis(350) {
                 media_rate_tx.store(media_surge_kbps, Ordering::Release);
@@ -1054,7 +1054,7 @@ async fn c1_server_to_client_bulk_ledbat_preemption_and_low_queue_gate() {
                 pacing_receipts::tag(&mut pkt, frame_idx, s, shards);
                 frame_shards.push(Bytes::from(pkt));
             }
-            sent.push(Instant::now());
+            sent.push(shards);
             pacer.enqueue_frame_routed(
                 frame_idx as u32,
                 false,

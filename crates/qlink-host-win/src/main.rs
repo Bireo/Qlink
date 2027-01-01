@@ -2924,18 +2924,7 @@ async fn serve_peer(
             let now = Instant::now();
             bulk_pacer_coord
                 .lock()
-                .map(|mut c| {
-                    // Only bypass bulk pacing on clean LAN Direct. On WAN/5G/Relay, ALWAYS apply
-                    // LEDBAT delta-RTT scavenger pacing so 64MiB transfers never build 800ms+ bufferbloat!
-                    let lan_unpaused = c.route()
-                        == qlink_media::link_coordinator::RouteBudgetKind::LanDirect
-                        && !c.snapshot(now).bulk_paused;
-                    if is_isolated_bulk && lan_unpaused {
-                        Duration::ZERO
-                    } else {
-                        c.bulk_pace_delay(chunk_bytes, now)
-                    }
-                })
+                .map(|mut c| c.file_pace_delay(chunk_bytes, now, is_isolated_bulk))
                 .unwrap_or(Duration::ZERO)
         }));
         Arc::new(owned)
@@ -3274,6 +3263,9 @@ async fn serve_peer(
     // Dedicated async video datagram sender decoupled from control/input loop:
     // receives directly from the capture/encode worker via keyframe-priority FrameQueueRx!
     let video_sender = peer.video_sender();
+    if let Ok(coordinator) = viewer_link_coord.lock() {
+        video_sender.set_bulk_activity(coordinator.bulk_activity());
+    }
     video_sender.set_rate_hints(start_kbps, cfg.fps);
     let video_sender_ctrl = video_sender.clone();
     let video_stop = stop.clone();

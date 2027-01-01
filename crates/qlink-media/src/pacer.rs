@@ -278,6 +278,8 @@ impl RetransmitRing {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PacerStats {
+    /// Direct delta frames with additional dispersion during a file transfer.
+    pub concurrent_bulk_frames: u64,
     pub frames_enqueued: u64,
     pub shards_sent: u64,
     pub nack_shards_sent: u64,
@@ -475,6 +477,7 @@ impl RepairBudget {
 }
 
 struct PacerShared {
+    bulk_activity: Option<Arc<crate::link_coordinator::BulkActivity>>,
     shutdown: bool,
     repair_queue: RepairQueue,
     repair_budget: RepairBudget,
@@ -595,6 +598,7 @@ impl MicroPacer {
     pub fn new(sink: DatagramSink) -> Self {
         let shared = Arc::new((
             Mutex::new(PacerShared {
+                bulk_activity: None,
                 shutdown: false,
                 repair_queue: RepairQueue::default(),
                 repair_budget: RepairBudget::new(REPAIR_DEFAULT_WIRE_KBPS, Instant::now()),
@@ -622,6 +626,13 @@ impl MicroPacer {
             external_budget_kbps: AtomicU32::new(0),
             smooth_wan: std::env::var("QLINK_SMOOTH_WAN").is_ok_and(|v| v == "1"),
         }
+    }
+
+    /// Attach the activity hint for this viewer only, without retaining the
+    /// coordinator or locking a file-transfer queue in the video hot path.
+    pub fn set_bulk_activity(&self, activity: Arc<crate::link_coordinator::BulkActivity>) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).bulk_activity = Some(activity);
     }
 
     /// Synchronizes single-loop pacing ceiling (`kbps`, `0` = unthrottled) shared with `MediaFriendlyCc`
@@ -925,12 +936,27 @@ impl MicroPacer {
             } else {
                 let total_bytes: usize = shards.iter().map(|s| s.len()).sum();
                 let frame_ms = 1000.0 / (fps.clamp(24, 240) as f64);
+                let competing = !is_keyframe && !is_relay && !is_hotspot
+                    && st.bulk_activity.as_ref().is_some_and(|hint| hint.active(now));
                 let spread = if shards.len() <= 1 || low_rtt_bypass {
                     Duration::ZERO
                 } else if is_hotspot && is_lan {
                     Self::compute_hotspot_spread_window(shards.len(), fps, is_keyframe)
                 } else if is_lan {
-                    Self::compute_lan_light_spread_window_for_fps_kind(shards.len(), fps, is_keyframe)
+                    let normal = Self::compute_lan_light_spread_window_for_fps_kind(shards.len(), fps, is_keyframe);
+                    if competing {
+                        // Large LAN frames can share a burst with an independent file
+                        // connection. Stay within 42% of the frame interval.
+                        let max_ms = (frame_ms * 0.42).min(6.0);
+                        let ms = (shards.len() as f64 * 0.06).min(max_ms);
+                        let shared = Duration::from_secs_f64(ms / 1000.0);
+                        if shared > normal {
+                            st.stats.concurrent_bulk_frames += 1;
+                        }
+                        normal.max(shared)
+                    } else {
+                        normal
+                    }
                 } else {
                     let eff_wire_kbps = self.effective_wire_budget_kbps(wire_kbps);
                     let route_spread = Self::compute_spread_window_for_route(
@@ -949,7 +975,7 @@ impl MicroPacer {
                         let default_cap_ms = (frame_ms * 0.52).clamp(2.5, 6.0);
                         let default_spread =
                             raw.min(Duration::from_secs_f64(default_cap_ms / 1000.0));
-                        if self.smooth_wan && !is_relay {
+                        if competing || (self.smooth_wan && !is_relay) {
                             // Uncap WAN P-frame dispersion past 6ms up to the smooth WAN ceiling.
                             let target_bps = (eff_wire_kbps.max(1_000) as f64) * 1000.0 * 1.30;
                             let wire_ms = ((total_bytes as f64 * 8.0) / target_bps * 1000.0)
@@ -959,7 +985,9 @@ impl MicroPacer {
                             let smooth_cap_ms = (frame_ms * 0.80).clamp(3.0, 12.0);
                             let smooth_spread =
                                 smooth_raw.min(Duration::from_secs_f64(smooth_cap_ms / 1000.0));
-                            if smooth_spread > default_spread {
+                            if smooth_spread > default_spread && competing {
+                                st.stats.concurrent_bulk_frames += 1;
+                            } else if smooth_spread > default_spread && self.smooth_wan {
                                 qlink_proto::exp_flags::record_exp_flag_trigger(
                                     qlink_proto::exp_flags::ExpFlag::SmoothWan,
                                 );
