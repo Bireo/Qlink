@@ -1738,13 +1738,32 @@ mod capture_probe_tests {
 
     #[test]
     fn dxgi_acquire_error_classification_propagates_device_lost_and_access_lost() {
-        let gpu = qlink_win_codec::gpu_convert::GpuConverter::new_bt709(64, 64, 64, 64, None)
-            .expect("d3d11 device");
-        assert_eq!(qlink_win_codec::device_removed_reason(gpu.device()), None);
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
+        };
+        let mut device = None;
+        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .expect("WARP d3d11 device");
+        }
+        let device = device.expect("WARP d3d11 device handle");
+        assert_eq!(qlink_win_codec::device_removed_reason(&device), None);
 
         let err_removed = classify_dxgi_acquire_error(
             "dxgi_acquire_to_vram_ring",
-            gpu.device(),
+            &device,
             windows::core::Error::from_hresult(windows::core::HRESULT(
                 qlink_win_codec::DXGI_ERROR_DEVICE_REMOVED_HR,
             )),
@@ -1756,7 +1775,7 @@ mod capture_probe_tests {
 
         let err_access = classify_dxgi_acquire_error(
             "dxgi_acquire_to_vram_ring",
-            gpu.device(),
+            &device,
             windows::core::Error::from_hresult(windows::core::HRESULT(
                 qlink_win_codec::DXGI_ERROR_ACCESS_LOST_HR,
             )),
