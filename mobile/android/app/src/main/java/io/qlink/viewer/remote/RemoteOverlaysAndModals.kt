@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import io.qlink.viewer.QlinkIconCheck
 import io.qlink.viewer.QlinkIconGamepad
 import io.qlink.viewer.QlinkIconMouse
@@ -94,6 +95,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
+// Anchor the label (not the spinner + label + dots as a block) in the safe viewport.
+// The child includes its unconsumed system insets. In short windows do not move it
+// above the canvas. Delegating horizontal placement preserves the original RTL behavior.
+private class WaitingLabelAlignment(private val upwardPx: Int) : Alignment {
+    override fun align(size: IntSize, space: IntSize, layoutDirection: LayoutDirection): IntOffset {
+        val centered = Alignment.Center.align(size, space, layoutDirection)
+        return IntOffset(centered.x, (centered.y - upwardPx).coerceAtLeast(0))
+    }
+}
+
 /**
  * Req 2: Exact Image-2 pure-black connecting overlay with animated white dual-arc spinner,
  * real-time connection status text, and dark-gray capsule "退出远控" button.
@@ -121,6 +132,16 @@ fun BlackConnectingOverlay(
         value
     }
 
+    val spinnerSize = 34.dp
+    val labelGap = 14.dp
+    val dotsHeight = 4.dp
+    val upwardPx = with(LocalDensity.current) {
+        val above = spinnerSize.roundToPx() + labelGap.roundToPx()
+        val below = if (showReconnect) 0 else labelGap.roundToPx() + dotsHeight.roundToPx()
+        ((above - below) / 2f).roundToInt()
+    }
+    val labelAlignment = remember(upwardPx) { WaitingLabelAlignment(upwardPx) }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -128,13 +149,13 @@ fun BlackConnectingOverlay(
             .background(Color.Black.copy(alpha = if (awaitingSurfaceFrame) 0.85f else 1f)),
     ) {
         Column(
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier.align(labelAlignment)
                 // Use the visible canvas even when the video is full-bleed. Insets
                 // consumed by the parent stage are not applied a second time.
                 .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars)),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Canvas(modifier = Modifier.size(34.dp)) {
+            Canvas(modifier = Modifier.size(spinnerSize)) {
                 val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
                 val pad = 2.5.dp.toPx()
                 val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
@@ -157,7 +178,7 @@ fun BlackConnectingOverlay(
                     style = stroke,
                 )
             }
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(labelGap))
             Text(
                 text = statusText.ifBlank { "连接信令服务..." },
                 color = Color(0xDCFFFFFF),
@@ -174,7 +195,7 @@ fun BlackConnectingOverlay(
                     statusText.contains("验证") || statusText.contains("密钥") || statusText.contains("设备") -> 1
                     else -> 0
                 }
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(labelGap))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -184,7 +205,7 @@ fun BlackConnectingOverlay(
                         val isDone = idx < activeStep
                         Box(
                             modifier = Modifier
-                                .height(4.dp)
+                                .height(dotsHeight)
                                 .width(if (isCurrent) 14.dp else 4.dp)
                                 .clip(CircleShape)
                                 .background(
