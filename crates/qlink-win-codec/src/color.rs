@@ -309,6 +309,59 @@ pub fn nv12_to_bgra_bt709(
 mod tests {
     use super::*;
 
+    // No encoder, decoder device, GPU, or production forward conversion is
+    // involved. One reference image has nontrivial pitch, a gap before UV,
+    // different chroma on each 2x2 tile, and a distinct luma pattern per row.
+    fn assert_padded_nv12_decode(
+        decode: fn(&[u8], u32, u32, usize, usize, &mut Vec<u8>),
+        expected_bgr: [[u8; 3]; 8],
+    ) {
+        const W: usize = 4;
+        const H: usize = 4;
+        const PITCH: usize = 7;
+        const UV: usize = PITCH * H + 3;
+        let mut input = [0xadu8; UV + PITCH + W]; // no trailing row padding
+        let y_codes = [81, 120, 41, 72, 16, 235, 96, 150];
+        let ids = [0, 1, 2, 3, 1, 0, 3, 2, 4, 5, 6, 7, 5, 4, 7, 6];
+        for (i, &id) in ids.iter().enumerate() {
+            input[(i / W) * PITCH + i % W] = y_codes[id];
+        }
+        input[UV..UV + W].copy_from_slice(&[90, 240, 240, 110]);
+        input[UV + PITCH..UV + PITCH + W].copy_from_slice(&[128, 128, 90, 80]);
+
+        // Reuse an oversized buffer; every alpha byte must become opaque,
+        // and no old suffix or sentinel bytes may survive.
+        let mut actual = vec![0xa5u8; W * H * 4 + 19];
+        decode(&input, W as u32, H as u32, PITCH, UV, &mut actual);
+        assert_eq!(actual.len(), W * H * 4);
+        for (i, (&id, pixel)) in ids.iter().zip(actual.chunks_exact(4)).enumerate() {
+            for channel in 0..3 {
+                let want = expected_bgr[id][channel];
+                assert!(pixel[channel].abs_diff(want) <= 1,
+                    "pixel {i} channel {channel}: got {}, want {want}", pixel[channel]);
+            }
+            assert_eq!(pixel[3], 255, "pixel {i} alpha");
+        }
+    }
+
+    // Independent known answers: Y excursion 219, Cb/Cr excursion 224,
+    // expand to 8-bit BGR, round and clamp. Allow one code for integer CSC.
+    #[test]
+    fn offline_bt601_padded_nv12_decodes_known_bgra() {
+        assert_padded_nv12_decode(nv12_to_bgra, [
+            [0, 0, 254], [44, 45, 255], [255, 0, 0], [255, 36, 36],
+            [0, 0, 0], [255, 255, 255], [16, 147, 17], [79, 210, 79],
+        ]);
+    }
+
+    #[test]
+    fn offline_bt709_padded_nv12_decodes_known_bgra() {
+        assert_padded_nv12_decode(nv12_to_bgra_bt709, [
+            [0, 24, 255], [41, 70, 255], [255, 15, 0], [255, 51, 33],
+            [0, 0, 0], [255, 255, 255], [13, 127, 7], [76, 190, 70],
+        ]);
+    }
+
     #[test]
     fn bgra_nv12_roundtrip_preserves_primary_colors() {
         let (w, h) = (16u32, 16u32);
