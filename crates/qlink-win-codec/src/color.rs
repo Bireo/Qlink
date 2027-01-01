@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn red_team_bilinear_downscale_preserves_smooth_gradients_and_bounds() {
-        // Test 2560x1440 -> 1920x1080 and tiny 4x4 -> 2x2 edge cases without panicking
+        // Small 64x36 -> 48x26 gradient and 4x4 -> 2x2 bounds case; not a speed test.
         let (sw, sh) = (64u32, 36u32);
         let (dw, dh) = (48u32, 26u32);
         let mut bgra = vec![0u8; (sw * sh * 4) as usize];
@@ -410,6 +410,44 @@ mod tests {
         let tiny = vec![128u8; 4 * 4 * 4];
         bgra_to_nv12(&tiny, 4, 4, 16, 2, 2, &mut nv12);
         assert_eq!(nv12.len(), 6);
+    }
+
+    // One real-sized synthetic image, not a throughput, device, or display benchmark.
+    // Each target gray pixel is replicated into a 2x2 source block: endpoint-aligned
+    // samples x*(2*W-1)/(W-1) lie in [2*x, 2*x+1], where both neighbors agree.
+    #[test]
+    fn offline_bt601_uhd_to_fhd_matches_gray_reference_and_padded_rows() {
+        const W: usize = 1920;
+        const H: usize = 1080;
+        const SRC_W: usize = 2 * W;
+        const SRC_H: usize = 2 * H;
+        const ROW_BYTES: usize = SRC_W * 4;
+        const PITCH: usize = ROW_BYTES + 32;
+
+        let gray_at = |x: usize, y: usize| ((x * 17 ^ y * 31) & 255) as u8;
+        // Row padding retains its sentinel. The final row has no trailing padding.
+        let mut src = vec![0xadu8; (SRC_H - 1) * PITCH + ROW_BYTES];
+        for (sy, row) in src.chunks_mut(PITCH).enumerate() {
+            for (sx, pixel) in row[..ROW_BYTES].chunks_exact_mut(4).enumerate() {
+                let g = gray_at(sx / 2, sy / 2);
+                pixel.copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+
+        let mut nv12 = Vec::new();
+        bgra_to_nv12(&src, SRC_W as u32, SRC_H as u32, PITCH, W as u32, H as u32, &mut nv12);
+        assert_eq!(nv12.len(), W * H * 3 / 2);
+        let (y_plane, uv) = nv12.split_at(W * H);
+        for (y, row) in y_plane.chunks_exact(W).enumerate() {
+            for (x, &code) in row.iter().enumerate() {
+                // Equal R/G/B: ideal studio-range luma is 16 + round(219 * gray / 255).
+                let gray = usize::from(gray_at(x, y));
+                let want = (16 + (219 * gray + 127) / 255) as u8;
+                assert!(code.abs_diff(want) <= 1, "luma ({x},{y}): got {code}, want {want}");
+            }
+        }
+        // All chroma is neutral independently of the converter's integer coefficients.
+        assert!(uv.iter().all(|&code| code == 128), "non-neutral chroma in gray frame");
     }
 
     #[test]

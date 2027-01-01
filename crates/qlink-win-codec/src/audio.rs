@@ -1228,29 +1228,39 @@ mod tests {
 
     #[test]
     fn anti_aliasing_downsampler_attenuates_ultrasonic_tone_on_192khz_to_48khz() {
-        // 48 kHz ultrasonic tone sampled at 192 kHz (alias frequency for 48 kHz target = DC/0Hz under raw decimation).
+        // 36 kHz at 192 kHz aliases to an audible 12 kHz at 48 kHz under raw decimation.
+        // The old 48 kHz sine landed on zero crossings even without a filter.
         let src_rate = 192_000.0f64;
         let ratio = src_rate / f64::from(AUDIO_SAMPLE_RATE); // 4.0
         let n = 4096usize;
         let ultrasonic: Vec<(f32, f32)> = (0..n)
             .map(|i| {
-                let s = ((i as f64 * 48_000.0 * std::f64::consts::TAU / src_rate).sin()) as f32;
+                let s = ((i as f64 * 36_000.0 * std::f64::consts::TAU / src_rate).sin()) as f32;
                 (s, s)
             })
             .collect();
         let mut energy = 0.0f64;
+        let mut bypass_energy = 0.0f64;
         let mut count = 0usize;
-        let mut pos = 8.0f64;
-        while pos < (n - 8) as f64 {
+        // At least 12 input samples on either side for the downsampling filter.
+        let mut pos = 16.0f64;
+        while pos < (n - 16) as f64 {
             let (l, _) = resample_stereo_sample(&ultrasonic, pos, ratio);
             energy += f64::from(l) * f64::from(l);
+            let raw = f64::from(ultrasonic[pos as usize].0);
+            bypass_energy += raw * raw;
             count += 1;
             pos += ratio;
         }
+        let bypass_rms = (bypass_energy / count as f64).sqrt();
+        assert!(
+            (0.70..0.72).contains(&bypass_rms),
+            "control must expose a strong alias without filtering; got rms={bypass_rms:.3}"
+        );
         let rms = (energy / count as f64).sqrt();
         assert!(
             rms < 0.15,
-            "anti-aliased 192->48kHz downsampler must strongly attenuate 48kHz ultrasonic alias, got rms={rms:.3}"
+            "anti-aliased 192->48kHz downsampler must strongly attenuate 36kHz ultrasonic alias, got rms={rms:.3}"
         );
 
         // Verify 1 kHz in-band signal is preserved cleanly.
