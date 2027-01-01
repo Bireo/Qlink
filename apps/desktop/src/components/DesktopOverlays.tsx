@@ -1573,11 +1573,7 @@ export const QlinkUpdateModal: React.FC<{
     }
     try {
       const parsed = new URL(asset.url);
-      if (
-        parsed.protocol !== "https:" &&
-        parsed.hostname !== "127.0.0.1" &&
-        parsed.hostname !== "localhost"
-      ) {
+      if (parsed.protocol !== "https:") {
         setErrorMsg("仅支持从受信任的 HTTPS 地址下载更新包");
         return;
       }

@@ -31,6 +31,9 @@
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Qlink.App"
         tools:targetApi="33">
+        <meta-data
+            android:name="io.qlink.update.ROOT_PUBLIC_KEY"
+            android:value="${qlinkUpdateRootPubkey}" />
         <activity
             android:name=".MainActivity"
             android:theme="@style/Theme.Qlink.Splash"

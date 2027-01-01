@@ -27,6 +27,44 @@ const WS_OUT_CHANNEL_CAP: usize = 512;
 /// TCP-over-TCP bufferbloat (32 frames * ~1.2 KB ~= 38 KB, keeping WS relay latency < 80ms!).
 const WS_RELAY_MAX_QUEUED_FRAMES: usize = 32;
 
+/// Canonical message signed by the Viewer's permanent Ed25519 key for `/ws` `ConnectRequest` PoP.
+/// `raw_target_device_id` MUST be the exact wire string placed in `ConnectRequest.target_device_id`
+/// (before Hub resolves a 9-digit `short_id` or normalizes formatting).
+pub fn canonical_connect_request_message(
+    session_id: &str,
+    raw_target_device_id: &str,
+    viewer_device_id: &str,
+    timestamp_unix: u64,
+    probe_key: &[u8],
+) -> String {
+    format!(
+        "CONNECT:{}:{}:{}:{}:{}",
+        session_id,
+        raw_target_device_id,
+        viewer_device_id,
+        timestamp_unix,
+        hex::encode(probe_key)
+    )
+}
+
+/// Signs a `ConnectRequest` using the Viewer's permanent Ed25519 `DeviceIdentity`.
+pub fn sign_connect_request(
+    identity: &crate::identity::DeviceIdentity,
+    session_id: &str,
+    raw_target_device_id: &str,
+    timestamp_unix: u64,
+    probe_key: &[u8],
+) -> Vec<u8> {
+    let msg = canonical_connect_request_message(
+        session_id,
+        raw_target_device_id,
+        &identity.device_id,
+        timestamp_unix,
+        probe_key,
+    );
+    identity.sign(msg.as_bytes()).to_vec()
+}
+
 #[derive(Clone)]
 pub struct SignalSender {
     tx: mpsc::Sender<Bytes>,
@@ -909,5 +947,45 @@ mod tests {
         let mut with_v6 = v6_first_orig.clone();
         sort_physical_bypass_addrs(&mut with_v6, true);
         assert_eq!(with_v6, v6_first_orig);
+    }
+
+    #[test]
+    fn connect_request_pop_signing_and_tamper_rejection() {
+        use super::{canonical_connect_request_message, sign_connect_request};
+        use crate::identity::{verify_ed25519, DeviceIdentity};
+
+        let viewer = DeviceIdentity::generate();
+        let probe_key = [0x42u8; 32];
+        let ts = 1_765_000_000u64;
+        let raw_target = "842602123";
+        let sig = sign_connect_request(&viewer, "sess-001", raw_target, ts, &probe_key);
+        assert_eq!(sig.len(), 64);
+
+        let canonical = canonical_connect_request_message(
+            "sess-001",
+            raw_target,
+            &viewer.device_id,
+            ts,
+            &probe_key,
+        );
+        assert!(verify_ed25519(
+            &viewer.public_key_bytes(),
+            canonical.as_bytes(),
+            &sig
+        ));
+
+        // Tampering target_device_id (e.g., resolved vs raw) or probe_key MUST fail verification
+        let tampered_target = canonical_connect_request_message(
+            "sess-001",
+            "QL-HOST-1111",
+            &viewer.device_id,
+            ts,
+            &probe_key,
+        );
+        assert!(!verify_ed25519(
+            &viewer.public_key_bytes(),
+            tampered_target.as_bytes(),
+            &sig
+        ));
     }
 }

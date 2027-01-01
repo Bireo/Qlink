@@ -167,6 +167,82 @@ export function encodeRemotePower(action: string, requesterDeviceId: string, tsU
   return wrapEnvelope(8, concatBytes(...parts));
 }
 
+export function encodeForceDisconnect(
+  reason: string,
+  targetDeviceId: string,
+  viewerDeviceId: string,
+  revokeControl: boolean,
+  tsUnix: number
+): Uint8Array {
+  const parts: Uint8Array[] = [];
+  if (reason) parts.push(fieldString(1, reason));
+  if (targetDeviceId) parts.push(fieldString(2, targetDeviceId));
+  if (viewerDeviceId) parts.push(fieldString(3, viewerDeviceId));
+  if (revokeControl) parts.push(fieldVarint(4, 1));
+  if (tsUnix > 0) parts.push(fieldVarint(5, tsUnix));
+  return wrapEnvelope(9, concatBytes(...parts));
+}
+
+export function encodeAllowControlSync(allowControl: boolean, tsUnix: number): Uint8Array {
+  const parts: Uint8Array[] = [];
+  if (allowControl) parts.push(fieldVarint(1, 1));
+  if (tsUnix > 0) parts.push(fieldVarint(2, tsUnix));
+  return wrapEnvelope(10, concatBytes(...parts));
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function canonicalConnectRequestMessage(
+  sessionId: string,
+  rawTargetDeviceId: string,
+  viewerDeviceId: string,
+  timestampUnix: bigint | number,
+  probeKey: Uint8Array
+): string {
+  return `CONNECT:${sessionId}:${rawTargetDeviceId}:${viewerDeviceId}:${timestampUnix.toString()}:${bytesToHex(probeKey)}`;
+}
+
+export function encodeConnectRequest(opts: {
+  sessionId: string;
+  targetDeviceId: string;
+  viewerDeviceId: string;
+  viewerPublicKey: Uint8Array;
+  probeKey: Uint8Array;
+  forceRelay?: boolean;
+  sameAccount?: boolean;
+  relayAssist?: boolean;
+  protocolVersion?: number;
+  toolsOnly?: boolean;
+  timestampUnix?: bigint | number;
+  viewerSignature?: Uint8Array;
+}): Uint8Array {
+  const parts: Uint8Array[] = [
+    fieldString(1, opts.sessionId),
+    fieldString(2, opts.targetDeviceId),
+    fieldString(3, opts.viewerDeviceId),
+    fieldBytes(4, opts.viewerPublicKey),
+    fieldBytes(7, opts.probeKey),
+  ];
+  if (opts.forceRelay) parts.push(fieldVarint(8, 1));
+  if (opts.sameAccount) parts.push(fieldVarint(9, 1));
+  if (opts.relayAssist) parts.push(fieldVarint(10, 1));
+  parts.push(fieldVarint(11, opts.protocolVersion ?? 3));
+  if (opts.toolsOnly) parts.push(fieldVarint(12, 1));
+  if (opts.timestampUnix !== undefined && opts.timestampUnix !== 0 && opts.timestampUnix !== 0n) {
+    parts.push(fieldVarint(13, opts.timestampUnix));
+  }
+  if (opts.viewerSignature && opts.viewerSignature.length > 0) {
+    parts.push(fieldBytes(14, opts.viewerSignature));
+  }
+  return wrapEnvelope(3, concatBytes(...parts));
+}
+
 /**
  * Strips any client-spoofed tag 9 (`same_account`) from a raw ConnectRequest
  * and authoritatively appends `same_account = true` when verified by Hub.

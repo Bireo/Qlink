@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - 'verify/qlink-repair-1230-*'
+      - 'verify/qlink-phase2-*'
   workflow_dispatch:
 
 permissions:
@@ -23,7 +24,7 @@ env:
 
 jobs:
   windows-compile-test:
-    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') || startsWith(github.ref, 'refs/heads/verify/qlink-phase2-')
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
@@ -93,18 +94,22 @@ jobs:
             }
           }
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
-          Invoke-ReviewedRustTests qlink-proto lib "" 22
-          Invoke-ReviewedRustTests qlink-media lib "" 187
+          Invoke-ReviewedRustTests qlink-proto lib "" 24
+          Invoke-ReviewedRustTests qlink-media lib "" 188
           Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 5
           Invoke-ReviewedRustTests qlink-media "test:repair_accounting" "" 6
           Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
           Invoke-ReviewedRustTests qlink-net lib "connector::deferred_dns::tests::" 4
-          Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 7
+          Invoke-ReviewedRustTests qlink-net lib "update_http::tests::" 8
+          Invoke-ReviewedRustTests qlink-net lib "update_trust::tests::" 6
           Invoke-ReviewedRustTests qlink-hub lib "update_tests::legacy_" 2
+          Invoke-ReviewedRustTests qlink-hub "test:session_revocation_pop_e2e" "" 2
           Invoke-ReviewedRustTests qlink-core lib "host::handover_tests::" 3
           Invoke-ReviewedRustTests qlink-core lib "viewer::reception::tests::" 4
           Invoke-ReviewedRustTests qlink-core "test:path_feedback" "feedback_matches_repair_accounting_on_direct_and_relay" 1 -Exact
           Invoke-ReviewedRustTests qlink-core lib "host::relay_negotiation_tests::host_registries_share_live_sessions_and_release_idle_identities" 1 -Exact
+          Invoke-ReviewedRustTests qlink-core lib "host::relay_negotiation_tests::active_viewer_session_registry_evict_viewer_and_evict_all" 1 -Exact
+          Invoke-ReviewedRustTests qlink-core lib "viewer::output_deadline_tests::cellular_retry_escalates_to_relay_only_when_allowed_and_not_offline_or_rejected" 1 -Exact
 
           # Exact, reviewed Phase2 transport/security tests. These use pure state
           # or localhost only; no public discovery, external relay or real Host.
@@ -127,6 +132,7 @@ jobs:
             "mux::tests::quinn_loopback_gso_high_throughput_transfer",
             "identity::tests::alpn_selects_file_tools_only_when_client_offers_it",
             "masque_relay::tests::masque_webpki_validates_actual_dns_or_ip_with_local_ca_and_rejects_wrong_identity",
+            "signaling::tests::connect_request_pop_signing_and_tamper_rejection",
             "signaling::tests::masque_grant_plain_signal_requires_real_local_peer_and_local_authority_without_proxy",
             "signaling::tests::masque_grant_trust_uses_established_verified_wss_stream",
             "connector::tests::masque_grant_legacy_json_defaults_absent_pin_without_changing_token",
@@ -138,11 +144,7 @@ jobs:
             "masque_relay::tests::connect_reject_status_403_fails_fast_and_inbound_drop_closes_conn",
             "mux::tests::masque_relay_disables_gso_splits_segments_and_maps_rx_source",
             "connector::tests::connector_500ms_race_masque_wins_and_falls_back_to_ws_and_honors_kill_switches",
-            "connector::tests::prepare_relay_race_skips_masque_when_pure_relay_disabled_or_assist_only_while_dialing_cf_ws",
-            "update_trust::tests::valid_signed_release_keeps_update_and_versioned_latest_compatibility",
-            "update_trust::tests::absent_or_malformed_root_hash_signature_size_fail_closed",
-            "update_trust::tests::source_channel_platform_target_and_minimum_are_bound",
-            "update_trust::tests::authentic_metadata_is_not_authorization_and_dev_channel_still_updates"
+            "connector::tests::prepare_relay_race_skips_masque_when_pure_relay_disabled_or_assist_only_while_dialing_cf_ws"
           )
           foreach ($case in $networkTests) {
             Invoke-ReviewedRustTests qlink-net lib $case 1 -Exact
@@ -164,8 +166,10 @@ jobs:
           Invoke-ReviewedRustTests qlink-core lib "viewer::late_candidate_tests::" 11
           Invoke-ReviewedRustTests qlink-core lib "attempt::tests::" 3
           Invoke-ReviewedRustTests qlink-tools lib "terminal::cancel_safe_terminal_tests::" 2
+          Invoke-ReviewedRustTests qlink-tools lib "terminal::tests::terminal_registry_enforces_limit_and_kill_session_tree_removes_entry" 1 -Exact
           Invoke-ReviewedRustTests qlink-tools lib "scoped_file::tests::" 11
           Invoke-ReviewedRustTests qlink-tools lib "file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation" 1 -Exact
+          Invoke-ReviewedRustTests qlink-tools lib "file_transfer::tests::resolve_upload_dest_rejects_drive_prefix_and_traversal_in_relative_and_alias_paths" 1 -Exact
           Invoke-ReviewedRustTests qlink-tools "test:file_pause" "" 8
 
           # FFI exact audited synthetic/loopback tests. No WOL, real proxy endpoints,
@@ -202,7 +206,10 @@ jobs:
             "tests::paste_rejects_busy_or_oversize_without_a_partial_prefix",
             "tests::positioned_click_supersedes_only_motion_from_before_its_anchor",
             "tests::mobile_video_caps_advertises_and_filters_hevc_and_h264",
-            "mobile_host::tests::disabling_remote_assist_revokes_terminal_port_forward_and_view_caps"
+            "mobile_host::tests::disabling_remote_assist_revokes_terminal_port_forward_and_view_caps",
+            "mobile_host::tests::force_disconnect_evicts_matching_pure_file_peers_without_stopping_host",
+            "mobile_host::tests::evict_live_host_sessions_clears_matching_pending_approvals",
+            "stale_mobile_rendered_fps_and_dial_escalation_rules"
           )
           foreach ($case in $ffiTests) {
             Invoke-ReviewedRustTests qlink-mobile-ffi lib $case 1 -Exact
@@ -233,18 +240,39 @@ jobs:
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::first_frame_watchdog_" 6
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "capture_progress::tests::" 6
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "tests::c1_c2_host_status_metadata_and_black_frame_backoff" 1 -Exact
-          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 13
-          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 11
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "remote_update::tests::" 17
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "session_hub::" 6
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "service_win::" 9
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "capture::capture_probe_tests::dxgi_acquire_error_classification_propagates_device_lost_and_access_lost" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 12
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "audio_output::tests::" 2
           # Phase4 local timing/ownership fixtures. Do not run GPU-required tests on cloud.
           Invoke-ReviewedRustTests qlink-win-codec lib "timer::leases::tests::" 7
           Invoke-ReviewedRustTests qlink-win-codec lib "color::tests::offline_bt" 3
+          $colorRefTests = @(
+            "color::reference_tests::row_padding_gap_tail_and_odd_visible_area_match_the_scalar_decoder",
+            "color::reference_tests::full_range_bt709_and_ayuv_match_scalar_reference",
+            "color::reference_tests::missing_capture_resets_reused_luma_and_chroma",
+            "color::reference_tests::unscaled_bgra_matches_every_luma_and_box_filtered_chroma_code",
+            "color::reference_tests::bt709_scaled_uses_the_same_source_pixels_on_uneven_ratios",
+            "color::reference_tests::bt601_scaled_preserves_interpolation_and_rounding"
+          )
+          foreach ($case in $colorRefTests) {
+            Invoke-ReviewedRustTests qlink-win-codec lib $case 1 -Exact
+          }
+          Invoke-ReviewedRustTests qlink-win-codec lib "dxgi_tdr_tests" 2
           Invoke-ReviewedRustTests qlink-win-codec lib "gpu_convert::tests::fence_completion_and_keyed_wait_require_positive_evidence" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
+          Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::nvenc_tdr_device_lost_error_is_classified_as_recoverable" 1 -Exact
+          Invoke-ReviewedRustTests qlink-win-codec lib "amf::tests::amf_tdr_device_lost_error_is_typed_and_recoverable" 1 -Exact
+          Invoke-ReviewedRustTests qlink-win-codec lib "onevpl::tests::onevpl_tdr_device_lost_error_is_typed_and_recoverable" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "audio::tests::render_silence_" 2
+          Invoke-ReviewedRustTests qlink-win-codec lib "audio::tests::audio_reopen_backoff_throttles_failures_and_resets_on_recovery" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "audio::wasapi::playback_apartment_tests::playback_apartment_" 2
           Invoke-ReviewedRustTests qlink-win-codec lib "audio::wasapi::playback_format_tests::playback_format_" 3
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::retired_presenter_never_retries_the_failed_mode" 1 -Exact
+          Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::presenter_tdr_rebuild_budget_and_occluded_classification" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::jitter_reorder_plays_every_chunk_without_relabeling_the_batch" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::no_output_decoder_input_does_not_retime_the_previous_picture" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::hud_never_substitutes_decode_or_receive_for_display_measurement" 1 -Exact
@@ -277,7 +305,8 @@ jobs:
             'red_team_tests::update_display_never_switches_channels',
             'red_team_tests::update_display_rejects_unofficial_or_unbound_artifacts',
             'red_team_tests::update_display_uses_the_native_asset_and_official_download',
-            'red_team_tests::cancel_update_never_reactivates_an_old_download'
+            'red_team_tests::cancel_update_never_reactivates_an_old_download',
+            'red_team_tests::rollback_updates_dir_fails_closed_without_localappdata_and_validates_sha_and_feature_gate'
           )) {
             $run = & cargo test --locked --manifest-path src-tauri/Cargo.toml --lib $case -- --exact --test-threads=1 2>&1
             $code = $LASTEXITCODE
@@ -292,9 +321,12 @@ jobs:
         run: |
           .\scripts\run-stress-suite.ps1 -ComplianceOnly
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --experimental-strip-types --test deploy/cf-hub/test/release-redirect.test.mjs
+          node --experimental-strip-types --test deploy/cf-hub/test/*.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-android-release-signature.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Check every RGB and YUV code using native and portable CPU dispatch.
+          python -B scripts/compare-color-cost.py "$env:RUNNER_TEMP\color-verify-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --verify-only
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-concurrent-media.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -302,7 +334,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   android-compile-test:
-    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') || startsWith(github.ref, 'refs/heads/verify/qlink-phase2-')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -398,6 +430,7 @@ jobs:
               "offlineAndLostCancelTimersAndRecoverySignalsOnce",
               "thirdNetworkInvalidatesSecondEvenForIdenticalTransport",
               "revalidationAndTransportChangeOnSameNetwork",
+              "sameNetworkRouteSignatureChangeAndLanOnlyWifiScheduleTimers",
           }, f"Missing or unexpected network cases: {network_cases}"
           codec_caps_cases = {name for cls, name in identities if cls == "io.qlink.viewer.CodecCapabilitiesPolicyTest"}
           assert codec_caps_cases == {
@@ -410,8 +443,64 @@ jobs:
           }, f"Missing or unexpected codec-capabilities cases: {codec_caps_cases}"
           progress_cases = {name for cls, name in identities if cls == "io.qlink.viewer.DownloadProgressDisplayTest"}
           assert progress_cases == {"incompleteNeverShowsOneHundredPercent", "unknownEmptyAndBoundedProgressKeepTheirSemantics"}, f"Missing progress-display cases: {progress_cases}"
-          added = len(audio_cases) + len(network_cases) + len(codec_caps_cases) + len(progress_cases)
-          assert len(cases) == 141 and len(cases) - added == 118, f"Expected 118 frozen plus 6 audio, 9 network, 6 codec and 2 progress tests, got {len(cases)}"
+          keyframe_cases = {name for cls, name in identities if cls == "io.qlink.viewer.KeyframeQueueTest"}
+          assert keyframe_cases == {
+              "overflowInvalidatesDependentsAndFreshIdrReplacesStaleFrames",
+              "sessionResetRequiresAnIndependentFrame",
+              "onlyActualIdrSlicesRestoreDependencies",
+              "keepPendingIdrPreservesHeadIdrOnOverflowUntilConsumed",
+          }, f"Missing or unexpected keyframe cases: {keyframe_cases}"
+          decoder_attempt_cases = {name for cls, name in identities if cls == "io.qlink.viewer.DecoderAttemptBindingTest"}
+          assert decoder_attempt_cases == {
+              "inputFenceBindsPerAttemptAndRejectsStaleOrSameGenerationReconnects",
+          }, f"Missing or unexpected decoder-attempt-binding cases: {decoder_attempt_cases}"
+          updater_cases = {name for cls, name in identities if cls == "io.qlink.viewer.AppUpdaterTest"}
+          assert updater_cases == {
+              "compareVersionStrings_handlesSemverAndPrefix",
+              "isNewerVersion_respectsEmptyAndEqual",
+              "resolveAssetUrl_onlyAllowsTheExpectedVersionedGitHubAsset",
+              "formatByteSize_formatsReadableUnits",
+              "isOfficialGitHubReleaseUrl_acceptsOfficialAndRejectsAliyunAndForeignDomains",
+              "productionManifestAlwaysStartsAtLatestRelease",
+              "devAndProdArtifactNamesAreChannelSpecific",
+              "resumeRequiresTheEntireRemainingRange",
+              "isRejectedBinaryContentType_blocksHtmlAndJsonAllowsBinary",
+              "trustedReleaseProof_allowsValidPublisherSignatureAndNormalizesLatest",
+              "trustedReleaseProof_rejectsAbsentRootSignatureDigestAndLength",
+              "trustedReleaseProof_rejectsRollbackChannelFilenameSourceAndMinVersion",
+              "artifactRedirects_onlyApprovedHttpsTransportCanReceiveRequests",
+              "embeddedReleaseRoot_fallsBackOnBlankAndPreservesMalformedOverride",
+          }, f"Missing or unexpected updater cases: {updater_cases}"
+          evidence_cases = {name for cls, name in identities if cls == "io.qlink.viewer.AndroidPlaybackEvidenceTest"}
+          assert evidence_cases == {
+              "noEvidenceAndWarmupAreNotZeroFps",
+              "duplicateAcquisitionsCountOnceAndExpiredFramesDrop",
+              "staleSurfaceAndUnrenderedInputsNeverProduceFps",
+              "ptyTicketRejectsQueuedOpeningAndReadyAfterSwitch",
+              "closedTerminalCannotBeRevivedByLateOpening",
+              "oldSurfaceCannotStealNewIdrOrOverwriteIt",
+              "lateReleaseCannotUndoANewerLease",
+              "attemptProgressNeverResetsAnEarlyKeyframe",
+              "telemetryCannotCrossRequestTransportAttemptOrClosedSession",
+              "inFlightOldReleaseFinishesBeforeNewAcquisitionWithoutBlockingOtherDevices",
+              "surfaceReleaseHandoffCompletesOnceInEitherCallbackOrder",
+              "staleCloseCannotFenceNewTerminal",
+              "decodedDimensionsBelongOnlyToMatchedTextureInSameGeneration",
+              "trueScaledPresentationRequiresBothEncoderAndLocalSize",
+              "restoringNativeCannotUseUnknownOrAnotherDisplay",
+              "updateSuccessRequiresReturnedTargetVersionAndNewSession",
+              "updateRetryNeverPreemptsLiveAttemptAndRejectsNonfiniteProgress",
+              "terminalActionRetainsTicketFromClickNotTicketFromDispatchTime",
+              "oldGenerationAndDequeuedWorkCannotAttachToNewDecoderAttempt",
+              "oldDecoderFeedbackCannotActOnReplacementTransportOrSurface",
+              "duplicateSubmissionBeforeOrAfterLatchCannotInflateDistinctPts",
+              "replacedOrClosedAssistPromptCannotSubmitToAnotherChallenge",
+          }, f"Missing or unexpected playback-evidence cases: {evidence_cases}"
+          checked = (
+              len(audio_cases) + len(network_cases) + len(codec_caps_cases) + len(progress_cases)
+              + len(keyframe_cases) + len(decoder_attempt_cases) + len(updater_cases) + len(evidence_cases)
+          )
+          assert len(cases) == 145 and len(cases) - checked == 80, f"Expected 80 remaining frozen plus 65 verified cases (total 145), got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
@@ -447,7 +536,7 @@ jobs:
           retention-days: 7
 
   apple-ios-compile-test:
-    if: startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') || startsWith(github.ref, 'refs/heads/verify/qlink-phase2-')
     runs-on: macos-26-intel
     timeout-minutes: 75
     steps:
@@ -485,6 +574,15 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
+      - name: Pre-build runner resource diagnostics
+        shell: bash
+        run: |
+          {
+            echo "### iOS Pre-Build Runner Resources"
+            echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+            vm_stat
+            df -h
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Apple source contracts and pure Swift runtime fixture
         run: |
           python3 -B mobile/ios/Tests/check_apple_wiring.py
@@ -496,6 +594,8 @@ jobs:
           python3 -B mobile/ios/Tests/check_update_release_trust.py
       - name: Core linking and actual unsigned iPhone/iPad SDK compile
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           cargo build --locked --release --target aarch64-apple-ios -p qlink-mobile-ffi
@@ -504,7 +604,7 @@ jobs:
           xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libqlink_mobile_ffi.a -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
           cd mobile/ios
           xcodegen generate
-          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify -jobs 2 -parallelizeTargets NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           APP="build-verify/Build/Products/Release-iphoneos/Qlink.app"
           lipo "$APP/Qlink" -verify_arch arm64
           IOS_ARCHS="$(lipo -archs "$APP/Qlink")"
@@ -514,13 +614,23 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$PLIST" | grep -E '^iphoneos26'
           /usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "$PLIST"
           # Do not sign, create a Payload archive/IPA, install or distribute.
+      - name: Post-build runner resource diagnostics
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### iOS Post-Build Runner Resources"
+            echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+            vm_stat
+            df -h
+          } >> "$GITHUB_STEP_SUMMARY"
 
   apple-macos-compile-test:
     # Serialize the two macos-26 jobs to avoid competing for runner capacity.
     # A failed iOS verification must not prevent independent Mac validation;
     # an explicitly cancelled workflow or a non-verification ref still stops it.
     needs: apple-ios-compile-test
-    if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') }}
+    if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/verify/qlink-repair-1230-') || startsWith(github.ref, 'refs/heads/verify/qlink-phase2-')) }}
     runs-on: macos-26-intel
     timeout-minutes: 75
     steps:
@@ -558,10 +668,21 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen --version
+      - name: Pre-build runner resource diagnostics
+        shell: bash
+        run: |
+          {
+            echo "### macOS Pre-Build Runner Resources"
+            echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+            vm_stat
+            df -h
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: VideoToolbox setup and bounded retry policy fixture
         run: python3 -B apps/macos/Tests/check_vt_setup.py
       - name: Scoped file authorization on the native macOS filesystem
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           for selector in scoped_file::tests:: file_transfer::tests::sandbox_file_root_returns_virtual_paths_and_supports_chained_navigation; do
@@ -578,11 +699,15 @@ jobs:
           done
       - name: Compile macOS native core (x86_64)
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           cargo build --locked --release --target x86_64-apple-darwin -p qlink-mobile-ffi
       - name: Compile macOS native core (arm64)
         shell: bash
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: |
           set -euo pipefail
           cargo build --locked --release --target aarch64-apple-darwin -p qlink-mobile-ffi
@@ -606,7 +731,7 @@ jobs:
         working-directory: mobile/ios
         run: |
           set -euo pipefail
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -jobs 2 -parallelizeTargets NO ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
       - name: Verify both macOS application architectures
         shell: bash
         working-directory: mobile/ios
@@ -631,23 +756,47 @@ jobs:
           test -z "$(defaults read io.qlink.macos qlink.mac.token)"
           test "$(defaults read io.qlink.macos qlink.mac.autoUpdate)" = '0'
           result="$RUNNER_TEMP/qlink-mac-verify-tests.xcresult"
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO -jobs 2 -parallelizeTargets NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testDisplaySelectionHelperNonContiguousIdsAndFullResolutionModes \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testViewerUiConfigToolbarCompletenessAndFourPresets \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testHostUpdateVersionAndUnsolicitedStatusGuards \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testMacThemeResolutionInLightAndDarkSystemAppearance \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testMacHostMediaEventFenceAndTimelineGuardGenerations \
             -only-testing:QlinkMacTests/MacFirstFramePresentationTests \
             test-without-building
           xcrun xcresulttool get test-results summary --path "$result" > "$RUNNER_TEMP/qlink-mac-verify-summary.json"
+          {
+            echo "### macOS XCTest Summary"
+            cat "$RUNNER_TEMP/qlink-mac-verify-summary.json"
+          } >> "$GITHUB_STEP_SUMMARY"
           python3 - "$RUNNER_TEMP/qlink-mac-verify-summary.json" <<'PY'
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               summary = json.load(f)
-          expected = 17 # 6 chosen feature tests + 11 existing XCTest cases
+          expected = 18 # 7 chosen feature tests + 11 existing XCTest cases
           assert summary.get("totalTestCount") == expected == summary.get("passedTests"), "Missing or unexpectedly filtered macOS tests"
           assert summary.get("failedTests") == 0 and summary.get("skippedTests") == 0, "Failed or skipped macOS tests"
           print(f"macOS actual unit tests: {expected}, 0 failures/skips.")
           PY
           # No real account, remote host, packaging or release tasks.
+      - name: Post-build runner resource diagnostics
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### macOS Post-Build Runner Resources"
+            echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+            vm_stat
+            df -h
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-xctest-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/qlink-mac-verify-tests.xcresult
+            ${{ runner.temp }}/qlink-mac-verify-summary.json
+          if-no-files-found: warn
+          retention-days: 7

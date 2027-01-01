@@ -21,6 +21,11 @@ android {
         targetSdk = 35
         versionCode = 23200
         versionName = "2.3.2"
+        val updateRootPubkey = System.getenv("QLINK_UPDATE_ROOT_PUBKEY")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
+        manifestPlaceholders["qlinkUpdateRootPubkey"] = updateRootPubkey
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

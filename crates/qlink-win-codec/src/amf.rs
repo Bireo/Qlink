@@ -1370,6 +1370,7 @@ impl AmfEncoder {
     }
 
     fn encode_d3d11_native(
+        device: &ID3D11Device,
         sess: &mut AmfSession,
         nv12_tex: &ID3D11Texture2D,
         force_idr: bool,
@@ -1402,6 +1403,15 @@ impl AmfEncoder {
             )
         };
         if surf_res != AMF_OK || raw_surf.is_null() {
+            if let Some(reason) = crate::device_removed_reason(device) {
+                if crate::is_dxgi_device_lost_hr(reason) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "amf_create_surface",
+                        hr: reason,
+                        removed_reason: Some(reason),
+                    }));
+                }
+            }
             bail!("AMFContext::CreateSurfaceFromDX11Native failed: AMF_RESULT={surf_res}");
         }
         let surf_guard = AmfSurfaceGuard(raw_surf);
@@ -1439,12 +1449,21 @@ impl AmfEncoder {
                 submitted = true;
                 break;
             } else if sub_res == AMF_INPUT_FULL {
-                if let Some(pkt) = Self::try_pull_packet(sess)? {
+                if let Some(pkt) = Self::try_pull_packet(device, sess)? {
                     packets.push(pkt);
                 } else {
                     std::thread::yield_now();
                 }
             } else {
+                if let Some(reason) = crate::device_removed_reason(device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "amf_submit_input",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 bail!("AMFComponent::SubmitInput failed: AMF_RESULT={sub_res}");
             }
             if is_first_frame && started.elapsed() > output_budget {
@@ -1454,7 +1473,7 @@ impl AmfEncoder {
         ensure!(submitted, "AMD AMF SubmitInput stayed AMF_INPUT_FULL");
 
         loop {
-            match Self::try_pull_packet(sess)? {
+            match Self::try_pull_packet(device, sess)? {
                 Some(pkt) => {
                     packets.push(pkt);
                     // 低延迟 P/IDR 单包产出后即刻返回
@@ -1493,7 +1512,7 @@ impl AmfEncoder {
         Ok(packets)
     }
 
-    fn try_pull_packet(sess: &mut AmfSession) -> Result<Option<EncodedPacket>> {
+    fn try_pull_packet(device: &ID3D11Device, sess: &mut AmfSession) -> Result<Option<EncodedPacket>> {
         let mut raw_data: *mut AMFData = null_mut();
         let q_res = unsafe {
             ((*(*sess.component.0).pVtbl).QueryOutput)(sess.component.0, &mut raw_data)
@@ -1502,6 +1521,15 @@ impl AmfEncoder {
             return Ok(None);
         }
         if q_res != AMF_OK {
+            if let Some(reason) = crate::device_removed_reason(device) {
+                if crate::is_dxgi_device_lost_hr(reason) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "amf_query_output",
+                        hr: reason,
+                        removed_reason: Some(reason),
+                    }));
+                }
+            }
             bail!("AMFComponent::QueryOutput failed: AMF_RESULT={q_res}");
         }
         let data_guard = AmfDataGuard(raw_data);
@@ -1858,7 +1886,7 @@ impl VideoEncoder for AmfEncoder {
                 .map_err(|_| anyhow!("AMF session mutex poisoned"))?;
             match guard.as_mut() {
                 Some(sess) => {
-                    Self::encode_d3d11_native(sess, nv12_tex, force_idr, budget, fault, is_first)
+                    Self::encode_d3d11_native(&self.device, sess, nv12_tex, force_idr, budget, fault, is_first)
                 }
                 None => Err(anyhow!("AMF session unavailable")),
             }
@@ -1871,6 +1899,18 @@ impl VideoEncoder for AmfEncoder {
                 Ok(pkts)
             }
             Err(err) => {
+                if err.downcast_ref::<crate::GpuDeviceLostError>().is_some() {
+                    return Err(err);
+                }
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "amf_encode_d3d11_texture",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 self.activate_lazy_fallback(&err.to_string())?;
                 self.encode_d3d11_with_fallback(nv12_tex, true)
             }
@@ -1969,5 +2009,16 @@ mod tests {
         assert_eq!(offset_of!(AMFBufferVtbl, GetSize), 24 * ptr_sz);
         assert_eq!(offset_of!(AMFBufferVtbl, GetNative), 25 * ptr_sz);
         assert_eq!(offset_of!(AMFSurfaceVtbl, GetFormat), 23 * ptr_sz);
+    }
+
+    #[test]
+    fn amf_tdr_device_lost_error_is_typed_and_recoverable() {
+        let err = anyhow!(crate::GpuDeviceLostError {
+            stage: "amf_submit_input",
+            hr: crate::DXGI_ERROR_DEVICE_RESET_HR,
+            removed_reason: Some(crate::DXGI_ERROR_DEVICE_RESET_HR),
+        });
+        assert!(err.downcast_ref::<crate::GpuDeviceLostError>().is_some());
+        assert!(err.to_string().contains("DXGI_ERROR_DEVICE_RESET"));
     }
 }

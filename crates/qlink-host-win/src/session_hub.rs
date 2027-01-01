@@ -21,6 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
+fn canonical_viewer_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -91,11 +95,12 @@ impl HostSessionHub {
 
     /// Returns true if Host explicitly disconnected this viewer within the last 6 seconds.
     pub fn is_viewer_kicked(&self, viewer_device_id: &str) -> bool {
+        let canon = canonical_viewer_id(viewer_device_id);
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.kicked_until.retain(|_, until| *until > now);
         g.kicked_until
-            .get(viewer_device_id)
+            .get(&canon)
             .is_some_and(|until| *until > now)
     }
 
@@ -584,41 +589,27 @@ impl HostSessionHub {
 
     /// Immediately severs ALL active incoming remote sessions (host-side "断开所有远控").
     pub fn disconnect_all(&self) -> usize {
-        let mut to_close: Vec<(
-            Arc<std::sync::atomic::AtomicBool>,
-            Option<qlink_core::host::HostPeerCloseHandle>,
-            Arc<dyn Fn() + Send + Sync>,
-        )> = Vec::new();
-        {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let kick_deadline = Instant::now() + Duration::from_secs(6);
-            let keys: Vec<String> = g.sessions.keys().cloned().collect();
-            for sid in keys {
-                if let Some(old) = g.sessions.remove(&sid) {
-                    old.perms.set_controller(false);
-                    g.kicked_until
-                        .insert(old.viewer_device_id.clone(), kick_deadline);
-                    to_close.push((old.stop_flag, old.close_handle, old.on_demote));
-                }
-            }
-            if !to_close.is_empty() {
-                g.controller_session_id = None;
-                g.lease_epoch = g.lease_epoch.saturating_add(1);
-            }
-        }
-        let count = to_close.len();
-        for (stop, close_h, demote) in to_close {
-            demote();
-            stop.store(true, Ordering::Release);
-            if let Some(h) = close_h {
-                h.close(b"disconnected by host");
-            }
-        }
-        count
+        self.evict_matching(None, b"disconnected by host")
     }
 
     /// Immediately severs active remote session(s) for a specific `viewer_device_id`.
     pub fn disconnect_viewer(&self, viewer_device_id: &str) -> bool {
+        let canon = canonical_viewer_id(viewer_device_id);
+        self.evict_matching(Some(canon.as_str()), b"disconnected by host") > 0
+    }
+
+    /// Immediately severs active HostSessionHub session(s) upon Hub-authoritative `ForceDisconnect`
+    /// (empty `viewer_device_id` evicts all sessions; non-empty evicts canonical ID matches).
+    pub fn force_disconnect_by_hub(&self, viewer_device_id: &str) -> usize {
+        let canon = canonical_viewer_id(viewer_device_id);
+        if canon.is_empty() {
+            self.evict_matching(None, b"force_disconnected_by_hub")
+        } else {
+            self.evict_matching(Some(canon.as_str()), b"force_disconnected_by_hub")
+        }
+    }
+
+    fn evict_matching(&self, target_canon: Option<&str>, reason: &'static [u8]) -> usize {
         let mut to_close: Vec<(
             Arc<std::sync::atomic::AtomicBool>,
             Option<qlink_core::host::HostPeerCloseHandle>,
@@ -627,17 +618,23 @@ impl HostSessionHub {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let kick_deadline = Instant::now() + Duration::from_secs(6);
-            g.kicked_until
-                .insert(viewer_device_id.to_string(), kick_deadline);
+            if let Some(canon) = target_canon {
+                g.kicked_until.insert(canon.to_string(), kick_deadline);
+            }
             let sids: Vec<String> = g
                 .sessions
                 .iter()
-                .filter(|(_, rec)| rec.viewer_device_id == viewer_device_id)
+                .filter(|(_, rec)| match target_canon {
+                    Some(canon) => canonical_viewer_id(&rec.viewer_device_id) == canon,
+                    None => true,
+                })
                 .map(|(sid, _)| sid.clone())
                 .collect();
             for sid in sids {
                 if let Some(old) = g.sessions.remove(&sid) {
                     old.perms.set_controller(false);
+                    g.kicked_until
+                        .insert(canonical_viewer_id(&old.viewer_device_id), kick_deadline);
                     if g.controller_session_id.as_deref() == Some(sid.as_str()) {
                         g.controller_session_id = None;
                         g.lease_epoch = g.lease_epoch.saturating_add(1);
@@ -645,17 +642,19 @@ impl HostSessionHub {
                     to_close.push((old.stop_flag, old.close_handle, old.on_demote));
                 }
             }
-            Self::broadcast_locked(&g, "host_disconnected");
+            if !to_close.is_empty() {
+                Self::broadcast_locked(&g, "host_disconnected");
+            }
         }
-        let killed = !to_close.is_empty();
+        let count = to_close.len();
         for (stop, close_h, demote) in to_close {
             demote();
             stop.store(true, Ordering::Release);
             if let Some(h) = close_h {
-                h.close(b"disconnected by host");
+                h.close(reason);
             }
         }
-        killed
+        count
     }
 
     /// Updates `sender_name` and optionally steps down if `Hello.requested_role == Viewer`.
@@ -1293,5 +1292,78 @@ mod tests {
             false,
         );
         assert!(other.is_err(), "second device must still be rejected");
+    }
+
+    #[test]
+    fn force_disconnect_by_hub_evicts_canonically_or_wildcard() {
+        let hub = HostSessionHub::new();
+        let stop_ctrl = Arc::new(AtomicBool::new(false));
+        let stop_tools = Arc::new(AtomicBool::new(false));
+        let stop_other = Arc::new(AtomicBool::new(false));
+        let perms_ctrl = SessionToolPermissions::new(false);
+        let demoted = Arc::new(AtomicBool::new(false));
+        let demote_flag = demoted.clone();
+
+        let (_u1, _rx1) = hub
+            .try_join_v2_session(
+                "sess-ctrl".into(),
+                "DEV-Alpha".into(),
+                "Viewer-A".into(),
+                true,
+                SessionRole::Controller,
+                perms_ctrl.clone(),
+                Arc::new(move || {
+                    demote_flag.store(true, Ordering::Release);
+                }),
+                stop_ctrl.clone(),
+                None,
+                false,
+            )
+            .expect("controller join");
+        let (_u2, _rx2) = hub
+            .try_join_v2_session(
+                "sess-tools".into(),
+                "DEV-Alpha".into(),
+                "Viewer-A".into(),
+                true,
+                SessionRole::Viewer,
+                SessionToolPermissions::new(false),
+                Arc::new(|| {}),
+                stop_tools.clone(),
+                None,
+                true,
+            )
+            .expect("tools join");
+        let (_u3, _rx3) = hub
+            .try_join_v2_session(
+                "sess-other".into(),
+                "DEV-Beta".into(),
+                "Viewer-B".into(),
+                true,
+                SessionRole::Viewer,
+                SessionToolPermissions::new(false),
+                Arc::new(|| {}),
+                stop_other.clone(),
+                None,
+                false,
+            )
+            .expect("second viewer join");
+
+        // Case-insensitive + padded viewer_device_id evicts only DEV-Alpha sessions.
+        let evicted = hub.force_disconnect_by_hub("  dev-alpha ");
+        assert_eq!(evicted, 2);
+        assert!(stop_ctrl.load(Ordering::Acquire));
+        assert!(stop_tools.load(Ordering::Acquire));
+        assert!(demoted.load(Ordering::Acquire));
+        assert!(!perms_ctrl.is_controller());
+        assert!(hub.is_viewer_kicked("DEV-Alpha"));
+        assert!(!stop_other.load(Ordering::Acquire));
+        assert_eq!(hub.active_sessions_snapshot().len(), 1);
+
+        // Empty viewer_device_id (e.g. unbind / logout-all) evicts all remaining sessions.
+        assert_eq!(hub.force_disconnect_by_hub(""), 1);
+        assert!(stop_other.load(Ordering::Acquire));
+        assert!(hub.is_viewer_kicked("dev-beta"));
+        assert!(hub.active_sessions_snapshot().is_empty());
     }
 }

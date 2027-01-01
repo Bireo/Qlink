@@ -7,6 +7,7 @@ mod support;
 use qlink_core::host::{run_host_agent, HostAgentConfig};
 use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
 use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
+use qlink_media::fec::FrameTelemetryV2;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,9 +29,9 @@ fn percentiles(mut samples: Vec<u64>) -> Value {
     json!({"p50":p(50),"p95":p(95),"p99":p(99),"max":p(100)})
 }
 
-fn synthetic(id: u32, key: bool) -> Vec<u8> {
+fn synthetic(id: u32, key: bool, key_bytes: usize) -> Vec<u8> {
     let len = if key {
-        16_384
+        key_bytes
     } else {
         3_000 + (id as usize * 271 % 5_000)
     };
@@ -65,8 +66,19 @@ fn source_clock(start: Instant, fps: u32) -> (mpsc::Receiver<()>, std::thread::J
 #[ignore = "manual local media soak, requires an idle machine"]
 async fn loopback_media_progress() {
     let secs = param("QLINK_SOAK_SECS", 60, 5, 7200);
-    let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 12);
+    // Short rounds can exercise many disconnect/reconnect cycles in one
+    // process; cap the aggregate duration at the previous maximum.
+    let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 120);
+    assert!(secs * rounds <= 86_400, "maximum one day of media per run");
     let fps = param("QLINK_SOAK_FPS", 60, 15, 120);
+    // Default preserves the original immediate RS sender. Paced mode uses
+    // the same v2 admission API as the Windows video worker. Optional RLNC
+    // simulates the negotiated capability, never the live handshake.
+    let paced = param("QLINK_SOAK_PACED", 0, 0, 1) != 0;
+    let rlnc = param("QLINK_SOAK_RLNC", 0, 0, 1) != 0;
+    assert!(paced || !rlnc, "QLINK_SOAK_RLNC requires QLINK_SOAK_PACED");
+    let key_kib = param("QLINK_SOAK_IDR_KIB", 16, 1, 192);
+    let rate_kbps = param("QLINK_SOAK_KBPS", 12_000, 500, 60_000);
     // Optional, one synthetic stall per session. Only hold the consumer,
     // keeping the source, datagram reader and control channel running.
     let hold_ms = param("QLINK_SOAK_RECEIVER_HOLD_MS", 0, 0, 250);
@@ -123,6 +135,18 @@ async fn loopback_media_progress() {
         assert_eq!(viewer.path.route, expected);
         assert_eq!(peer.path.route, expected);
         let connected = Instant::now();
+        let sender = paced.then(|| {
+            let sender = peer.video_sender();
+            sender.set_rate_hints(rate_kbps, fps);
+            sender.set_wire_clock_origin(connected);
+            sender.set_sliding_rlnc_enabled(rlnc);
+            assert_eq!(
+                sender.is_sliding_rlnc_enabled(),
+                rlnc,
+                "unexpected FEC override"
+            );
+            sender
+        });
         // The datagram receive task owns the other strong references. Never
         // keep the session alive with the probe itself.
         let latency = Arc::downgrade(&viewer.latency_tracker());
@@ -134,9 +158,14 @@ async fn loopback_media_progress() {
         let mut pending = BTreeMap::new();
         let mut lat = vec![];
         let mut gaps = vec![];
+        let mut long_gaps = vec![];
         let mut last_rx = connected;
         let mut last_id = 0;
+        let mut attempts = 0u32;
+        let mut not_admitted = 0u32;
         let mut sent = 0u32;
+        let mut keyframes_sent = 0u32;
+        let mut recovered = 0u32;
         let mut first_us = None;
         let mut lost = 0u32;
         let mut payload_bytes = 0u64;
@@ -162,21 +191,42 @@ async fn loopback_media_progress() {
                 next=tick.recv()=>{
                     next.expect("frame source stopped");
                     if connected.elapsed()>=run {continue;}
-                    let id=sent+1;
-                    let key=sent%fps==0 || std::mem::take(&mut requested_idr);
-                    let data=synthetic(id,key);
+                    let id=attempts+1;
+                    let key=std::mem::take(&mut requested_idr) || attempts%fps==0;
+                    let data=synthetic(id,key,key_kib as usize * 1024);
                     let now=Instant::now();
                     if let Some(previous) = previous_send.replace(now) {
                         source_gaps.push(now.duration_since(previous).as_micros() as u64);
                     }
-                    let queued=peer.send_video_frame(&data,FrameMeta{
-                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:(u64::from(sent)*90_000/u64::from(fps)) as u32,
+                    let stamp=(u64::from(attempts)*90_000/u64::from(fps)) as u32;
+                    attempts+=1;
+                    let meta=FrameMeta{
+                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:stamp,
                         keyframe:key,new_frame:true
-                    }).unwrap();
-                    assert!(queued>0);
+                    };
+                    let queued=if let Some(sender)=&sender {
+                        let elapsed=now.duration_since(connected);
+                        let info=FrameTelemetryV2{
+                            protocol_v2:true,send_ts_ms_low:elapsed.as_millis() as u16,
+                            session_clock_us:elapsed.as_micros() as u32,..Default::default()
+                        };
+                        sender.send_video_frame_v2_paced(&data,meta,info).await.unwrap()
+                    }else{
+                        peer.send_video_frame(&data,meta).unwrap()
+                    };
+                    if queued==0 {
+                        assert!(paced,"immediate sender declined a synthetic frame");
+                        // Keep the ID hole, just as the host does. Model a new
+                        // keyframe at the next source opportunity. No encoder
+                        // or route-specific cooldown is simulated.
+                        not_admitted+=1;
+                        requested_idr=true;
+                        continue;
+                    }
                     source_shards+=queued as u64;
                     pending.insert(id,(now,data,key));
-                    sent=id;
+                    sent+=1;
+                    keyframes_sent+=u32::from(key);
                 }
                 frame=viewer.recv_video_frame_timed(), if consume=>{
                     let now=Instant::now();
@@ -184,7 +234,9 @@ async fn loopback_media_progress() {
                     local_queue_us.push(wait.as_micros() as u64);
                     if frame.frame_id>last_id+1 && stalls.len()<16 {
                         let q=viewer.video_queue_totals();
+                        let lost_sent=pending.range(..frame.frame_id).count() as u32;
                         stalls.push(json!({
+                            "not_admitted":frame.frame_id-last_id-1-lost_sent,"sent_missing":lost_sent,
                             "at_ms": now.duration_since(connected).as_millis() as u64,
                             "last":last_id,"next":frame.frame_id,"resumed_with_idr":frame.keyframe,
                             "gap_us":now.duration_since(last_rx).as_micros() as u64,
@@ -201,10 +253,19 @@ async fn loopback_media_progress() {
                         lost+=1;
                     }
                     assert_eq!(frame.keyframe,key);
+                    assert_eq!(frame.rtp_ts_90k,(u64::from(last_id-1)*90_000/u64::from(fps)) as u32);
+                    if paced {assert!(frame.protocol_v2);}
+                    recovered+=u32::from(frame.recovered_by_fec);
                     assert!(frame.data.as_ref()==data.as_slice(),"mismatched payload for {last_id}");
                     payload_bytes+=data.len() as u64;
                     lat.push(now.duration_since(tx_at).as_micros() as u64);
-                    if first_us.is_some() {gaps.push(now.duration_since(last_rx).as_micros() as u64);}
+                    if first_us.is_some() {
+                        let gap=now.duration_since(last_rx);
+                        if gap>Duration::from_millis(100) {
+                            long_gaps.push(now.duration_since(connected));
+                        }
+                        gaps.push(gap.as_micros() as u64);
+                    }
                     first_us.get_or_insert(now.duration_since(connect).as_micros() as u64);
                     last_rx=now;
                 }
@@ -219,19 +280,35 @@ async fn loopback_media_progress() {
         drop(tick);
         lost += pending.len() as u32;
         let received = lat.len() as u32;
+        assert_eq!(attempts, sent + not_admitted);
         assert_eq!(sent, received + lost);
         let totals = viewer.net_metrics().shard_totals;
         let tx_stats = peer.pacer_stats();
         let q = viewer.video_queue_totals();
         let queued = viewer.video_queue_snapshot().depth as u64;
         assert_eq!(q.accepted, u64::from(received) + q.superseded + queued);
-        let before_queue = u64::from(sent).checked_sub(q.offered()).expect("unexpected duplicate");
-        assert_eq!(u64::from(lost), before_queue + q.superseded + q.waiting_for_idr + q.overflow + queued);
+        let before_queue = u64::from(sent)
+            .checked_sub(q.offered())
+            .expect("unexpected duplicate");
+        assert_eq!(
+            u64::from(lost),
+            before_queue + q.superseded + q.waiting_for_idr + q.overflow + queued
+        );
         let late = lat.iter().filter(|&&us| us > 100_000).count() as u64;
+        // Completion gaps and late frames have different denominators. A
+        // source pause can produce a long gap with no late delivery at all.
+        let mut left = 0;
+        let mut worst_window = 0;
+        for (right, &end) in long_gaps.iter().enumerate() {
+            while end - long_gaps[left] >= Duration::from_secs(600) {
+                left += 1;
+            }
+            worst_window = worst_window.max(right + 1 - left);
+        }
         let close_at = Instant::now();
         viewer.close();
         peer.close();
-        drop((viewer, peer));
+        drop((sender, viewer, peer));
         let released = tokio::time::timeout(Duration::from_secs(3), async {
             while latency.upgrade().is_some() || local_drops.upgrade().is_some() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -246,8 +323,13 @@ async fn loopback_media_progress() {
         let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
             "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
             "reader_released":released,"reader_release_observed_us":release_us,
-            "hold_ms":hold_ms, "idr_requests":idr_requests,
-            "over_100ms_or_missing":late+u64::from(lost),"first_gaps":stalls,
+            "hold_ms":hold_ms,"idr_requests":idr_requests,"keyframes_sent":keyframes_sent,
+            "paced":paced,"sliding_rlnc_enabled":rlnc,"idr_kib":key_kib,
+            "pacer":{"hint_kbps":paced.then_some(rate_kbps),"frames_enqueued":tx_stats.frames_enqueued,
+                "shards_dispatched":tx_stats.shards_sent,"lan_bypass_frames":tx_stats.lan_bypass_frames},
+            "attempts":attempts,"not_admitted":not_admitted,"fec_recovered":recovered,
+            "over_100ms_or_missing":late+u64::from(lost+not_admitted),"first_gaps":stalls,
+            "completion_gap_over_100ms":long_gaps.len(),"max_gap_count_over_100ms_in_600s":worst_window,
             "source_shards":source_shards,"sender_overflow_shards":tx_stats.dropped_queue_overflow,
             "missing_before_queue":before_queue,"local_queue_us":percentiles(local_queue_us),
             "frame_queue":{"accepted":q.accepted,"superseded":q.superseded,"overflow":q.overflow,
@@ -255,7 +337,7 @@ async fn loopback_media_progress() {
             "last_published_totals":{"confirmed_missing":totals.confirmed_missing,
                 "expired_missing":totals.expired_missing,"unverified":totals.unverified,
                 "unknown_frame_gaps":totals.unknown_frame_gaps},
-            "source_gap_us":percentiles(source_gaps), "source_slots_missed":(fps*secs).saturating_sub(sent),
+            "source_gap_us":percentiles(source_gaps), "source_slots_missed":(fps*secs).saturating_sub(attempts),
             "sent":sent,"complete":received,"missing":lost,"verified_bytes":payload_bytes,
             "send_to_complete_us":percentiles(lat),"complete_gap_us":percentiles(gaps)});
         println!("SOAK {row}");
@@ -282,12 +364,15 @@ async fn loopback_media_progress() {
     for r in &rows {
         assert_eq!(r["reader_released"], true, "receiver retained after close");
         let complete = r["complete"].as_u64().unwrap();
-        let sent = r["sent"].as_u64().unwrap();
+        let attempts = r["attempts"].as_u64().unwrap();
         assert!(
-            100 * sent >= 90 * u64::from(fps * secs),
+            100 * attempts >= 90 * u64::from(fps * secs),
             "source timer starved"
         );
-        assert!(complete * 1000 >= sent * 995, "completion below 99.5%");
+        assert!(
+            complete * 1000 >= attempts * 995,
+            "completion below 99.5% of attempts"
+        );
         assert!(
             r["complete_gap_us"]["max"].as_u64().unwrap() < 1_000_000,
             "one-second media stall"

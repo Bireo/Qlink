@@ -842,11 +842,13 @@ export default function App() {
         if (!active) return;
         if (latest.host_running) {
           await refreshLocalInfo();
+          void refreshDevices(false, true);
           return;
         }
         await native.startHostDaemon(buildHostOpts(prefsRef.current, latest.assist_code));
         if (!active) return;
         await refreshLocalInfo();
+        void refreshDevices(false, true);
         pushNotice("本机被控服务已上线", "其他同账号设备或受邀伙伴现在可以连接本机", "success");
       } catch (e: unknown) {
         if (!active) return;
@@ -879,6 +881,7 @@ export default function App() {
     prefs.hubHttp,
     prefs.allowHost,
     refreshLocalInfo,
+    refreshDevices,
     pushNotice,
     showToast,
   ]);
@@ -969,6 +972,9 @@ export default function App() {
           hardware: hw,
           installed_apps: localInstalledApps.length > 0 ? localInstalledApps : undefined,
         });
+        if (active) {
+          void refreshDevices(false, true);
+        }
       } catch (e: unknown) {
         if (active) {
           showToast(e instanceof Error ? e.message : "设备同步失败，将自动重试");
@@ -988,13 +994,13 @@ export default function App() {
   }, [user, token, localInfo?.device_id, prefs.hubHttp, prefs.allowHost, localProfile, localInstalledApps]);
 
   const refreshDevices = useCallback(
-    async (withSpin = false) => {
+    async (withSpin = false, bypassCache = withSpin) => {
       if (!token || !user) return;
       if (!withSpin && refreshDevicesInFlightRef.current) return;
       refreshDevicesInFlightRef.current = true;
       if (withSpin) setRefreshing(true);
       try {
-        const res = await hubListMyDevices(prefs.hubHttp, token);
+        const res = await hubListMyDevices(prefs.hubHttp, token, { bypassCache });
         if (typeof res.allow_pure_relay === "boolean") {
           setAllowPureRelay(res.allow_pure_relay);
         }
@@ -1455,8 +1461,9 @@ export default function App() {
     [devices, normalizedQuery]
   );
   const isEffectivelyOnline = useCallback(
-    (d: AccountDevice) => d.online || d.device_id === localInfo?.device_id,
-    [localInfo?.device_id]
+    (d: AccountDevice) =>
+      d.online || (d.device_id === localInfo?.device_id && Boolean(localInfo?.host_running)),
+    [localInfo?.device_id, localInfo?.host_running]
   );
   const onlineDevices = useMemo(
     () => filteredDevices.filter((d) => isEffectivelyOnline(d)),
@@ -1557,7 +1564,7 @@ export default function App() {
         pushNotice("已开启远程控制", "本机已上线并等待远程连接", "success");
       }
       await refreshLocalInfo();
-      void refreshDevices(false);
+      void refreshDevices(false, true);
     } catch (e: unknown) {
       showToast(`操作失败: ${String(e)}`);
     }
@@ -2409,6 +2416,9 @@ export default function App() {
               <div className="stage-anim" key={routeKey}>
                 {/* ==================== VIEW: DEVICE DETAIL ==================== */}
                 {route.kind === "device" && activeDevice ? (
+                  (() => {
+                    const activeEffectiveOnline = isEffectivelyOnline(activeDevice);
+                    return (
                   <div>
                     <div className="stage-title-row">
                       <div className="inline-row" style={{ gap: 9 }}>
@@ -2418,9 +2428,9 @@ export default function App() {
                             被控中
                           </span>
                         ) : (
-                          <span className={`status-badge ${activeDevice.online ? "online" : ""}`}>
-                            <AnimatedPulseDot online={activeDevice.online} size={6} />
-                            {activeDevice.online ? "在线" : "离线"}
+                          <span className={`status-badge ${activeEffectiveOnline ? "online" : ""}`}>
+                            <AnimatedPulseDot online={activeEffectiveOnline} size={6} />
+                            {activeEffectiveOnline ? "在线" : "离线"}
                           </span>
                         )}
                         <h1>{activeDevice.alias || activeDevice.hostname}</h1>
@@ -2472,14 +2482,14 @@ export default function App() {
                         const isNudging = nudgingId === activeDevice.device_id;
                         return (
                           <div
-                            className={`hero-wallpaper ${activeDevice.online ? "" : "offline"} ${isSelfDev ? "is-self-device" : ""}`}
+                            className={`hero-wallpaper ${activeEffectiveOnline ? "" : "offline"} ${isSelfDev ? "is-self-device" : ""}`}
                             onClick={() => {
                               if (isSelfDev) {
                                 if (isLocalControlled) setControlledExpanded(true);
                                 else showToast("本机设备不支持自己控制自己");
                                 return;
                               }
-                              if (activeDevice.online && !busyOther && !isLaunching) {
+                              if (activeEffectiveOnline && !busyOther && !isLaunching) {
                                 void handleEnterDesktop(activeDevice.device_id);
                               }
                             }}
@@ -2552,7 +2562,7 @@ export default function App() {
                                   <span>强制接管</span>
                                 </button>
                               </div>
-                            ) : activeDevice.online ? (
+                            ) : activeEffectiveOnline ? (
                               <button
                                 className="enter-desktop-cta"
                                 disabled={isLaunching}
@@ -2598,7 +2608,7 @@ export default function App() {
                       <div className="hero-action-strip">
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          disabled={!activeEffectiveOnline || activeDevice.device_id === localInfo?.device_id}
                           title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() => {
                             setFileTransferDeviceId(activeDevice.device_id);
@@ -2610,7 +2620,7 @@ export default function App() {
                         </button>
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          disabled={!activeEffectiveOnline || activeDevice.device_id === localInfo?.device_id}
                           title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() =>
                             void handleEnterDesktop(activeDevice.device_id, {
@@ -2623,7 +2633,7 @@ export default function App() {
                         </button>
                         <button
                           className="hero-action-btn"
-                          disabled={!activeDevice.online || activeDevice.device_id === localInfo?.device_id}
+                          disabled={!activeEffectiveOnline || activeDevice.device_id === localInfo?.device_id}
                           title={activeDevice.device_id === localInfo?.device_id ? "本机设备不支持自控" : undefined}
                           onClick={() =>
                             void native
@@ -2799,6 +2809,8 @@ export default function App() {
                       );
                     })()}
                   </div>
+                    );
+                  })()
                 ) : route.kind === "files" ? (
                   /* ==================== VIEW: DEDICATED SIDEBAR FILE TRANSFER ==================== */
                   <Suspense fallback={<div className="empty-state" role="status">正在加载…</div>}>
@@ -2853,7 +2865,7 @@ export default function App() {
                         const isSelf = d.device_id === localInfo?.device_id;
                         const busyOther = !isSelf && isControlledByOther(d);
                         const isNudging = nudgingId === d.device_id;
-                        const effOnline = d.online || isSelf;
+                        const effOnline = isEffectivelyOnline(d);
                         return (
                           <div
                             key={d.device_id}

@@ -1501,4 +1501,31 @@ mod tests {
             "RemoteTerminalClient never received OP_EXITED(42) after child exited"
         );
     }
+
+    #[test]
+    fn terminal_registry_enforces_limit_and_kill_session_tree_removes_entry() {
+        let reg = TerminalRegistry::new();
+        let (tx, _rx) = broadcast::channel(8);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (_exit_tx, exit_watch) = tokio::sync::watch::channel(None);
+        let sess = Arc::new(TerminalSession {
+            pid: 1234,
+            backend: "test_pty".to_string(),
+            alive: Arc::new(AtomicBool::new(true)),
+            exit_code: Arc::new(Mutex::new(None)),
+            exit_watch,
+            scrollback: Arc::new(Mutex::new(ScrollbackRing::new(64))),
+            output_tx: tx,
+            cmd_tx,
+            last_activity_secs: Arc::new(AtomicU64::new(0)),
+            attached_clients: Arc::new(AtomicUsize::new(0)),
+        });
+        {
+            let mut map = reg.sessions.lock().unwrap();
+            map.insert("sid-1".to_string(), sess);
+        }
+        reg.kill_session_tree("sid-1");
+        assert!(reg.sessions.lock().unwrap().is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(PtyCommand::Kill)));
+    }
 }

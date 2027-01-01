@@ -340,7 +340,8 @@ private struct RendererCadence {
         let previous = last
         last = (layer, count, at)
         guard let previous, previous.layer == layer, count >= previous.count,
-              at - previous.time >= 0.25, at - previous.time <= 2.5 else { return nil }
+              at - previous.time >= 0.25, at - previous.time <= 1.5 else { return nil }
+        if count == previous.count && at - previous.time >= 1.5 { return nil }
         let fps = Double(count - previous.count) / (at - previous.time)
         return fps.isFinite && fps <= 1000 ? Float(fps) : nil
     }
@@ -948,6 +949,7 @@ final class QlinkBridge: ObservableObject {
     private var rendererCadence = RendererCadence()
     private var rendererIdentity: ObjectIdentifier?
     private var rendererRate: Float?
+    private var isVideoPaused = false
     private var ptyRequestGeneration: UInt64 = 0
     private var ptyEventFence = PtyEventFence()
     private var ptyExpectedId: String? { ptyEventFence.sessionId }
@@ -1139,6 +1141,24 @@ final class QlinkBridge: ObservableObject {
                         self.setAssistCode(pendingCode)
                     }
                     self.registerEventCallback(h)
+                    NotificationCenter.default.addObserver(
+                        forName: UIApplication.didEnterBackgroundNotification,
+                        object: nil,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.resetRendererRate()
+                        }
+                    }
+                    NotificationCenter.default.addObserver(
+                        forName: UIApplication.willEnterForegroundNotification,
+                        object: nil,
+                        queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            self?.resetRendererRate()
+                        }
+                    }
                     self.reportCurrentThermalState()
                     NotificationCenter.default.addObserver(
                         forName: ProcessInfo.thermalStateDidChangeNotification,
@@ -1193,6 +1213,24 @@ final class QlinkBridge: ObservableObject {
                 self.statusText = "本机就绪"
             }
             registerEventCallback(h)
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didMiniaturizeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resetRendererRate()
+                }
+            }
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didDeminiaturizeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resetRendererRate()
+                }
+            }
             let hwHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
             let codecMask: UInt32 = hwHevc ? (UInt32(QLINK_CODEC_MASK_H264) | UInt32(QLINK_CODEC_MASK_HEVC)) : UInt32(QLINK_CODEC_MASK_H264)
             let screen = NSScreen.main
@@ -1276,8 +1314,21 @@ final class QlinkBridge: ObservableObject {
     /// One asynchronous snapshot per telemetry interval, never per video frame. Apple counts
     /// candidate frames and frames dropped before presentation; this is not photon latency.
     private func sampleRendererRate() {
-        guard isConnected, hasFirstVideoFrame,
-              #available(iOS 17.4, macOS 14.4, *) else { return }
+        guard isConnected, hasFirstVideoFrame, !isVideoPaused,
+              #available(iOS 17.4, macOS 14.4, *) else {
+            if rendererRate != nil || telemetry.renderedFps != nil {
+                resetRendererRate()
+            }
+            return
+        }
+        var laneSubmitted = false
+        desktopTicket?.withMediaLane { bridge, lane in
+            laneSubmitted = bridge.videoController.hasSubmittedFrame(on: lane)
+        }
+        if !laneSubmitted || Date().timeIntervalSince(lastVideoFrameAt) >= 1.5 {
+            resetRendererRate()
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if rendererSamplePending {
             if now - rendererSampleStarted < 2 { return }
@@ -1302,8 +1353,10 @@ final class QlinkBridge: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.rendererSampleGeneration == generation else { return }
                 self.rendererSamplePending = false
-                guard self.isConnected, ObjectIdentifier(self.videoController.displayLayer) == identity else {
-                    self.rendererCadence.reset(); self.rendererRate = nil
+                guard self.isConnected, !self.isVideoPaused,
+                      Date().timeIntervalSince(self.lastVideoFrameAt) < 1.5,
+                      ObjectIdentifier(self.videoController.displayLayer) == identity else {
+                    self.resetRendererRate()
                     return
                 }
                 self.rendererRate = self.rendererCadence.observe(layer: identity, count: count, at: at)
@@ -1724,6 +1777,7 @@ final class QlinkBridge: ObservableObject {
         if authChallengeRequired { authChallengeRequired = false }
         if authRejectedMessage != nil { authRejectedMessage = nil }
         resetRendererRate()
+        isVideoPaused = false
         isConnected = false
         hasFirstVideoFrame = false
         clearDesktopHostStatus()
@@ -2198,6 +2252,8 @@ final class QlinkBridge: ObservableObject {
         }
     }
     func setVideoPaused(_ paused: Bool) {
+        isVideoPaused = paused
+        resetRendererRate()
         if let h = handle { qlink_client_set_video_paused(h, paused) }
     }
     func sendKey(vk: UInt32, scan: UInt32 = 0, pressed: Bool) {
@@ -2917,6 +2973,7 @@ final class QlinkBridge: ObservableObject {
         desktopTicket = nil
         desktopEventFence = DesktopEventFence()
         desktopDeferredStatus.removeAll(keepingCapacity: true)
+        isVideoPaused = false
         resetRendererRate()
         statusText = "连接已断开"
         pendingConnectRequest = nil

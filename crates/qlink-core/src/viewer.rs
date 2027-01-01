@@ -521,6 +521,25 @@ impl ViewerSession {
         ).await
     }
 
+    pub(crate) fn should_escalate_retry_to_relay(
+        attempt: u32,
+        cellular: bool,
+        force_relay: bool,
+        allow_pure_relay: bool,
+        allow_cf_relay: bool,
+        err_msg: &str,
+    ) -> bool {
+        if attempt != 0 || !cellular || force_relay || (!allow_pure_relay && !allow_cf_relay) {
+            return false;
+        }
+        let low = err_msg.to_ascii_lowercase();
+        !(low.contains("offline")
+            || err_msg.contains("不在线")
+            || low.contains("reject")
+            || err_msg.contains("拒绝")
+            || err_msg.contains("权限"))
+    }
+
     pub async fn connect_for_attempt_until(
         identity: &DeviceIdentity,
         opts: ViewerConnectOptions,
@@ -536,14 +555,15 @@ impl ViewerSession {
             lifecycle.failure("relay_policy");
             return Err(connect_failure(anyhow!("中转服务维护中，暂不可用"), false));
         }
-        // Persistent in-session 0x06 BGP Assist MUST strictly reflect explicit user opt-in!
-        // Never promote persistent BGP Assist on connect retry (`attempt > 0`) or `!allow_pure_relay`.
-        let user_persistent_assist = relay_assist && !opts.force_relay;
+        let mut attempt_opts = opts.clone();
         let mut last_err = None;
         for attempt in 0..2 {
+            // Persistent in-session 0x06 BGP Assist MUST strictly reflect explicit user opt-in!
+            // Never promote persistent BGP Assist on connect retry (`attempt > 0`) or `!allow_pure_relay`.
+            let user_persistent_assist = relay_assist && !attempt_opts.force_relay;
             let outcome = tokio::time::timeout_at(deadline, Self::connect_once(
                 identity,
-                opts.clone(),
+                attempt_opts.clone(),
                 user_persistent_assist,
                 allow_pure_relay,
                 tools_only,
@@ -571,6 +591,21 @@ impl ViewerSession {
                         return Err(connect_failure(anyhow!("连接超时（总时限）"), false));
                     }
                     if attempt == 0 && retryable {
+                        if Self::should_escalate_retry_to_relay(
+                            attempt,
+                            cellular,
+                            attempt_opts.force_relay,
+                            allow_pure_relay,
+                            attempt_opts.allow_cf_relay,
+                            &msg,
+                        ) {
+                            attempt_opts.force_relay = true;
+                            tracing::warn!(
+                                attempt = attempt + 1,
+                                error = %msg,
+                                "Cellular direct connect failed; escalating retry to relay"
+                            );
+                        }
                         qlink_media::metrics::emit_decision_trace(
                             qlink_media::metrics::ControllerSource::Reconnect,
                             qlink_media::metrics::DecisionParam::ReconnectTriggered,
@@ -703,6 +738,17 @@ impl ViewerSession {
         let punch_assist = !opts.force_relay;
         // Send instant LAN/IPv6 candidates immediately (0ms STUN/UPnP stall); STUN/UPnP trickle below.
         emit_stage("验证设备与密钥...");
+        let connect_ts_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let viewer_signature = qlink_net::signaling::sign_connect_request(
+            identity,
+            &session_id,
+            &opts.target_device_id,
+            connect_ts_unix,
+            &probe_key,
+        );
         sig_tx
             .send(SignalEnvelope::wrap(SignalBody::ConnectRequest(
                 ConnectRequest {
@@ -718,6 +764,8 @@ impl ViewerSession {
                     relay_assist: persistent_bgp_assist,
                     protocol_version: qlink_proto::control::QLINK_PROTOCOL_VERSION_V3,
                     tools_only,
+                    timestamp_unix: connect_ts_unix,
+                    viewer_signature,
                 },
             )))
             .await?;
@@ -5637,6 +5685,34 @@ mod output_deadline_tests {
         assert_eq!(nacks_on, 0, "output deadline reserve must gate out too-late P-frame NACK");
         assert!(reserve_on > 10.0, "reserve must include dec+present+half-frame, got {reserve_on}");
         assert_eq!(low_fps_delta, 0, "low-fps (<15) stream must not trigger output deadline");
+    }
+
+    #[test]
+    fn cellular_retry_escalates_to_relay_only_when_allowed_and_not_offline_or_rejected() {
+        assert!(ViewerSession::should_escalate_retry_to_relay(
+            0, true, false, true, false, "P2P 直连建立失败"
+        ));
+        assert!(ViewerSession::should_escalate_retry_to_relay(
+            0, true, false, false, true, "QUIC handshake timed out"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            0, false, false, true, true, "P2P 直连建立失败"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            1, true, false, true, true, "P2P 直连建立失败"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            0, true, true, true, true, "P2P 直连建立失败"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            0, true, false, false, false, "P2P 直连建立失败"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            0, true, false, true, true, "目标设备不在线 (offline)"
+        ));
+        assert!(!ViewerSession::should_escalate_retry_to_relay(
+            0, true, false, true, true, "被控端已拒绝本次连接"
+        ));
     }
 
     #[test]

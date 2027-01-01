@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 dev-telemetry = ["qlink-media/dev-telemetry"]
+commercial-authenticode = ["qlink-net/commercial-authenticode"]
 
 [dependencies]
 anyhow.workspace = true

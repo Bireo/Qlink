@@ -98,7 +98,7 @@ final class QlinkOrientationManager {
             ?? windows.first { $0.activationState == .foregroundInactive }
     }
 
-    static func orientForDesktop(aspect: CGFloat) {
+    static func orientForDesktop(aspect: CGFloat, completion: ((Bool) -> Void)? = nil) {
         guard aspect.isFinite, aspect > 1.05, let scene = activeScene else { return }
         if isPad {
             // Leave split windows and Stage Manager under the user's control.
@@ -108,7 +108,7 @@ final class QlinkOrientationManager {
                   abs(max(window.width, window.height) - max(display.width, display.height)) < 2,
                   window.height > window.width else { return }
         }
-        setLandscape(true)
+        setLandscape(true, completion: completion)
     }
 
     @MainActor

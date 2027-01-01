@@ -23,7 +23,7 @@ class DefaultNetworkStateTest {
         val offline = DefaultNetworkState<String>(initiallyOffline = true)
         assertNull(offline.available("mobile")!!.timer)
         val recovery = offline.capabilities("mobile", true, true, true)!!.timer!!
-        assertEquals(220L, recovery.delayMs)
+        assertEquals(180L, recovery.delayMs)
         assertTrue(offline.consume(recovery))
         assertFalse(offline.consume(recovery))
         assertNull(offline.capabilities("mobile", true, true, true))
@@ -46,7 +46,7 @@ class DefaultNetworkStateTest {
         val update = state.capabilities("mobile", true, true, true)!!
         assertEquals(true, update.cellular)
         val timer = update.timer!!
-        assertEquals(220L, timer.delayMs)
+        assertEquals(180L, timer.delayMs)
         assertNull(state.lost("wifi"))
         assertNull(state.capabilities("wifi", false, true, true))
         assertTrue(state.consume(timer))
@@ -105,5 +105,25 @@ class DefaultNetworkStateTest {
         val cellular = state.capabilities("wifi", true, true, true)!!
         assertEquals(true, cellular.cellular)
         assertTrue(state.consume(cellular.timer!!))
+    }
+
+    @Test fun sameNetworkRouteSignatureChangeAndLanOnlyWifiScheduleTimers() {
+        startWifi()
+        // First route signature on already-started network establishes baseline without churn.
+        assertNull(state.route("wifi", "wlan0:192.168.1.5", true))
+        // Identical route signature does not re-trigger.
+        assertNull(state.route("wifi", "wlan0:192.168.1.5", true))
+        // VPN or renewed IP on same Android Network schedules a 180ms rebind timer.
+        val vpnSwitch = state.route("wifi", "tun0:10.8.0.2", true)!!
+        assertEquals(false, vpnSwitch.cellular)
+        assertEquals(180L, vpnSwitch.timer!!.delayMs)
+        assertTrue(state.consume(vpnSwitch.timer!!))
+
+        // LAN-only Wi-Fi without Internet validation uses the 350ms timer when local address exists.
+        state.available("lanWifi")
+        assertNull(state.route("lanWifi", "wlan0:192.168.50.12", true))
+        val lanOnly = state.capabilities("lanWifi", false, false, true)!!
+        assertEquals(350L, lanOnly.timer!!.delayMs)
+        assertTrue(state.consume(lanOnly.timer!!))
     }
 }

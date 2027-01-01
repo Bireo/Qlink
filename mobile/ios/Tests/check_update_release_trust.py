@@ -16,11 +16,33 @@ def extract(path: Path, start: str, end: str) -> str:
     return source[a:b].strip() + "\n"
 
 
+def verify_embedded_root_consistency(repo: Path) -> str:
+    expected = "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
+    targets = [
+        ("crates/qlink-net/src/update_trust.rs", expected),
+        ("mobile/ios/project.yml", expected),
+        ("mobile/ios/QlinkViewer/AppUpdater.swift", expected),
+        ("apps/macos/Sources/MacAppUpdater.swift", expected),
+        ("mobile/android/app/build.gradle.kts", expected),
+        ("mobile/android/app/src/main/java/io/qlink/viewer/AppUpdater.kt", expected),
+        ("mobile/ios/QlinkViewer/Info.plist", "<key>QlinkUpdateRootPublicKey</key>"),
+        ("mobile/ios/QlinkViewer/Info-Dev.plist", "<key>QlinkUpdateRootPublicKey</key>"),
+        ("apps/macos/Info.plist", "<key>QlinkUpdateRootPublicKey</key>"),
+        ("mobile/android/app/src/main/AndroidManifest.xml", 'android:name="io.qlink.update.ROOT_PUBLIC_KEY"'),
+    ]
+    for rel, needle in targets:
+        text = (repo / rel).read_text(encoding="utf-8")
+        if needle not in text:
+            raise SystemExit(f"{rel} missing expected release root wiring: {needle}")
+    return expected
+
+
 def main() -> None:
     cli = argparse.ArgumentParser()
     cli.add_argument("--emit-only", type=Path)
     args = cli.parse_args()
     repo = Path(__file__).resolve().parents[3]
+    verify_embedded_root_consistency(repo)
     mac = extract(repo / "apps/macos/Sources/MacAppUpdater.swift", "private enum MacReleaseTrust {", "\nstruct MacUpdateInfo")
     ios = extract(repo / "mobile/ios/QlinkViewer/AppUpdater.swift", "private enum IOSReleaseTrust {", "\nstruct UpdatePlatformAsset")
     code = "import Foundation\nimport CryptoKit\n" + mac + ios + r"""
@@ -86,13 +108,19 @@ private func hx(_ data: Data) -> String { data.map { String(format: "%02x", $0) 
             check(!GATE.allowedTransport(URL(string: "http://github.com/Bireo/Qlink/releases/latest")), "PLATFORM HTTP rejected")
             check(!GATE.allowedTransport(URL(string: "https://github.com/Other/Qlink/releases/latest")), "PLATFORM other repo rejected")
             check(!GATE.allowedTransport(URL(string: "https://evil.example/\(url)")), "PLATFORM untrusted redirect rejected")
+            check(GATE.root(infoValue: nil) == GATE.defaultRootPublicKey, "PLATFORM nil root falls back")
+            check(GATE.root(infoValue: "") == GATE.defaultRootPublicKey, "PLATFORM empty root falls back")
+            check(GATE.root(infoValue: "$(QLINK_UPDATE_ROOT_PUBKEY)") == GATE.defaultRootPublicKey, "PLATFORM unexpanded var falls back")
+            check(GATE.root(infoValue: "  \(root)  ") == root, "PLATFORM non-empty root trims")
+            check(GATE.root(infoValue: "bad-key") == "bad-key", "PLATFORM malformed root preserved for fail-closed")
+            check(!good(pin: GATE.root(infoValue: "bad-key")), "PLATFORM malformed root fails verify")
         }
 """
         code += block.replace("PLATFORM", platform).replace("EXT", ext).replace("GATE", gate)
-    code += '        print("passed", passed, "synthetic CryptoKit release-gate assertions")\n        precondition(passed == 58)\n    }\n}\n'
+    code += '        print("passed", passed, "synthetic CryptoKit release-gate assertions")\n        precondition(passed == 70)\n    }\n}\n'
     if args.emit_only is not None:
         args.emit_only.write_text(code, encoding="utf-8")
-        print("Generated 58 synthetic Swift assertions; zero executed")
+        print("Generated 70 synthetic Swift assertions; zero executed")
         return
     swiftc = shutil.which("swiftc")
     if not swiftc:

@@ -11,9 +11,7 @@
 
 use crate::{read_c_str, write_c_buf};
 use qlink_advanced::assist_auth::{normalize_code, AssistCodeStore};
-use qlink_core::host::{
-    run_host_agent_with_power, HostAgentConfig, HostAudioSender, HostPeer, HostPeerCloseHandle,
-};
+use qlink_core::host::{HostAgentConfig, HostAudioSender, HostPeer, HostPeerCloseHandle};
 use qlink_core::DeviceIdentity;
 use qlink_media::audio::{decode_stereo_adpcm, StereoAdpcmEncoder};
 use qlink_media::fec::{FrameMeta, FrameTelemetryV2};
@@ -318,8 +316,13 @@ fn host_media_scope_matches(current: Option<u64>, requested: u64) -> bool {
     requested != 0 && current == Some(requested)
 }
 
+fn canonical_viewer_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
 struct LiveHostSession {
     session_id: String,
+    viewer_device_id: String,
     media_generation: u64,
     scoped_audio_seq: AtomicU32,
     scoped_audio_ts: AtomicU32,
@@ -334,7 +337,48 @@ struct LiveHostSession {
 }
 
 struct PendingApproval {
+    viewer_device_id: String,
     tx: oneshot::Sender<(bool, SessionRole)>,
+}
+
+fn evict_live_host_sessions(
+    live_session: &RwLock<Option<LiveHostSession>>,
+    pending_approvals: &Mutex<HashMap<String, PendingApproval>>,
+    viewer_device_id: &str,
+) -> usize {
+    let target = canonical_viewer_id(viewer_device_id);
+    let mut evicted = 0usize;
+
+    if let Ok(mut guard) = live_session.write() {
+        let matches = guard.as_ref().is_some_and(|s| {
+            target.is_empty() || canonical_viewer_id(&s.viewer_device_id) == target
+        });
+        if matches {
+            if let Some(old) = guard.take() {
+                old.video_queue.mark_dropping();
+                old.video_queue.notify.notify_waiters();
+                old.close_handle.close(b"force_disconnected_by_hub");
+                evicted += 1;
+            }
+        }
+    }
+
+    let rejected: Vec<PendingApproval> = if let Ok(mut map) = pending_approvals.lock() {
+        let sids: Vec<String> = map
+            .iter()
+            .filter(|(_, p)| target.is_empty() || canonical_viewer_id(&p.viewer_device_id) == target)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        sids.into_iter().filter_map(|sid| map.remove(&sid)).collect()
+    } else {
+        Vec::new()
+    };
+    evicted += rejected.len();
+    for p in rejected {
+        let _ = p.tx.send((false, SessionRole::Viewer));
+    }
+
+    evicted
 }
 
 struct RunningHost {
@@ -708,7 +752,13 @@ async fn handle_host_peer(
     } else {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = pending_approvals.lock() {
-            map.insert(session_id.clone(), PendingApproval { tx });
+            map.insert(
+                session_id.clone(),
+                PendingApproval {
+                    viewer_device_id: peer.viewer_device_id.clone(),
+                    tx,
+                },
+            );
         }
         with_host_cb(&cb_slot, |cb| {
             if let Some(f) = cb.on_incoming_request {
@@ -889,7 +939,9 @@ async fn handle_host_peer(
         ) else { peer.close(); return; };
         let generation = previous + 1;
         let new_live = LiveHostSession {
-            session_id: session_id.clone(), media_generation: generation,
+            session_id: session_id.clone(),
+            viewer_device_id: peer.viewer_device_id.clone(),
+            media_generation: generation,
             scoped_audio_seq: AtomicU32::new(1),
             scoped_audio_ts: AtomicU32::new(0),
             scoped_audio_encoder: Mutex::new(StereoAdpcmEncoder::new()),
@@ -1626,6 +1678,8 @@ pub unsafe extern "C" fn qlink_host_start(
 
     let cb_agent = live_cb.clone();
     let dcb_power = host.desktop_input_cb.clone();
+    let live_session_fd = host.live_session.clone();
+    let pending_approvals_fd = host.pending_approvals.clone();
     let agent_task = host.rt.spawn(async move {
         emit_host_state(&cb_agent, QLINK_HOST_STATE_READY, "registered");
         let power_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |action: String| {
@@ -1645,7 +1699,28 @@ pub unsafe extern "C" fn qlink_host_start(
                 None,
             );
         });
-        if let Err(e) = run_host_agent_with_power(identity, cfg, peer_tx, Some(power_cb)).await {
+        let force_disconnect_cb: Arc<dyn Fn(qlink_proto::signaling::ForceDisconnect) + Send + Sync> =
+            Arc::new(move |fd| {
+                let evicted = evict_live_host_sessions(
+                    &live_session_fd,
+                    &pending_approvals_fd,
+                    &fd.viewer_device_id,
+                );
+                tracing::warn!(
+                    reason = %fd.reason,
+                    viewer = %fd.viewer_device_id,
+                    revoke_control = fd.revoke_control,
+                    evicted,
+                    "MobileHost applied Hub ForceDisconnect"
+                );
+            });
+        let callbacks = qlink_core::host::HostAgentCallbacks {
+            on_remote_power: Some(power_cb),
+            on_force_disconnect: Some(force_disconnect_cb),
+        };
+        if let Err(e) =
+            qlink_core::host::run_host_agent_with_callbacks(identity, cfg, peer_tx, callbacks).await
+        {
             emit_host_state(&cb_agent, QLINK_HOST_STATE_ERROR, &e.to_string());
         }
     });
@@ -2201,6 +2276,7 @@ fn pure_file_host_app_version() -> String {
 
 struct ActivePureFilePeer {
     id: u64,
+    viewer_device_id: String,
     conn: quinn::Connection,
     task: tokio::task::AbortHandle,
 }
@@ -2216,6 +2292,24 @@ impl PureFilePeerRegistry {
     fn shutdown_all(&mut self) -> Vec<ActivePureFilePeer> {
         self.stopped = true;
         std::mem::take(&mut self.peers)
+    }
+
+    fn evict_for_force_disconnect(&mut self, viewer_device_id: &str) -> Vec<ActivePureFilePeer> {
+        let target = canonical_viewer_id(viewer_device_id);
+        if target.is_empty() {
+            return std::mem::take(&mut self.peers);
+        }
+        let mut evicted = Vec::new();
+        let mut kept = Vec::with_capacity(self.peers.len());
+        for p in std::mem::take(&mut self.peers) {
+            if canonical_viewer_id(&p.viewer_device_id) == target {
+                evicted.push(p);
+            } else {
+                kept.push(p);
+            }
+        }
+        self.peers = kept;
+        evicted
     }
 }
 
@@ -2449,19 +2543,46 @@ pub(crate) fn start_pure_file_host(
         os_name: os_name.clone(),
         p2p_grace: Duration::from_millis(PURE_FILE_HOST_P2P_GRACE_MS),
     };
+    let active_peers = Arc::new(Mutex::new(PureFilePeerRegistry::default()));
+    let peers_for_fd = Arc::clone(&active_peers);
     let agent_task = rt.spawn(async move {
-        if let Err(e) = qlink_core::host::run_host_agent(identity, cfg, peer_tx).await {
+        let force_disconnect_cb: Arc<dyn Fn(qlink_proto::signaling::ForceDisconnect) + Send + Sync> =
+            Arc::new(move |fd| {
+                let evicted = {
+                    let mut reg = peers_for_fd.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.evict_for_force_disconnect(&fd.viewer_device_id)
+                };
+                let count = evicted.len();
+                for entry in evicted {
+                    entry.conn.close(0u32.into(), b"force_disconnected_by_hub");
+                    entry.task.abort();
+                }
+                tracing::warn!(
+                    reason = %fd.reason,
+                    viewer = %fd.viewer_device_id,
+                    revoke_control = fd.revoke_control,
+                    evicted = count,
+                    "PureFileHost applied Hub ForceDisconnect"
+                );
+            });
+        let callbacks = qlink_core::host::HostAgentCallbacks {
+            on_remote_power: None,
+            on_force_disconnect: Some(force_disconnect_cb),
+        };
+        if let Err(e) =
+            qlink_core::host::run_host_agent_with_callbacks(identity, cfg, peer_tx, callbacks).await
+        {
             tracing::warn!(error = %e, "pure_file_host agent exited");
         }
     });
 
-    let active_peers = Arc::new(Mutex::new(PureFilePeerRegistry::default()));
     let peers_for_accept = Arc::clone(&active_peers);
     let root_for_accept = root_binding;
     let os_for_accept = os_name;
     let rt_accept = rt.clone();
     let accept_task = rt.spawn(async move {
         while let Some(peer) = peer_rx.recv().await {
+            let viewer_device_id = peer.viewer_device_id.clone();
             let conn = peer.conn.clone();
             let peer_id = {
                 let mut reg = peers_for_accept.lock().unwrap_or_else(|e| e.into_inner());
@@ -2506,6 +2627,7 @@ pub(crate) fn start_pure_file_host(
             reg.peers.retain(|p| !p.task.is_finished());
             reg.peers.push(ActivePureFilePeer {
                 id: peer_id,
+                viewer_device_id,
                 conn,
                 task: handle.abort_handle(),
             });
@@ -2983,6 +3105,7 @@ mod tests {
             let mut reg = active_peers.lock().unwrap();
             reg.peers.push(ActivePureFilePeer {
                 id: 1,
+                viewer_device_id: "viewer-test".into(),
                 conn: server_conn.clone(),
                 task: peer_task.abort_handle(),
             });
@@ -3011,5 +3134,122 @@ mod tests {
         }
         assert!(active_peers.lock().unwrap().stopped);
         assert!(active_peers.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn force_disconnect_evicts_matching_pure_file_peers_without_stopping_host() {
+        let server_id = qlink_core::DeviceIdentity::generate();
+        let client_id = qlink_core::DeviceIdentity::generate();
+        let server_cfg = server_id
+            .quic_bulk_server_config_with_mtu_and_profile_and_cc(
+                Some(client_id.public_key_bytes()),
+                1200,
+                None,
+            )
+            .unwrap();
+        let client_cfg = client_id
+            .quic_bulk_client_config_with_mtu(Some(server_id.public_key_bytes()), 1200)
+            .unwrap();
+        let server_ep = quinn::Endpoint::server(
+            server_cfg,
+            "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+        )
+        .unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let client_ep =
+            quinn::Endpoint::client("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                .unwrap();
+
+        let (server_a, _client_a) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect_with(client_cfg.clone(), server_addr, "qlink-peer")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+        let (server_b, _client_b) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            async {
+                client_ep
+                    .connect_with(client_cfg, server_addr, "qlink-peer")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+
+        let task_a = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+        let task_b = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+
+        let mut reg = PureFilePeerRegistry::default();
+        reg.peers.push(ActivePureFilePeer {
+            id: 1,
+            viewer_device_id: "DEV-Alpha".into(),
+            conn: server_a,
+            task: task_a.abort_handle(),
+        });
+        reg.peers.push(ActivePureFilePeer {
+            id: 2,
+            viewer_device_id: "DEV-Beta".into(),
+            conn: server_b,
+            task: task_b.abort_handle(),
+        });
+
+        let evicted_alpha = reg.evict_for_force_disconnect(" dev-alpha ");
+        assert_eq!(evicted_alpha.len(), 1);
+        assert_eq!(evicted_alpha[0].id, 1);
+        assert!(!reg.stopped, "ForceDisconnect must keep host alive for new peers");
+        assert_eq!(reg.peers.len(), 1);
+        assert_eq!(reg.peers[0].id, 2);
+
+        let evicted_all = reg.evict_for_force_disconnect("");
+        assert_eq!(evicted_all.len(), 1);
+        assert_eq!(evicted_all[0].id, 2);
+        assert!(!reg.stopped);
+        assert!(reg.peers.is_empty());
+
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[test]
+    fn evict_live_host_sessions_clears_matching_pending_approvals() {
+        let live_session = RwLock::new(None);
+        let pending_approvals = Mutex::new(HashMap::new());
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_b, mut rx_b) = oneshot::channel();
+        {
+            let mut map = pending_approvals.lock().unwrap();
+            map.insert(
+                "sess-a".into(),
+                PendingApproval {
+                    viewer_device_id: "DEV-A".into(),
+                    tx: tx_a,
+                },
+            );
+            map.insert(
+                "sess-b".into(),
+                PendingApproval {
+                    viewer_device_id: "DEV-B".into(),
+                    tx: tx_b,
+                },
+            );
+        }
+
+        assert_eq!(
+            evict_live_host_sessions(&live_session, &pending_approvals, "dev-a"),
+            1
+        );
+        assert_eq!(rx_a.try_recv().unwrap(), (false, SessionRole::Viewer));
+        assert!(rx_b.try_recv().is_err());
+
+        assert_eq!(
+            evict_live_host_sessions(&live_session, &pending_approvals, ""),
+            1
+        );
+        assert_eq!(rx_b.try_recv().unwrap(), (false, SessionRole::Viewer));
     }
 }

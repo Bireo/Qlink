@@ -917,19 +917,23 @@ async function fetchDeviceAssets(
 
 export async function hubListMyDevices(
   hubHttp: string,
-  token: string
+  token: string,
+  opts?: { bypassCache?: boolean }
 ): Promise<{ user: AccountUser; stun: string; allow_pure_relay?: boolean; allow_cf_relay?: boolean; devices: AccountDevice[] }> {
   const base = normalizeHttpBase(hubHttp);
   const path = "/api/devices/mine?lite=1";
   const cacheKey = `${base}|${token}`;
-  const cached = deviceListEtagCache.get(cacheKey);
+  if (opts?.bypassCache) {
+    deviceListEtagCache.delete(cacheKey);
+  }
+  const cached = opts?.bypassCache ? undefined : deviceListEtagCache.get(cacheKey);
   const secHeaders = await buildRequestSecurityHeaders("GET", "/api/devices/mine", "");
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...secHeaders,
     Authorization: `Bearer ${token}`,
   };
-  if (cached?.etag) {
+  if (!opts?.bypassCache && cached?.etag) {
     headers["If-None-Match"] = cached.etag;
   }
   const ac = typeof AbortController !== "undefined" ? new AbortController() : null;

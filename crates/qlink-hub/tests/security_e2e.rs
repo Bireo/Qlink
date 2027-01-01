@@ -392,6 +392,7 @@ async fn security_e2e_hub_rejects_legacy_v1_signaling_protocol() {
             relay_assist: false,
             protocol_version: 2,
             tools_only: false,
+            ..Default::default()
         })))
         .await
         .unwrap();
@@ -458,6 +459,7 @@ async fn hub_routes_candidate_trickle_bidirectionally_after_connect_response() {
             relay_assist: false,
             protocol_version: QLINK_PROTOCOL_VERSION_V3,
             tools_only: false,
+            ..Default::default()
         })))
         .await
         .unwrap();

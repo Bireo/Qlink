@@ -258,9 +258,14 @@ class RemoteSessionController(
     // One-click Remote Host Update state (pure-black progress overlay + auto-reconnect)
     private var currentHostSession: io.qlink.viewer.SessionStamp? = null
     private var updateFrom: io.qlink.viewer.SessionStamp? = null
+    private var previousHostVersion: String = ""
     private var expectedUpdateVersion by mutableStateOf<String?>(null)
     private var returnedHost by mutableStateOf<io.qlink.viewer.HostVersionReceipt?>(null)
-    val hostUpdateVersionConfirmed: Boolean get() = io.qlink.viewer.UpdateEvidence.verified(updateFrom, expectedUpdateVersion, returnedHost)
+    val hostUpdateVersionConfirmed: Boolean
+        get() = io.qlink.viewer.UpdateEvidence.verified(updateFrom, expectedUpdateVersion, returnedHost) &&
+            (previousHostVersion.isEmpty() ||
+                io.qlink.viewer.UpdateEvidence.version(returnedHost?.version) !=
+                io.qlink.viewer.UpdateEvidence.version(previousHostVersion))
     var hostUpdateActive by mutableStateOf(false)
     var hostUpdateStatusText by mutableStateOf("")
     var hostUpdateProgress by mutableFloatStateOf(0f)
@@ -737,6 +742,7 @@ class RemoteSessionController(
 
     fun startRemoteHostUpdate() {
         updateFrom = currentHostSession
+        previousHostVersion = io.qlink.viewer.UpdateEvidence.version(hostAppVersion).orEmpty()
         expectedUpdateVersion = null
         returnedHost = null
         hostUpdateActive = true
@@ -751,6 +757,7 @@ class RemoteSessionController(
 
     fun dismissRemoteHostUpdate() {
         updateFrom = null
+        previousHostVersion = ""
         expectedUpdateVersion = null
         hostUpdateActive = false
         hostUpdateFailed = false

@@ -1149,6 +1149,7 @@ impl OneVplEncoder {
     }
 
     fn encode_d3d11_native(
+        device: &ID3D11Device,
         sess: &mut OneVplSession,
         nv12_tex: &ID3D11Texture2D,
         force_idr: bool,
@@ -1199,6 +1200,7 @@ impl OneVplEncoder {
         };
         let mut syncp: mfxSyncPoint = null_mut();
 
+        let mut device_failed_retries = 0u32;
         loop {
             let st = unsafe {
                 (sess.lib.encode_frame_async)(
@@ -1209,7 +1211,24 @@ impl OneVplEncoder {
                     &mut syncp,
                 )
             };
-            if st == MFX_WRN_IN_EXECUTION || st == MFX_ERR_DEVICE_FAILED {
+            if st == MFX_ERR_DEVICE_FAILED {
+                if let Some(reason) = crate::device_removed_reason(device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "onevpl_encode_frame_async",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
+                device_failed_retries += 1;
+                if device_failed_retries > 2 || started.elapsed() > budget {
+                    bail!("oneVPL EncodeFrameAsync reported MFX_ERR_DEVICE_FAILED ({st})");
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            if st == MFX_WRN_IN_EXECUTION {
                 if started.elapsed() > budget {
                     bail!("oneVPL EncodeFrameAsync exceeded timeout budget (mfxStatus={st})");
                 }
@@ -1223,6 +1242,15 @@ impl OneVplEncoder {
                 return Ok(Vec::new());
             }
             if st < MFX_ERR_NONE {
+                if let Some(reason) = crate::device_removed_reason(device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "onevpl_encode_frame_async",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 bail!("MFXVideoENCODE_EncodeFrameAsync failed: mfxStatus={st}");
             }
             break;
@@ -1242,6 +1270,15 @@ impl OneVplEncoder {
         };
         let sync_st = unsafe { (sess.lib.sync_op)(sess.session, syncp, wait_ms) };
         if sync_st != MFX_ERR_NONE {
+            if let Some(reason) = crate::device_removed_reason(device) {
+                if crate::is_dxgi_device_lost_hr(reason) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "onevpl_sync_operation",
+                        hr: reason,
+                        removed_reason: Some(reason),
+                    }));
+                }
+            }
             bail!("MFXVideoCORE_SyncOperation failed: mfxStatus={sync_st}");
         }
         if is_first_frame && started.elapsed() > budget {
@@ -1579,7 +1616,7 @@ impl VideoEncoder for OneVplEncoder {
                 .map_err(|_| anyhow!("oneVPL session mutex poisoned"))?;
             match guard.as_mut() {
                 Some(sess) => {
-                    Self::encode_d3d11_native(sess, nv12_tex, force_idr, budget, fault, is_first)
+                    Self::encode_d3d11_native(&self.device, sess, nv12_tex, force_idr, budget, fault, is_first)
                 }
                 None => Err(anyhow!("oneVPL session unavailable")),
             }
@@ -1592,6 +1629,18 @@ impl VideoEncoder for OneVplEncoder {
                 Ok(pkts)
             }
             Err(err) => {
+                if err.downcast_ref::<crate::GpuDeviceLostError>().is_some() {
+                    return Err(err);
+                }
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "onevpl_encode_d3d11_texture",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 self.activate_lazy_fallback(&err.to_string())?;
                 self.encode_d3d11_with_fallback(nv12_tex, true)
             }
@@ -1840,5 +1889,16 @@ mod tests {
             inner.ext_ptrs[0] as *const mfxExtBuffer,
             expected_coding_opt_addr
         );
+    }
+
+    #[test]
+    fn onevpl_tdr_device_lost_error_is_typed_and_recoverable() {
+        let err = anyhow!(crate::GpuDeviceLostError {
+            stage: "onevpl_encode_frame_async",
+            hr: crate::DXGI_ERROR_DEVICE_HUNG_HR,
+            removed_reason: Some(crate::DXGI_ERROR_DEVICE_HUNG_HR),
+        });
+        assert!(err.downcast_ref::<crate::GpuDeviceLostError>().is_some());
+        assert!(err.to_string().contains("DXGI_ERROR_DEVICE_HUNG"));
     }
 }

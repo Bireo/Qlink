@@ -43,6 +43,8 @@
 	<string>Qlink Dev 需要使用麦克风将您的语音低延迟实时传输至被控电脑。</string>
 	<key>QlinkFullVersion</key>
 	<string>2.3.2-dev</string>
+	<key>QlinkUpdateRootPublicKey</key>
+	<string>$(QLINK_UPDATE_ROOT_PUBKEY)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

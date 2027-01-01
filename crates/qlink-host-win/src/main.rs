@@ -31,7 +31,7 @@ mod system_ops;
 
 use anyhow::Result;
 use clap::Parser;
-use qlink_core::host::{run_host_agent_with_power, HostAgentConfig, HostPeer};
+use qlink_core::host::{run_host_agent_with_callbacks, HostAgentCallbacks, HostAgentConfig, HostPeer};
 use qlink_core::{DeviceIdentity, FrameMeta};
 use qlink_media::pipeline::WallClockTimeline;
 use qlink_proto::control::{ControlPayload, VideoCodec};
@@ -1646,8 +1646,27 @@ async fn main() -> Result<()> {
             _ => {}
         });
     }));
+    let force_disconnect_cb: Option<Arc<dyn Fn(qlink_proto::signaling::ForceDisconnect) + Send + Sync>> =
+        Some(Arc::new(|fd: qlink_proto::signaling::ForceDisconnect| {
+            let evicted =
+                session_hub::HostSessionHub::global().force_disconnect_by_hub(&fd.viewer_device_id);
+            tracing::warn!(
+                reason = %fd.reason,
+                viewer = %fd.viewer_device_id,
+                revoke_control = fd.revoke_control,
+                evicted,
+                "Applied Hub ForceDisconnect to HostSessionHub"
+            );
+            if evicted > 0 {
+                emit_host_sessions_event();
+            }
+        }));
+    let callbacks = HostAgentCallbacks {
+        on_remote_power: power_cb,
+        on_force_disconnect: force_disconnect_cb,
+    };
     tokio::spawn(async move {
-        let _ = run_host_agent_with_power(identity, cfg, peer_tx, power_cb).await;
+        let _ = run_host_agent_with_callbacks(identity, cfg, peer_tx, callbacks).await;
     });
 
     let parsed_preset = match args.local_preset.trim().to_ascii_lowercase().as_str() {

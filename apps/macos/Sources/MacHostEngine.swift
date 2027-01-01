@@ -2390,6 +2390,8 @@ final class MacHostManager: ObservableObject {
                                                nativeGeneration: nativeGeneration, viewAllowed: viewAllowed, audioAllowed: audioAllowed) else { return }
             // A new native media generation is a new authorization even when the text SID repeats.
             stopScreenCaptureOnly()
+            viewerAudioEngine.resetForNewSession()
+            accessibilityGranted = sys.isAccessibilityGranted()
             activeSessionId = sid
             activeViewerName = (obj["viewer_name"] as? String) ?? activeViewerName
             activeViewerPlatform = (obj["viewer_platform"] as? String) ?? "windows"

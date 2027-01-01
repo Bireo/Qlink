@@ -165,6 +165,12 @@ pub struct ConnectRequest {
     /// When true, Viewer requests an isolated bulk/tools QUIC session (`qlink-bulk/2`, LEDBAT++).
     #[prost(bool, tag = "12")]
     pub tools_only: bool,
+    /// Unix timestamp (seconds) when the Viewer signed this ConnectRequest.
+    #[prost(uint64, tag = "13")]
+    pub timestamp_unix: u64,
+    /// Ed25519 signature over canonical `CONNECT:{session_id}:{raw_target_device_id}:{viewer_device_id}:{timestamp_unix}:{hex(probe_key)}`.
+    #[prost(bytes = "vec", tag = "14")]
+    pub viewer_signature: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -226,6 +232,33 @@ pub struct RemotePower {
     pub ts_unix: u64,
 }
 
+/// Authenticated force-disconnect command pushed by Hub over signaling WS so an online Host
+/// immediately evicts active QUIC Viewer sessions on unbind, allow_control=false, session
+/// revocation, logout-all, account deletion, or force_disconnect.
+#[derive(Clone, PartialEq, Message)]
+pub struct ForceDisconnect {
+    #[prost(string, tag = "1")]
+    pub reason: String,
+    #[prost(string, tag = "2")]
+    pub target_device_id: String,
+    #[prost(string, tag = "3")]
+    pub viewer_device_id: String,
+    #[prost(bool, tag = "4")]
+    pub revoke_control: bool,
+    #[prost(uint64, tag = "5")]
+    pub ts_unix: u64,
+}
+
+/// Synchronizes Hub's authoritative `allow_control` flag to an online Host on RegisterHost
+/// or when `allow_control` is toggled back on, unlatching prior `revoke_control` without restart.
+#[derive(Clone, PartialEq, Message)]
+pub struct AllowControlSync {
+    #[prost(bool, tag = "1")]
+    pub allow_control: bool,
+    #[prost(uint64, tag = "2")]
+    pub ts_unix: u64,
+}
+
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum SignalBody {
     #[prost(message, tag = "1")]
@@ -244,11 +277,15 @@ pub enum SignalBody {
     Pong(Pong),
     #[prost(message, tag = "8")]
     RemotePower(RemotePower),
+    #[prost(message, tag = "9")]
+    ForceDisconnect(ForceDisconnect),
+    #[prost(message, tag = "10")]
+    AllowControlSync(AllowControlSync),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SignalEnvelope {
-    #[prost(oneof = "SignalBody", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "SignalBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub body: Option<SignalBody>,
 }
 
@@ -278,6 +315,125 @@ mod tests {
                 assert_eq!(rp.ts_unix, 1_765_000_000);
             }
             other => panic!("expected RemotePower, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn force_disconnect_and_allow_control_sync_round_trip() {
+        let fd_env = SignalEnvelope::wrap(SignalBody::ForceDisconnect(ForceDisconnect {
+            reason: "control_disabled".to_string(),
+            target_device_id: "QL-HOST-1111".to_string(),
+            viewer_device_id: "QL-VIEW-2222".to_string(),
+            revoke_control: true,
+            ts_unix: 1_765_000_123,
+        }));
+        let fd_bytes = fd_env.encode_to_vec();
+        let fd_decoded =
+            SignalEnvelope::decode(fd_bytes.as_slice()).expect("decode ForceDisconnect");
+        match fd_decoded.body {
+            Some(SignalBody::ForceDisconnect(fd)) => {
+                assert_eq!(fd.reason, "control_disabled");
+                assert_eq!(fd.target_device_id, "QL-HOST-1111");
+                assert_eq!(fd.viewer_device_id, "QL-VIEW-2222");
+                assert!(fd.revoke_control);
+                assert_eq!(fd.ts_unix, 1_765_000_123);
+            }
+            other => panic!("expected ForceDisconnect, got {other:?}"),
+        }
+
+        let sync_env = SignalEnvelope::wrap(SignalBody::AllowControlSync(AllowControlSync {
+            allow_control: true,
+            ts_unix: 1_765_000_456,
+        }));
+        let sync_bytes = sync_env.encode_to_vec();
+        let sync_decoded =
+            SignalEnvelope::decode(sync_bytes.as_slice()).expect("decode AllowControlSync");
+        match sync_decoded.body {
+            Some(SignalBody::AllowControlSync(sync)) => {
+                assert!(sync.allow_control);
+                assert_eq!(sync.ts_unix, 1_765_000_456);
+            }
+            other => panic!("expected AllowControlSync, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_request_pop_tags_round_trip_and_legacy_compat() {
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyConnectRequest {
+            #[prost(string, tag = "1")]
+            session_id: String,
+            #[prost(string, tag = "2")]
+            target_device_id: String,
+            #[prost(string, tag = "3")]
+            viewer_device_id: String,
+            #[prost(bytes = "vec", tag = "4")]
+            viewer_public_key: Vec<u8>,
+            #[prost(string, tag = "5")]
+            assist_code_hash: String,
+            #[prost(message, repeated, tag = "6")]
+            candidates: Vec<Candidate>,
+            #[prost(bytes = "vec", tag = "7")]
+            probe_key: Vec<u8>,
+            #[prost(bool, tag = "8")]
+            force_relay: bool,
+            #[prost(bool, tag = "9")]
+            same_account: bool,
+            #[prost(bool, tag = "10")]
+            relay_assist: bool,
+            #[prost(uint32, tag = "11")]
+            protocol_version: u32,
+            #[prost(bool, tag = "12")]
+            tools_only: bool,
+        }
+
+        let legacy_bytes = LegacyConnectRequest {
+            session_id: "0123456789abcdef".into(),
+            target_device_id: "QL-HOST-1111".into(),
+            viewer_device_id: "QL-VIEW-2222".into(),
+            viewer_public_key: vec![0x11; 32],
+            assist_code_hash: String::new(),
+            candidates: vec![],
+            probe_key: vec![0x22; 32],
+            force_relay: false,
+            same_account: false,
+            relay_assist: true,
+            protocol_version: 3,
+            tools_only: false,
+        }
+        .encode_to_vec();
+        let decoded_legacy =
+            ConnectRequest::decode(legacy_bytes.as_slice()).expect("decode legacy ConnectRequest");
+        assert_eq!(decoded_legacy.timestamp_unix, 0);
+        assert!(decoded_legacy.viewer_signature.is_empty());
+        assert_eq!(decoded_legacy.protocol_version, 3);
+
+        let signed_env = SignalEnvelope::wrap(SignalBody::ConnectRequest(ConnectRequest {
+            session_id: "0123456789abcdef".into(),
+            target_device_id: "842602123".into(),
+            viewer_device_id: "QL-VIEW-2222".into(),
+            viewer_public_key: vec![0x11; 32],
+            assist_code_hash: String::new(),
+            candidates: vec![],
+            probe_key: vec![0x22; 32],
+            force_relay: false,
+            same_account: true,
+            relay_assist: false,
+            protocol_version: 3,
+            tools_only: false,
+            timestamp_unix: 1_765_000_999,
+            viewer_signature: vec![0xAB; 64],
+        }));
+        let signed_bytes = signed_env.encode_to_vec();
+        let decoded_signed =
+            SignalEnvelope::decode(signed_bytes.as_slice()).expect("decode signed ConnectRequest");
+        match decoded_signed.body {
+            Some(SignalBody::ConnectRequest(req)) => {
+                assert_eq!(req.timestamp_unix, 1_765_000_999);
+                assert_eq!(req.viewer_signature, vec![0xAB; 64]);
+                assert_eq!(req.target_device_id, "842602123");
+            }
+            other => panic!("expected ConnectRequest, got {other:?}"),
         }
     }
 }

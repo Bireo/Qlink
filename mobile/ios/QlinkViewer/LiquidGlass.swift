@@ -566,17 +566,23 @@ struct IOSBlackConnectingOverlay: View {
     @State private var spinning = false
 
     var body: some View {
+        let trimmedStatus = statusText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayStatus = trimmedStatus.isEmpty ? "连接信令服务..." : trimmedStatus
         ZStack {
             Color.black.ignoresSafeArea()
-            ViewThatFits(in: .vertical) {
-                statusContent
-                ScrollView(.vertical, showsIndicators: false) { statusContent }
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    statusContent(displayStatus: displayStatus)
+                        .frame(width: geo.size.width)
+                        .frame(minHeight: geo.size.height)
+                }
             }
             .padding(contentInsets)
         }
     }
 
-    private var statusContent: some View {
+    @ViewBuilder
+    private func statusContent(displayStatus: String) -> some View {
         StatusLayout(statusCenterShift: statusCenterShift) {
             ZStack {
                 if showReconnect {
@@ -607,11 +613,13 @@ struct IOSBlackConnectingOverlay: View {
                 }
             }
 
-            Text(statusText.isEmpty ? "连接信令服务..." : statusText)
+            Text(displayStatus)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white.opacity(0.86))
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 28)
+                .transaction { $0.animation = nil }
 
             VStack(spacing: 0) {
                 if stageIndex >= 0 && !showReconnect {

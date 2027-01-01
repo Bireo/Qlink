@@ -140,6 +140,8 @@ fun BlackConnectingOverlay(
     statusText: String,
     showReconnect: Boolean = false,
     onReconnect: (() -> Unit)? = null,
+    onUnlock: (() -> Unit)? = null,
+    unlockLabel: String = "解锁电脑",
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
     awaitingSurfaceFrame: Boolean = false,
@@ -200,7 +202,7 @@ fun BlackConnectingOverlay(
             }
             Spacer(Modifier.height(labelGap))
             Text(
-                text = statusText.ifBlank { "连接信令服务..." },
+                text = statusText.trim().ifBlank { "连接信令服务..." },
                 color = Color(0xDCFFFFFF),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
@@ -245,6 +247,24 @@ fun BlackConnectingOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (onUnlock != null) {
+                Surface(
+                    onClick = onUnlock,
+                    shape = CircleShape,
+                    color = Color(0x29FFFFFF),
+                    border = BorderStroke(0.8.dp, Color(0x47FFFFFF)),
+                    modifier = Modifier.width(136.dp).height(40.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = unlockLabel,
+                            color = Color.White,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
             if (showReconnect && onReconnect != null) {
                 Surface(
                     onClick = onReconnect,

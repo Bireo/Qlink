@@ -10,6 +10,16 @@ fn luma<const HD: bool>(pixel: &[u8]) -> u8 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn use_avx2(width: usize) -> bool {
+    #[cfg(test)]
+    if std::env::var_os("QLINK_TEST_SCALAR_COLOR").is_some() {
+        return false;
+    }
+    width >= 8 && std::is_x86_feature_detected!("avx2")
+}
+
 pub(super) fn encode<const HD: bool>(
     src: &[u8],
     input: (u32, u32),
@@ -37,7 +47,7 @@ pub(super) fn encode<const HD: bool>(
 
     let mut scaler = (input != output).then(|| Scaler::new::<HD>((sw, sh), (w, h)));
     #[cfg(target_arch = "x86_64")]
-    let vectorized = w >= 8 && std::is_x86_feature_detected!("avx2");
+    let vectorized = use_avx2(w);
     for row in (0..h).step_by(2) {
         let (a, b) = if let Some(scale) = scaler.as_mut() {
             scale.rows::<HD>(src, pitch, row)
@@ -143,7 +153,7 @@ pub(super) fn decode<const HD: bool, const FULL: bool>(
     }
     bgra.resize(size, 255);
     #[cfg(target_arch = "x86_64")]
-    let vectorized = w >= 8 && std::is_x86_feature_detected!("avx2");
+    let vectorized = use_avx2(w);
     for row in (0..h).step_by(2) {
         let chroma = &src[uv_offset + row / 2 * pitch..][..cw];
         let y0 = &src[row * pitch..][..w];

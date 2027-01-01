@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL,
     DXGI_SAMPLE_DESC,
 };
@@ -3244,5 +3244,73 @@ mod tests {
             let accepted_same = <MfH264Encoder as VideoEncoder>::set_rate_and_qp(&hw_enc, 14_000, 4, 18, 45, false);
             println!("[MF HW MFT {}] instant={} post_frame_set_same={}", hw_enc.name, hw_enc.supports_instant_bitrate_reconfigure(), accepted_same);
         }
+    }
+
+    #[test]
+    fn gpu_nv12_ring_preserves_leased_surfaces_until_dropped_and_mf_timed_output_roundtrips() -> Result<()> {
+        ensure_mf_started()?;
+        let shared = create_shared_video_d3d11_device()?;
+        let ctx = unsafe { shared.device().GetImmediateContext()? };
+        let mut ring = unsafe { GpuNv12Ring::new(shared.device(), &ctx, 320, 180)? };
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: 320,
+            Height: 180,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut dxva_tex = None;
+        unsafe { shared.device().CreateTexture2D(&td, None, Some(&mut dxva_tex))? };
+        let dxva_tex = dxva_tex.unwrap();
+
+        let s0 = unsafe { ring.copy_from_dxva(&dxva_tex, 0) }.expect("slot 0 lease");
+        let s1 = unsafe { ring.copy_from_dxva(&dxva_tex, 0) }.expect("slot 1 lease");
+        let s2 = unsafe { ring.copy_from_dxva(&dxva_tex, 0) }.expect("slot 2 lease");
+        assert_ne!(s0.texture().as_raw(), s1.texture().as_raw());
+        assert_ne!(s1.texture().as_raw(), s2.texture().as_raw());
+        assert_ne!(s0.texture().as_raw(), s2.texture().as_raw());
+        // Holding all 3 GPU surface leases must skip overwriting them; dropping s1 frees slot 1.
+        drop(s1);
+        let s_reused = unsafe { ring.copy_from_dxva(&dxva_tex, 0) }.expect("reused freed slot");
+        assert!(!s_reused.texture().as_raw().is_null());
+        drop((s0, s2, s_reused));
+
+        // Verify VideoDecoder::decode_latest preserves caller PTS timestamps on timed output.
+        let mut enc = MfH264Encoder::new(640, 360, 30, 4_000, false)?;
+        let mut dec = MfH264Decoder::new()?;
+        let bgra = vec![96u8; 640 * 360 * 4];
+        let mut recycle = None;
+        let mut observed_pts = Vec::new();
+        for idx in 0..8u64 {
+            let pts_us = 100_000 + idx * 33_333;
+            let pkts = enc.encode_bgra(&bgra, 640, 360, 640 * 4, idx == 0)?;
+            for pkt in pkts {
+                if let Some((_out, out_pts)) = <MfH264Decoder as VideoDecoder>::decode_latest(
+                    &mut dec,
+                    &pkt.data,
+                    pts_us,
+                    ColorSpaceMode::Bt709Studio,
+                    false,
+                    &mut recycle,
+                )? {
+                    observed_pts.push(out_pts);
+                }
+            }
+        }
+        assert!(
+            observed_pts.len() >= 2,
+            "decode_latest must emit multiple timed frames: {observed_pts:?}"
+        );
+        // After the initial stream-format negotiation sample, MF preserves caller PTS timestamps.
+        assert!(
+            observed_pts.iter().skip(1).all(|&t| t >= 133_333),
+            "timed output PTS must preserve sample timestamps: {observed_pts:?}"
+        );
+        Ok(())
     }
 }

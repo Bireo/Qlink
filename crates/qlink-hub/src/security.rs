@@ -179,7 +179,6 @@ pub fn default_allowed_origins() -> Vec<String> {
         "https://tauri.localhost".to_string(),
         "http://localhost:1420".to_string(),
         "http://127.0.0.1:1420".to_string(),
-        "https://typeflow.l.cd".to_string(),
     ]
 }
 

@@ -636,6 +636,23 @@ fun RemoteWorkspaceShell(
         }
     }
 
+    // Remote Host Update: hide 100% of chrome/modals and release remote input immediately
+    LaunchedEffect(controller.hostUpdateActive) {
+        if (controller.hostUpdateActive) {
+            middleButtonHeld = false
+            controller.releaseAllRemoteInput()
+            controller.showDrawer = false
+            controller.showKeyboard = false
+            controller.showKeymapEditor = false
+            controller.mouseButtonsEditMode = false
+            controller.showGuideOverlay = false
+            controller.showFileTransferModal = false
+            controller.showTerminalModal = false
+            controller.showPortForwardModal = false
+            controller.annotateMode = false
+        }
+    }
+
     // Remote Host Update: detect unresponsive legacy Host (no ack within 12s)
     LaunchedEffect(controller.hostUpdateActive, controller.hostUpdateStageIndex, controller.hostUpdateAwaitingReconnect, controller.hostUpdateFailed) {
         if (controller.hostUpdateActive && controller.hostUpdateStageIndex == 0 && !controller.hostUpdateAwaitingReconnect && !controller.hostUpdateFailed) {
@@ -721,6 +738,29 @@ fun RemoteWorkspaceShell(
                 controller.suppressBackgroundDisconnectUntilMs =
                     android.os.SystemClock.elapsedRealtime() + 3_000L
                 controller.inlineToast = cancelMessage
+            },
+        )
+    }
+
+    fun triggerManualLockScreenUnlock() {
+        if (!isConnected || controller.viewOnly || controller.authChallengeRequired) return
+        if (!controller.hostRunningAsSystem) {
+            controller.inlineToast = "被控端未以系统服务运行，请在电脑端启动 QlinkHostService 后重试"
+            return
+        }
+        if (controller.autoUnlockPassword.isEmpty()) {
+            controller.showDrawer = true
+            controller.inlineToast = "请先在安全设置中保存 Windows 锁屏密码"
+            return
+        }
+        runWithSystemUnlockAuth(
+            title = "验证手机身份以解锁电脑",
+            subtitle = "验证通过后将发送锁屏解锁指令",
+            cancelMessage = "已取消身份验证",
+            onVerified = {
+                if (controller.triggerAutoUnlockNow()) {
+                    controller.inlineToast = "验证通过，正在解锁电脑..."
+                }
             },
         )
     }
@@ -1146,7 +1186,8 @@ fun RemoteWorkspaceShell(
     val effectiveAspect = if (hasDecoderAspect) decoderAspect else fallbackAspect
     LaunchedEffect(targetId, hasFirstVideoFrame, hasDecoderAspect, isActivityResumed, isInAndroidPip) {
         if (orientationChosen || !hasFirstVideoFrame || !isActivityResumed || isInAndroidPip ||
-            !isConnected || controller.isExiting || isDormantSuspended || isAutoResuming
+            !isConnected || controller.isExiting || isDormantSuspended || isAutoResuming ||
+            controller.hostUpdateActive || controller.hostUpdateAwaitingReconnect
         ) return@LaunchedEffect
         if (!hasDecoderAspect && activeDisp == null) return@LaunchedEffect
         orientationChosen = true
@@ -1229,7 +1270,11 @@ fun RemoteWorkspaceShell(
     val animatedKeyboardPanY = keyboardShift(
         stageHeight, imageHeight, panOffset.y, keyboardAnchor, covered, margin, manualShift ?: animatedShift,
     )
-    val showActionBar = !isInAndroidPip && !controller.viewOnly && !controller.toolbarCollapsed &&
+    val isWinlogonServiceBlocked = isConnected && !hasFirstVideoFrame &&
+        controller.captureBlockedReason.trim() == "winlogon_requires_service"
+    val hideOverlayChrome = controller.hostUpdateActive || controller.showGuideOverlay ||
+        isInAndroidPip || isWinlogonServiceBlocked
+    val showActionBar = !hideOverlayChrome && !controller.viewOnly && !controller.toolbarCollapsed &&
         !controller.showKeyboard && !imeVisible && occludedKeyboardPx <= 24 &&
         !controller.showKeymapEditor && !controller.mouseButtonsEditMode &&
         isConnected && hasFirstVideoFrame
@@ -1339,6 +1384,9 @@ fun RemoteWorkspaceShell(
                         onToggleRelayReconnect(controller.forceRelayBoost)
                     }
                 },
+                onManualUnlock = if (isWinlogonServiceBlocked || controller.hostSessionLocked) {
+                    ::triggerManualLockScreenUnlock
+                } else null,
                 onExit = {
                     controller.releaseAllRemoteInput()
                     onExit()
@@ -1412,7 +1460,7 @@ fun RemoteWorkspaceShell(
                     (baseY - bh * 0.5f) * z + bh * 0.5f + curAnnPan.y + curAnnKeyboardPanY,
                 )
             }
-            if (!isInAndroidPip && controller.annotateMode && isConnected && hasFirstVideoFrame && !controller.showDrawer && !controller.showKeymapEditor) {
+            if (!hideOverlayChrome && controller.annotateMode && isConnected && hasFirstVideoFrame && !controller.showDrawer && !controller.showKeymapEditor) {
                 androidx.compose.foundation.Canvas(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1472,7 +1520,7 @@ fun RemoteWorkspaceShell(
             }
 
             // Req 14: Watch-Only Mode minimal controls — Annotate & Clear (Rotate/Exit live in the Floating Orb drawer)
-            if (!isInAndroidPip && (controller.viewOnly || controller.annotateMode) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
+            if (!hideOverlayChrome && (controller.viewOnly || controller.annotateMode) && !controller.showDrawer && !controller.showKeymapEditor && isConnected && hasFirstVideoFrame) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1527,9 +1575,8 @@ fun RemoteWorkspaceShell(
         }
 
         // LAYER 2: Keymap Runtime Overlay (full unpadded coordinate frame — exact parity with KeymapEditorScreen)
-        if (!controller.viewOnly &&
-            !controller.isPipMode &&
-            !isInAndroidPip &&
+        if (!hideOverlayChrome &&
+            !controller.viewOnly &&
             controller.keymapEnabled &&
             !controller.authChallengeRequired &&
             !controller.annotateMode &&
@@ -1603,7 +1650,7 @@ fun RemoteWorkspaceShell(
         val allowFloatingMouseOrbs = controller.mouseButtonsEditMode ||
             (!(controller.keymapEnabled && profile.camera3D.enabled) && controller.showMouseButtons &&
                 (controller.inputMode == ControlInputMode.MOUSE_POINTER || controller.precisionPointerMode))
-        if (!isInAndroidPip &&
+        if (!hideOverlayChrome &&
             !controller.viewOnly &&
             isConnected &&
             hasFirstVideoFrame &&
@@ -1735,7 +1782,7 @@ fun RemoteWorkspaceShell(
         }
 
         // LAYER 5: FloatingControlOrb — ABOVE keymap & mouse buttons so it is NEVER covered!
-        if (!isInAndroidPip &&
+        if (!hideOverlayChrome &&
             (controller.toolbarCollapsed || controller.showKeyboard || controller.viewOnly) &&
             !controller.showDrawer &&
             !controller.showKeymapEditor &&
@@ -2000,9 +2047,48 @@ fun RemoteWorkspaceShell(
             }
         }
 
+        // Manual Lock-Screen Biometric / PIN Unlock Pill when hostSessionLocked is active
+        if (!hideOverlayChrome &&
+            isConnected &&
+            hasFirstVideoFrame &&
+            controller.hostSessionLocked &&
+            !controller.authChallengeRequired &&
+            !controller.viewOnly &&
+            !controller.showDrawer &&
+            !controller.showKeyboard &&
+            !imeVisible &&
+            !controller.showKeymapEditor &&
+            !isDormantSuspended
+        ) {
+            Surface(
+                onClick = ::triggerManualLockScreenUnlock,
+                shape = CircleShape,
+                color = Color(0xCC12141A),
+                border = BorderStroke(0.8.dp, Color(0x47FFFFFF)),
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (showActionBar && !controller.isLandscape) 68.dp else 20.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Text(
+                        text = "验证解锁电脑",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+
         // LAYER 7: TriModalKeyboardPanel (OUTSIDE safeMod -> zero duplicate navigationBars padding!)
         androidx.compose.animation.AnimatedVisibility(
-            visible = !isInAndroidPip && !controller.viewOnly && controller.showKeyboard,
+            visible = !hideOverlayChrome && !controller.viewOnly && controller.showKeyboard,
             enter = slideInVertically(
                 animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
                 initialOffsetY = { it },
@@ -2133,15 +2219,45 @@ fun RemoteWorkspaceShell(
             }
         }
 
+        // Pure-black Remote Host Update overlay rendered topmost above all floating controls/HUD/bars
+        if (!controller.isExiting && controller.hostUpdateActive) {
+            BlackHostUpdateOverlay(
+                statusText = controller.hostUpdateStatusText,
+                progress = controller.hostUpdateProgress,
+                stageIndex = controller.hostUpdateStageIndex,
+                failed = controller.hostUpdateFailed,
+                onDismiss = { controller.dismissRemoteHostUpdate() },
+                onExit = {
+                    controller.dismissRemoteHostUpdate()
+                    onExit()
+                },
+            )
+        }
+
         controller.inlineToast?.let { msg ->
+            val toastModifier = if (controller.showDrawer) {
+                if (controller.isLandscape) {
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout))
+                        .padding(top = 12.dp, start = 20.dp, end = 356.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 12.dp, start = 20.dp, end = 20.dp)
+                }
+            } else {
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (showActionBar && !controller.isLandscape) 64.dp else 24.dp, start = 20.dp, end = 20.dp)
+            }
             Surface(
                 shape = CircleShape,
                 color = Color(0xDC16181D),
                 border = BorderStroke(0.6.dp, RemoteColors.Divider),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 24.dp, start = 20.dp, end = 20.dp),
+                modifier = toastModifier,
             ) {
                 Text(
                     text = msg,
@@ -2301,6 +2417,7 @@ private fun RemoteVideoTouchStage(
     onOpenKeyboard: () -> Unit = {},
     onInteraction: () -> Unit = {},
     onReconnect: () -> Unit = {},
+    onManualUnlock: (() -> Unit)? = null,
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -4470,7 +4587,7 @@ private fun RemoteVideoTouchStage(
 
         // Smart Text-Field Input Pill when cursor becomes I-Beam (shapeId == 1) after a touch tap
         AnimatedVisibility(
-            visible = showSmartInputPill && !controller.isPipMode && isConnected && hasFirstVideoFrame &&
+            visible = showSmartInputPill && !controller.hostUpdateActive && !controller.showGuideOverlay && !controller.isPipMode && isConnected && hasFirstVideoFrame &&
                 !controller.showKeyboard && !imeVisible && !controller.viewOnly,
             enter = fadeIn(tween(150)) + slideInVertically(initialOffsetY = { it / 2 }),
             exit = fadeOut(tween(150)) + slideOutVertically(targetOffsetY = { it / 2 }),
@@ -4506,10 +4623,12 @@ private fun RemoteVideoTouchStage(
             }
         }
 
-        // Top-left Compact Expandable Network HUD (hidden in PiP, before first frame, & during layout edit modes)
+        // Top-left Compact Expandable Network HUD (hidden in PiP, guide, host update, before first frame, & during layout edit modes)
         // Independent statusBars + displayCutout avoidance keeps HUD clear of punch-hole/status bar even when
         // adaptiveNotchAvoidance is OFF for full-bleed video (zero double padding when adaptiveNotchAvoidance is ON).
         if (!controller.isPipMode &&
+            !controller.hostUpdateActive &&
+            !controller.showGuideOverlay &&
             isConnected &&
             hasFirstVideoFrame &&
             !controller.showKeymapEditor &&
@@ -4534,7 +4653,7 @@ private fun RemoteVideoTouchStage(
         }
 
         // Non-Obstructive Ultra-Compact Zoom Reset Pill tucked in top-end safe corner (auto-dims after 2s idle)
-        if (!controller.isPipMode && isConnected && hasFirstVideoFrame && zoomScale > 1.01f) {
+        if (!controller.isPipMode && !controller.hostUpdateActive && !controller.showGuideOverlay && isConnected && hasFirstVideoFrame && zoomScale > 1.01f) {
             var zoomPillDimmed by remember { mutableStateOf(false) }
             LaunchedEffect(zoomScale, panOffset) {
                 zoomPillDimmed = false
@@ -4580,21 +4699,8 @@ private fun RemoteVideoTouchStage(
         }
 
         // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect button
-        // Never flash connecting overlay during exit dissolve!
-        // Pure-black Remote Host Update overlay (keeps connection/session alive & auto-reconnects)
-        if (!controller.isExiting && controller.hostUpdateActive) {
-            BlackHostUpdateOverlay(
-                statusText = controller.hostUpdateStatusText,
-                progress = controller.hostUpdateProgress,
-                stageIndex = controller.hostUpdateStageIndex,
-                failed = controller.hostUpdateFailed,
-                onDismiss = { controller.dismissRemoteHostUpdate() },
-                onExit = {
-                    controller.dismissRemoteHostUpdate()
-                    onExit()
-                },
-            )
-        } else if (!controller.isExiting && isDormantSuspended) {
+        // Never flash connecting overlay during exit dissolve! (`BlackHostUpdateOverlay` renders topmost in root Box.)
+        if (!controller.isExiting && !controller.hostUpdateActive && isDormantSuspended) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -4664,7 +4770,7 @@ private fun RemoteVideoTouchStage(
                     }
                 }
             }
-        } else if (!controller.isExiting && isAutoResuming && firstFrameStallReason == null && (!isConnected || !hasFirstVideoFrame)) {
+        } else if (!controller.isExiting && !controller.hostUpdateActive && isAutoResuming && firstFrameStallReason == null && (!isConnected || !hasFirstVideoFrame)) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -4696,7 +4802,7 @@ private fun RemoteVideoTouchStage(
                     }
                 }
             }
-        } else if (!controller.isExiting && (!isConnected || !hasFirstVideoFrame)) {
+        } else if (!controller.isExiting && !controller.hostUpdateActive && (!isConnected || !hasFirstVideoFrame)) {
             val stallReason = firstFrameStallReason?.takeIf {
                 isConnected && !hasFirstVideoFrame && !controller.authChallengeRequired
             }
@@ -4706,11 +4812,14 @@ private fun RemoteVideoTouchStage(
                     controller.authChallengeRequired -> "等待输入协助验证码"
                     stallReason != null -> stallReason
                     isConnected -> "同步桌面画面..."
-                    else -> statusText.ifBlank { "连接信令服务..." }
+                    else -> statusText.trim().ifBlank { "连接信令服务..." }
                 },
                 showReconnect = isDisconnectedOrFailed || stallReason != null,
                 awaitingSurfaceFrame = isConnected && !controller.authChallengeRequired,
                 onReconnect = onReconnect,
+                onUnlock = if (isConnected && !controller.authChallengeRequired &&
+                    (controller.captureBlockedReason.trim() == "winlogon_requires_service" || controller.hostSessionLocked)
+                ) onManualUnlock else null,
                 onExit = onExit,
             )
         }

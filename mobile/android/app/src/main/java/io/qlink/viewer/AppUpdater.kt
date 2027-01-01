@@ -79,6 +79,8 @@ sealed class ApkInstallLaunchResult {
 
 object AppUpdater {
     internal const val MANUAL_UPDATE = "更新未通过可信发布校验，已保留当前版本和数据。请从 GitHub 官方 Releases 人工核验。"
+    internal const val DEFAULT_RELEASE_ROOT_PUBKEY =
+        "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
     private const val RELEASE_ROOT_METADATA = "io.qlink.update.ROOT_PUBLIC_KEY"
     private const val MAX_UPDATE_BYTES = 8L * 1024L * 1024L * 1024L
     private const val MIN_UPDATE_BYTES = 100_000L
@@ -103,13 +105,19 @@ object AppUpdater {
     private fun String.hasHexLength(n: Int) = length == n && all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
     private fun String.hexBytes() = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
+    internal fun resolveReleaseRoot(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return if (trimmed.isEmpty()) DEFAULT_RELEASE_ROOT_PUBKEY else trimmed
+    }
+
     // The trust anchor MUST come from the signed installed APK's manifest;
     // never learn it from an update server or an untrusted download.
-    private fun embeddedReleaseRoot(context: Context): String? = runCatching {
+    private fun embeddedReleaseRoot(context: Context): String = runCatching {
         @Suppress("DEPRECATION")
-        context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+        val raw = context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
             .metaData?.getString(RELEASE_ROOT_METADATA)
-    }.getOrNull()
+        resolveReleaseRoot(raw)
+    }.getOrDefault(DEFAULT_RELEASE_ROOT_PUBKEY)
     private fun trustedCurrentVersion(context: Context): String = runCatching {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()

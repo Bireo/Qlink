@@ -196,12 +196,24 @@ internal object UpdateEvidence {
         ?.takeIf { versionPattern.matches(it) }
     fun verified(from: SessionStamp?, target: String?, returned: HostVersionReceipt?): Boolean {
         if (from == null || returned == null || returned.session == from) return false
+        if (returned.session.epoch <= 0L || returned.session.attempt <= 0L || returned.session.sid.isBlank()) return false
+        if (returned.session.epoch < from.epoch) return false
         val wanted = version(target) ?: return false
         return version(returned.version) == wanted
     }
+    fun verifiedAdvance(
+        from: SessionStamp?,
+        fromVersion: String?,
+        target: String?,
+        returned: HostVersionReceipt?,
+    ): Boolean {
+        val wanted = version(target) ?: return false
+        if (version(fromVersion) == wanted) return false
+        return verified(from, target, returned)
+    }
     fun progress(raw: String?): Float? = raw?.toFloatOrNull()?.takeIf { it.isFinite() && it in 0f..100f }
     fun canRetry(connected: Boolean, terminal: Boolean, elapsed: Long, threshold: Long): Boolean =
-        !connected && terminal && elapsed >= threshold
+        !connected && terminal && elapsed >= 0L && threshold > 0L && elapsed >= threshold
 }
 
 /** Access under the decoder queue lock. A popped frame also retains its attempt stamp:

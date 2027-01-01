@@ -127,6 +127,7 @@ async fn issue_relay_token(ws_addr: SocketAddr, session_id: &str) -> [u8; 16] {
                 probe_key: vec![0u8; 32],
                 relay_assist: false,
                 tools_only: false,
+                ..Default::default()
             },
         )))
         .await
@@ -576,6 +577,7 @@ async fn c4_gate_assist_only_bootstrap_cap_preserves_counter_on_reject_and_allow
                 probe_key: vec![0u8; 32],
                 relay_assist: false,
                 tools_only: false,
+                ..Default::default()
             },
         )))
         .await
@@ -611,6 +613,7 @@ async fn c4_gate_assist_only_bootstrap_cap_preserves_counter_on_reject_and_allow
                 probe_key: vec![0u8; 32],
                 relay_assist: true,
                 tools_only: false,
+                ..Default::default()
             },
         )))
         .await

@@ -46,7 +46,8 @@ use qlink_proto::media::{
     NackShardsDatagram,
 };
 use qlink_proto::signaling::{
-    ConnectRequest, ConnectResponse, RegisterHost, RelayGrant, SignalBody, SignalEnvelope,
+    ConnectRequest, ConnectResponse, ForceDisconnect, RegisterHost, RelayGrant, SignalBody,
+    SignalEnvelope,
 };
 use rand::RngCore;
 use std::collections::{BTreeMap, HashMap};
@@ -122,11 +123,65 @@ type ViewerSessions = Mutex<HashMap<ViewerSessionKey, ActiveViewerSessionEntry>>
 /// handover, keep at most one usable prior transport until the replacement
 /// displays a frame. Admission and control authority remain with the host app.
 #[derive(Clone, Default)]
-struct ActiveViewerSessionRegistry {
+pub struct ActiveViewerSessionRegistry {
     inner: Arc<ViewerSessions>,
 }
 
 impl ActiveViewerSessionRegistry {
+    /// Immediately evicts all active or handshaking sessions on this Host (used on Hub
+    /// `ForceDisconnect` with empty `viewer_device_id`, device unbind, logout-all, or disable).
+    pub fn evict_all(&self) -> usize {
+        let evicted: Vec<ActiveViewerSessionEntry> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        let count = evicted.len();
+        for prev in evicted {
+            if let Some(h) = prev.handshake_abort {
+                h.abort();
+            }
+            if let Some(close) = prev.close_handle {
+                close.close(b"force_disconnected_by_hub");
+            }
+            if let Some(older) = prev.prior {
+                older.close_handle.close(b"force_disconnected_by_hub");
+            }
+        }
+        count
+    }
+
+    /// Immediately evicts all active or handshaking sessions (both desktop and `tools_only`)
+    /// matching `viewer_device_id` on this Host.
+    pub fn evict_viewer(&self, viewer_device_id: &str) -> usize {
+        let canon = canonical_viewer_id(viewer_device_id);
+        let evicted: Vec<ActiveViewerSessionEntry> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for tools_only in [false, true] {
+                if let Some(prev) = guard.remove(&ViewerSessionKey {
+                    viewer_device_id: canon.clone(),
+                    tools_only,
+                }) {
+                    out.push(prev);
+                }
+            }
+            out
+        };
+        let count = evicted.len();
+        for prev in evicted {
+            if let Some(h) = prev.handshake_abort {
+                h.abort();
+            }
+            if let Some(close) = prev.close_handle {
+                close.close(b"force_disconnected_by_hub");
+            }
+            if let Some(older) = prev.prior {
+                older.close_handle.close(b"force_disconnected_by_hub");
+            }
+        }
+        count
+    }
+
     /// Direct LAN has already authenticated its replacement and can preempt immediately.
     fn evict_and_reserve(
         &self,
@@ -1689,13 +1744,19 @@ pub struct HostAgentConfig {
     pub p2p_grace: Duration,
 }
 
+#[derive(Clone, Default)]
+pub struct HostAgentCallbacks {
+    pub on_remote_power: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_force_disconnect: Option<Arc<dyn Fn(ForceDisconnect) + Send + Sync>>,
+}
+
 /// Runs the Host agent signaling loop and delivers every accepted E2EE `HostPeer` on `peer_tx`.
 pub async fn run_host_agent(
     identity: DeviceIdentity,
     cfg: HostAgentConfig,
     peer_tx: mpsc::Sender<HostPeer>,
 ) -> Result<()> {
-    run_host_agent_with_power(identity, cfg, peer_tx, None).await
+    run_host_agent_with_callbacks(identity, cfg, peer_tx, HostAgentCallbacks::default()).await
 }
 
 /// Runs the Host agent signaling loop with an optional callback for out-of-band `RemotePower`
@@ -1706,7 +1767,28 @@ pub async fn run_host_agent_with_power(
     peer_tx: mpsc::Sender<HostPeer>,
     on_remote_power: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<()> {
+    run_host_agent_with_callbacks(
+        identity,
+        cfg,
+        peer_tx,
+        HostAgentCallbacks {
+            on_remote_power,
+            on_force_disconnect: None,
+        },
+    )
+    .await
+}
+
+/// Runs the Host agent signaling loop with callbacks for out-of-band `RemotePower` and
+/// Hub-authoritative `ForceDisconnect` revocation/eviction notifications.
+pub async fn run_host_agent_with_callbacks(
+    identity: DeviceIdentity,
+    cfg: HostAgentConfig,
+    peer_tx: mpsc::Sender<HostPeer>,
+    callbacks: HostAgentCallbacks,
+) -> Result<()> {
     let session_registry = session_registry_for_host(identity.public_key_bytes());
+    let hub_control_revoked = Arc::new(AtomicBool::new(false));
     let mut attempt: u32 = 0;
     loop {
         if peer_tx.is_closed() {
@@ -1717,8 +1799,9 @@ pub async fn run_host_agent_with_power(
             &identity,
             &cfg,
             &peer_tx,
-            on_remote_power.as_ref(),
+            &callbacks,
             &session_registry,
+            &hub_control_revoked,
         )
         .await
         {
@@ -1752,8 +1835,9 @@ async fn run_host_once(
     identity: &DeviceIdentity,
     cfg: &HostAgentConfig,
     peer_tx: &mpsc::Sender<HostPeer>,
-    on_remote_power: Option<&Arc<dyn Fn(String) + Send + Sync>>,
+    callbacks: &HostAgentCallbacks,
     session_registry: &ActiveViewerSessionRegistry,
+    hub_control_revoked: &Arc<AtomicBool>,
 ) -> Result<()> {
     let (sig_tx, mut sig_rx) = connect_signaling(&cfg.hub_ws_url).await?;
 
@@ -1853,6 +1937,9 @@ async fn run_host_once(
                     if !ack.ok {
                         return Err(anyhow!("hub rejected host registration: {}", ack.error));
                     }
+                    // Reset any prior Hub revocation latch upon fresh registration; if bound with
+                    // `allow_control=false`, Hub immediately sends `AllowControlSync(false)`.
+                    hub_control_revoked.store(false, AtomicOrdering::Release);
                     // Keep the signaling reader available for connection requests and
                     // heartbeats. Lookups run concurrently inside the session gatherer.
                     stun_plan = StunPlan::registered(&cfg.hub_ws_url, &ack.stun_addr);
@@ -1888,11 +1975,58 @@ async fn run_host_once(
                         requester = %rp.requester_device_id,
                         "Received out-of-band RemotePower command from Hub signaling"
                     );
-                    if let Some(cb) = on_remote_power {
+                    if let Some(cb) = &callbacks.on_remote_power {
                         cb(action);
                     }
                 }
+                Some(SignalBody::ForceDisconnect(fd)) => {
+                    let target_viewer = fd.viewer_device_id.trim();
+                    let evicted = if target_viewer.is_empty() {
+                        let n = session_registry.evict_all();
+                        ws_relays.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        pending_grants.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        trickle_routes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        n
+                    } else {
+                        session_registry.evict_viewer(target_viewer)
+                    };
+                    if fd.revoke_control {
+                        hub_control_revoked.store(true, AtomicOrdering::Release);
+                    }
+                    tracing::warn!(
+                        reason = %fd.reason,
+                        viewer = %fd.viewer_device_id,
+                        revoke_control = fd.revoke_control,
+                        evicted,
+                        "Received ForceDisconnect from Hub signaling"
+                    );
+                    if let Some(cb) = &callbacks.on_force_disconnect {
+                        cb(fd);
+                    }
+                }
+                Some(SignalBody::AllowControlSync(sync)) => {
+                    hub_control_revoked.store(!sync.allow_control, AtomicOrdering::Release);
+                    tracing::info!(
+                        allow_control = sync.allow_control,
+                        "Synchronized Hub allow_control policy on Host"
+                    );
+                }
                 Some(SignalBody::ConnectRequest(req)) => {
+                    if hub_control_revoked.load(AtomicOrdering::Acquire) {
+                        let _ = sig_tx
+                            .send(SignalEnvelope::wrap(SignalBody::ConnectResponse(
+                                ConnectResponse {
+                                    session_id: req.session_id,
+                                    accepted: false,
+                                    error: "该设备已关闭远程控制权限".into(),
+                                    host_public_key: Vec::new(),
+                                    candidates: Vec::new(),
+                                    relay_grant: None,
+                                },
+                            )))
+                            .await;
+                        continue;
+                    }
                     // Do NOT evict prior active sessions here before `accept_peer_session` completes
                     // viewer_pubkey / self-control / probe_key validation and accepts the request!
                     let (grant_tx, grant_rx) = oneshot::channel();
@@ -5370,5 +5504,55 @@ mod relay_negotiation_tests {
             "non-tools_only LAN sessions must never disturb tools_only companion sessions"
         );
         shared_reg.unregister_if_matching(&viewer_id.device_id, true, "bulk-check");
+    }
+
+    #[tokio::test]
+    async fn active_viewer_session_registry_evict_viewer_and_evict_all() {
+        let reg = ActiveViewerSessionRegistry::default();
+        assert_eq!(reg.evict_and_reserve("view-a", false, "sa-main".into()), None);
+        assert_eq!(reg.evict_and_reserve("view-a", true, "sa-bulk".into()), None);
+        assert_eq!(reg.evict_and_reserve("view-b", false, "sb-main".into()), None);
+
+        let a_main_aborted = Arc::new(AtomicBool::new(false));
+        let a_bulk_aborted = Arc::new(AtomicBool::new(false));
+        let b_main_aborted = Arc::new(AtomicBool::new(false));
+        let spawn_marker = |flag: Arc<AtomicBool>| {
+            let (ready_tx, ready_rx) = oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                struct Mark(Arc<AtomicBool>);
+                impl Drop for Mark {
+                    fn drop(&mut self) {
+                        self.0.store(true, AtomicOrdering::SeqCst);
+                    }
+                }
+                let _m = Mark(flag);
+                let _ = ready_tx.send(());
+                std::future::pending::<()>().await;
+            });
+            (handle, ready_rx)
+        };
+        let (t_a_main, r_a_main) = spawn_marker(a_main_aborted.clone());
+        let (t_a_bulk, r_a_bulk) = spawn_marker(a_bulk_aborted.clone());
+        let (t_b_main, r_b_main) = spawn_marker(b_main_aborted.clone());
+        let _ = r_a_main.await;
+        let _ = r_a_bulk.await;
+        let _ = r_b_main.await;
+        reg.attach_handshake_abort("VIEW-A", false, "sa-main", t_a_main.abort_handle());
+        reg.attach_handshake_abort("viewa", true, "sa-bulk", t_a_bulk.abort_handle());
+        reg.attach_handshake_abort("VIEW-B", false, "sb-main", t_b_main.abort_handle());
+
+        // evict_viewer("VIEWA") evicts both main & bulk for view-a without touching view-b
+        assert_eq!(reg.evict_viewer("VIEWA"), 2);
+        let _ = t_a_main.await;
+        let _ = t_a_bulk.await;
+        assert!(a_main_aborted.load(AtomicOrdering::SeqCst));
+        assert!(a_bulk_aborted.load(AtomicOrdering::SeqCst));
+        assert!(!b_main_aborted.load(AtomicOrdering::SeqCst));
+
+        // evict_all() evicts remaining view-b
+        assert_eq!(reg.evict_all(), 1);
+        let _ = t_b_main.await;
+        assert!(b_main_aborted.load(AtomicOrdering::SeqCst));
+        assert_eq!(reg.evict_all(), 0);
     }
 }

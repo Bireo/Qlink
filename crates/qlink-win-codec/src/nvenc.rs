@@ -1416,6 +1416,13 @@ impl NvencEncoder {
         let st = unsafe { reg_fn(encoder, &mut reg) };
         if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
             let detail = Self::last_error_string_raw(fns, encoder);
+            if matches!(st, NV_ENC_ERR_DEVICE_NOT_EXIST | NV_ENC_ERR_INVALID_DEVICE) {
+                return Err(anyhow!(crate::GpuDeviceLostError {
+                    stage: "nvEncRegisterResource",
+                    hr: crate::DXGI_ERROR_DEVICE_REMOVED_HR,
+                    removed_reason: Some(crate::DXGI_ERROR_DEVICE_REMOVED_HR),
+                }));
+            }
             return Err(anyhow!(
                 "nvEncRegisterResource(fmt=0x{expected_fmt:x}) failed: {} ({st}) {detail}",
                 status_name(st)
@@ -1480,6 +1487,13 @@ impl NvencEncoder {
         if st != NV_ENC_SUCCESS {
             Self::abort_async_slot_locked(fns, encoder, sess, slot_idx);
             let detail = Self::last_error_string_raw(fns, encoder);
+            if matches!(st, NV_ENC_ERR_DEVICE_NOT_EXIST | NV_ENC_ERR_INVALID_DEVICE) {
+                return Err(anyhow!(crate::GpuDeviceLostError {
+                    stage: "nvEncLockBitstream",
+                    hr: crate::DXGI_ERROR_DEVICE_REMOVED_HR,
+                    removed_reason: Some(crate::DXGI_ERROR_DEVICE_REMOVED_HR),
+                }));
+            }
             return Err(anyhow!(
                 "nvEncLockBitstream(slot {slot_idx}) failed: {} ({st}) {detail}",
                 status_name(st)
@@ -1675,13 +1689,27 @@ impl NvencEncoder {
                 .lock()
                 .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
             let slot_idx = sess.next_slot % sess.slots.len();
-            let reg_handle = Self::get_or_register_texture_locked(
+            let reg_handle = match Self::get_or_register_texture_locked(
                 &self.fns,
                 self.encoder,
                 &mut sess,
                 tex,
                 expected_fmt,
-            )?;
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    if let Some(reason) = crate::device_removed_reason(&self.device) {
+                        if crate::is_dxgi_device_lost_hr(reason) {
+                            return Err(anyhow!(crate::GpuDeviceLostError {
+                                stage: "nvenc_register_texture",
+                                hr: reason,
+                                removed_reason: Some(reason),
+                            }));
+                        }
+                    }
+                    return Err(e);
+                }
+            };
 
             let ev_handle = if self.async_initialized {
                 let ev = sess.slots[slot_idx].event;
@@ -1697,6 +1725,15 @@ impl NvencEncoder {
             };
             let st = unsafe { map_fn(self.encoder, &mut map) };
             if st != NV_ENC_SUCCESS || map.mappedResource.is_null() {
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "nvEncMapInputResource",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 return Err(anyhow!(
                     "nvEncMapInputResource failed: {} ({st})",
                     status_name(st)
@@ -1756,6 +1793,22 @@ impl NvencEncoder {
                 unsafe {
                     let _ = unmap_fn(self.encoder, mapped_ptr);
                 }
+                if matches!(st, NV_ENC_ERR_DEVICE_NOT_EXIST | NV_ENC_ERR_INVALID_DEVICE) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "nvEncEncodePicture",
+                        hr: crate::DXGI_ERROR_DEVICE_REMOVED_HR,
+                        removed_reason: Some(crate::DXGI_ERROR_DEVICE_REMOVED_HR),
+                    }));
+                }
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "nvEncEncodePicture",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
                 return Err(anyhow!(
                     "nvEncEncodePicture failed: {} ({st}) {detail}",
                     status_name(st)
@@ -1774,20 +1827,45 @@ impl NvencEncoder {
         };
 
         if ev_raw != 0 {
-            confirm_slot_event(HANDLE(ev_raw as *mut c_void), 2000)?;
+            if let Err(e) = confirm_slot_event(HANDLE(ev_raw as *mut c_void), 2000) {
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "nvenc_confirm_slot_event",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
+                return Err(e);
+            }
         }
 
         let mut sess = self
             .session
             .lock()
             .map_err(|_| anyhow!("NVENC session mutex poisoned"))?;
-        let (_, pkts) = Self::finish_async_slot_locked(
+        let (_, pkts) = match Self::finish_async_slot_locked(
             &self.fns,
             self.encoder,
             self.codec,
             &mut sess,
             slot_idx,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "nvenc_finish_async_slot",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
+                return Err(e);
+            }
+        };
         Ok(pkts)
     }
 }
@@ -1944,13 +2022,27 @@ impl VideoEncoder for NvencEncoder {
             .find(|&idx| !sess.slots[idx].in_flight)
             .ok_or_else(|| anyhow!("no free NVENC async slot available"))?;
 
-        let reg_handle = Self::get_or_register_texture_locked(
+        let reg_handle = match Self::get_or_register_texture_locked(
             &self.fns,
             self.encoder,
             &mut sess,
             nv12_tex,
             expected_fmt,
-        )?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(reason) = crate::device_removed_reason(&self.device) {
+                    if crate::is_dxgi_device_lost_hr(reason) {
+                        return Err(anyhow!(crate::GpuDeviceLostError {
+                            stage: "nvenc_async_register_texture",
+                            hr: reason,
+                            removed_reason: Some(reason),
+                        }));
+                    }
+                }
+                return Err(e);
+            }
+        };
         let ev = sess.slots[slot_idx].event;
         unsafe { ResetEvent(ev) }.map_err(|e| anyhow!("NVENC completion event reset failed: {e}"))?;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
@@ -1960,6 +2052,15 @@ impl VideoEncoder for NvencEncoder {
         };
         let st = unsafe { map_fn(self.encoder, &mut map) };
         if st != NV_ENC_SUCCESS || map.mappedResource.is_null() {
+            if let Some(reason) = crate::device_removed_reason(&self.device) {
+                if crate::is_dxgi_device_lost_hr(reason) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "nvEncMapInputResource(async)",
+                        hr: reason,
+                        removed_reason: Some(reason),
+                    }));
+                }
+            }
             return Err(anyhow!(
                 "nvEncMapInputResource failed: {} ({st})",
                 status_name(st)
@@ -2021,6 +2122,22 @@ impl VideoEncoder for NvencEncoder {
             let detail = Self::last_error_string_raw(&self.fns, self.encoder);
             unsafe {
                 let _ = unmap_fn(self.encoder, mapped_ptr);
+            }
+            if matches!(st, NV_ENC_ERR_DEVICE_NOT_EXIST | NV_ENC_ERR_INVALID_DEVICE) {
+                return Err(anyhow!(crate::GpuDeviceLostError {
+                    stage: "nvEncEncodePicture(async)",
+                    hr: crate::DXGI_ERROR_DEVICE_REMOVED_HR,
+                    removed_reason: Some(crate::DXGI_ERROR_DEVICE_REMOVED_HR),
+                }));
+            }
+            if let Some(reason) = crate::device_removed_reason(&self.device) {
+                if crate::is_dxgi_device_lost_hr(reason) {
+                    return Err(anyhow!(crate::GpuDeviceLostError {
+                        stage: "nvEncEncodePicture(async)",
+                        hr: reason,
+                        removed_reason: Some(reason),
+                    }));
+                }
             }
             return Err(anyhow!(
                 "nvEncEncodePicture(async slot {slot_idx}) failed: {} ({st}) {detail}",
@@ -3090,6 +3207,9 @@ impl VideoEncoder for OptIn4StripController {
         let pkts = match self.encoder.encode_d3d11_texture(nv12_tex, force_idr) {
             Ok(p) => p,
             Err(e) => {
+                if e.downcast_ref::<crate::GpuDeviceLostError>().is_some() {
+                    return Err(e);
+                }
                 self.trigger_fallback(&format!("4-strip encode_d3d11_texture error: {e}"));
                 return self.encoder.encode_d3d11_texture(nv12_tex, true);
             }
@@ -3152,6 +3272,9 @@ impl VideoEncoder for OptIn4StripController {
             }
             Ok(AsyncSubmitOutcome::NeedMoreInput) => Ok(AsyncSubmitOutcome::NeedMoreInput),
             Err(e) => {
+                if e.downcast_ref::<crate::GpuDeviceLostError>().is_some() {
+                    return Err(e);
+                }
                 self.trigger_fallback(&format!("4-strip submit_d3d11_async error: {e}"));
                 self.encoder.submit_d3d11_async(nv12_tex, true, user_tag)
             }
@@ -5055,5 +5178,17 @@ mod tests {
             let drained = enc.drain_async_outputs().expect("drain async ROI");
             assert!(!drained.is_empty() || !enc.supports_async_encode());
         }
+    }
+
+    #[test]
+    fn nvenc_tdr_device_lost_error_is_classified_as_recoverable() {
+        let err = anyhow!(crate::GpuDeviceLostError {
+            stage: "nvEncEncodePicture",
+            hr: crate::DXGI_ERROR_DEVICE_REMOVED_HR,
+            removed_reason: Some(crate::DXGI_ERROR_DEVICE_RESET_HR),
+        });
+        let typed = err.downcast_ref::<crate::GpuDeviceLostError>().unwrap();
+        assert_eq!(typed.stage, "nvEncEncodePicture");
+        assert!(crate::is_dxgi_device_lost_hr(typed.removed_reason.unwrap()));
     }
 }

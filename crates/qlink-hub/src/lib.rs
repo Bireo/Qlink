@@ -475,12 +475,14 @@ impl ShardedRelayMap {
 
 const PENDING_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_SESSIONS: usize = 1024;
+const MAX_CONNECT_REPLAY_ENTRIES: usize = 20_000;
 const QR_TTL_MS: u64 = 120_000;
 
 struct PendingSession {
     viewer_tx: mpsc::Sender<WsOutFrame>,
     host_tx: mpsc::Sender<WsOutFrame>,
     target_device_id: String,
+    viewer_device_id: String,
     viewer_grant: RelayGrant,
     host_grant: RelayGrant,
     created_at: Instant,
@@ -515,6 +517,7 @@ impl PendingSession {
 #[derive(Clone)]
 struct WsRelayTunnel {
     target_device_id: String,
+    viewer_device_id: String,
     viewer_tx: mpsc::Sender<WsOutFrame>,
     host_tx: mpsc::Sender<WsOutFrame>,
     last_active_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -938,6 +941,7 @@ pub struct HubState {
     control_nudges: RwLock<HashMap<String, Vec<ControlNudgeItem>>>,
     nudge_cooldowns: RwLock<HashMap<(String, String), u64>>,
     power_cooldowns: RwLock<HashMap<String, u64>>,
+    connect_req_replays: RwLock<HashMap<(String, String), u64>>,
     qr_sessions: RwLock<HashMap<String, QrSession>>,
     otp_store: Arc<OtpStore>,
     otp_gateways: Arc<OtpGatewayConfig>,
@@ -1381,6 +1385,7 @@ pub async fn start_hub_with_accounts(
         control_nudges: RwLock::new(HashMap::new()),
         nudge_cooldowns: RwLock::new(HashMap::new()),
         power_cooldowns: RwLock::new(HashMap::new()),
+        connect_req_replays: RwLock::new(HashMap::new()),
         qr_sessions: RwLock::new(HashMap::new()),
         otp_store: Arc::new(OtpStore::new()),
         otp_gateways: Arc::new(OtpGatewayConfig::from_env()),
@@ -1481,6 +1486,12 @@ pub async fn start_hub_with_accounts(
                 .write()
                 .await
                 .retain(|_, &mut ts| now_ms.saturating_sub(ts) < CONTROL_NUDGE_COOLDOWN_MS);
+            let now_secs = now_ms / 1000;
+            cleanup_state
+                .connect_req_replays
+                .write()
+                .await
+                .retain(|_, &mut seen| now_secs.saturating_sub(seen) <= 300);
             cleanup_state.accounts.prune_login_failures();
             // M-26: Prune connect telemetry JSONL files older than 14 days.
             if let Some(ref dir) = cleanup_state.telemetry.log_dir {
@@ -1829,6 +1840,154 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))
 }
 
+fn extract_device_id_header(state: &HubState, headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-qlink-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)?;
+    Some(state.accounts.resolve_device_id(raw))
+}
+
+async fn push_allow_control_sync_to_online_host(
+    state: &HubState,
+    host_device_id: &str,
+    allow_control: bool,
+) -> bool {
+    let canonical_host = state.accounts.resolve_device_id(host_device_id);
+    let host_tx = {
+        let hosts = state.hosts.read().await;
+        hosts.get(&canonical_host).map(|h| h.tx.clone())
+    };
+    let Some(tx) = host_tx else {
+        return false;
+    };
+    let env = SignalEnvelope::wrap(SignalBody::AllowControlSync(
+        qlink_proto::signaling::AllowControlSync {
+            allow_control,
+            ts_unix: now_unix_ms() / 1000,
+        },
+    ));
+    tx.try_send(WsOutFrame::Signal(env)).is_ok()
+}
+
+async fn push_force_disconnect_to_online_host(
+    state: &HubState,
+    host_device_id: &str,
+    viewer_device_id: &str,
+    reason: &str,
+    revoke_control: bool,
+) -> bool {
+    let canonical_host = state.accounts.resolve_device_id(host_device_id);
+    let canonical_viewer = if viewer_device_id.trim().is_empty() {
+        String::new()
+    } else {
+        state.accounts.resolve_device_id(viewer_device_id)
+    };
+    let ts_unix = now_unix_ms() / 1000;
+    let host_tx = {
+        let hosts = state.hosts.read().await;
+        hosts.get(&canonical_host).map(|h| h.tx.clone())
+    };
+    let mut sent = false;
+    if let Some(tx) = host_tx {
+        let env = SignalEnvelope::wrap(SignalBody::ForceDisconnect(
+            qlink_proto::signaling::ForceDisconnect {
+                reason: reason.to_string(),
+                target_device_id: canonical_host.clone(),
+                viewer_device_id: canonical_viewer.clone(),
+                revoke_control,
+                ts_unix,
+            },
+        ));
+        sent = tx.try_send(WsOutFrame::Signal(env)).is_ok();
+    }
+
+    if canonical_viewer.is_empty() {
+        state.control_leases.write().await.remove(&canonical_host);
+        state.control_nudges.write().await.remove(&canonical_host);
+    } else {
+        let mut leases = state.control_leases.write().await;
+        if leases
+            .get(&canonical_host)
+            .is_some_and(|l| l.controller_device_id == canonical_viewer)
+        {
+            leases.remove(&canonical_host);
+        }
+    }
+
+    let mut removed_tokens: Vec<[u8; 16]> = Vec::new();
+    {
+        let mut pending = state.pending_sessions.write().await;
+        pending.retain(|_, s| {
+            let match_host = s.target_device_id == canonical_host;
+            let match_viewer =
+                canonical_viewer.is_empty() || s.viewer_device_id == canonical_viewer;
+            if match_host && match_viewer {
+                if let Ok(tok) = <[u8; 16]>::try_from(s.viewer_grant.session_token.as_slice()) {
+                    removed_tokens.push(tok);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for tok in removed_tokens {
+        state.relay_sessions.remove(&tok);
+    }
+    {
+        let mut tunnels = state.ws_relay_tunnels.write().await;
+        tunnels.retain(|_, t| {
+            !(t.target_device_id == canonical_host
+                && (canonical_viewer.is_empty() || t.viewer_device_id == canonical_viewer))
+        });
+    }
+    sent
+}
+
+async fn evict_device_everywhere(
+    state: &HubState,
+    device_id: &str,
+    reason: &str,
+    revoke_control: bool,
+) {
+    let canonical = state.accounts.resolve_device_id(device_id);
+    if canonical.is_empty() {
+        return;
+    }
+    let _ = push_force_disconnect_to_online_host(state, &canonical, "", reason, revoke_control).await;
+
+    let mut controlled_targets: Vec<String> = Vec::new();
+    {
+        let leases = state.control_leases.read().await;
+        for (target, lease) in leases.iter() {
+            if lease.controller_device_id == canonical && !controlled_targets.contains(target) {
+                controlled_targets.push(target.clone());
+            }
+        }
+    }
+    {
+        let pending = state.pending_sessions.read().await;
+        for s in pending.values() {
+            if s.viewer_device_id == canonical && !controlled_targets.contains(&s.target_device_id) {
+                controlled_targets.push(s.target_device_id.clone());
+            }
+        }
+    }
+    {
+        let tunnels = state.ws_relay_tunnels.read().await;
+        for t in tunnels.values() {
+            if t.viewer_device_id == canonical && !controlled_targets.contains(&t.target_device_id) {
+                controlled_targets.push(t.target_device_id.clone());
+            }
+        }
+    }
+    for target in controlled_targets {
+        let _ = push_force_disconnect_to_online_host(state, &target, &canonical, reason, false).await;
+    }
+}
+
 fn require_account(state: &HubState, headers: &HeaderMap) -> Result<AccountPublic, (StatusCode, Json<serde_json::Value>)> {
     let token = extract_bearer(headers).ok_or_else(|| {
         (
@@ -2045,6 +2204,7 @@ struct LoginCodeReq {
 
 async fn login_code_handler(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginCodeReq>,
 ) -> impl IntoResponse {
     let preferred = OtpChannel::parse(req.channel.as_deref());
@@ -2072,11 +2232,13 @@ async fn login_code_handler(
             Json(serde_json::json!({ "error": e.to_string() })),
         );
     }
-    match state.accounts.ensure_account_for_otp_with_totp(
+    let dev_id = extract_device_id_header(&state, &headers);
+    match state.accounts.ensure_account_for_otp_with_totp_and_device(
         &target.normalized,
         target.channel == OtpChannel::Email,
         target.plain_phone.as_deref(),
         req.totp_code.as_deref(),
+        dev_id.as_deref(),
     ) {
         Ok((token, user)) => {
             state.otp_store.revoke(&target.normalized, OtpPurpose::Login);
@@ -2356,6 +2518,7 @@ struct QrStatusQuery {
 
 async fn qr_status_handler(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
     Query(q): Query<QrStatusQuery>,
 ) -> impl IntoResponse {
     let now_ms = now_unix_ms();
@@ -2375,7 +2538,11 @@ async fn qr_status_handler(
     if sess.status == "confirmed" {
         if let Some(uid) = sess.account_id.as_deref() {
             qrs.remove(&q.qr_id);
-            if let Some((token, user)) = state.accounts.issue_token_for_account_id(uid) {
+            let dev_id = extract_device_id_header(&state, &headers);
+            if let Some((token, user)) = state
+                .accounts
+                .issue_token_for_account_id_with_device(uid, dev_id.as_deref())
+            {
                 return (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -2525,10 +2692,13 @@ async fn login_handler(
     if let Err(err) = check_captcha_gate(&state, ip, "/api/auth/login", &headers, false) {
         return err;
     }
-    match state
-        .accounts
-        .login_with_totp(&req.username, &req.password, req.totp_code.as_deref())
-    {
+    let dev_id = extract_device_id_header(&state, &headers);
+    match state.accounts.login_with_totp_and_device(
+        &req.username,
+        &req.password,
+        req.totp_code.as_deref(),
+        dev_id.as_deref(),
+    ) {
         Ok((token, user)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "token": token, "user": user })),
@@ -2564,8 +2734,21 @@ async fn revoke_session_handler(
     let Some(user) = extract_bearer(&headers).and_then(|t| state.accounts.verify_token(t)) else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录或登录已过期" })));
     };
-    match state.accounts.revoke_session(&user.id, &sid) {
-        Ok(revoked) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "revoked": revoked }))),
+    match state.accounts.revoke_session_with_info(&user.id, &sid) {
+        Ok((revoked, bound_device_id)) => {
+            if revoked {
+                if let Some(did) = bound_device_id.as_deref().filter(|s| !s.is_empty()) {
+                    evict_device_everywhere(&state, did, "session_revoked", false).await;
+                } else {
+                    let owned = state.accounts.devices_for_account(&user.id);
+                    for d in owned {
+                        evict_device_everywhere(&state, &d.device_id, "session_revoked", false)
+                            .await;
+                    }
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "revoked": revoked })))
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
     }
 }
@@ -2653,7 +2836,11 @@ async fn refresh_token_handler(
             Json(serde_json::json!({ "error": "未登录或登录已过期" })),
         );
     };
-    match state.accounts.refresh_token(token) {
+    let dev_id = extract_device_id_header(&state, &headers);
+    match state
+        .accounts
+        .refresh_token_with_device(token, dev_id.as_deref())
+    {
         Some((new_token, user)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "token": new_token, "user": user })),
@@ -2800,12 +2987,19 @@ async fn delete_account_handler(
     match state.accounts.delete_account(&user.id) {
         Ok(removed_devices) => {
             if !owned_ids.is_empty() {
-                let mut leases = state.control_leases.write().await;
-                let mut tunnels = state.ws_relay_tunnels.write().await;
                 for did in &owned_ids {
-                    leases.remove(did);
-                    tunnels.retain(|_, t| t.target_device_id != *did);
+                    evict_device_everywhere(&state, did, "account_deleted", true).await;
                 }
+                let mut leases = state.control_leases.write().await;
+                leases.retain(|k, v| {
+                    !owned_ids.contains(k) && !owned_ids.contains(&v.controller_device_id)
+                });
+                drop(leases);
+                let mut tunnels = state.ws_relay_tunnels.write().await;
+                tunnels.retain(|_, t| {
+                    !owned_ids.contains(&t.target_device_id)
+                        && !owned_ids.contains(&t.viewer_device_id)
+                });
             }
             (
                 StatusCode::OK,
@@ -2976,6 +3170,8 @@ async fn bind_device_handler(
                     .await
                     .insert(dev.device_id.clone(), now_unix_ms());
             }
+            let _ = push_allow_control_sync_to_online_host(&state, &dev.device_id, dev.allow_control)
+                .await;
             (StatusCode::OK, Json(serde_json::json!({ "device": dev })))
         }
         Err(e) => (
@@ -3110,8 +3306,19 @@ async fn logout_all_handler(
         Ok(u) => u,
         Err(err) => return err,
     };
+    let owned_ids: Vec<String> = state
+        .accounts
+        .devices_for_account(&user.id)
+        .into_iter()
+        .map(|d| d.device_id)
+        .collect();
     match state.accounts.logout_all(&user.id) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+        Ok(()) => {
+            for did in &owned_ids {
+                evict_device_everywhere(&state, did, "logout_all", false).await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3149,7 +3356,21 @@ async fn update_device_handler(
         req.mac_address,
         req.is_favorite,
     ) {
-        Ok(dev) => (StatusCode::OK, Json(serde_json::json!({ "device": dev }))),
+        Ok(dev) => {
+            if req.allow_control == Some(false) {
+                let _ = push_force_disconnect_to_online_host(
+                    &state,
+                    &dev.device_id,
+                    "",
+                    "control_disabled",
+                    true,
+                )
+                .await;
+            } else if req.allow_control == Some(true) {
+                let _ = push_allow_control_sync_to_online_host(&state, &dev.device_id, true).await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "device": dev })))
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -3169,6 +3390,7 @@ async fn unbind_device_handler(
     match state.accounts.unbind_device(&user.id, &device_id) {
         Ok((removed, canonical_id)) => {
             if removed {
+                evict_device_everywhere(&state, &canonical_id, "device_unbound", true).await;
                 state.control_leases.write().await.retain(|k, v| {
                     k != &canonical_id && v.controller_device_id != canonical_id
                 });
@@ -3430,12 +3652,14 @@ async fn control_session_handler(
         }
         leases.remove(&target_id);
         drop(leases);
-        state.control_nudges.write().await.remove(&target_id);
-        state
-            .ws_relay_tunnels
-            .write()
-            .await
-            .retain(|_, t| t.target_device_id != target_id);
+        let _ = push_force_disconnect_to_online_host(
+            &state,
+            &target_id,
+            "",
+            "force_disconnect",
+            false,
+        )
+        .await;
         return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "in_control": false, "nudges": [] })));
     }
 
@@ -4237,8 +4461,9 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     os = %reg.os_name,
                     "Host registered online"
                 );
-                registered_device_id = Some(reg.device_id.clone());
-                state
+                let registered_id = reg.device_id.clone();
+                registered_device_id = Some(registered_id.clone());
+                let bound_allow_control = state
                     .accounts
                     .touch_device_online(&reg.device_id, &reg.hostname, &reg.os_name);
                 state.hosts.write().await.insert(
@@ -4261,6 +4486,14 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         }),
                     )))
                     .await;
+                if bound_allow_control == Some(false) {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::AllowControlSync(qlink_proto::signaling::AllowControlSync {
+                            allow_control: false,
+                            ts_unix: now,
+                        }),
+                    )));
+                }
             }
             SignalBody::ConnectRequest(mut req) => {
                 if req.protocol_version < qlink_proto::control::MIN_SUPPORTED_PROTOCOL_VERSION {
@@ -4280,6 +4513,81 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                     || req.session_id.is_empty() || req.session_id.len() > 128
                     || req.probe_key.len() != 32 || req.candidates.len() > 64
                 {
+                    continue;
+                }
+                // Verify ConnectRequest Ed25519 PoP against the RAW wire `target_device_id`
+                // BEFORE `resolve_device_id` normalizes 9-digit `short_id` or formatting.
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if !req.viewer_signature.is_empty() {
+                    if !valid_registration_time(req.timestamp_unix, now_secs) {
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "ConnectRequest timestamp expired".into(),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
+                    let canonical_msg = qlink_net::signaling::canonical_connect_request_message(
+                        &req.session_id,
+                        &req.target_device_id,
+                        &req.viewer_device_id,
+                        req.timestamp_unix,
+                        &req.probe_key,
+                    );
+                    if !verify_ed25519(
+                        &req.viewer_public_key,
+                        canonical_msg.as_bytes(),
+                        &req.viewer_signature,
+                    ) {
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "invalid ConnectRequest Ed25519 signature".into(),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
+                    let replay_key = (req.viewer_device_id.clone(), req.session_id.clone());
+                    let mut replays = state.connect_req_replays.write().await;
+                    replays.retain(|_, seen| now_secs.saturating_sub(*seen) <= 300);
+                    if replays.contains_key(&replay_key) {
+                        drop(replays);
+                        let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                            SignalBody::ConnectResponse(ConnectResponse {
+                                session_id: req.session_id,
+                                accepted: false,
+                                error: "duplicate or replayed ConnectRequest".into(),
+                                ..Default::default()
+                            }),
+                        )));
+                        continue;
+                    }
+                    if replays.len() >= MAX_CONNECT_REPLAY_ENTRIES {
+                        let mut entries: Vec<_> =
+                            replays.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                        entries.sort_by_key(|(_, v)| *v);
+                        for (k, _) in entries.into_iter().take(MAX_CONNECT_REPLAY_ENTRIES / 2) {
+                            replays.remove(&k);
+                        }
+                    }
+                    replays.insert(replay_key, now_secs);
+                } else if state.security.config.require_signature {
+                    let _ = tx.try_send(WsOutFrame::Signal(SignalEnvelope::wrap(
+                        SignalBody::ConnectResponse(ConnectResponse {
+                            session_id: req.session_id,
+                            accepted: false,
+                            error: "UPGRADE_REQUIRED: ConnectRequest signature required".into(),
+                            ..Default::default()
+                        }),
+                    )));
                     continue;
                 }
                 req.target_device_id = state.accounts.resolve_device_id(&req.target_device_id);
@@ -4519,6 +4827,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         viewer_tx: tx.clone(),
                         host_tx: host.tx.clone(),
                         target_device_id: req.target_device_id.clone(),
+                        viewer_device_id: req.viewer_device_id.clone(),
                         viewer_grant,
                         host_grant,
                         created_at: now,
@@ -4551,6 +4860,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                 s.viewer_grant.clone(),
                                 s.host_grant.clone(),
                                 s.target_device_id.clone(),
+                                s.viewer_device_id.clone(),
                             );
                             if !resp.accepted {
                                 pending.remove(&resp.session_id);
@@ -4563,7 +4873,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                         None
                     }
                 };
-                if let Some((viewer_tx, mut viewer_grant, mut host_grant, target_device_id)) = session {
+                if let Some((viewer_tx, mut viewer_grant, mut host_grant, target_device_id, viewer_device_id)) = session {
                     let allow_pure_relay =
                         state.accounts.allow_pure_relay() && !viewer_grant.session_token.is_empty();
                     if !state.accounts.allow_cf_relay() {
@@ -4593,6 +4903,7 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<HubState>, _ws_permit: W
                                     resp.session_id.clone(),
                                     WsRelayTunnel {
                                         target_device_id,
+                                        viewer_device_id,
                                         viewer_tx: viewer_tx.clone(),
                                         host_tx: tx.clone(),
                                         last_active_ms: Arc::new(
@@ -5464,6 +5775,7 @@ mod relay_c4_tests {
                 probe_key: vec![0u8; 32],
                 relay_assist: false,
                 tools_only: false,
+                ..Default::default()
             })))
             .await
             .unwrap();
@@ -5562,6 +5874,7 @@ mod relay_c4_tests {
                 probe_key: vec![0u8; 32],
                 relay_assist: false,
                 tools_only: false,
+                ..Default::default()
             })))
             .await
             .unwrap();

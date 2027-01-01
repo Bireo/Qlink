@@ -998,6 +998,7 @@ mod tests {
             control_nudges: tokio::sync::RwLock::new(HashMap::new()),
             nudge_cooldowns: tokio::sync::RwLock::new(HashMap::new()),
             power_cooldowns: tokio::sync::RwLock::new(HashMap::new()),
+            connect_req_replays: tokio::sync::RwLock::new(HashMap::new()),
             qr_sessions: tokio::sync::RwLock::new(HashMap::new()),
             otp_store: Arc::new(OtpStore::new()),
             otp_gateways: Arc::new(OtpGatewayConfig::default()),

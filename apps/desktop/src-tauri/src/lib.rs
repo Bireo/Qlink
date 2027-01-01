@@ -85,13 +85,6 @@ const MAIN_WINDOW_TITLE: &str = if IS_LAB_CHANNEL {
 } else {
     "Qlink\0"
 };
-const UPDATES_DIR_NAME: &str = if IS_LAB_CHANNEL {
-    "QlinkLabUpdates"
-} else if IS_DEV_CHANNEL {
-    "QlinkDevUpdates"
-} else {
-    "QlinkUpdates"
-};
 
 fn dev_logs_dir() -> PathBuf {
     directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
@@ -6444,7 +6437,9 @@ fn authorize_pending_desktop_update(
     Ok((proof, task.cancelled))
 }
 
-fn desktop_update_staging_dir() -> PathBuf { rollback_updates_dir().join("incoming") }
+fn desktop_update_staging_dir() -> Result<PathBuf, String> {
+    Ok(rollback_updates_dir()?.join("incoming"))
+}
 
 fn sha256_reader(mut file: impl std::io::Read) -> Result<String, String> {
     use sha2::{Digest, Sha256};
@@ -6482,9 +6477,12 @@ async fn download_update_file(
     use qlink_net::update_trust::MANUAL_UPDATE;
     let (proof, cancel) = authorize_pending_desktop_update(&state, &file_name)?;
     if expected_size.is_some_and(|n| n != proof.size) { return Err(MANUAL_UPDATE.into()); }
-    let dir = desktop_update_staging_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    let dir = desktop_update_staging_dir()?;
+    ensure_hardened_rollback_dir(&dir)?;
     let target = dir.join(&proof.file_name);
+    if is_reparse_point(&target) {
+        return Err(MANUAL_UPDATE.into());
+    }
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         {
@@ -6753,23 +6751,271 @@ async fn cancel_updater_and_restore_main(
 }
 
 
-fn rollback_updates_dir() -> PathBuf {
-    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-        if !local_app.is_empty() {
-            return PathBuf::from(local_app).join(APP_DIR_NAME).join("updates");
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_path: &Path) -> bool {
+    false
+}
+
+fn has_reparse_ancestor(path: &Path) -> bool {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(anc) {
+            return true;
         }
     }
-    directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME)
-        .map(|p| p.data_local_dir().join("updates"))
-        .unwrap_or_else(|| std::env::temp_dir().join(UPDATES_DIR_NAME))
+    false
 }
 
-fn rollback_backup_root_dir() -> PathBuf {
-    rollback_updates_dir().join("backup")
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String, String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("无法获取当前用户进程令牌".into());
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return Err("无法查询当前用户 SID 长度".into());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) != 0;
+        let _ = CloseHandle(token);
+        if !ok {
+            return Err("无法读取当前用户 SID".into());
+        }
+        let tu = &*(buf.as_ptr().cast::<TokenUser>());
+        let mut wide_sid: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(tu.user.sid, &mut wide_sid) == 0 || wide_sid.is_null() {
+            return Err("无法转换当前用户 SID".into());
+        }
+        let mut len = 0usize;
+        while *wide_sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
+        let _ = LocalFree(wide_sid.cast());
+        if sid_str.trim().is_empty() {
+            return Err("当前用户 SID 为空".into());
+        }
+        Ok(sid_str)
+    }
 }
 
-fn rollback_slot_path() -> PathBuf {
-    rollback_updates_dir().join("rollback-slot.json")
+#[cfg(windows)]
+fn harden_user_local_dir_dacl(dir: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *const c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            pdacl: *mut c_void,
+            psacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    if !dir.is_dir() || has_reparse_ancestor(dir) {
+        return Err(format!("拒绝在非目录或重解析点上应用更新目录 DACL: {}", dir.display()));
+    }
+    let user_sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
+    let sddl_w = win_to_wide_null(&sddl);
+    let mut path_w = win_to_wide_null(&dir.to_string_lossy());
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err("无法构建用户更新目录安全描述符".into());
+        }
+        let mut present = 0i32;
+        let mut p_dacl: *mut c_void = std::ptr::null_mut();
+        let mut defaulted = 0i32;
+        let ok = GetSecurityDescriptorDacl(sd, &mut present, &mut p_dacl, &mut defaulted) != 0
+            && present != 0
+            && !p_dacl.is_null()
+            && SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                p_dacl,
+                std::ptr::null_mut(),
+            ) == 0;
+        let _ = LocalFree(sd);
+        if !ok {
+            return Err(format!("设置更新目录 DACL 失败: {}", dir.display()));
+        }
+
+        let empty_w = win_to_wide_null("D:");
+        let mut empty_sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            empty_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut empty_sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !empty_sd.is_null()
+        {
+            let mut ep = 0i32;
+            let mut ed: *mut c_void = std::ptr::null_mut();
+            let mut edef = 0i32;
+            if GetSecurityDescriptorDacl(empty_sd, &mut ep, &mut ed, &mut edef) != 0
+                && ep != 0
+                && !ed.is_null()
+            {
+                let mut stack = vec![dir.to_path_buf()];
+                while let Some(curr) = stack.pop() {
+                    if let Ok(entries) = std::fs::read_dir(&curr) {
+                        for entry in entries.flatten() {
+                            let child = entry.path();
+                            if is_reparse_point(&child) {
+                                continue;
+                            }
+                            let mut child_w = win_to_wide_null(&child.to_string_lossy());
+                            let _ = SetNamedSecurityInfoW(
+                                child_w.as_mut_ptr(),
+                                SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                ed,
+                                std::ptr::null_mut(),
+                            );
+                            if child.is_dir() {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = LocalFree(empty_sd);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_hardened_rollback_dir(dir: &Path) -> Result<(), String> {
+    if has_reparse_ancestor(dir) {
+        return Err(format!("回滚/更新目录或其父路径包含符号链接或重解析点: {}", dir.display()));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建回滚/更新目录失败: {e}"))?;
+    if is_reparse_point(dir) {
+        return Err(format!("回滚/更新目录为重解析点，已拒绝: {}", dir.display()));
+    }
+    #[cfg(windows)]
+    harden_user_local_dir_dacl(dir)?;
+    Ok(())
+}
+
+fn resolve_rollback_updates_dir_from(
+    local_app: Option<std::ffi::OsString>,
+    project_local_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(local_app) = local_app {
+        if !local_app.is_empty() {
+            return Ok(PathBuf::from(local_app).join(APP_DIR_NAME).join("updates"));
+        }
+    }
+    if let Some(dir) = project_local_dir {
+        return Ok(dir.join("updates"));
+    }
+    Err("无法解析受信任的用户本地更新目录 (LOCALAPPDATA 缺失)".into())
+}
+
+fn rollback_updates_dir() -> Result<PathBuf, String> {
+    let project_local =
+        directories::ProjectDirs::from("io", "qlink", APP_DIR_NAME).map(|p| p.data_local_dir().to_path_buf());
+    resolve_rollback_updates_dir_from(std::env::var_os("LOCALAPPDATA"), project_local)
+}
+
+fn rollback_backup_root_dir() -> Result<PathBuf, String> {
+    Ok(rollback_updates_dir()?.join("backup"))
+}
+
+fn rollback_slot_path() -> Result<PathBuf, String> {
+    Ok(rollback_updates_dir()?.join("rollback-slot.json"))
 }
 
 fn strip_win_verbatim_prefix(p: &Path) -> PathBuf {
@@ -6837,26 +7083,73 @@ fn system_powershell_for_rollback() -> Result<PathBuf, String> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&wide[..n])).join(r"WindowsPowerShell\v1.0\powershell.exe"))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "commercial-authenticode"))]
 const ROLLBACK_PUBLISHER_CHECK: &str = "$a=Get-AuthenticodeSignature -LiteralPath $env:QLINK_RB_SRC; $b=Get-AuthenticodeSignature -LiteralPath $env:QLINK_RB_DST; if ($a.Status -ne 'Valid' -or $b.Status -ne 'Valid' -or !$a.SignerCertificate -or !$b.SignerCertificate -or [Convert]::ToBase64String($a.SignerCertificate.RawData) -ne [Convert]::ToBase64String($b.SignerCertificate.RawData)) { exit 1 };";
 
 #[cfg(windows)]
 fn verify_rollback_publisher(current: &Path, backup: &Path) -> Result<(), String> {
     qlink_net::update_trust::verify_signed_windows_image(current)?;
     qlink_net::update_trust::verify_signed_windows_image(backup)?;
-    // Require the same publisher certificate as the running installed app;
-    // a different OS-trusted publisher is not an approved rollback target.
-    let script = format!("$ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} exit 0");
-    let status = Command::new(system_powershell_for_rollback()?).creation_flags(CREATE_NO_WINDOW)
-        .env("QLINK_RB_SRC", strip_win_verbatim_prefix(backup)).env("QLINK_RB_DST", strip_win_verbatim_prefix(current))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
-        .map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?;
-    if status.success() { Ok(()) } else { Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()) }
+    #[cfg(feature = "commercial-authenticode")]
+    {
+        // Require the same publisher certificate as the running installed app;
+        // a different OS-trusted publisher is not an approved rollback target.
+        let script = format!("$ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} exit 0");
+        let status = Command::new(system_powershell_for_rollback()?).creation_flags(CREATE_NO_WINDOW)
+            .env("QLINK_RB_SRC", strip_win_verbatim_prefix(backup)).env("QLINK_RB_DST", strip_win_verbatim_prefix(current))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
+            .map_err(|_| qlink_net::update_trust::MANUAL_UPDATE.to_string())?;
+        if status.success() { Ok(()) } else { Err(qlink_net::update_trust::MANUAL_UPDATE.to_string()) }
+    }
+    #[cfg(not(feature = "commercial-authenticode"))]
+    {
+        Ok(())
+    }
+}
+
+fn valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+fn build_rollback_powershell_script(pid: u32) -> String {
+    #[cfg(feature = "commercial-authenticode")]
+    {
+        format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
+             $ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} \
+             if ((Get-FileHash -LiteralPath $env:QLINK_RB_SRC -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) {{ exit 1 }}; \
+             $stage=$env:QLINK_RB_DST+'.qlink-rollback-'+[Guid]::NewGuid().ToString('N'); \
+             Copy-Item -LiteralPath $env:QLINK_RB_SRC -Destination $stage; \
+             if (((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) -or ((Get-AuthenticodeSignature -LiteralPath $stage).Status -ne 'Valid')) {{ Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue; exit 1 }}; \
+             [IO.File]::Replace($stage,$env:QLINK_RB_DST,$null); \
+             Remove-Item -LiteralPath $env:QLINK_RB_SLOT -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath $env:QLINK_RB_DST"
+        )
+    }
+    #[cfg(not(feature = "commercial-authenticode"))]
+    {
+        format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
+             $ErrorActionPreference='Stop'; \
+             if ((Get-FileHash -LiteralPath $env:QLINK_RB_SRC -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) {{ exit 1 }}; \
+             $stage=$env:QLINK_RB_DST+'.qlink-rollback-'+[Guid]::NewGuid().ToString('N'); \
+             Copy-Item -LiteralPath $env:QLINK_RB_SRC -Destination $stage; \
+             if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) {{ Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue; exit 1 }}; \
+             [IO.File]::Replace($stage,$env:QLINK_RB_DST,$null); \
+             Remove-Item -LiteralPath $env:QLINK_RB_SLOT -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath $env:QLINK_RB_DST"
+        )
+    }
 }
 
 #[tauri::command]
 fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
+    let slot_path = rollback_slot_path()?;
+    if has_reparse_ancestor(&slot_path) {
+        return Err("回滚元数据路径包含符号链接/重解析点，已拒绝执行".into());
+    }
     let slot = get_rollback_slot().ok_or_else(|| "当前没有可回滚的备份版本".to_string())?;
     let backup = slot
         .get("backup_exe")
@@ -6875,12 +7168,25 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("previous")
         .to_string();
+    let target_hash = slot
+        .get("target_sha256")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !valid_sha256_hex(target_hash) {
+        return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
+    }
     let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let backup_root = rollback_backup_root_dir()?;
+    ensure_hardened_rollback_dir(&backup_root)?;
     let (canon_backup, canon_prev) =
-        validate_rollback_paths(backup, prev_exe, &current_exe, &rollback_backup_root_dir())?;
+        validate_rollback_paths(backup, prev_exe, &current_exe, &backup_root)?;
+    if is_reparse_point(&canon_backup) || is_reparse_point(&canon_prev) {
+        return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
+    }
 
-    let backup_hash = slot.get("backup_sha256").and_then(|v| v.as_str()).unwrap_or("");
-    if backup_hash.len() != 64 || !backup_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    let backup_hash = slot.get("backup_sha256").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    if !valid_sha256_hex(backup_hash)
         || !std::fs::File::open(&canon_backup).ok().and_then(|f| sha256_reader(f).ok()).is_some_and(|actual| actual.eq_ignore_ascii_case(backup_hash)) {
         return Err(qlink_net::update_trust::MANUAL_UPDATE.to_string());
     }
@@ -6896,18 +7202,7 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
         // All paths are passed exclusively via environment variables (zero string interpolation)
         // to eliminate ASCII and Unicode quote PowerShell injection.
         let pid = std::process::id();
-        let slot_path = rollback_slot_path();
-        let ps = format!(
-            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; \
-             $ErrorActionPreference='Stop'; {ROLLBACK_PUBLISHER_CHECK} \
-             if ((Get-FileHash -LiteralPath $env:QLINK_RB_SRC -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) {{ exit 1 }}; \
-             $stage=$env:QLINK_RB_DST+'.qlink-rollback-'+[Guid]::NewGuid().ToString('N'); \
-             Copy-Item -LiteralPath $env:QLINK_RB_SRC -Destination $stage; \
-             if (((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $env:QLINK_RB_SHA) -or ((Get-AuthenticodeSignature -LiteralPath $stage).Status -ne 'Valid')) {{ Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue; exit 1 }}; \
-             [IO.File]::Replace($stage,$env:QLINK_RB_DST,$null); \
-             Remove-Item -LiteralPath $env:QLINK_RB_SLOT -Force -ErrorAction SilentlyContinue; \
-             Start-Process -FilePath $env:QLINK_RB_DST"
-        );
+        let ps = build_rollback_powershell_script(pid);
         let mut cmd = Command::new(system_powershell_for_rollback()?);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .env("QLINK_RB_SRC", strip_win_verbatim_prefix(&canon_backup))
@@ -6931,13 +7226,21 @@ fn rollback_to_previous_version(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 fn get_rollback_slot() -> Option<serde_json::Value> {
-    let path = rollback_slot_path();
+    let path = rollback_slot_path().ok()?;
+    if has_reparse_ancestor(&path) || !path.is_file() {
+        return None;
+    }
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 fn reconcile_rollback_slot_on_startup() {
-    let path = rollback_slot_path();
+    let Ok(path) = rollback_slot_path() else {
+        return;
+    };
+    if has_reparse_ancestor(&path) {
+        return;
+    }
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return;
     };
@@ -6976,37 +7279,54 @@ fn commit_and_launch_update(
     // The immutable native task carries the signed minimum/version/digest.
     // Legacy arguments are informational only; they cannot supply a different trust root.
     let _ = (manifest_min_version, manifest_sig_hex);
-    let target = desktop_update_staging_dir().join(&file_name);
+    let staging_dir = desktop_update_staging_dir()?;
+    ensure_hardened_rollback_dir(&staging_dir)?;
+    let target = staging_dir.join(&file_name);
+    if is_reparse_point(&target) {
+        return Err(MANUAL_UPDATE.to_string());
+    }
     let _installer_guard = hold_verified_desktop_installer(&target, &proof)?;
     update_trust::verify_signed_windows_image(&target)?;
     let actual_sha = proof.sha256.clone();
     if cancel.load(Ordering::Acquire) { return Err(MANUAL_UPDATE.to_string()); }
-    // Record real A/B rollback slot + backup current binary inside user-local updates dir
+    // Record real A/B rollback slot + backup current binary inside DACL-hardened user-local updates dir
     // (`%LOCALAPPDATA%\<APP_DIR_NAME>\updates`) rather than shared `%TEMP%`.
-    if let Ok(exe_path) = std::env::current_exe() {
-        let backup_dir = rollback_backup_root_dir().join(env!("CARGO_PKG_VERSION"));
-        let _ = std::fs::create_dir_all(&backup_dir);
-        let backup_exe = backup_dir.join("Qlink.exe");
-        let backup_ok = std::fs::copy(&exe_path, &backup_exe).is_ok();
-        let backup_sha256 = if backup_ok { std::fs::File::open(&backup_exe).ok().and_then(|f| sha256_reader(f).ok()).unwrap_or_default() } else { String::new() };
-        let rollback_meta = rollback_slot_path();
-        if let Some(parent) = rollback_meta.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(
-            &rollback_meta,
-            serde_json::json!({
-                "previous_exe": exe_path.to_string_lossy(),
-                "backup_exe": if backup_ok { backup_exe.to_string_lossy().to_string() } else { String::new() },
-                "previous_version": APP_VERSION,
-                "backup_sha256": backup_sha256,
-                "target_version": proof.version.to_string(),
-                "target_installer": file_name,
-                "target_sha256": actual_sha,
-            })
-            .to_string(),
-        );
+    let exe_path = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let updates_dir = rollback_updates_dir()?;
+    ensure_hardened_rollback_dir(&updates_dir)?;
+    let backup_root = rollback_backup_root_dir()?;
+    ensure_hardened_rollback_dir(&backup_root)?;
+    let backup_dir = backup_root.join(env!("CARGO_PKG_VERSION"));
+    ensure_hardened_rollback_dir(&backup_dir)?;
+    let backup_exe = backup_dir.join("Qlink.exe");
+    if is_reparse_point(&backup_exe) {
+        return Err("回滚备份路径为重解析点，已拒绝执行".into());
     }
+    std::fs::copy(&exe_path, &backup_exe).map_err(|e| format!("创建回滚备份失败: {e}"))?;
+    let backup_file = std::fs::File::open(&backup_exe).map_err(|e| format!("读取回滚备份失败: {e}"))?;
+    let backup_sha256 = sha256_reader(backup_file)?;
+    if !valid_sha256_hex(&backup_sha256) || !valid_sha256_hex(&actual_sha) {
+        return Err(MANUAL_UPDATE.to_string());
+    }
+    let rollback_meta = rollback_slot_path()?;
+    if is_reparse_point(&rollback_meta) {
+        return Err("回滚元数据文件为重解析点，已拒绝执行".into());
+    }
+    std::fs::write(
+        &rollback_meta,
+        serde_json::json!({
+            "previous_exe": exe_path.to_string_lossy(),
+            "backup_exe": backup_exe.to_string_lossy(),
+            "previous_version": APP_VERSION,
+            "backup_sha256": backup_sha256,
+            "target_version": proof.version.to_string(),
+            "target_installer": file_name,
+            "target_sha256": actual_sha,
+        })
+        .to_string(),
+    )
+    .map_err(|e| format!("写入回滚元数据失败: {e}"))?;
+    ensure_hardened_rollback_dir(&updates_dir)?;
 
     // Stop helper daemons & viewer windows so unified installer can overwrite cleanly without file locks
     state.host_desired.store(false, Ordering::Release);
@@ -7923,12 +8243,47 @@ mod red_team_tests {
 
         // Confirm rollback-slot.json is stored under LOCALAPPDATA (not %TEMP%) when LOCALAPPDATA is set.
         if std::env::var_os("LOCALAPPDATA").is_some() {
-            let slot_p = rollback_slot_path();
+            let slot_p = rollback_slot_path().expect("rollback_slot_path must resolve");
             assert!(!slot_p.starts_with(std::env::temp_dir()));
             assert!(slot_p.ends_with(Path::new("updates").join("rollback-slot.json")));
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_updates_dir_fails_closed_without_localappdata_and_validates_sha_and_feature_gate() {
+        assert!(resolve_rollback_updates_dir_from(None, None).is_err());
+        assert!(resolve_rollback_updates_dir_from(Some(std::ffi::OsString::new()), None).is_err());
+        let local_root = PathBuf::from(r"C:\Users\Alice\AppData\Local");
+        let resolved =
+            resolve_rollback_updates_dir_from(Some(local_root.as_os_str().to_os_string()), None)
+                .unwrap();
+        assert_eq!(resolved, local_root.join(APP_DIR_NAME).join("updates"));
+        assert!(!resolved.starts_with(std::env::temp_dir()));
+
+        assert!(valid_sha256_hex(&"a".repeat(64)));
+        assert!(!valid_sha256_hex(""));
+        assert!(!valid_sha256_hex(&"z".repeat(64)));
+
+        #[cfg(windows)]
+        {
+            let ps = build_rollback_powershell_script(1234);
+            assert!(ps.contains("Get-FileHash"));
+            assert!(ps.contains("[IO.File]::Replace"));
+            assert_eq!(
+                ps.contains("Get-AuthenticodeSignature"),
+                cfg!(feature = "commercial-authenticode")
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let d = std::env::temp_dir().join(format!("qlink-desktop-dacl-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            ensure_hardened_rollback_dir(&d).unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

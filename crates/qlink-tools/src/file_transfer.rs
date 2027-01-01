@@ -477,6 +477,9 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
                     });
                 let _ = std::fs::create_dir_all(&base);
                 let mut safe_rel = PathBuf::new();
+                if trimmed.contains('\0') || has_windows_drive_prefix(trimmed) {
+                    return Err(anyhow!("relative upload drive prefix or NUL rejected"));
+                }
                 for seg in trimmed.split(['\\', '/']) {
                     match seg {
                         "" | "." => {}
@@ -485,7 +488,12 @@ pub fn resolve_host_path(requested: &str, file_root: Option<&Path>) -> Result<Pa
                                 return Err(anyhow!("relative upload path traversal rejected"));
                             }
                         }
-                        s => safe_rel.push(s),
+                        s => {
+                            if has_windows_drive_prefix(s) {
+                                return Err(anyhow!("relative upload drive prefix rejected"));
+                            }
+                            safe_rel.push(s);
+                        }
                     }
                 }
                 if safe_rel.as_os_str().is_empty() {
@@ -3112,5 +3120,28 @@ mod tests {
         {
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn resolve_upload_dest_rejects_drive_prefix_and_traversal_in_relative_and_alias_paths() {
+        assert!(resolve_host_path("C:escape.bin", None).is_err());
+        assert!(resolve_host_path("DESKTOP/C:escape.bin", None).is_err());
+        assert!(resolve_host_path("DESKTOP/../escape.bin", None).is_err());
+        assert!(resolve_host_path("../escape.bin", None).is_err());
+        assert!(resolve_host_path("foo\0bar.bin", None).is_err());
+        assert!(resolve_host_path(".", None).is_err());
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("qlink-upload-scope-{uniq}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let ok = resolve_host_path("sub/test.txt", Some(&root))
+            .expect("scoped relative upload should succeed");
+        assert_eq!(ok, root.join("sub").join("test.txt"));
+        assert!(resolve_host_path("C:escape.bin", Some(&root)).is_err());
+        assert!(resolve_host_path("../../etc/passwd", Some(&root)).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

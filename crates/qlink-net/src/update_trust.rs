@@ -12,6 +12,8 @@ pub const UPDATE_MANIFEST_URL: &str =
     "https://github.com/Bireo/Qlink/releases/latest/download/update-manifest.json";
 pub const MIN_UPDATE_BYTES: u64 = 100_000;
 pub const MAX_UPDATE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const DEFAULT_RELEASE_ROOT_PUBKEY: &str =
+    "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseChannel { Prod, Dev }
@@ -30,8 +32,25 @@ pub struct VerifiedUpdate {
 /// Only an authenticated build can provision this public trust anchor. A
 /// process environment variable, a just-downloaded key, or an absent key
 /// must never bootstrap authorization.
+/// Trims `QLINK_UPDATE_ROOT_PUBKEY` if set at compile time, falling back to
+/// `DEFAULT_RELEASE_ROOT_PUBKEY` on `None` or empty string, while preserving
+/// non-empty malformed overrides so validation fails closed.
 pub const fn embedded_release_root() -> Option<&'static str> {
-    option_env!("QLINK_UPDATE_ROOT_PUBKEY")
+    resolve_release_root_override(option_env!("QLINK_UPDATE_ROOT_PUBKEY"))
+}
+
+pub const fn resolve_release_root_override(raw: Option<&'static str>) -> Option<&'static str> {
+    match raw {
+        Some(v) => {
+            let trimmed = v.trim_ascii();
+            if trimmed.is_empty() {
+                Some(DEFAULT_RELEASE_ROOT_PUBKEY)
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => Some(DEFAULT_RELEASE_ROOT_PUBKEY),
+    }
 }
 
 /// Strict supported Qlink versions: x.y.z, or x.y.z-dev[positive build].
@@ -155,13 +174,60 @@ pub fn check_release_bytes(proof: &VerifiedUpdate, size: u64, sha256: &str) -> R
     Ok(())
 }
 
-/// In addition to the publisher-pinned manifest hash, an executable must
-/// satisfy the operating system Authenticode trust policy.
+/// Verify the downloaded or backed-up Windows executable before launch.
+///
+/// When `commercial-authenticode` is enabled, full OS `WinVerifyTrust` Authenticode
+/// chain verification is enforced. When disabled (default for self-signed / unsigned
+/// builds), we verify it is a regular non-reparse PE file (`MZ` magic + valid size bounds)
+/// opened with `FILE_SHARE_READ` (`share_mode(1)`) to prevent TOCTOU swaps, relying on
+/// the mandatory Ed25519 manifest signature + exact size + SHA-256 checks.
 pub fn verify_signed_windows_image(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        use std::os::windows::ffi::OsStrExt;
+        use std::io::Read;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let meta = std::fs::symlink_metadata(path).map_err(|_| MANUAL_UPDATE.to_string())?;
+        if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(MANUAL_UPDATE.to_string());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .map_err(|_| MANUAL_UPDATE.to_string())?;
+        let file_meta = file.metadata().map_err(|_| MANUAL_UPDATE.to_string())?;
+        let size = file_meta.len();
+        if !(MIN_UPDATE_BYTES..=MAX_UPDATE_BYTES).contains(&size) {
+            return Err(MANUAL_UPDATE.to_string());
+        }
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic).map_err(|_| MANUAL_UPDATE.to_string())?;
+        if &magic != b"MZ" {
+            return Err(MANUAL_UPDATE.to_string());
+        }
+
+        #[cfg(feature = "commercial-authenticode")]
+        {
+            return verify_windows_authenticode(path);
+        }
+        #[cfg(not(feature = "commercial-authenticode"))]
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(MANUAL_UPDATE.to_string())
+    }
+}
+
+#[cfg(all(windows, feature = "commercial-authenticode"))]
+fn verify_windows_authenticode(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
 
         #[repr(C)]
         struct Guid {
@@ -257,12 +323,6 @@ pub fn verify_signed_windows_image(path: &std::path::Path) -> Result<(), String>
             "安装包 Windows Authenticode 数字签名校验失败 (0x{:08X})，已拒绝执行",
             status as u32
         ))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err(MANUAL_UPDATE.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -338,6 +398,54 @@ mod tests {
             source_url: "https://github.com/Bireo/Qlink/releases/download/v2.4.0-dev2/Qlink-Dev_2.4.0-dev2_x64-setup.exe",
             sha256: &sha, size:123456, signature_hex:&dev_sig, release_root_hex:Some(&root) }).unwrap();
         assert_eq!(dev.version, "2.4.0-dev2");
+    }
+
+    #[test]
+    fn embedded_release_root_trims_falls_back_on_empty_and_preserves_malformed() {
+        let embedded = embedded_release_root().expect("default root must be embedded");
+        assert!(hex_len(embedded, 64));
+        assert_eq!(resolve_release_root_override(None), Some(DEFAULT_RELEASE_ROOT_PUBKEY));
+        assert_eq!(resolve_release_root_override(Some("")), Some(DEFAULT_RELEASE_ROOT_PUBKEY));
+        assert_eq!(resolve_release_root_override(Some("   \t\n")), Some(DEFAULT_RELEASE_ROOT_PUBKEY));
+        let custom = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            resolve_release_root_override(Some("  0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ")),
+            Some(custom)
+        );
+        let malformed = resolve_release_root_override(Some("not-hex"));
+        assert_eq!(malformed, Some("not-hex"));
+        let (_root, sig, sha) = signed_fixture();
+        let mut p = proof("not-hex", &sig, &sha);
+        p.release_root_hex = malformed;
+        assert!(authorize_release(p).is_err());
+    }
+
+    #[cfg(all(windows, not(feature = "commercial-authenticode")))]
+    #[test]
+    fn unsigned_pe_gate_validates_mz_size_and_regular_file() {
+        let dir = std::env::temp_dir().join(format!("qlink-pe-gate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.exe");
+        let mut bytes = vec![0u8; MIN_UPDATE_BYTES as usize];
+        bytes[..2].copy_from_slice(b"MZ");
+        std::fs::write(&good, &bytes).unwrap();
+        assert!(verify_signed_windows_image(&good).is_ok());
+
+        let bad_magic = dir.join("bad_magic.exe");
+        let mut bad_bytes = vec![0u8; MIN_UPDATE_BYTES as usize];
+        bad_bytes[..2].copy_from_slice(b"PK");
+        std::fs::write(&bad_magic, &bad_bytes).unwrap();
+        assert!(verify_signed_windows_image(&bad_magic).is_err());
+
+        let tiny = dir.join("tiny.exe");
+        std::fs::write(&tiny, b"MZtiny").unwrap();
+        assert!(verify_signed_windows_image(&tiny).is_err());
+
+        assert!(verify_signed_windows_image(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

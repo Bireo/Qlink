@@ -223,6 +223,7 @@ async fn s6_qlk047_500_devices_wallpaper_reconnect_and_udp_relay_health_p99() {
                 probe_key: vec![],
                 relay_assist: false,
                 tools_only: false,
+                ..Default::default()
             },
         )))
         .await

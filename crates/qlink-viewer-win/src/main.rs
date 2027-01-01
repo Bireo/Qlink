@@ -1927,6 +1927,7 @@ async fn main() -> Result<()> {
     let mut capture_failure: Option<&'static str> = None;
     let mut current_host_version = String::new();
     let mut frames = 0u64;
+    let mut last_video_frame_at: Option<Instant> = None;
     let mut dropped_frames = 0u64;
     let mut last_frame_id: Option<u32> = None;
     let mut fec_frames = 0u64;
@@ -3565,6 +3566,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 last_frame_id = Some(frame.frame_id);
+                last_video_frame_at = Some(Instant::now());
                 frames += 1;
                 let flen = frame.data.len() as u64;
                 bytes += flen;
@@ -3615,7 +3617,17 @@ async fn main() -> Result<()> {
                         .unwrap_or_default();
                     #[cfg(windows)]
                     {
-                        display_observed = display_observed && gui.as_ref().is_some_and(|w| w.has_active_presenter());
+                        let fresh = decode_session::display_observation_fresh(
+                            gui.as_ref().is_some_and(|w| w.has_active_presenter()),
+                            last_video_frame_at.map(|t| t.elapsed()),
+                            Duration::from_millis(1500),
+                        );
+                        if display_observed && !fresh {
+                            if let Ok(mut lt) = session_latency.lock() {
+                                lt.reset_display_observation();
+                            }
+                        }
+                        display_observed = display_observed && fresh;
                     }
                     let decoded_in_window = decoded_frames_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
                     let rx_fps = frames as f64 / secs;
@@ -3839,6 +3851,9 @@ async fn main() -> Result<()> {
         reconnect_attempts += 1;
         #[cfg(windows)]
         if let Some(ref w) = gui {
+            if let Ok(mut lt) = session_latency.lock() {
+                lt.reset_display_observation();
+            }
             w.set_video_epoch(0);
                                 w.clear_frame_for_reconnect(format!("网络切换或连接中断，正在自动重连 ({reconnect_attempts}/6)..."));
         }

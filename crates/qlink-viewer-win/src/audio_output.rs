@@ -243,3 +243,63 @@ impl Stream {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_enabled_and_publish_gate_on_live_epoch_and_mute() {
+        let live_epoch = Arc::new(AtomicU64::new(7));
+        let muted = Arc::new(AtomicBool::new(false));
+        let receipt = Arc::new(Mutex::new(None));
+        let output = Output {
+            live_epoch: live_epoch.clone(),
+            muted: muted.clone(),
+            clock: Arc::new(SessionClock::new()),
+            receipt: receipt.clone(),
+            render_ref: None,
+        };
+
+        assert!(!output.enabled(6));
+        assert!(output.enabled(7));
+
+        // Stale epoch receipt must be rejected.
+        output.publish(Some(AudioClockReceipt {
+            epoch: 6,
+            pts_us: 10_000,
+            wall_us: 20_000,
+        }));
+        assert!(receipt.lock().unwrap().is_none());
+
+        // Matching live epoch publishes cleanly.
+        output.publish(Some(AudioClockReceipt {
+            epoch: 7,
+            pts_us: 30_000,
+            wall_us: 40_000,
+        }));
+        assert_eq!(receipt.lock().unwrap().unwrap().pts_us, 30_000);
+
+        // Muting rejects/clears receipt publication.
+        muted.store(true, Ordering::Release);
+        assert!(!output.enabled(7));
+        output.publish(Some(AudioClockReceipt {
+            epoch: 7,
+            pts_us: 50_000,
+            wall_us: 60_000,
+        }));
+        assert!(receipt.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_discard_clears_reference_and_resampler_state() {
+        let (_tx, rx) = mpsc::channel(4);
+        let mut stream = Stream::new(3, rx);
+        stream.reference.len = 120;
+        stream.activity.observe();
+        assert!(stream.activity.is_active());
+        stream.discard();
+        assert_eq!(stream.reference.len, 0);
+        assert!(!stream.activity.is_active());
+    }
+}

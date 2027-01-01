@@ -373,6 +373,7 @@ struct TransportCommandLane {
     latency: Option<Arc<Mutex<qlink_media::telemetry::SegmentedLatencyTracker>>>,
     local_drops: Option<Arc<std::sync::atomic::AtomicU32>>,
     active: Arc<std::sync::atomic::AtomicBool>,
+    display_invalidated: Arc<std::sync::atomic::AtomicBool>,
     cmd_tx: mpsc::Sender<OutboundCmd>,
     motion: Arc<MotionCoalescer>,
     pending_challenge: Arc<Mutex<Option<PendingAuthChallenge>>>,
@@ -396,6 +397,7 @@ impl TransportCommandLane {
             diagnostics: None,
             latency: None, local_drops: None,
             active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            display_invalidated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cmd_tx,
             motion: Arc::new(MotionCoalescer::default()),
             pending_challenge: Arc::new(Mutex::new(None)),
@@ -450,6 +452,52 @@ impl SessionCommandMailbox {
     fn set_quality(&self, intent: qlink_proto::control::QualityIntent) {
         self.quality.send_replace(Some(intent));
     }
+}
+
+fn resolve_mobile_rendered_fps(
+    rendered_observed: bool,
+    display_invalidated: bool,
+    media_stalled: bool,
+    displayed_rate: u32,
+) -> Option<u32> {
+    if rendered_observed && !display_invalidated && !media_stalled {
+        Some(displayed_rate)
+    } else {
+        None
+    }
+}
+
+fn should_retry_mobile_dial(
+    reconnect_attempts: u32,
+    retryable: bool,
+    user_disconnected: bool,
+) -> bool {
+    reconnect_attempts < 5 && retryable && !user_disconnected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_auto_escalate_first_frame_stall(
+    first_frame_received: bool,
+    connected_elapsed: Duration,
+    auth_pending: bool,
+    auth_rejected: bool,
+    capture_blocked: bool,
+    video_paused: bool,
+    force_relay: bool,
+    route_is_relay: bool,
+    relay_allowed: bool,
+    reconnect_attempts: u32,
+) -> bool {
+    !first_frame_received
+        && connected_elapsed >= Duration::from_secs(8)
+        && !auth_pending
+        && !auth_rejected
+        && !capture_blocked
+        && !video_paused
+        && !force_relay
+        && !route_is_relay
+        && relay_allowed
+        && reconnect_attempts < 5
 }
 
 type AutoTestOwner = Arc<Mutex<Option<(u64, u64)>>>;
@@ -519,6 +567,70 @@ fn stale_transport_cannot_cancel_new_autotest_owner() {
     drop(current);
     assert!(!running.load(std::sync::atomic::Ordering::Acquire));
     assert!(owner.lock().unwrap().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn stale_mobile_rendered_fps_and_dial_escalation_rules() {
+    assert_eq!(resolve_mobile_rendered_fps(true, false, false, 90), Some(90));
+    assert_eq!(resolve_mobile_rendered_fps(true, true, false, 90), None);
+    assert_eq!(resolve_mobile_rendered_fps(true, false, true, 90), None);
+    assert_eq!(resolve_mobile_rendered_fps(false, false, false, 0), None);
+
+    assert!(should_retry_mobile_dial(0, true, false));
+    assert!(should_retry_mobile_dial(4, true, false));
+    assert!(!should_retry_mobile_dial(5, true, false));
+    assert!(!should_retry_mobile_dial(0, false, false));
+    assert!(!should_retry_mobile_dial(0, true, true));
+
+    assert!(!should_auto_escalate_first_frame_stall(
+        false,
+        Duration::from_secs(4),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+    ));
+    assert!(should_auto_escalate_first_frame_stall(
+        false,
+        Duration::from_secs(8),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+    ));
+    assert!(!should_auto_escalate_first_frame_stall(
+        true,
+        Duration::from_secs(5),
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+    ));
+    assert!(!should_auto_escalate_first_frame_stall(
+        false,
+        Duration::from_secs(5),
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+    ));
 }
 
 #[cfg(test)]
@@ -1874,6 +1986,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
         let mut connect_deadline = request_started + VIEWER_CONNECT_BUDGET;
         let mut previous_user_wait = Duration::ZERO;
         let mut last_route_label: &str = "";
+        let relay_policy_allowed = || {
+            (allow_pure_relay && task_allow_pure_relay.load(std::sync::atomic::Ordering::Acquire))
+                || task_allow_cf_relay.load(std::sync::atomic::Ordering::Acquire)
+        };
         let emit_lifecycle = |phase: &str, transport: u64, sid: Option<&str>| {
             if task_connection_epoch.load(std::sync::atomic::Ordering::Acquire) == connection_epoch {
                 emit_event_json(&task_event_cb, &serde_json::json!({
@@ -1975,6 +2091,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     // previous path. Keep the user's deadline and retry budget.
                     emit_lifecycle("closed", transport_attempt, None);
                     reconnect_attempts += 1;
+                    if task_cellular.load(std::sync::atomic::Ordering::Acquire)
+                        && relay_policy_allowed()
+                        && reconnect_attempts >= 1
+                    {
+                        task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     continue;
                 }
             };
@@ -1985,13 +2107,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     // Exponential backoff across up to 5 attempts so Android/iOS Wi-Fi<->5G
                     // interface transitions have time to acquire IP/DNS without burning retries in 0.5s!
                     const BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
-                    if reconnect_attempts > 0
-                        && reconnect_attempts < 5
-                        && viewer_connect_failure_retryable(&e)
-                        && !user_disconnected.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        let idx = (reconnect_attempts as usize).saturating_sub(1).min(BACKOFF_MS.len() - 1);
+                    if should_retry_mobile_dial(
+                        reconnect_attempts,
+                        viewer_connect_failure_retryable(&e),
+                        user_disconnected.load(std::sync::atomic::Ordering::Acquire),
+                    ) {
+                        let idx = (reconnect_attempts as usize).min(BACKOFF_MS.len() - 1);
                         reconnect_attempts += 1;
+                        if task_cellular.load(std::sync::atomic::Ordering::Acquire)
+                            && relay_policy_allowed()
+                        {
+                            task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         let wake = tokio::time::Instant::now() + Duration::from_millis(BACKOFF_MS[idx]);
                         if wake < connect_deadline {
                             tokio::select! {
@@ -2069,6 +2196,8 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let task_motion = lane.motion.clone();
             let task_pending_ch = lane.pending_challenge.clone();
             let tx_lane_active = lane.active.clone();
+            let task_display_invalidated = lane.display_invalidated.clone();
+            let tx_display_invalidated = task_display_invalidated.clone();
             let tx_mic_generation = lane.mic_generation.clone();
             let mut quality_rx = task_mailbox.quality.subscribe();
             task_mailbox.install(lane);
@@ -2345,6 +2474,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                         tx_session.set_bgp_assist_opt_in(false);
                                     }
                                     if trimmed.eq_ignore_ascii_case("video:pause") || trimmed.eq_ignore_ascii_case("video:resume") {
+                                        tx_display_invalidated.store(true, std::sync::atomic::Ordering::Release);
                                         tx_startup.set_video_paused(
                                             trimmed.eq_ignore_ascii_case("video:pause"), tokio::time::Instant::now(),
                                         );
@@ -2899,6 +3029,26 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 last_stall_idr_at = Instant::now();
                                 let _ = task_cmd_tx.try_send(OutboundCmd::RequestIdr);
                             }
+                            if should_auto_escalate_first_frame_stall(
+                                first_frame_at.is_some(),
+                                connected_at.elapsed(),
+                                auth_pending,
+                                auth_rejected,
+                                capture_blocked,
+                                progress.video_paused,
+                                force_relay,
+                                session.current_route_live().is_relay(),
+                                relay_allowed(),
+                                reconnect_attempts,
+                            ) {
+                                tracing::warn!(
+                                    elapsed_ms = connected_at.elapsed().as_millis() as u64,
+                                    route = ?session.current_route_live(),
+                                    "First video frame stalled on direct route; escalating to startup relay retry"
+                                );
+                                startup_relay_retry = true;
+                                break;
+                            }
                             let raw_kbps = (bytes as f32 * 8.0) / (secs * 1000.0);
                             // Smooth 500ms bucket metrics with EMA so single 200KB IDRs don't create false ±3 Mbps HUD spikes.
                             if hud_ema_fps <= 0.01 {
@@ -3012,7 +3162,25 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 };
                                 coord.update_delta_rtt(est_bw, kbps_u32, f64::from(rtt_ms), Instant::now());
                             }
-                            rendered_observed |= nm.frame_rates.displayed > 0;
+                            let display_invalidated =
+                                task_display_invalidated.swap(false, std::sync::atomic::Ordering::AcqRel);
+                            let media_stalled = progress.video_paused
+                                || handover_since.is_some()
+                                || last_frame_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
+                            if display_invalidated || media_stalled {
+                                rendered_observed = false;
+                                if let Ok(mut lt) = session.latency_tracker().lock() {
+                                    lt.reset_display_observation();
+                                }
+                            } else {
+                                rendered_observed |= nm.frame_rates.displayed > 0;
+                            }
+                            let resolved_rendered_fps = resolve_mobile_rendered_fps(
+                                rendered_observed,
+                                display_invalidated,
+                                media_stalled,
+                                nm.frame_rates.displayed,
+                            );
                             let queue_snapshot = video_rx.snapshot();
                             let snap_payload = serde_json::json!({
                                 "type": "telemetry_ex",
@@ -3038,7 +3206,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 "rx_fps": nm.rx_fps,
                                 "decoded_fps": nm.frame_rates.decoded,
                                 "submitted_fps": nm.frame_rates.submitted,
-                                "rendered_fps": rendered_observed.then_some(nm.frame_rates.displayed),
+                                "rendered_fps": resolved_rendered_fps,
                                 "merged_outputs": nm.frame_rates.merged,
                                 "kbps": kbps,
                                 "loss_pct": loss_pct,
@@ -3228,7 +3396,12 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             let progress = startup.snapshot();
             let ended = tokio::time::Instant::now();
             previous_user_wait += progress.waiting(ended);
+            let is_handover =
+                handover_since.is_some() || close_reason_str.contains("network handover fast reconnect");
             connect_deadline = progress.next_deadline(ended, reconnect_attempts);
+            if progress.ready.is_some() && is_handover {
+                connect_deadline = connect_deadline.max(ended + VIEWER_CONNECT_BUDGET);
+            }
             reconnect_attempts += 1;
             if startup_relay_retry {
                 // No fresh deadline, no new user request, no duplicate backoff.
@@ -3236,7 +3409,13 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
                 continue;
             }
-            if handover_since.is_some() || close_reason_str.contains("network handover fast reconnect") {
+            if is_handover {
+                if task_cellular.load(std::sync::atomic::Ordering::Acquire)
+                    && relay_allowed()
+                    && reconnect_attempts >= 1
+                {
+                    task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
+                }
                 continue;
             }
             const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
@@ -7485,6 +7664,9 @@ pub unsafe extern "C" fn qlink_client_record_output_for_transport(
     let Some(client) = client.as_ref() else { return; };
     if matches!(event, startup::EXPECT_OUTPUT | startup::SURFACE_READY | startup::LAYER_SUBMITTED) {
         with_scoped_transport(client, connection_epoch, transport_attempt, |lane| {
+            if matches!(event, startup::EXPECT_OUTPUT | startup::SURFACE_READY) {
+                lane.display_invalidated.store(true, std::sync::atomic::Ordering::Release);
+            }
             lane.startup.feedback(event, tokio::time::Instant::now());
         });
         return;

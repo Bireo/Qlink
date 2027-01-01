@@ -1242,4 +1242,25 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn vram_ring_healthy_device_reports_no_removed_reason_and_publishes_cleanly() -> Result<()> {
+        crate::mf_h264::ensure_mf_started()?;
+        let gpu = GpuConverter::new_bt709(320, 180, 320, 180, None)?;
+        assert_eq!(crate::device_removed_reason(gpu.device()), None);
+        let ring = VramInputRing::new(gpu.device(), 320, 180)?;
+        let seed = vec![0x33u8; 320 * 180 * 4];
+        ring.publish_bgra_cpu_seed(
+            &seed,
+            320 * 4,
+            CapturedSlotMeta {
+                capture_started: Instant::now(),
+                cap_delta_10us: 5,
+                extra_flags: 0,
+                ..Default::default()
+            },
+        )?;
+        assert!(ring.has_published_frame());
+        Ok(())
+    }
 }

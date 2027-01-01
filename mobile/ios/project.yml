@@ -23,6 +23,7 @@ targets:
         CFBundleShortVersionString: "2.3.2"
         CFBundleVersion: "23200"
         QlinkFullVersion: "2.3.2"
+        QlinkUpdateRootPublicKey: "$(QLINK_UPDATE_ROOT_PUBKEY)"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -72,6 +73,7 @@ targets:
         OTHER_LDFLAGS: "-lresolv"
         ENABLE_BITCODE: NO
         CODE_SIGN_STYLE: Automatic
+        QLINK_UPDATE_ROOT_PUBKEY: "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
   QlinkDev:
     type: application
     platform: iOS
@@ -89,6 +91,7 @@ targets:
         CFBundleShortVersionString: "2.3.2"
         CFBundleVersion: "23200"
         QlinkFullVersion: "2.3.2-dev"
+        QlinkUpdateRootPublicKey: "$(QLINK_UPDATE_ROOT_PUBKEY)"
         LSRequiresIPhoneOS: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
@@ -139,6 +142,7 @@ targets:
         OTHER_SWIFT_FLAGS: "-DQLINK_DEV_CHANNEL"
         ENABLE_BITCODE: NO
         CODE_SIGN_STYLE: Automatic
+        QLINK_UPDATE_ROOT_PUBKEY: "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
   QlinkMac:
     type: application
     platform: macOS
@@ -159,6 +163,7 @@ targets:
         CFBundleDisplayName: "Qlink"
         CFBundleShortVersionString: "2.3.2"
         CFBundleVersion: "23200"
+        QlinkUpdateRootPublicKey: "$(QLINK_UPDATE_ROOT_PUBKEY)"
         LSApplicationCategoryType: "public.app-category.utilities"
         NSHighResolutionCapable: true
         NSLocalNetworkUsageDescription: "Qlink 使用本地网络优先建立超低延迟局域网直连远程控制。"
@@ -195,6 +200,7 @@ targets:
         OTHER_LDFLAGS: "-lresolv"
         ENABLE_HARDENED_RUNTIME: NO
         CODE_SIGN_STYLE: Automatic
+        QLINK_UPDATE_ROOT_PUBKEY: "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
       configs:
         Debug:
           OTHER_SWIFT_FLAGS: "-DQLINK_DEV_CHANNEL"

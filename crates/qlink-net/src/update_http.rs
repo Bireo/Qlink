@@ -20,6 +20,7 @@ use windows_sys::Win32::Networking::WinHttp::*;
 const MANIFEST_MAX: u64 = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+const DEFAULT_READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCELLED: &str = "已取消更新";
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
@@ -304,10 +305,28 @@ pub fn fetch_manifest() -> Result<String, String> {
 }
 
 fn stream_installer<R: Read>(
+    reply: Reply<R>,
+    writer: &mut impl Write,
+    proof: &VerifiedUpdate,
+    cancel: &AtomicBool,
+    report: impl FnMut(u64, u64),
+) -> Result<u64, String> {
+    stream_installer_with_stall_timeout(
+        reply,
+        writer,
+        proof,
+        cancel,
+        DEFAULT_READ_STALL_TIMEOUT,
+        report,
+    )
+}
+
+fn stream_installer_with_stall_timeout<R: Read>(
     mut reply: Reply<R>,
     writer: &mut impl Write,
     proof: &VerifiedUpdate,
     cancel: &AtomicBool,
+    stall_timeout: Duration,
     mut report: impl FnMut(u64, u64),
 ) -> Result<u64, String> {
     if !(MIN_UPDATE_BYTES..=MAX_UPDATE_BYTES).contains(&proof.size)
@@ -323,14 +342,25 @@ fn stream_installer<R: Read>(
     let mut buf = vec![0u8; 64 * 1024];
     let mut received = 0u64;
     let mut last = (Instant::now(), 0u64);
+    let mut last_progress = Instant::now();
     let mut speed = 0;
     loop {
         cancelled(cancel)?;
-        let n = reply.body.read(&mut buf).map_err(|_| "下载中断，请重试")?;
+        if last_progress.elapsed() > stall_timeout {
+            return Err("下载超时或连接停滞，请重试".into());
+        }
+        let n = reply.body.read(&mut buf).map_err(|e| {
+            if e.raw_os_error() == Some(12002) {
+                "下载超时，请检查网络后重试"
+            } else {
+                "下载中断，请重试"
+            }
+        })?;
         cancelled(cancel)?;
         if n == 0 {
             break;
         }
+        last_progress = Instant::now();
         if n as u64 > proof.size - received {
             return Err(MANUAL_UPDATE.into());
         }
@@ -570,5 +600,37 @@ mod tests {
         flag.store(false, Ordering::Release);
         bytes[86] = 1;
         assert!(reject(reply(200, None, &bytes)));
+    }
+
+    #[test]
+    fn stalled_stream_times_out_cleanly() {
+        struct SlowReader;
+        impl Read for SlowReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(25));
+                out[0] = b'M';
+                Ok(1)
+            }
+        }
+        let bytes = image();
+        let p = proof(&bytes);
+        let cancel = AtomicBool::new(false);
+        let r = Reply {
+            status: 200,
+            location: None,
+            length: Some(p.size),
+            content_type: None,
+            body: SlowReader,
+        };
+        let err = stream_installer_with_stall_timeout(
+            r,
+            &mut io::sink(),
+            &p,
+            &cancel,
+            Duration::from_millis(5),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("超时") || err.contains("停滞"));
     }
 }

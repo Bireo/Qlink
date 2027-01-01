@@ -207,6 +207,8 @@ pub struct AccountPublic {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccountSessionInfo {
     pub sid: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
     pub created_at_ms: u64,
     pub exp_secs: u64,
 }
@@ -797,6 +799,24 @@ impl AccountStore {
         plain_phone: Option<&str>,
         totp_code: Option<&str>,
     ) -> Result<(String, AccountPublic)> {
+        self.ensure_account_for_otp_with_totp_and_device(
+            normalized_target,
+            is_email,
+            plain_phone,
+            totp_code,
+            None,
+        )
+    }
+
+    pub fn ensure_account_for_otp_with_totp_and_device(
+        &self,
+        normalized_target: &str,
+        is_email: bool,
+        plain_phone: Option<&str>,
+        totp_code: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
+        let bound_dev = normalize_optional_device_id(device_id);
         let now = now_secs();
         let result = {
             let mut guard = self.state.write().unwrap();
@@ -834,7 +854,7 @@ impl AccountStore {
                 }
                 let (token, sid, exp_secs) =
                     sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1));
-                record_active_session(rec, sid, exp_secs, now);
+                record_active_session(rec, sid, exp_secs, now, bound_dev.clone());
                 (token, rec.to_public())
             } else {
                 let mut uid_bytes = [0u8; 8];
@@ -894,7 +914,7 @@ impl AccountStore {
                     created_at_ms: now_ms(),
                 };
                 let (token, sid, exp_secs) = sign_token_with_sid(&secret, &id, &username, 1);
-                record_active_session(&mut rec, sid, exp_secs, now);
+                record_active_session(&mut rec, sid, exp_secs, now, bound_dev.clone());
                 let public = rec.to_public();
                 guard.accounts.insert(id.clone(), rec);
                 (token, public)
@@ -949,7 +969,7 @@ impl AccountStore {
             rec.token_version = rec.token_version.max(1) + 1;
             let (token, sid, exp_secs) =
                 sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version);
-            record_active_session(rec, sid, exp_secs, now);
+            record_active_session(rec, sid, exp_secs, now, None);
             (rec.username.clone(), rec.id.clone(), token, rec.to_public())
         };
         {
@@ -996,11 +1016,27 @@ impl AccountStore {
     }
 
     pub fn issue_token_for_account_id(&self, account_id: &str) -> Option<(String, AccountPublic)> {
-        let guard = self.state.read().unwrap();
-        let rec = guard.accounts.get(account_id)?;
-        let secret = decode_secret(&guard.server_secret_hex);
-        let token = sign_token(&secret, &rec.id, &rec.username, rec.token_version.max(1));
-        Some((token, rec.to_public()))
+        self.issue_token_for_account_id_with_device(account_id, None)
+    }
+
+    pub fn issue_token_for_account_id_with_device(
+        &self,
+        account_id: &str,
+        device_id: Option<&str>,
+    ) -> Option<(String, AccountPublic)> {
+        let bound_dev = normalize_optional_device_id(device_id);
+        let now = now_secs();
+        let (token, public) = {
+            let mut guard = self.state.write().unwrap();
+            let secret = decode_secret(&guard.server_secret_hex);
+            let rec = guard.accounts.get_mut(account_id)?;
+            let (token, sid, exp_secs) =
+                sign_token_with_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1));
+            record_active_session(rec, sid, exp_secs, now, bound_dev);
+            (token, rec.to_public())
+        };
+        let _ = self.flush_if_needed();
+        Some((token, public))
     }
 
     pub fn login(&self, raw_username: &str, password: &str) -> Result<(String, AccountPublic)> {
@@ -1013,6 +1049,17 @@ impl AccountStore {
         password: &str,
         totp_code: Option<&str>,
     ) -> Result<(String, AccountPublic)> {
+        self.login_with_totp_and_device(raw_username, password, totp_code, None)
+    }
+
+    pub fn login_with_totp_and_device(
+        &self,
+        raw_username: &str,
+        password: &str,
+        totp_code: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<(String, AccountPublic)> {
+        let bound_dev = normalize_optional_device_id(device_id);
         let username = normalize_username(raw_username)?;
         let now = now_secs();
         {
@@ -1143,7 +1190,7 @@ impl AccountStore {
                     };
                     rec.recovery_code_hashes.remove(idx);
                 }
-                record_active_session(rec, sid, exp_secs, now);
+                record_active_session(rec, sid, exp_secs, now, bound_dev);
                 if let Some(phc) = upgraded_phc {
                     rec.password_phc = Some(phc);
                     rec.password_salt_hex.clear();
@@ -1190,21 +1237,63 @@ impl AccountStore {
     }
 
     pub fn refresh_token(&self, token: &str) -> Option<(String, AccountPublic)> {
-        let guard = self.state.read().unwrap();
-        let secret = decode_secret(&guard.server_secret_hex);
-        let claims = parse_and_verify_token(&secret, token)?;
-        if claims.exp < now_secs() {
-            return None;
+        self.refresh_token_with_device(token, None)
+    }
+
+    pub fn refresh_token_with_device(
+        &self,
+        token: &str,
+        device_id: Option<&str>,
+    ) -> Option<(String, AccountPublic)> {
+        let bound_dev = normalize_optional_device_id(device_id);
+        let now = now_secs();
+        let (fresh, public, updated_session) = {
+            let mut guard = self.state.write().unwrap();
+            let secret = decode_secret(&guard.server_secret_hex);
+            let claims = parse_and_verify_token(&secret, token)?;
+            if claims.exp < now {
+                return None;
+            }
+            let rec = guard.accounts.get_mut(&claims.uid)?;
+            if claims.tv != rec.token_version.max(1) {
+                return None;
+            }
+            if !claims.sid.is_empty() && rec.revoked_session_ids.iter().any(|s| s == &claims.sid) {
+                return None;
+            }
+            let mut changed = false;
+            if let Some(ref did) = bound_dev {
+                if !claims.sid.is_empty() {
+                    if let Some(sess) = rec.active_sessions.iter_mut().find(|s| s.sid == claims.sid) {
+                        if sess.device_id.as_deref() != Some(did.as_str()) {
+                            sess.device_id = Some(did.clone());
+                            changed = true;
+                        }
+                    } else {
+                        record_active_session(
+                            rec,
+                            claims.sid.clone(),
+                            now + TOKEN_TTL_SECS,
+                            now,
+                            Some(did.clone()),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            let fresh = sign_token_preserving_sid(
+                &secret,
+                &rec.id,
+                &rec.username,
+                rec.token_version.max(1),
+                &claims.sid,
+            );
+            (fresh, rec.to_public(), changed)
+        };
+        if updated_session {
+            let _ = self.flush_if_needed();
         }
-        let rec = guard.accounts.get(&claims.uid)?;
-        if claims.tv != rec.token_version.max(1) {
-            return None;
-        }
-        if !claims.sid.is_empty() && rec.revoked_session_ids.iter().any(|s| s == &claims.sid) {
-            return None;
-        }
-        let fresh = sign_token_preserving_sid(&secret, &rec.id, &rec.username, rec.token_version.max(1), &claims.sid);
-        Some((fresh, rec.to_public()))
+        Some((fresh, public))
     }
 
     pub fn list_sessions(&self, account_id: &str) -> Vec<AccountSessionInfo> {
@@ -1224,17 +1313,27 @@ impl AccountStore {
     }
 
     pub fn revoke_session(&self, account_id: &str, sid: &str) -> Result<bool> {
+        Ok(self.revoke_session_with_info(account_id, sid)?.0)
+    }
+
+    pub fn revoke_session_with_info(
+        &self,
+        account_id: &str,
+        sid: &str,
+    ) -> Result<(bool, Option<String>)> {
         let sid_clean = sid.trim();
         if sid_clean.is_empty() {
             return Err(anyhow!("无效的会话 ID"));
         }
-        let revoked = {
+        let (revoked, bound_device_id) = {
             let mut guard = self.state.write().unwrap();
             let rec = guard
                 .accounts
                 .get_mut(account_id)
                 .ok_or_else(|| anyhow!("账号不存在"))?;
-            let existed = rec.active_sessions.iter().any(|s| s.sid == sid_clean);
+            let matched = rec.active_sessions.iter().find(|s| s.sid == sid_clean).cloned();
+            let existed = matched.is_some();
+            let dev_id = matched.and_then(|s| s.device_id);
             rec.active_sessions.retain(|s| s.sid != sid_clean);
             if !rec.revoked_session_ids.iter().any(|s| s == sid_clean) {
                 rec.revoked_session_ids.push(sid_clean.to_string());
@@ -1243,10 +1342,10 @@ impl AccountStore {
                     rec.revoked_session_ids.drain(0..excess);
                 }
             }
-            existed
+            (existed, dev_id)
         };
         self.flush_if_needed()?;
-        Ok(revoked)
+        Ok((revoked, bound_device_id))
     }
 
     /// Generates a new RFC 6238 Base32 TOTP secret (stored as pending until `confirm_totp` succeeds).
@@ -1692,8 +1791,8 @@ impl AccountStore {
         Ok((removed, device_id))
     }
 
-    pub fn touch_device_online(&self, device_id: &str, hostname: &str, os_name: &str) {
-        let mut changed = false;
+    pub fn touch_device_online(&self, device_id: &str, hostname: &str, os_name: &str) -> Option<bool> {
+        let mut allow_control = None;
         {
             let mut guard = self.state.write().unwrap();
             if let Some(dev) = guard.devices.get_mut(device_id) {
@@ -1704,12 +1803,13 @@ impl AccountStore {
                 if !os_name.is_empty() {
                     dev.os_name = os_name.to_string();
                 }
-                changed = true;
+                allow_control = Some(dev.allow_control);
             }
         }
-        if changed {
+        if allow_control.is_some() {
             self.schedule_coalesced_flush();
         }
+        allow_control
     }
 
     pub fn devices_for_account(&self, account_id: &str) -> Vec<BoundDevice> {
@@ -2157,10 +2257,23 @@ fn verify_and_consume_account_totp(
     Err(anyhow!("动态验证码或恢复码不正确"))
 }
 
-fn record_active_session(rec: &mut AccountRecord, sid: String, exp_secs: u64, now: u64) {
+fn normalize_optional_device_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+        .map(ToString::to_string)
+}
+
+fn record_active_session(
+    rec: &mut AccountRecord,
+    sid: String,
+    exp_secs: u64,
+    now: u64,
+    device_id: Option<String>,
+) {
     rec.active_sessions.retain(|s| s.exp_secs > now);
     rec.active_sessions.push(AccountSessionInfo {
         sid,
+        device_id,
         created_at_ms: now_ms(),
         exp_secs,
     });

@@ -9,6 +9,9 @@ mod avx2;
 mod packed;
 #[path = "color/scale.rs"]
 mod scale;
+#[cfg(test)]
+#[path = "color/reference_tests.rs"]
+mod reference_tests;
 
 /// Ensures even dimensions (H.264 4:2:0 requires width & height divisible by 2).
 pub fn align_even(w: u32, h: u32) -> (u32, u32) {

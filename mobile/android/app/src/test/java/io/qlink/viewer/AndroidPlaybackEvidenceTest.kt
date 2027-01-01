@@ -210,13 +210,20 @@ class AndroidPlaybackEvidenceTest {
         assertFalse(UpdateEvidence.verified(old, "2.3.2", null))
         assertFalse(UpdateEvidence.verified(old, "", HostVersionReceipt(new, "")))
         assertFalse(UpdateEvidence.verified(null, "2.3.2", HostVersionReceipt(new, "2.3.2")))
+        assertFalse(UpdateEvidence.verified(old, "2.3.2", HostVersionReceipt(SessionStamp(21L, 9L, "older"), "2.3.2")))
+        assertFalse(UpdateEvidence.verified(old, "2.3.2", HostVersionReceipt(SessionStamp(22L, 2L, "   "), "2.3.2")))
+        assertFalse(UpdateEvidence.verified(old, "2.3.2", HostVersionReceipt(SessionStamp(0L, 2L, "two"), "2.3.2")))
         assertTrue(UpdateEvidence.verified(old, "v2.3.2", HostVersionReceipt(new, "2.3.2")))
+        assertFalse(UpdateEvidence.verifiedAdvance(old, "2.3.0", "2.3.0", HostVersionReceipt(new, "2.3.0")))
+        assertTrue(UpdateEvidence.verifiedAdvance(old, "2.3.0", "2.3.2", HostVersionReceipt(new, "2.3.2")))
     }
 
     @Test fun updateRetryNeverPreemptsLiveAttemptAndRejectsNonfiniteProgress() {
         assertFalse(UpdateEvidence.canRetry(false, false, 90_000L, 3_500L))
         assertFalse(UpdateEvidence.canRetry(true, true, 90_000L, 3_500L))
         assertFalse(UpdateEvidence.canRetry(false, true, 300L, 3_500L))
+        assertFalse(UpdateEvidence.canRetry(false, true, 100L, 0L))
+        assertFalse(UpdateEvidence.canRetry(false, true, -10L, 3_500L))
         assertTrue(UpdateEvidence.canRetry(false, true, 4_000L, 3_500L))
         for (s in listOf(null, "NaN", "Infinity", "-Infinity", "100.1", "-1")) assertNull(UpdateEvidence.progress(s))
         assertEquals(96f, UpdateEvidence.progress("96")!!, 0.01f)

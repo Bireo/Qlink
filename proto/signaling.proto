@@ -39,6 +39,7 @@ message RegisterHost {
   string os_name = 4;
   uint64 timestamp_unix = 5;
   bytes signature = 6;        // Ed25519 签名防冒充
+  uint32 protocol_version = 7;
 }
 
 message RegisterAck {
@@ -46,6 +47,7 @@ message RegisterAck {
   string error = 2;
   uint32 heartbeat_interval_sec = 3;
   string stun_addr = 4;       // 服务端内置 STUN 地址
+  string stun_secondary_addr = 5;
 }
 
 message ConnectRequest {
@@ -59,6 +61,10 @@ message ConnectRequest {
   bool force_relay = 8;        // 默认 false（优先免费直连/P2P）
   bool same_account = 9;       // 由 Hub 权威标记的同账号连接
   bool relay_assist = 10;      // 当局中转辅助 P2P 加速打洞（仅 P2P 不可用时切纯中转）
+  uint32 protocol_version = 11;
+  bool tools_only = 12;
+  uint64 timestamp_unix = 13;  // Viewer 签名时间戳（秒）
+  bytes viewer_signature = 14; // Ed25519 PoP 签名（CONNECT:{sid}:{raw_target}:{viewer}:{ts}:{hex(probe_key)}）
 }
 
 message ConnectResponse {
@@ -74,10 +80,32 @@ message CandidateTrickle {
   string session_id = 1;
   string to_device_id = 2;
   Candidate candidate = 3;
+  repeated Candidate candidates = 4;
+  bool end_of_candidates = 5;
+  uint32 nat_hint = 6;
 }
 
 message Ping { uint64 ts_ms = 1; }
 message Pong { uint64 ts_ms = 1; }
+
+message RemotePower {
+  string action = 1;
+  string requester_device_id = 2;
+  uint64 ts_unix = 3;
+}
+
+message ForceDisconnect {
+  string reason = 1;
+  string target_device_id = 2;
+  string viewer_device_id = 3;
+  bool revoke_control = 4;
+  uint64 ts_unix = 5;
+}
+
+message AllowControlSync {
+  bool allow_control = 1;
+  uint64 ts_unix = 2;
+}
 
 message SignalEnvelope {
   oneof body {
@@ -88,5 +116,8 @@ message SignalEnvelope {
     CandidateTrickle candidate_trickle = 5;
     Ping ping = 6;
     Pong pong = 7;
+    RemotePower remote_power = 8;
+    ForceDisconnect force_disconnect = 9;
+    AllowControlSync allow_control_sync = 10;
   }
 }

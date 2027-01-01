@@ -1774,7 +1774,7 @@ private fun SecuritySubPage(
                         }
                     },
                 )
-                if (controller.autoUnlockPassword.isNotEmpty()) {
+                if (controller.autoUnlockPassword.isNotEmpty() || controller.hostSessionLocked) {
                     RemoteRowDivider()
                     Row(
                         modifier = Modifier
@@ -1783,26 +1783,39 @@ private fun SecuritySubPage(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        AppleCapsuleButton(
-                            text = "修改密码",
-                            onClick = onEditAutoUnlockDialog,
-                            containerColor = RemoteColors.CardSurfaceAlt,
-                            contentColor = RemoteColors.TextPrimary,
-                            height = 34.dp,
-                            horizontalPadding = 12.dp,
-                            fontSizeSp = 12.5f,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AppleCapsuleButton(
-                            text = "立即解锁",
-                            onClick = onManualUnlockNow,
-                            containerColor = RemoteColors.PrimaryBlue,
-                            contentColor = Color.White,
-                            height = 34.dp,
-                            horizontalPadding = 12.dp,
-                            fontSizeSp = 12.5f,
-                            modifier = Modifier.weight(1f),
-                        )
+                        if (controller.autoUnlockPassword.isNotEmpty()) {
+                            AppleCapsuleButton(
+                                text = "修改密码",
+                                onClick = onEditAutoUnlockDialog,
+                                containerColor = RemoteColors.CardSurfaceAlt,
+                                contentColor = RemoteColors.TextPrimary,
+                                height = 34.dp,
+                                horizontalPadding = 12.dp,
+                                fontSizeSp = 12.5f,
+                                modifier = Modifier.weight(1f),
+                            )
+                            AppleCapsuleButton(
+                                text = "立即解锁",
+                                onClick = onManualUnlockNow,
+                                containerColor = RemoteColors.PrimaryBlue,
+                                contentColor = Color.White,
+                                height = 34.dp,
+                                horizontalPadding = 12.dp,
+                                fontSizeSp = 12.5f,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            AppleCapsuleButton(
+                                text = "设置密码并解锁",
+                                onClick = onOpenAutoUnlockDialog,
+                                containerColor = RemoteColors.PrimaryBlue,
+                                contentColor = Color.White,
+                                height = 34.dp,
+                                horizontalPadding = 12.dp,
+                                fontSizeSp = 12.5f,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }

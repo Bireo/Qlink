@@ -437,6 +437,113 @@ pub fn service_boot_log_path() -> std::path::PathBuf {
     protected_program_data_dir().join("service-boot.log")
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn discover_existing_user_identity_path(
+    appdata: Option<&std::path::Path>,
+    users_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = appdata {
+        for app_dir in ["Qlink", "QlinkDev"] {
+            candidates.push(
+                dir.join("qlink")
+                    .join(app_dir)
+                    .join("config")
+                    .join("host-identity.json"),
+            );
+        }
+    }
+    if let Some(root) = users_root {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_lc = name.to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    name_lc.as_str(),
+                    "public" | "default" | "default user" | "all users"
+                ) {
+                    continue;
+                }
+                let profile = entry.path();
+                if !profile.is_dir() {
+                    continue;
+                }
+                for app_dir in ["Qlink", "QlinkDev"] {
+                    candidates.push(
+                        profile
+                            .join("AppData")
+                            .join("Roaming")
+                            .join("qlink")
+                            .join(app_dir)
+                            .join("config")
+                            .join("host-identity.json"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for candidate in candidates {
+        if read_valid_identity_device_id(&candidate).is_some() {
+            let mtime = std::fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let replace = best
+                .as_ref()
+                .map(|(best_mtime, _)| mtime >= *best_mtime)
+                .unwrap_or(true);
+            if replace {
+                best = Some((mtime, candidate));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_session_child_args(
+    extra: &[String],
+    machine_id_path: &std::path::Path,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra.len() + 4);
+    let mut has_hub = false;
+    let mut has_identity = false;
+    let mut skip_next = false;
+    for a in extra {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--service" || a == "--install-service" || a == "--uninstall-service" {
+            continue;
+        }
+        if a == "--service-download-dir" || a == "--service-proxy-url" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--service-download-dir=") || a.starts_with("--service-proxy-url=") {
+            continue;
+        }
+        if a == "--hub-url" || a.starts_with("--hub-url=") {
+            has_hub = true;
+        }
+        if a == "--identity" || a.starts_with("--identity=") {
+            has_identity = true;
+        }
+        out.push(a.clone());
+    }
+    if !has_hub {
+        out.push("--hub-url".to_string());
+        out.push(DEFAULT_HUB_WS_URL.to_string());
+    }
+    if !has_identity {
+        out.push("--identity".to_string());
+        out.push(machine_id_path.to_string_lossy().into_owned());
+    }
+    out
+}
+
 /// Rewrites service CLI args so `--identity` ALWAYS points to `machine_id_path` (never a user profile
 /// path under `C:\Users\<Name>\AppData\...`) and `--hub-url` is ALWAYS populated (falling back to
 /// `DEFAULT_HUB_WS_URL`). Returns `(rewritten_args, original_identity_source_hint)`.
@@ -1789,18 +1896,21 @@ pub fn install_and_start_service(extra_args: &[String]) -> Result<()> {
         }
 
         // If no explicit identity hint was supplied and machine identity does not exist yet,
-        // probe standard user-profile `host-identity.json` so upgrades preserve existing device_id.
+        // probe standard user-profile `host-identity.json` (both `Qlink` & `QlinkDev`, and all
+        // `C:\Users\*` profiles for SYSTEM/UAC installs) so upgrades preserve existing device_id.
         if identity_src_hint.is_none() {
-            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-                let candidate = std::path::PathBuf::from(appdata)
-                    .join("qlink")
-                    .join("Qlink")
-                    .join("config")
-                    .join("host-identity.json");
-                if candidate.is_file() {
-                    identity_src_hint = Some(candidate);
-                    prefer_src_identity = false;
-                }
+            let appdata = std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            let users_root = std::env::var_os("SystemDrive")
+                .filter(|v| !v.is_empty())
+                .map(|drv| std::path::PathBuf::from(drv).join("Users"))
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Users"));
+            if let Some(candidate) =
+                discover_existing_user_identity_path(appdata.as_deref(), Some(users_root.as_path()))
+            {
+                identity_src_hint = Some(candidate);
+                prefer_src_identity = false;
             }
         }
 
@@ -2197,23 +2307,9 @@ mod scm_runtime {
     fn spawn_child_in_session(session_id: u32) -> Result<HANDLE> {
         let exe = std::env::current_exe().map_err(|e| anyhow!("current_exe: {e}"))?;
         let extra = FORWARD_ARGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let machine_id_path = canonical_machine_identity_path();
         let mut cmd = quote_win32_always(&exe.to_string_lossy());
-        let mut skip_next = false;
-        for a in extra {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if a == "--service" || a == "--install-service" || a == "--uninstall-service" {
-                continue;
-            }
-            if a == "--service-download-dir" || a == "--service-proxy-url" {
-                skip_next = true;
-                continue;
-            }
-            if a.starts_with("--service-download-dir=") || a.starts_with("--service-proxy-url=") {
-                continue;
-            }
+        for a in build_session_child_args(&extra, &machine_id_path) {
             cmd.push(' ');
             cmd.push_str(&quote_win32_arg(&a));
         }
@@ -2735,5 +2831,50 @@ mod tests {
             .map(String::from_utf16_lossy)
             .collect();
         assert_eq!(parts, vec!["Tcpip", "Dnscache", "NlaSvc"]);
+    }
+
+    #[test]
+    fn discover_existing_user_identity_finds_user_profiles_and_dev_channel() {
+        let base = std::env::temp_dir().join(format!(
+            "qlink-discover-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // SYSTEM service has no interactive APPDATA Qlink file; must discover user profile identity.
+        let system_appdata = base.join("system-appdata");
+        let users_root = base.join("Users");
+        let public_id = users_root.join(r"Public\AppData\Roaming\qlink\Qlink\config\host-identity.json");
+        std::fs::create_dir_all(public_id.parent().unwrap()).unwrap();
+        std::fs::write(&public_id, r#"{"device_id":"IGNORED-PUBLIC"}"#).unwrap();
+
+        let rog_id = users_root.join(r"Alice\AppData\Roaming\qlink\QlinkDev\config\host-identity.json");
+        std::fs::create_dir_all(rog_id.parent().unwrap()).unwrap();
+        std::fs::write(&rog_id, r#"{"device_id":"QLINK-ROG-USER"}"#).unwrap();
+
+        let found = discover_existing_user_identity_path(Some(&system_appdata), Some(&users_root));
+        assert_eq!(found.as_deref(), Some(rog_id.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_session_child_args_injects_hub_and_identity_when_omitted() {
+        let machine = std::path::PathBuf::from(r"C:\ProgramData\Qlink\host-identity.json");
+        let bare = vec![
+            "--service".to_string(),
+            "--service-download-dir".to_string(),
+            r"C:\Downloads".to_string(),
+        ];
+        let built = build_session_child_args(&bare, &machine);
+        assert!(!built.iter().any(|a| a == "--service" || a == "--service-download-dir"));
+        assert!(built.windows(2).any(|w| w == ["--hub-url", DEFAULT_HUB_WS_URL]));
+        assert!(built
+            .windows(2)
+            .any(|w| w == ["--identity", r"C:\ProgramData\Qlink\host-identity.json"]));
     }
 }

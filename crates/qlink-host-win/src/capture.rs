@@ -14,6 +14,41 @@ pub struct CapturedFrame {
 }
 
 #[cfg(windows)]
+fn propagate_device_lost_if_removed(
+    stage: &'static str,
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.downcast_ref::<qlink_win_codec::GpuDeviceLostError>().is_some() {
+        return err;
+    }
+    if let Some(reason) = qlink_win_codec::device_removed_reason(device) {
+        if qlink_win_codec::is_dxgi_device_lost_hr(reason) {
+            return anyhow!(qlink_win_codec::GpuDeviceLostError {
+                stage,
+                hr: reason,
+                removed_reason: Some(reason),
+            });
+        }
+    }
+    err
+}
+
+#[cfg(windows)]
+fn classify_dxgi_acquire_error(
+    stage: &'static str,
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    e: windows::core::Error,
+) -> anyhow::Error {
+    if let Some(dev_lost) =
+        qlink_win_codec::check_dxgi_device_lost(stage, e.code().0, Some(device))
+    {
+        return anyhow!(dev_lost);
+    }
+    anyhow!("DXGI AcquireNextFrame failed: {e}")
+}
+
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DxgiAcquireOutcome {
     /// Desktop pixels changed and were copied straight into the GPU converter's VRAM texture.
@@ -493,10 +528,13 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return Ok(DxgiAcquireOutcome::Timeout);
                 }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return Err(anyhow!("DXGI_ERROR_ACCESS_LOST: {e}"));
+                Err(e) => {
+                    return Err(classify_dxgi_acquire_error(
+                        "dxgi_acquire_to_gpu",
+                        &self.device,
+                        e,
+                    ));
                 }
-                Err(e) => return Err(anyhow!("DXGI AcquireNextFrame failed: {e}")),
             }
 
             let res = (|| -> Result<DxgiAcquireOutcome> {
@@ -515,7 +553,7 @@ impl DxgiCapturer {
             })();
 
             let _ = self.duplication.ReleaseFrame();
-            res
+            res.map_err(|err| propagate_device_lost_if_removed("dxgi_acquire_to_gpu", &self.device, err))
         }
     }
 
@@ -546,10 +584,13 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return Ok(DxgiAcquireOutcome::Timeout);
                 }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return Err(anyhow!("DXGI_ERROR_ACCESS_LOST: {e}"));
+                Err(e) => {
+                    return Err(classify_dxgi_acquire_error(
+                        "dxgi_acquire_to_vram_ring",
+                        &self.device,
+                        e,
+                    ));
                 }
-                Err(e) => return Err(anyhow!("DXGI AcquireNextFrame failed: {e}")),
             }
 
             let res = (|| -> Result<DxgiAcquireOutcome> {
@@ -675,7 +716,7 @@ impl DxgiCapturer {
             })();
 
             let _ = self.duplication.ReleaseFrame();
-            res
+            res.map_err(|err| propagate_device_lost_if_removed("dxgi_acquire_to_vram_ring", &self.device, err))
         }
     }
 
@@ -693,7 +734,13 @@ impl DxgiCapturer {
             {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-                Err(e) => return Err(anyhow!("DXGI AcquireNextFrame failed: {e}")),
+                Err(e) => {
+                    return Err(classify_dxgi_acquire_error(
+                        "dxgi_acquire_next",
+                        &self.device,
+                        e,
+                    ));
+                }
             }
 
             let res = (|| -> Result<CapturedFrame> {
@@ -747,7 +794,7 @@ impl DxgiCapturer {
             })();
 
             let _ = self.duplication.ReleaseFrame();
-            res.map(Some)
+            res.map(Some).map_err(|err| propagate_device_lost_if_removed("dxgi_acquire_next", &self.device, err))
         }
     }
 }
@@ -1142,7 +1189,7 @@ impl WgcCapturer {
             Ok(DxgiAcquireOutcome::Updated)
         })();
         let _ = frame.Close();
-        res
+        res.map_err(|err| propagate_device_lost_if_removed("wgc_acquire_to_gpu", &self.device, err))
     }
 
     /// Phase 3A.3 (R12): Zero-copy WGC VRAM acquisition directly into a 4-slot `VramInputRing`!
@@ -1185,7 +1232,7 @@ impl WgcCapturer {
             Ok(DxgiAcquireOutcome::Updated)
         })();
         let _ = frame.Close();
-        res
+        res.map_err(|err| propagate_device_lost_if_removed("wgc_acquire_to_vram_ring", &self.device, err))
     }
 
     pub fn acquire_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
@@ -1237,7 +1284,7 @@ impl WgcCapturer {
             }
         })();
         let _ = frame.Close();
-        res
+        res.map_err(|err| propagate_device_lost_if_removed("wgc_acquire_next", &self.device, err))
     }
 }
 
@@ -1687,5 +1734,39 @@ mod capture_probe_tests {
                 1000.0 / p50.max(0.1)
             );
         }
+    }
+
+    #[test]
+    fn dxgi_acquire_error_classification_propagates_device_lost_and_access_lost() {
+        let gpu = qlink_win_codec::gpu_convert::GpuConverter::new_bt709(64, 64, 64, 64, None)
+            .expect("d3d11 device");
+        assert_eq!(qlink_win_codec::device_removed_reason(gpu.device()), None);
+
+        let err_removed = classify_dxgi_acquire_error(
+            "dxgi_acquire_to_vram_ring",
+            gpu.device(),
+            windows::core::Error::from_hresult(windows::core::HRESULT(
+                qlink_win_codec::DXGI_ERROR_DEVICE_REMOVED_HR,
+            )),
+        );
+        let typed = err_removed
+            .downcast_ref::<qlink_win_codec::GpuDeviceLostError>()
+            .expect("DEVICE_REMOVED must produce GpuDeviceLostError");
+        assert_eq!(typed.hr, qlink_win_codec::DXGI_ERROR_DEVICE_REMOVED_HR);
+
+        let err_access = classify_dxgi_acquire_error(
+            "dxgi_acquire_to_vram_ring",
+            gpu.device(),
+            windows::core::Error::from_hresult(windows::core::HRESULT(
+                qlink_win_codec::DXGI_ERROR_ACCESS_LOST_HR,
+            )),
+        );
+        assert!(
+            err_access.to_string().contains("DXGI_ERROR_ACCESS_LOST"),
+            "ACCESS_LOST string must remain intact for fast-recover path: {err_access}"
+        );
+        assert!(err_access
+            .downcast_ref::<qlink_win_codec::GpuDeviceLostError>()
+            .is_some());
     }
 }

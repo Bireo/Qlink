@@ -129,6 +129,14 @@ pub fn capture_failure_message(reason: &str) -> Option<&'static str> {
 
 use std::time::{Duration, Instant};
 
+pub fn display_observation_fresh(
+    has_active_presenter: bool,
+    last_frame_elapsed: Option<Duration>,
+    stall_threshold: Duration,
+) -> bool {
+    has_active_presenter && last_frame_elapsed.is_some_and(|elapsed| elapsed < stall_threshold)
+}
+
 #[derive(Default)]
 pub struct RemoteUpdateTracker {
     request: Option<UpdateRequest>,
@@ -334,5 +342,14 @@ mod tests {
         assert_eq!(estimate_audio_us(r, 3, 240_000), None);
         assert_eq!(estimate_audio_us(r, 2, 450_001), None);
         assert_eq!(estimate_audio_us(r, 2, 199_000), None);
+    }
+
+    #[test]
+    fn display_observation_invalidates_without_presenter_or_on_media_stall() {
+        let limit = Duration::from_millis(1500);
+        assert!(display_observation_fresh(true, Some(Duration::from_millis(200)), limit));
+        assert!(!display_observation_fresh(false, Some(Duration::from_millis(200)), limit));
+        assert!(!display_observation_fresh(true, None, limit));
+        assert!(!display_observation_fresh(true, Some(Duration::from_millis(1500)), limit));
     }
 }

@@ -12,8 +12,11 @@ import {
   OtpPurpose,
 } from "./otp-gateways";
 import {
+  canonicalConnectRequestMessage,
   deriveDeviceIdFromPubkey,
+  encodeAllowControlSync,
   encodeConnectReject,
+  encodeForceDisconnect,
   encodeHostGrantEcho,
   encodePong,
   encodeRegisterAck,
@@ -29,6 +32,31 @@ import {
   wrapEnvelope,
   concatBytes,
 } from "./proto";
+import {
+  checkControlLeaseConflict,
+  evictDeviceEverywhere,
+  findOnlineHostById,
+  handleCfConnectRequest,
+  ProtoAdapter,
+  pushAllowControlSyncToOnlineHost,
+  pushForceDisconnectToOnlineHost,
+} from "./signaling-policy";
+
+const CF_PROTO_ADAPTER: ProtoAdapter = {
+  parseFields,
+  getStringField,
+  getBytesField,
+  getVarintField,
+  encodeConnectReject,
+  encodeForceDisconnect,
+  encodeAllowControlSync,
+  canonicalConnectRequestMessage,
+  verifyEd25519Signature,
+  deriveDeviceIdFromPubkey,
+  isConnectRequestForceRelay,
+  replaceTargetDeviceId,
+  stampConnectRequestSameAccount,
+};
 
 export const HUB_VERSION = "2.0.0";
 export const LATEST_CLIENT_VERSION = "2.0.0";
@@ -121,7 +149,6 @@ const DEFAULT_ALLOWED_ORIGINS = [
   "https://tauri.localhost",
   "http://localhost:1420",
   "http://127.0.0.1:1420",
-  "https://typeflow.l.cd",
 ];
 
 function resolveAllowedOrigin(request?: Request, env?: Env): string | null {
@@ -505,6 +532,22 @@ export class QlinkHubDO extends DurableObject<Env> {
         risk_score INTEGER NOT NULL,
         action TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS account_sessions (
+        sid TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        device_id TEXT,
+        created_at_ms INTEGER NOT NULL,
+        exp_secs INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS revoked_sessions (
+        sid TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        revoked_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS connect_req_replays (
+        replay_key TEXT PRIMARY KEY,
+        seen_at_sec INTEGER NOT NULL
+      );
     `);
 
     // Forward-compatible column additions for existing deployments
@@ -649,10 +692,72 @@ export class QlinkHubDO extends DurableObject<Env> {
     return input.trim();
   }
 
-  private async signToken(uid: string, username: string, tokenVersion = 1): Promise<string> {
-    const exp = Math.floor(Date.now() / 1000) + TOKEN_TTL_SECS;
+  private extractDeviceIdHeader(request: Request): string | null {
+    const raw = (request.headers.get("X-Qlink-Device-Id") || "").trim();
+    if (!raw || raw.length > 96) return null;
+    return this.resolveTargetDeviceId(raw);
+  }
+
+  private async signToken(
+    uid: string,
+    username: string,
+    tokenVersion = 1,
+    deviceId?: string | null,
+    preserveSid?: string
+  ): Promise<string> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const exp = nowSec + TOKEN_TTL_SECS;
+    const sid = preserveSid || toHex(crypto.getRandomValues(new Uint8Array(12)));
+    const cleanDeviceId = deviceId && deviceId.trim() ? deviceId.trim().slice(0, 96) : null;
+    if (!preserveSid) {
+      this.sql.exec(
+        `DELETE FROM account_sessions WHERE account_id = ? AND exp_secs <= ?`,
+        uid,
+        nowSec
+      );
+      this.sql.exec(
+        `INSERT OR REPLACE INTO account_sessions (sid, account_id, device_id, created_at_ms, exp_secs)
+         VALUES (?, ?, ?, ?, ?)`,
+        sid,
+        uid,
+        cleanDeviceId,
+        Date.now(),
+        exp
+      );
+      this.sql.exec(
+        `DELETE FROM account_sessions WHERE account_id = ? AND sid NOT IN (
+           SELECT sid FROM account_sessions WHERE account_id = ? ORDER BY created_at_ms DESC LIMIT 32
+         )`,
+        uid,
+        uid
+      );
+    } else if (cleanDeviceId) {
+      const existing = this.sql
+        .exec(`SELECT device_id FROM account_sessions WHERE sid = ? AND account_id = ?`, sid, uid)
+        .toArray()[0] as { device_id: string | null } | undefined;
+      if (existing) {
+        if (existing.device_id !== cleanDeviceId) {
+          this.sql.exec(
+            `UPDATE account_sessions SET device_id = ? WHERE sid = ? AND account_id = ?`,
+            cleanDeviceId,
+            sid,
+            uid
+          );
+        }
+      } else {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO account_sessions (sid, account_id, device_id, created_at_ms, exp_secs)
+           VALUES (?, ?, ?, ?, ?)`,
+          sid,
+          uid,
+          cleanDeviceId,
+          Date.now(),
+          exp
+        );
+      }
+    }
     const payload = toBase64Url(
-      te.encode(JSON.stringify({ uid, u: username, tv: tokenVersion, exp }))
+      te.encode(JSON.stringify({ uid, u: username, tv: tokenVersion, sid, exp }))
     );
     const mac = await hmacSha256(this.serverSecret, te.encode(payload));
     return `QLT1.${payload}.${toHex(mac)}`;
@@ -675,6 +780,7 @@ export class QlinkHubDO extends DurableObject<Env> {
       const claims = JSON.parse(td.decode(fromBase64Url(parts[1]))) as {
         uid: string;
         tv?: number;
+        sid?: string;
         exp: number;
       };
       if (claims.exp < Math.floor(Date.now() / 1000)) return null;
@@ -689,6 +795,12 @@ export class QlinkHubDO extends DurableObject<Env> {
       const expectedTv = row.token_version || 1;
       const claimTv = claims.tv ?? 1;
       if (claimTv !== expectedTv) return null;
+      if (claims.sid) {
+        const rev = this.sql
+          .exec(`SELECT sid FROM revoked_sessions WHERE sid = ?`, claims.sid)
+          .toArray()[0];
+        if (rev) return null;
+      }
       return row;
     } catch {
       return null;
@@ -1343,7 +1455,8 @@ export class QlinkHubDO extends DurableObject<Env> {
           return jsonResp({ error: "账号或密码错误" }, 401);
         }
         this.sql.exec(`DELETE FROM login_attempts WHERE account = ?`, lockKey);
-        const token = await this.signToken(row.id, row.username, row.token_version || 1);
+        const deviceId = this.extractDeviceIdHeader(request);
+        const token = await this.signToken(row.id, row.username, row.token_version || 1, deviceId);
         return jsonResp({
           token,
           user: this.toPublicAccount(row),
@@ -1488,7 +1601,8 @@ export class QlinkHubDO extends DurableObject<Env> {
           target.channel,
           target.plainPhone
         );
-        const token = await this.signToken(user.id, user.username, tokenVersion);
+        const deviceId = this.extractDeviceIdHeader(request);
+        const token = await this.signToken(user.id, user.username, tokenVersion, deviceId);
         return jsonResp({ token, user });
       } catch (e: unknown) {
         return jsonResp({ error: e instanceof Error ? e.message : "验证码登录失败" }, 400);
@@ -1626,15 +1740,25 @@ export class QlinkHubDO extends DurableObject<Env> {
       if (row.status === "confirmed" && row.issued_token && row.account_id) {
         const accRow = this.sql
           .exec(
-            `SELECT id, username, display_name, email, email_verified, phone, phone_verified, created_at_ms FROM accounts WHERE id = ?`,
+            `SELECT id, username, display_name, email, email_verified, phone, phone_verified, token_version, created_at_ms FROM accounts WHERE id = ?`,
             row.account_id
           )
           .toArray()[0] as AccountRow | undefined;
         // Consume QR token atomically so it can NEVER be replayed!
         this.sql.exec(`DELETE FROM qr_sessions WHERE qr_id = ?`, qrId);
+        const deviceId = this.extractDeviceIdHeader(request);
+        let finalToken = row.issued_token;
+        if (deviceId && accRow) {
+          finalToken = await this.signToken(
+            accRow.id,
+            accRow.username,
+            accRow.token_version || 1,
+            deviceId
+          );
+        }
         return jsonResp({
           status: "confirmed",
-          token: row.issued_token,
+          token: finalToken,
           user: accRow ? this.toPublicAccount(accRow) : null,
         });
       }
@@ -1779,12 +1903,187 @@ export class QlinkHubDO extends DurableObject<Env> {
       });
     }
 
+    if (path === "/api/auth/refresh" && request.method === "POST") {
+      const accRow = await this.requireAccountRow(request);
+      if (!accRow) return jsonResp({ error: "登录令牌无效或已过期，请重新登录" }, 401);
+      const auth = request.headers.get("Authorization") || "";
+      const rawTok = auth.replace(/^bearer\s+/i, "").trim();
+      let sid: string | undefined;
+      try {
+        const claims = JSON.parse(td.decode(fromBase64Url(rawTok.split(".")[1] || ""))) as {
+          sid?: string;
+        };
+        sid = claims.sid;
+      } catch {}
+      const deviceId = this.extractDeviceIdHeader(request);
+      const token = await this.signToken(
+        accRow.id,
+        accRow.username,
+        accRow.token_version || 1,
+        deviceId,
+        sid
+      );
+      return jsonResp({ token, user: this.toPublicAccount(accRow) });
+    }
+
     if (path === "/api/auth/logout-all" && request.method === "POST") {
       const accRow = await this.requireAccountRow(request);
       if (!accRow) return jsonResp({ error: "未登录或登录已过期" }, 401);
       const nextTv = (accRow.token_version || 1) + 1;
       this.sql.exec(`UPDATE accounts SET token_version = ? WHERE id = ?`, nextTv, accRow.id);
+      this.sql.exec(`DELETE FROM account_sessions WHERE account_id = ?`, accRow.id);
+      const owned = this.sql
+        .exec(`SELECT device_id FROM devices WHERE owner_account_id = ?`, accRow.id)
+        .toArray() as { device_id: string }[];
+      const onlineHosts = this.getOnlineHosts();
+      const sockets = this.ctx.getWebSockets();
+      for (const d of owned) {
+        evictDeviceEverywhere(
+          this.sql,
+          onlineHosts,
+          sockets,
+          CF_PROTO_ADAPTER,
+          d.device_id,
+          "logout_all",
+          false
+        );
+      }
       return jsonResp({ ok: true });
+    }
+
+    if (path === "/api/account/sessions" && request.method === "GET") {
+      const accRow = await this.requireAccountRow(request);
+      if (!accRow) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      const nowSec = Math.floor(Date.now() / 1000);
+      this.sql.exec(`DELETE FROM account_sessions WHERE exp_secs <= ?`, nowSec);
+      const rows = this.sql
+        .exec(
+          `SELECT sid, device_id, created_at_ms, exp_secs FROM account_sessions
+           WHERE account_id = ? AND exp_secs > ?
+             AND sid NOT IN (SELECT sid FROM revoked_sessions WHERE account_id = ?)
+           ORDER BY created_at_ms ASC`,
+          accRow.id,
+          nowSec,
+          accRow.id
+        )
+        .toArray() as {
+        sid: string;
+        device_id: string | null;
+        created_at_ms: number;
+        exp_secs: number;
+      }[];
+      return jsonResp({
+        sessions: rows.map((s) => ({
+          sid: s.sid,
+          device_id: s.device_id ?? null,
+          created_at_ms: s.created_at_ms,
+          exp_secs: s.exp_secs,
+        })),
+      });
+    }
+
+    if (path.startsWith("/api/account/sessions/") && request.method === "DELETE") {
+      const accRow = await this.requireAccountRow(request);
+      if (!accRow) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      const sid = decodeURIComponent(path.slice("/api/account/sessions/".length)).trim();
+      if (!sid) return jsonResp({ error: "无效的会话 ID" }, 400);
+      const existing = this.sql
+        .exec(
+          `SELECT device_id FROM account_sessions WHERE sid = ? AND account_id = ?`,
+          sid,
+          accRow.id
+        )
+        .toArray()[0] as { device_id: string | null } | undefined;
+      this.sql.exec(
+        `DELETE FROM account_sessions WHERE sid = ? AND account_id = ?`,
+        sid,
+        accRow.id
+      );
+      this.sql.exec(
+        `INSERT OR REPLACE INTO revoked_sessions (sid, account_id, revoked_at_ms) VALUES (?, ?, ?)`,
+        sid,
+        accRow.id,
+        Date.now()
+      );
+      this.sql.exec(
+        `DELETE FROM revoked_sessions WHERE account_id = ? AND sid NOT IN (
+           SELECT sid FROM revoked_sessions WHERE account_id = ? ORDER BY revoked_at_ms DESC LIMIT 128
+         )`,
+        accRow.id,
+        accRow.id
+      );
+      const revoked = Boolean(existing);
+      if (revoked) {
+        const onlineHosts = this.getOnlineHosts();
+        const sockets = this.ctx.getWebSockets();
+        if (existing?.device_id) {
+          evictDeviceEverywhere(
+            this.sql,
+            onlineHosts,
+            sockets,
+            CF_PROTO_ADAPTER,
+            existing.device_id,
+            "session_revoked",
+            false
+          );
+        } else {
+          const owned = this.sql
+            .exec(`SELECT device_id FROM devices WHERE owner_account_id = ?`, accRow.id)
+            .toArray() as { device_id: string }[];
+          for (const d of owned) {
+            evictDeviceEverywhere(
+              this.sql,
+              onlineHosts,
+              sockets,
+              CF_PROTO_ADAPTER,
+              d.device_id,
+              "session_revoked",
+              false
+            );
+          }
+        }
+      }
+      return jsonResp({ ok: true, revoked });
+    }
+
+    if (path === "/api/account" && request.method === "DELETE") {
+      const accRow = await this.requireAccountRow(request);
+      if (!accRow) return jsonResp({ error: "未登录或登录已过期" }, 401);
+      const owned = this.sql
+        .exec(`SELECT device_id FROM devices WHERE owner_account_id = ?`, accRow.id)
+        .toArray() as { device_id: string }[];
+      const onlineHosts = this.getOnlineHosts();
+      const sockets = this.ctx.getWebSockets();
+      this.sql.exec(`DELETE FROM accounts WHERE id = ?`, accRow.id);
+      this.sql.exec(`DELETE FROM devices WHERE owner_account_id = ?`, accRow.id);
+      this.sql.exec(`DELETE FROM account_sessions WHERE account_id = ?`, accRow.id);
+      this.sql.exec(`DELETE FROM revoked_sessions WHERE account_id = ?`, accRow.id);
+      for (const d of owned) {
+        evictDeviceEverywhere(
+          this.sql,
+          onlineHosts,
+          sockets,
+          CF_PROTO_ADAPTER,
+          d.device_id,
+          "account_deleted",
+          true
+        );
+        this.sql.exec(
+          `DELETE FROM device_controls WHERE target_device_id = ? OR controller_device_id = ?`,
+          d.device_id,
+          d.device_id
+        );
+        this.sql.exec(
+          `DELETE FROM control_nudges WHERE target_device_id = ? OR from_device_id = ?`,
+          d.device_id,
+          d.device_id
+        );
+      }
+      return jsonResp({
+        ok: true,
+        deleted_account_id: accRow.id,
+        removed_devices: owned.length,
+      });
     }
 
     // ---- 4.5 Account Profile, Password & Verified Phone/Email Binding ----
@@ -2248,6 +2547,13 @@ export class QlinkHubDO extends DurableObject<Env> {
         boundAt,
         now
       );
+      pushAllowControlSyncToOnlineHost(
+        this.sql,
+        this.getOnlineHosts(),
+        CF_PROTO_ADAPTER,
+        deviceId,
+        allow !== 0
+      );
 
       return jsonResp({
         device: {
@@ -2286,11 +2592,32 @@ export class QlinkHubDO extends DurableObject<Env> {
         const action = (body.action || "heartbeat").trim().toLowerCase();
         const ctrlId = (body.controller_device_id || "").trim().slice(0, 96);
         const ctrlName = (body.controller_name || "另一台设备").trim().slice(0, 64) || "另一台设备";
-        if (!targetId || !ctrlId) return jsonResp({ error: "缺少设备标识" }, 400);
+        if (!targetId || (!ctrlId && action !== "force_disconnect")) {
+          return jsonResp({ error: "缺少设备标识" }, 400);
+        }
 
         const nowMs = Date.now();
         this.sql.exec(`DELETE FROM device_controls WHERE ? - updated_at_ms > ?`, nowMs, CONTROL_LEASE_TTL_MS);
         this.sql.exec(`DELETE FROM control_nudges WHERE ? - created_at_ms > ?`, nowMs, CONTROL_NUDGE_TTL_MS);
+
+        if (action === "force_disconnect") {
+          const devRow = this.sql
+            .exec(`SELECT owner_account_id FROM devices WHERE device_id = ?`, targetId)
+            .toArray()[0] as { owner_account_id: string } | undefined;
+          if (!devRow || devRow.owner_account_id !== user.id) {
+            return jsonResp({ error: "无权断开此设备的远程控制" }, 403);
+          }
+          pushForceDisconnectToOnlineHost(
+            this.sql,
+            this.getOnlineHosts(),
+            CF_PROTO_ADAPTER,
+            targetId,
+            "",
+            "force_disconnect",
+            false
+          );
+          return jsonResp({ ok: true, in_control: false, nudges: [] });
+        }
 
         if (action === "release") {
           this.sql.exec(
@@ -2327,6 +2654,19 @@ export class QlinkHubDO extends DurableObject<Env> {
             },
             409
           );
+        }
+
+        const ctrlCanonical = this.resolveTargetDeviceId(ctrlId);
+        const leaseConflict = checkControlLeaseConflict(
+          this.sql,
+          targetId,
+          ctrlId,
+          ctrlCanonical,
+          targetId,
+          nowMs
+        );
+        if (leaseConflict) {
+          return jsonResp({ ok: false, busy: true, error: leaseConflict }, 409);
         }
 
         const startedAt = existing?.started_at_ms || nowMs;
@@ -2501,11 +2841,41 @@ export class QlinkHubDO extends DurableObject<Env> {
           fav,
           deviceId
         );
+        if (body.allow_control === false) {
+          pushForceDisconnectToOnlineHost(
+            this.sql,
+            this.getOnlineHosts(),
+            CF_PROTO_ADAPTER,
+            deviceId,
+            "",
+            "control_disabled",
+            true
+          );
+        } else if (body.allow_control === true) {
+          pushAllowControlSyncToOnlineHost(
+            this.sql,
+            this.getOnlineHosts(),
+            CF_PROTO_ADAPTER,
+            deviceId,
+            true
+          );
+        }
         return jsonResp({ ok: true });
       }
 
       if (request.method === "DELETE" || isPostUnbind) {
+        const onlineHosts = this.getOnlineHosts();
+        const sockets = this.ctx.getWebSockets();
         this.sql.exec(`DELETE FROM devices WHERE device_id = ?`, deviceId);
+        evictDeviceEverywhere(
+          this.sql,
+          onlineHosts,
+          sockets,
+          CF_PROTO_ADAPTER,
+          deviceId,
+          "device_unbound",
+          true
+        );
         this.sql.exec(
           `DELETE FROM device_controls WHERE target_device_id = ? OR controller_device_id = ?`,
           deviceId,
@@ -2629,62 +2999,29 @@ export class QlinkHubDO extends DurableObject<Env> {
 
           const stun = this.env.PUBLIC_STUN_ADDR || "stun.miwifi.com:3478";
           ws.send(encodeRegisterAck(true, "", 15, stun));
+          const devAllowRow = this.sql
+            .exec(`SELECT allow_control FROM devices WHERE device_id = ?`, deviceId)
+            .toArray()[0] as { allow_control: number } | undefined;
+          if (devAllowRow && devAllowRow.allow_control === 0) {
+            ws.send(encodeAllowControlSync(false, nowSec));
+          }
           break;
         }
         case 3: {
-          // ConnectRequest — supports BOTH permanent `QL-...` ID AND 9-digit `842602123` short_id!
-          const f = parseFields(body.bytes);
-          const sessionId = getStringField(f, 1);
-          const rawTargetId = getStringField(f, 2);
-          const targetId = this.resolveTargetDeviceId(rawTargetId);
-          const viewerId = getStringField(f, 3);
-          const viewerPubKey = getBytesField(f, 4);
-          const protoVer = Number(getVarintField(f, 11));
-
-          if (protoVer < 3) {
-            ws.send(encodeConnectReject(sessionId, "UPGRADE_REQUIRED: Qlink v3.0 protocol required"));
-            return;
-          }
-
-          // Cryptographically verify viewer_device_id matches viewer_public_key (prevents same_account spoofing!)
-          if (viewerPubKey.length !== 32 || deriveDeviceIdFromPubkey(viewerPubKey) !== viewerId) {
-            ws.send(encodeConnectReject(sessionId, "客户端身份校验失败"));
-            return;
-          }
-
-          if (!this.getAllowPureRelay() && !this.getAllowCfRelay() && isConnectRequestForceRelay(f)) {
-            ws.send(encodeConnectReject(sessionId, "中转服务维护中，暂不可用"));
-            return;
-          }
-
-          // Enforce device-level allow_control permission
-          const targetRow = this.sql
-            .exec(`SELECT allow_control FROM devices WHERE device_id = ?`, targetId)
-            .toArray()[0] as { allow_control: number } | undefined;
-          if (targetRow && targetRow.allow_control === 0) {
-            ws.send(encodeConnectReject(sessionId, "目标设备已关闭远程控制权限"));
-            return;
-          }
-
-          const host = this.getOnlineHosts().get(targetId);
-          if (!host) {
-            ws.send(encodeConnectReject(sessionId, "目标设备当前不在线"));
-            return;
-          }
-
-          ws.serializeAttachment({
-            kind: "viewer",
-            deviceId: viewerId,
-            sessionId,
-            targetDeviceId: targetId,
-          } satisfies WsMeta);
-
-          const sameAccount = this.areSameAccount(viewerId, targetId);
-          const patched =
-            targetId !== rawTargetId
-              ? replaceTargetDeviceId(body.bytes, targetId)
-              : body.bytes;
-          host.ws.send(stampConnectRequestSameAccount(patched, sameAccount));
+          const requireSignature = ["1", "true", "yes", "strict"].includes(
+            (this.env.QLINK_REQUIRE_SIGNATURE || "").trim().toLowerCase()
+          );
+          await handleCfConnectRequest({
+            sql: this.sql,
+            proto: CF_PROTO_ADAPTER,
+            ws,
+            rawBodyBytes: body.bytes,
+            hosts: this.getOnlineHosts(),
+            areSameAccount: (a, b) => this.areSameAccount(a, b),
+            allowPureRelay: this.getAllowPureRelay(),
+            allowCfRelay: this.getAllowCfRelay(),
+            requireSignature,
+          });
           break;
         }
         case 4: {
@@ -2720,7 +3057,7 @@ export class QlinkHubDO extends DurableObject<Env> {
               viewer.ws.send(wrapEnvelope(5, body.bytes));
             }
           } else if (senderMeta.kind === "viewer" && senderMeta.sessionId === sessionId && senderMeta.targetDeviceId) {
-            const target = this.getOnlineHosts().get(senderMeta.targetDeviceId);
+            const target = findOnlineHostById(this.getOnlineHosts(), senderMeta.targetDeviceId);
             if (target) {
               target.ws.send(wrapEnvelope(5, body.bytes));
             }
@@ -2735,12 +3072,28 @@ export class QlinkHubDO extends DurableObject<Env> {
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     try {
+      const meta = ws.deserializeAttachment() as WsMeta | null;
+      if (meta?.kind === "host" && meta.deviceId) {
+        const stillOnline = this.getOnlineHosts().has(meta.deviceId);
+        if (!stillOnline) {
+          this.sql.exec(`DELETE FROM device_controls WHERE target_device_id = ?`, meta.deviceId);
+          this.sql.exec(`DELETE FROM control_nudges WHERE target_device_id = ?`, meta.deviceId);
+        }
+      }
       ws.close();
     } catch {}
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     try {
+      const meta = ws.deserializeAttachment() as WsMeta | null;
+      if (meta?.kind === "host" && meta.deviceId) {
+        const stillOnline = this.getOnlineHosts().has(meta.deviceId);
+        if (!stillOnline) {
+          this.sql.exec(`DELETE FROM device_controls WHERE target_device_id = ?`, meta.deviceId);
+          this.sql.exec(`DELETE FROM control_nudges WHERE target_device_id = ?`, meta.deviceId);
+        }
+      }
       ws.close(1011, "socket_error");
     } catch {}
   }

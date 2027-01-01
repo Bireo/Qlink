@@ -940,4 +940,48 @@ mod tests {
         assert_eq!(rx.plc_frames(), 0, "2+1 Opus XOR-FEC recovery must incur zero PLC");
         assert!(out.len() >= 2, "must emit recovered seq 2 and seq 3 in sequence order");
     }
+
+    #[test]
+    fn ordered_receiver_wraps_u32_seq_and_tracks_last_output_tick() {
+        let mut enc = crate::audio::OpusStereoEncoder::new().unwrap();
+        let mut rx = OrderedAudioReceiver::new();
+        let t0 = Instant::now();
+        let pcm = vec![1200i16; FRAME_SAMPLES];
+        let p0 = enc.encode_packet(&pcm).unwrap();
+        let p1 = enc.encode_packet(&pcm).unwrap();
+        let p2 = enc.encode_packet(&pcm).unwrap();
+
+        let seq_a = u32::MAX - 1;
+        let seq_b = u32::MAX;
+        let seq_c = 0u32;
+
+        // Deliver out of order straddling u32::MAX: seq_a, then seq_c (leaving seq_b missing), then seq_b.
+        let mut out_a = rx.push_packet(qlink_proto::media::MEDIA_AUDIO_OPUS, seq_a, 1_000, &p0, t0);
+        out_a.extend(rx.drain_ready(t0 + Duration::from_millis(30)));
+        assert_eq!(out_a.len(), 1);
+        assert_eq!(rx.last_output_tick_48k(), Some(1_000));
+
+        let out_c = rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS,
+            seq_c,
+            1_000 + 2 * AUDIO_FRAME_SAMPLES as u32,
+            &p2,
+            t0 + Duration::from_millis(40),
+        );
+        // Should hold seq_c behind missing seq_b while straddling u32::MAX.
+        assert!(out_c.is_empty());
+
+        let out_b = rx.push_packet(
+            qlink_proto::media::MEDIA_AUDIO_OPUS,
+            seq_b,
+            1_000 + AUDIO_FRAME_SAMPLES as u32,
+            &p1,
+            t0 + Duration::from_millis(45),
+        );
+        assert_eq!(out_b.len(), 2);
+        assert_eq!(
+            rx.last_output_tick_48k(),
+            Some(1_000 + 2 * AUDIO_FRAME_SAMPLES as u32)
+        );
+    }
 }

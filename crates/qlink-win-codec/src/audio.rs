@@ -1465,6 +1465,36 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn audio_reopen_backoff_throttles_failures_and_resets_on_recovery() {
+        let mut reopen = AudioReopen::default();
+        let mut calls = 0usize;
+        let first: Option<()> = reopen.open("test-playback", || {
+            calls += 1;
+            Err(anyhow::anyhow!("device busy"))
+        });
+        assert!(first.is_none());
+        assert_eq!(calls, 1);
+
+        // Immediate retry inside 50ms backoff window must not call open() again.
+        let throttled: Option<()> = reopen.open("test-playback", || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(throttled.is_none());
+        assert_eq!(calls, 1);
+
+        // Recovery clears backoff attempts and retry deadline immediately.
+        reopen.recovered("test-playback");
+        let reopened: Option<u32> = reopen.open("test-playback", || {
+            calls += 1;
+            Ok(42)
+        });
+        assert_eq!(reopened, Some(42));
+        assert_eq!(calls, 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn multichannel_downmix_and_soft_limiter_avoid_square_clipping() {
         // 7.1 full-scale surround input must remain strictly within [-1.0, 1.0] soft-limited range
         let surround = [0.95f32; 8];

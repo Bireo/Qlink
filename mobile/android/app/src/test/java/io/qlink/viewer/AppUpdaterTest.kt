@@ -173,4 +173,19 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isAllowedArtifactTransport("https://localhost/artifact.apk"))
     }
 
+    @Test
+    fun embeddedReleaseRoot_fallsBackOnBlankAndPreservesMalformedOverride() {
+        val d = AppUpdater.DEFAULT_RELEASE_ROOT_PUBKEY
+        assertEquals(64, d.length)
+        assertTrue(d.all { it in '0'..'9' || it in 'a'..'f' })
+        assertEquals(d, AppUpdater.resolveReleaseRoot(null))
+        assertEquals(d, AppUpdater.resolveReleaseRoot(""))
+        assertEquals(d, AppUpdater.resolveReleaseRoot("   \n"))
+        val custom = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assertEquals(custom, AppUpdater.resolveReleaseRoot("  $custom  "))
+        assertEquals("bad-key", AppUpdater.resolveReleaseRoot("bad-key"))
+        val f = signedAndroidFixture("2.4.0", "prod")
+        assertTrue(AppUpdater.verifyReleaseProof(f.asset, "2.4.0", "2.3.2", "prod", AppUpdater.resolveReleaseRoot("bad-key")) == null)
+    }
+
 }

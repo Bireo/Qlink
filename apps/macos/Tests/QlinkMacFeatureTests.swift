@@ -1031,6 +1031,32 @@ final class QlinkMacFeatureTests: XCTestCase {
         XCTAssertFalse(MacAppUpdater.isRejectedBinaryContentType(dmgResp))
     }
 
+    func testMacHostMediaEventFenceAndTimelineGuardGenerations() {
+        var fence = MacHostMediaEventFence()
+        // Missing/zero/boolean generations must be rejected.
+        XCTAssertNil(MacHostMediaEventFence.readGeneration([:]))
+        XCTAssertNil(MacHostMediaEventFence.readGeneration(["host_media_generation": 0]))
+        XCTAssertNil(MacHostMediaEventFence.readGeneration(["host_media_generation": true]))
+        XCTAssertEqual(MacHostMediaEventFence.readGeneration(["host_media_generation": 4]), 4)
+
+        // Cannot start when view is disallowed or native generation mismatches event generation.
+        XCTAssertFalse(fence.acceptStarted(sessionId: "s1", eventGeneration: 1, nativeGeneration: 1, viewAllowed: false, audioAllowed: true))
+        XCTAssertFalse(fence.acceptStarted(sessionId: "s1", eventGeneration: 1, nativeGeneration: 2, viewAllowed: true, audioAllowed: true))
+        XCTAssertTrue(fence.acceptStarted(sessionId: "s1", eventGeneration: 2, nativeGeneration: 2, viewAllowed: true, audioAllowed: true))
+        XCTAssertTrue(fence.matches(sessionId: "s1", generation: 2))
+
+        // Replaying or ending with stale session/generation must not clear active generation.
+        XCTAssertFalse(fence.acceptStarted(sessionId: "s1", eventGeneration: 2, nativeGeneration: 2, viewAllowed: true, audioAllowed: true))
+        XCTAssertFalse(fence.end(sessionId: "s1", generation: 1))
+        XCTAssertEqual(fence.activeGeneration, 2)
+        XCTAssertTrue(fence.end(sessionId: "s1", generation: 2))
+        XCTAssertNil(fence.activeGeneration)
+
+        XCTAssertNil(MacHostMediaTimeline.ticks(Double.nan))
+        XCTAssertNil(MacHostMediaTimeline.ticks(-1.0))
+        XCTAssertEqual(MacHostMediaTimeline.ticks(1.5), 135_000)
+    }
+
     // MARK: - Helpers
 
     private func leadingZeroBits(_ digest: SHA256.Digest) -> Int {

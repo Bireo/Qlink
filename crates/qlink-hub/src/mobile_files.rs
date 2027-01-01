@@ -382,6 +382,7 @@ mod tests {
             control_nudges: RwLock::new(HashMap::new()),
             nudge_cooldowns: RwLock::new(HashMap::new()),
             power_cooldowns: RwLock::new(HashMap::new()),
+            connect_req_replays: RwLock::new(HashMap::new()),
             qr_sessions: RwLock::new(HashMap::new()),
             otp_store: Arc::new(OtpStore::new()),
             otp_gateways: Arc::new(OtpGatewayConfig::from_env()),

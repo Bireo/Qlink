@@ -1317,7 +1317,7 @@ struct IOSRemoteWorkspaceShell: View {
     private var canShowFaceIdUnlockCapsule: Bool {
         let imeActive = imeKeyboardHeight > 24
         return bridge.isConnected
-            && bridge.hasFirstVideoFrame
+            && (bridge.hasFirstVideoFrame || bridge.hostSessionLocked)
             && bridge.hostSessionLocked
             && !bridge.authChallengeRequired
             && !store.viewOnly
@@ -1327,13 +1327,13 @@ struct IOSRemoteWorkspaceShell: View {
             && !store.hostUpdateActive
             && store.hostUpdatePromptInfo == nil
             && !store.showGuideOverlay
-            && bridge.captureBlockedReason.isEmpty
+            && !isCaptureBlockedByWinlogonService
             && store.backgroundSuspendState == .active
     }
 
     private var effectiveFaceIdUnlockPhase: IOSFaceIdUnlockPhase {
         guard bridge.isConnected,
-              bridge.hostSessionLocked,
+              (bridge.hostSessionLocked || isCaptureBlockedByWinlogonService),
               !store.viewOnly,
               !store.showDrawer,
               !store.hostUpdateActive,
@@ -1350,7 +1350,7 @@ struct IOSRemoteWorkspaceShell: View {
 
     private func handleFaceIdCapsuleTap() {
         guard bridge.isConnected,
-              bridge.hostSessionLocked,
+              (bridge.hostSessionLocked || isCaptureBlockedByWinlogonService),
               !bridge.authChallengeRequired,
               !store.viewOnly else {
             return
@@ -1526,14 +1526,15 @@ struct IOSRemoteWorkspaceShell: View {
         let bw = stageSize.width
         guard bh > 1, bw > 1 else { return }
         var dock: CGFloat = 0
-        if !keyboardScreenFrame.isNull, let stage = touchScratch.stage, let win = stage.window {
+        let activeWindow = touchScratch.stage?.window ?? QlinkOrientationManager.activeScene?.keyWindow
+        if !keyboardScreenFrame.isNull, let win = activeWindow {
             let winFrame = win.convert(keyboardScreenFrame, from: win.screen.coordinateSpace)
             let winOverlap = winFrame.intersection(win.bounds)
             // Require bottom-docked anchor (`maxY` near window bottom) so an iPad Floating
             // Keyboard dragged mid-screen never shoves the IME toolbar off the top edge, while
             // still tracking WeType candidate bars and narrow bottom shortcut bars.
-            if !winOverlap.isNull && winOverlap.height > 20 && winFrame.maxY >= win.bounds.maxY - 8 && winFrame.minY < win.bounds.maxY - 1 {
-                dock = max(0, win.bounds.maxY - winFrame.minY)
+            if !winOverlap.isNull && winOverlap.height > 20 && winOverlap.maxY >= win.bounds.maxY - 12 && winOverlap.minY < win.bounds.maxY - 1 {
+                dock = max(0, win.bounds.maxY - winOverlap.minY)
             }
         }
         if abs(imeKeyboardHeight - dock) > 0.5 { imeKeyboardHeight = dock }
@@ -2721,7 +2722,7 @@ struct IOSRemoteWorkspaceShell: View {
                         let bottomDockInset: CGFloat = bottomBarVisible ? (safeInsets.bottom + (isPad ? 52 : 42)) : 0
                         let compactH = (isPad ? min(440, screenH * 0.40) : max(332, screenH * 0.41)) + bottomDockInset
                         let expandedH = min(
-                            screenH - safeInsets.top - 24,
+                            screenH - max(safeInsets.top + 60, 84),
                             (isPad ? min(740, screenH * 0.68) : screenH * 0.72) + bottomDockInset
                         )
                         let effectiveExpanded = drawerCanExpand && drawerExpanded
@@ -3007,7 +3008,7 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                         )
                         .padding(.horizontal, effectiveLandscape ? max(10, max(safeInsets.leading, safeInsets.trailing)) : 6)
-                        .padding(.bottom, imeKeyboardHeight > 0 ? (imeKeyboardHeight + 8) : max(6, safeInsets.bottom))
+                        .padding(.bottom, imeKeyboardHeight > 0 ? (imeKeyboardHeight + 6) : max(6, safeInsets.bottom))
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     .ignoresSafeArea(.keyboard)
@@ -3400,6 +3401,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
             }
             .ignoresSafeArea(.container)
+            .ignoresSafeArea(.keyboard, edges: store.showKeyboard ? .bottom : [])
             .onChange(of: wantsSystemPointerLock) { shouldLock in
                 QlinkPointerLockManager.setLocked(shouldLock)
                 updateExternalMouseRuntimeDetail()
@@ -3432,6 +3434,24 @@ struct IOSRemoteWorkspaceShell: View {
                 proactiveHostUpdateModal(info: promptInfo)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     .zIndex(92)
+            }
+
+            // Pure-black Remote Host Update overlay rendered topmost above all floating controls/HUD/bars
+            if !store.isExiting && store.hostUpdateActive {
+                IOSBlackHostUpdateOverlay(
+                    statusText: store.hostUpdateStatusText,
+                    progress: store.hostUpdateProgress,
+                    stageIndex: store.hostUpdateStageIndex,
+                    failed: store.hostUpdateFailed,
+                    onDismiss: { store.dismissRemoteHostUpdate() },
+                    onExit: {
+                        store.dismissRemoteHostUpdate()
+                        performExit()
+                    }
+                )
+                .opacity(store.isExiting ? 0 : 1)
+                .transition(.identity)
+                .zIndex(94)
             }
 
             // UU-Style Frosted Glass Face ID Modals (Service Guide / Save Password Card — dimmed backdrop, never overlaps drawer)
@@ -3522,6 +3542,7 @@ struct IOSRemoteWorkspaceShell: View {
                 let toastSafeTop = hasMeasuredSafeInsets ? measuredSafeInsets.top : winSafe.top
                 let toastSafeTrail = hasMeasuredSafeInsets ? measuredSafeInsets.trailing : winSafe.right
                 let isPad = QlinkOrientationManager.isPad
+                let toastLandscape = stageSize.width > stageSize.height
                 let screenLong = max(stageSize.width, stageSize.height)
                 let toastDrawerW: CGFloat = isPad
                     ? min(392, max(348, stageSize.width * 0.32))
@@ -3536,11 +3557,11 @@ struct IOSRemoteWorkspaceShell: View {
                         .remoteFlatSurface(in: Capsule(), fill: RemotePalette.drawerBg.opacity(0.94))
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
                         .shadow(color: Color.black.opacity(0.32), radius: 10, y: 3)
-                        .padding(.top, toastSafeTop + (store.fullscreenWindowGuideActive ? 48 : 12))
+                        .padding(.top, toastSafeTop + (store.fullscreenWindowGuideActive ? 48 : 8))
                         .padding(.horizontal, 20)
                         .padding(
                             .trailing,
-                            (store.isLandscape && store.showDrawer)
+                            (toastLandscape && store.showDrawer)
                                 ? (toastSafeTrail + toastDrawerW + ((!store.toolbarCollapsed && !store.viewOnly) ? 62 : 12))
                                 : 0
                         )
@@ -3716,6 +3737,12 @@ struct IOSRemoteWorkspaceShell: View {
                     drawerExpanded = false
                     store.showKeyboard = false
                     store.showFloatingHandwriting = false
+                    store.showKeymapEditor = false
+                    store.showGuideOverlay = false
+                    store.showFileTransferModal = false
+                    store.showTerminalModal = false
+                    store.showPortForwardModal = false
+                    store.annotateMode = false
                     store.hostUpdatePromptInfo = nil
                     interruptRemoteInput()
                 }
@@ -4100,9 +4127,18 @@ struct IOSRemoteWorkspaceShell: View {
     private func orientForFirstPicture() {
         guard !orientationChosen, !store.isExiting else { return }
         orientationChosen = true
-        guard store.sessionSnapshot == nil, store.backgroundSuspendState == .active,
+        guard !store.hostUpdateActive, !store.hostUpdateAwaitingReconnect,
+              store.sessionSnapshot == nil, store.backgroundSuspendState == .active,
               !store.isPipMode, !store.showKeyboard else { return }
-        QlinkOrientationManager.orientForDesktop(aspect: videoController.videoAspect)
+        QlinkOrientationManager.orientForDesktop(aspect: videoController.videoAspect) { settledLand in
+            if store.isLandscape != settledLand {
+                store.isLandscape = settledLand
+            }
+            let nextOrient = Self.currentInterfaceOrientation()
+            if nextOrient != .unknown && interfaceOrientation != nextOrient {
+                interfaceOrientation = nextOrient
+            }
+        }
     }
 
     private func handleFirstVideoFrameChange(_ ready: Bool) {
@@ -4157,6 +4193,15 @@ struct IOSRemoteWorkspaceShell: View {
                 store.sessionSnapshot = nil
                 withAnimation(.easeOut(duration: 0.2)) {
                     store.backgroundSuspendState = .active
+                }
+            } else if (store.hostUpdateActive || store.hostUpdateAwaitingReconnect)
+                        && !QlinkOrientationManager.isPad
+                        && store.isLandscape
+                        && !QlinkOrientationManager.isCurrentWindowLandscape() {
+                QlinkOrientationManager.setLandscape(true) { settledLand in
+                    if store.isLandscape != settledLand {
+                        store.isLandscape = settledLand
+                    }
                 }
             }
             triggerPostReconnectHostUpdateVerificationIfReady()
@@ -4648,7 +4693,7 @@ struct IOSRemoteWorkspaceShell: View {
                 }
 
                 // Screen Annotation Drawing Overlay mapped strictly onto the active video rect (Watch-Only & Controller modes)
-                if store.annotateMode && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
+                if store.annotateMode && !store.hostUpdateActive && !isCaptureBlockedByWinlogonService && !store.showGuideOverlay && !store.showDrawer && !store.showKeymapEditor && bridge.isConnected && bridge.hasFirstVideoFrame {
                     Canvas { ctx, size in
                         let viewport = IOSRemoteViewportGeometry(size: size, aspect: effectiveAspect, zoom: zoomScale, pan: panOffset, keyboardY: keyboardPanY)
                         ctx.clip(to: Path(viewport.visibleClip))
@@ -4768,36 +4813,23 @@ struct IOSRemoteWorkspaceShell: View {
 
                 // Req 2 & Issue 6: Pure-Black Connecting Screen with concise Chinese status & instant reconnect option
                 // Never flash connecting/disconnected overlay during exit dissolve!
-                // Pure-black Remote Host Update overlay (keeps connection/session alive & auto-reconnects)
-                if !store.isExiting && store.hostUpdateActive {
-                    IOSBlackHostUpdateOverlay(
-                        statusText: store.hostUpdateStatusText,
-                        progress: store.hostUpdateProgress,
-                        stageIndex: store.hostUpdateStageIndex,
-                        failed: store.hostUpdateFailed,
-                        onDismiss: { store.dismissRemoteHostUpdate() },
-                        onExit: {
-                            store.dismissRemoteHostUpdate()
-                            performExit()
-                        }
-                    )
-                    .opacity(store.isExiting ? 0 : 1)
-                    .transition(.identity)
-                } else if !store.isExiting && store.backgroundSuspendState == .zeroPowerSuspended {
+                // (`IOSBlackHostUpdateOverlay` is rendered at the outer ZStack top layer `zIndex(94)`.)
+                if !store.isExiting && !store.hostUpdateActive && store.backgroundSuspendState == .zeroPowerSuspended {
                     iosBackgroundSuspendedOverlay
                         .opacity(store.isExiting ? 0 : 1)
                         .transition(.opacity)
-                } else if !store.isExiting && store.backgroundSuspendState == .autoResuming && firstFrameStallReason == nil && !isCaptureBlockedByWinlogonService && !bridge.authChallengeRequired {
+                } else if !store.isExiting && !store.hostUpdateActive && store.backgroundSuspendState == .autoResuming && firstFrameStallReason == nil && !isCaptureBlockedByWinlogonService && !bridge.authChallengeRequired {
                     iosAutoResumingOverlay
                         .opacity(store.isExiting ? 0 : 1)
                         .transition(.opacity)
-                } else if !store.isExiting && isCaptureBlockedByWinlogonService {
+                } else if !store.isExiting && !store.hostUpdateActive && isCaptureBlockedByWinlogonService {
                     winlogonServiceBlockedOverlay
                         .opacity(store.isExiting ? 0 : 1)
                         .transition(.opacity)
-                } else if !store.isExiting && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
+                } else if !store.isExiting && !store.hostUpdateActive && (!bridge.isConnected || !bridge.hasFirstVideoFrame) {
+                    let trimmedBridgeStatus = bridge.statusText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let isDisconnectedOrFailed = !bridge.isConnected && !bridge.connectionAttemptActive
-                        && (bridge.statusText.contains("断开") || bridge.statusText.contains("失败") || bridge.statusText.contains("超时") || bridge.statusText.contains("不在线"))
+                        && (trimmedBridgeStatus.contains("断开") || trimmedBridgeStatus.contains("失败") || trimmedBridgeStatus.contains("超时") || trimmedBridgeStatus.contains("不在线"))
                     let isFirstFrameStalled = bridge.isConnected && !bridge.hasFirstVideoFrame && !bridge.authChallengeRequired && firstFrameStallReason != nil
                     let stageText: String = bridge.authChallengeRequired
                         ? "等待输入协助验证码"
@@ -4805,7 +4837,7 @@ struct IOSRemoteWorkspaceShell: View {
                             ? (firstFrameStallReason ?? "被控端桌面画面准备超时，请重试")
                             : (bridge.isConnected
                                 ? "同步桌面画面..."
-                                : (bridge.statusText.isEmpty ? "连接信令服务..." : bridge.statusText)))
+                                : (trimmedBridgeStatus.isEmpty ? "连接信令服务..." : trimmedBridgeStatus)))
                     let stageIndex: Int = {
                         if bridge.isConnected { return 4 }
                         if stageText.contains("加密通道") { return 3 }
@@ -4899,8 +4931,15 @@ struct IOSRemoteWorkspaceShell: View {
         let previous = validHostVersion(store.hostUpdatePreviousVersion)
         let reachedExpected = expected.map { AppUpdater.compareVersions(actual, $0) != .orderedAscending } ?? false
         let advancedFromPrevious = previous.map { AppUpdater.compareVersions(actual, $0) == .orderedDescending } ?? false
-        // When an explicit target exists, it must be reached; if absent, only an actual version increase is proof.
-        guard (expected != nil ? reachedExpected : advancedFromPrevious) else { return }
+        // Never false-report success on v2.3.0 -> v2.3.0: when previous version is known,
+        // actual version must strictly advance (and also reach expected if specified).
+        let verified: Bool = {
+            if previous != nil {
+                return expected != nil ? (advancedFromPrevious && reachedExpected) : advancedFromPrevious
+            }
+            return expected != nil && reachedExpected
+        }()
+        guard verified else { return }
 
         store.dismissRemoteHostUpdate()
         store.triggerHapticSuccess()
@@ -5070,6 +5109,30 @@ struct IOSRemoteWorkspaceShell: View {
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if !store.viewOnly && !bridge.authChallengeRequired {
+                    let bioState = SystemPermissionsManager.currentBiometricsState()
+                    let unlockLabel: String = {
+                        if bioState.icon == "touchid" { return "使用触控 ID 解锁电脑" }
+                        if bioState.icon == "faceid" { return "使用面容 ID 解锁电脑" }
+                        return "解锁电脑"
+                    }()
+                    Button {
+                        handleFaceIdCapsuleTap()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: bioState.icon)
+                                .font(.system(size: 14, weight: .medium))
+                            Text(unlockLabel)
+                                .font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 40)
+                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 HStack(spacing: 10) {
                     Button {

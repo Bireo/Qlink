@@ -14,6 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 default = []
 dev-telemetry = ["qlink-media/dev-telemetry"]
 lab-channel = ["dev-telemetry"]
+commercial-authenticode = ["qlink-net/commercial-authenticode"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

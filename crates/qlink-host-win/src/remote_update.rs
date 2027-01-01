@@ -10,6 +10,336 @@ use qlink_net::update_trust::{self, ReleaseChannel, ReleasePlatform, ReleaseProo
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemoteUpdateOutcome {
+    UpToDate,
+    Restarting,
+}
+
+struct UpdateInProgressGuard {
+    armed_for_restart: bool,
+}
+
+impl UpdateInProgressGuard {
+    fn new() -> Self {
+        Self {
+            armed_for_restart: false,
+        }
+    }
+
+    fn arm_restart(&mut self) {
+        self.armed_for_restart = true;
+    }
+}
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        if !self.armed_for_restart {
+            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn path_is_reparse_point(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn path_is_reparse_point(_path: &std::path::Path) -> bool {
+    false
+}
+
+fn has_reparse_point_in_ancestors(path: &std::path::Path) -> bool {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if path_is_reparse_point(anc) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String, String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("无法获取当前进程令牌: {e}"))?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return Err("无法查询当前用户 SID 长度".into());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        ok.map_err(|e| format!("无法读取当前用户 SID: {e}"))?;
+        let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut wide_sid: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid.0, &mut wide_sid) == 0 || wide_sid.is_null() {
+            return Err("无法转换当前用户 SID".into());
+        }
+        let mut len = 0usize;
+        while *wide_sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
+        let _ = LocalFree(wide_sid.cast());
+        if sid_str.trim().is_empty() {
+            return Err("当前用户 SID 为空".into());
+        }
+        Ok(sid_str)
+    }
+}
+
+#[cfg(windows)]
+fn harden_user_local_dir_dacl(dir: &std::path::Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *const c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            pdacl: *mut c_void,
+            psacl: *mut c_void,
+        ) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    if !dir.is_dir() || has_reparse_point_in_ancestors(dir) {
+        return Err(format!("拒绝在不安全或符号链接更新目录上应用 DACL: {}", dir.display()));
+    }
+    let user_sid = current_user_sid_string()?;
+    let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
+    let sddl_w = to_wide_null(&sddl);
+    let mut path_w = to_wide_null(&dir.to_string_lossy());
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return Err("构建用户更新目录安全描述符失败".into());
+        }
+        let mut present = 0i32;
+        let mut p_dacl: *mut c_void = std::ptr::null_mut();
+        let mut defaulted = 0i32;
+        let ok = GetSecurityDescriptorDacl(sd, &mut present, &mut p_dacl, &mut defaulted) != 0
+            && present != 0
+            && !p_dacl.is_null()
+            && SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                p_dacl,
+                std::ptr::null_mut(),
+            ) == 0;
+        let _ = LocalFree(sd);
+        if !ok {
+            return Err(format!("设置用户更新目录 DACL 失败: {}", dir.display()));
+        }
+
+        let empty_w = to_wide_null("D:");
+        let mut empty_sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            empty_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut empty_sd,
+            std::ptr::null_mut(),
+        ) != 0
+            && !empty_sd.is_null()
+        {
+            let mut ep = 0i32;
+            let mut ed: *mut c_void = std::ptr::null_mut();
+            let mut edef = 0i32;
+            if GetSecurityDescriptorDacl(empty_sd, &mut ep, &mut ed, &mut edef) != 0
+                && ep != 0
+                && !ed.is_null()
+            {
+                let mut stack = vec![dir.to_path_buf()];
+                while let Some(curr) = stack.pop() {
+                    if let Ok(entries) = std::fs::read_dir(&curr) {
+                        for entry in entries.flatten() {
+                            let child = entry.path();
+                            if path_is_reparse_point(&child) {
+                                continue;
+                            }
+                            let mut child_w = to_wide_null(&child.to_string_lossy());
+                            let _ = SetNamedSecurityInfoW(
+                                child_w.as_mut_ptr(),
+                                SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                ed,
+                                std::ptr::null_mut(),
+                            );
+                            if child.is_dir() {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = LocalFree(empty_sd);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_user_updates_dir_from(
+    local_app_data: Option<std::ffi::OsString>,
+    project_local_dir: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = local_app_data
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        return Ok(dir.join("Qlink").join("updates"));
+    }
+    if let Some(dir) = project_local_dir {
+        return Ok(dir.join("updates"));
+    }
+    Err("无法解析受信任的用户本地更新目录 (LOCALAPPDATA 缺失)".into())
+}
+
+#[cfg(windows)]
+fn resolve_secure_updates_staging_dir() -> Result<std::path::PathBuf, String> {
+    let admin_mode = crate::service_win::is_running_as_system() || is_current_process_elevated();
+    let dir = if admin_mode {
+        let base = crate::service_win::protected_program_data_dir();
+        if has_reparse_point_in_ancestors(&base) {
+            return Err("受保护的程序数据目录包含符号链接/重解析点，已拒绝更新".into());
+        }
+        std::fs::create_dir_all(&base).map_err(|e| format!("创建程序数据目录失败: {e}"))?;
+        let _ = crate::service_win::harden_directory_admin_only_write_dacl(&base);
+        base.join("updates")
+    } else {
+        let project_local =
+            directories::ProjectDirs::from("io", "qlink", "Qlink").map(|p| p.data_local_dir().to_path_buf());
+        resolve_user_updates_dir_from(std::env::var_os("LOCALAPPDATA"), project_local)?
+    };
+    if has_reparse_point_in_ancestors(&dir) {
+        return Err("更新暂存目录或其父路径包含符号链接/重解析点，已拒绝执行".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建受保护的更新目录: {e}"))?;
+    if path_is_reparse_point(&dir) {
+        return Err("更新暂存目录为符号链接/重解析点，已拒绝执行".into());
+    }
+    if admin_mode {
+        crate::service_win::harden_directory_admin_only_write_dacl(&dir)
+            .map_err(|e| format!("加固系统更新目录 DACL 失败: {e}"))?;
+    } else {
+        harden_user_local_dir_dacl(&dir)?;
+    }
+    Ok(dir)
+}
+
+fn write_last_update_result_to(
+    path: &std::path::Path,
+    ok: bool,
+    version: &str,
+    detail: &str,
+) -> Result<(), String> {
+    if has_reparse_point_in_ancestors(path) {
+        return Err("更新结果路径包含重解析点，拒绝写入".into());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建更新结果目录失败: {e}"))?;
+        if path_is_reparse_point(parent) {
+            return Err("更新结果父目录为重解析点，拒绝写入".into());
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "ok": ok,
+        "version": version,
+        "detail": detail,
+        "ts": ts,
+    });
+    let text = serde_json::to_string(&payload).map_err(|e| format!("序列化更新结果失败: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    if path_is_reparse_point(&tmp) || path_is_reparse_point(path) {
+        return Err("更新结果目标文件为重解析点，拒绝写入".into());
+    }
+    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("写入更新结果失败: {e}"))?;
+    if std::fs::rename(&tmp, path).is_err() {
+        std::fs::write(path, text.as_bytes()).map_err(|e| format!("写入更新结果失败: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
 /// Canonical machine-level path storing the transactional result of the last headless self-update:
 /// `%ProgramData%\Qlink\last-update-result.json`.
 pub fn last_update_result_path() -> std::path::PathBuf {
@@ -236,13 +566,29 @@ pub fn spawn_remote_update(status_tx: mpsc::UnboundedSender<String>, force: bool
     }
 
     tokio::task::spawn_blocking(move || {
-        let res = run_remote_update_sync(&status_tx, force);
-        if let Err(err) = res {
-            tracing::warn!(error = %err, "Remote host update failed");
-            send_phase(&status_tx, "error", 0, &err);
-            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+        let mut guard = UpdateInProgressGuard::new();
+        let mut target_version = String::new();
+        match run_remote_update_sync(&status_tx, force, &mut target_version) {
+            Ok(RemoteUpdateOutcome::Restarting) => {
+                guard.arm_restart();
+            }
+            Ok(RemoteUpdateOutcome::UpToDate) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, version = %target_version, "Remote host update failed");
+                send_phase(&status_tx, "error", 0, &err);
+                let ver_label = if target_version.is_empty() {
+                    current_app_version()
+                } else {
+                    target_version.as_str()
+                };
+                let _ = write_last_update_result_to(
+                    &last_update_result_path(),
+                    false,
+                    ver_label,
+                    &err,
+                );
+            }
         }
-        // On success, keep UPDATE_IN_PROGRESS = true while the installer stops & restarts us.
     });
 }
 
@@ -326,15 +672,31 @@ fn hold_verified_installer(path: &std::path::Path, proof: &VerifiedUpdate) -> Re
 }
 
 #[cfg(windows)]
+fn verify_detached_child_alive(child: &mut std::process::Child) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(Some(status)) if !status.success() => Err(format!(
+            "更新安装程序启动后立即异常退出 (exit={:?})",
+            status.code()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to poll updater child status after spawn");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_remote_update_sync(
     status_tx: &mpsc::UnboundedSender<String>,
     force: bool,
-) -> Result<(), String> {
-
+    target_version: &mut String,
+) -> Result<RemoteUpdateOutcome, String> {
     let trusted_current = trusted_current_release();
     let cur_ver = trusted_current.as_str();
     send_phase(status_tx, "checking", 2, cur_ver);
     let asset = fetch_manifest(cur_ver)?;
+    *target_version = asset.version.clone();
     tracing::info!(
         current = cur_ver,
         remote = %asset.version,
@@ -346,17 +708,26 @@ fn run_remote_update_sync(
     // Force is not a release authorization or a downgrade/reinstall bypass.
     if !update_trust::release_is_strictly_newer(cur_ver, &asset.version) {
         send_phase(status_tx, "up_to_date", 100, cur_ver);
-        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-        return Ok(());
+        return Ok(RemoteUpdateOutcome::UpToDate);
     }
     let proof = update_trust::authorize_release(release_proof(&asset, cur_ver))?;
     // Do not touch the installation directory until proof has been accepted.
     let install_dir = resolve_qlink_install_dir();
     check_update_write_permission(install_dir.as_deref())?;
 
-    let updates_dir = std::env::temp_dir().join("qlink-updates");
-    std::fs::create_dir_all(&updates_dir).map_err(|_| "无法创建更新目录")?;
+    let updates_dir = resolve_secure_updates_staging_dir()?;
+    if let Ok(entries) = std::fs::read_dir(&updates_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|ext| ext == "part") && !path_is_reparse_point(&p) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     let target = updates_dir.join(&asset.file_name);
+    if path_is_reparse_point(&target) {
+        return Err(update_trust::MANUAL_UPDATE.into());
+    }
 
     send_phase(status_tx, "downloading", 5, &asset.version);
     qlink_net::update_http::download_installer(
@@ -381,44 +752,55 @@ fn run_remote_update_sync(
 
     // Spawn the headless transactional updater FIRST, detached from qlink-host-win's process
     // tree/job so stopping the host service never kills the updater, and verify it stays alive
-    // (or exits 0) for 300ms BEFORE emitting `host_update:restarting:98`.
-    match spawn_detached_updater(&target, &launch_args) {
+    // (or exits 0) BEFORE emitting `host_update:restarting:98` or allowing Host exit.
+    let mut spawned_child = match spawn_detached_updater(&target, &launch_args) {
         Ok(mut child) => {
             std::thread::sleep(Duration::from_millis(300));
-            match child.try_wait() {
-                Ok(Some(status)) if !status.success() => {
-                    return Err(format!(
-                        "更新安装程序启动后立即异常退出 (exit={:?})",
-                        status.code()
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to poll updater child status after spawn");
-                }
-            }
+            verify_detached_child_alive(&mut child)?;
+            Some(child)
         }
         Err(e) => {
             if e.raw_os_error() == Some(740) && !crate::service_win::is_running_as_system() {
                 shell_execute_runas(&target, &launch_args)?;
+                None
             } else {
                 return Err(format!("启动更新安装程序失败: {e}"));
             }
         }
-    }
+    };
 
     send_phase(status_tx, "restarting", 98, &asset.version);
     // Give QUIC control stream a moment to flush `restarting` before setup stops Qlink processes.
     std::thread::sleep(Duration::from_millis(350));
+    if let Some(ref mut child) = spawned_child {
+        verify_detached_child_alive(child)?;
+    }
+
     if !crate::service_win::is_running_as_system() {
         // Non-service elevated/portable host is not stopped by `sc stop QlinkHostService`;
-        // exit promptly after returning so the detached updater can replace `bin\qlink-host-win.exe`.
-        std::thread::spawn(|| {
+        // verify one more time after 800ms that the detached updater did not fail before exiting.
+        let tx_clone = status_tx.clone();
+        let ver_clone = asset.version.clone();
+        std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(800));
+            if let Some(ref mut child) = spawned_child {
+                if let Err(err) = verify_detached_child_alive(child) {
+                    tracing::warn!(error = %err, version = %ver_clone, "Detached updater failed before host exit; keeping host alive");
+                    send_phase(&tx_clone, "error", 0, &err);
+                    let _ = write_last_update_result_to(
+                        &last_update_result_path(),
+                        false,
+                        &ver_clone,
+                        &err,
+                    );
+                    UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                    return;
+                }
+            }
             std::process::exit(0);
         });
     }
-    Ok(())
+    Ok(RemoteUpdateOutcome::Restarting)
 }
 
 #[cfg(windows)]
@@ -444,8 +826,8 @@ fn resolve_qlink_install_dir() -> Option<std::path::PathBuf> {
 fn run_remote_update_sync(
     _status_tx: &mpsc::UnboundedSender<String>,
     _force: bool,
-) -> Result<(), String> {
-    UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+    _target_version: &mut String,
+) -> Result<RemoteUpdateOutcome, String> {
     Err("当前平台暂不支持远端一键更新".into())
 }
 
@@ -743,5 +1125,71 @@ mod tests {
         for f in attempts {
             assert_eq!(f & CREATE_NO_WINDOW, 0);
         }
+    }
+
+    #[test]
+    fn user_updates_staging_dir_fails_closed_without_localappdata_and_never_uses_temp() {
+        let missing = resolve_user_updates_dir_from(None, None);
+        assert!(missing.is_err());
+
+        let local_root = std::path::PathBuf::from(r"C:\Users\Alice\AppData\Local");
+        let resolved =
+            resolve_user_updates_dir_from(Some(local_root.as_os_str().to_os_string()), None)
+                .unwrap();
+        assert_eq!(resolved, local_root.join("Qlink").join("updates"));
+        assert!(!resolved.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn update_in_progress_guard_clears_flag_unless_armed_for_restart() {
+        UPDATE_IN_PROGRESS.store(true, Ordering::Release);
+        {
+            let _guard = UpdateInProgressGuard::new();
+        }
+        assert!(!UPDATE_IN_PROGRESS.load(Ordering::Acquire));
+
+        UPDATE_IN_PROGRESS.store(true, Ordering::Release);
+        {
+            let mut guard = UpdateInProgressGuard::new();
+            guard.arm_restart();
+        }
+        assert!(UPDATE_IN_PROGRESS.load(Ordering::Acquire));
+        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn write_last_update_result_overwrites_stale_success_with_failure() {
+        let dir = std::env::temp_dir().join(format!("qlink-upd-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("last-update-result.json");
+
+        write_last_update_result_to(&path, true, "2.3.0", "ok").unwrap();
+        assert!(read_last_update_result_from(&path).contains("\"ok\":true"));
+
+        write_last_update_result_to(&path, false, "2.3.2", "下载超时").unwrap();
+        let compact = read_last_update_result_from(&path);
+        assert!(compact.contains("\"ok\":false"));
+        assert!(compact.contains("\"version\":\"2.3.2\""));
+        assert!(compact.contains("下载超时"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failing_detached_updater_child_is_rejected_and_harden_dacl_works() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit /B 1"])
+            .spawn()
+            .unwrap();
+        let _ = child.wait();
+        let err = verify_detached_child_alive(&mut child).unwrap_err();
+        assert!(err.contains("异常退出"));
+
+        let dir = std::env::temp_dir().join(format!("qlink-dacl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        harden_user_local_dir_dacl(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

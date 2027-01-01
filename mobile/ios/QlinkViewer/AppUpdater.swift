@@ -117,7 +117,16 @@ private enum IOSReleaseTrust {
             && next.absoluteString.hasSuffix("/update-manifest.json")
     }
 
-    static func root() -> String? { Bundle.main.object(forInfoDictionaryKey: "QlinkUpdateRootPublicKey") as? String }
+    static let defaultRootPublicKey = "a31fe0610fffabdd5970c1721163ac68fbaaeac1ddde6485d0c33ddf0fb4fe13"
+    static func root(
+        infoValue: String? = Bundle.main.object(forInfoDictionaryKey: "QlinkUpdateRootPublicKey") as? String
+    ) -> String? {
+        let trimmed = infoValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || trimmed.hasPrefix("$(") {
+            return defaultRootPublicKey
+        }
+        return trimmed
+    }
     static func current(dev: Bool) -> String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "QlinkFullVersion") as? String)
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""

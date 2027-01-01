@@ -883,6 +883,7 @@ struct PresentShared {
     ui_seq: u64,
     has_ui_layer: bool,
     closed: bool,
+    device_lost_hr: Option<i32>,
     latency: Option<Arc<Mutex<SegmentedLatencyTracker>>>,
     latency_generation: u64,
 }
@@ -1012,6 +1013,19 @@ impl PresenterAttempt {
     pub(crate) fn after_failure(decoupled: bool) -> Self {
         if decoupled { Self::LockedDevice } else { Self::LegacyDxgi }
     }
+
+    #[cfg(test)]
+    pub(crate) fn after_failure_with_budget(
+        decoupled: bool,
+        device_lost: bool,
+        budget: &mut qlink_win_codec::BoundedRecoveryBudget,
+        now: Instant,
+    ) -> Self {
+        if device_lost && !budget.record_attempt(now) {
+            return Self::LegacyDxgi;
+        }
+        Self::after_failure(decoupled)
+    }
 }
 
 impl DedicatedPresenter {
@@ -1021,17 +1035,45 @@ impl DedicatedPresenter {
         shared: &Arc<(Mutex<PresentShared>, Condvar)>, active: &AtomicBool,
         stage: &str, error: windows::core::Error,
     ) {
+        let removed_reason = {
+            let (lock, _) = &**shared;
+            lock.lock()
+                .ok()
+                .and_then(|st| qlink_win_codec::device_removed_reason(&st.device))
+        };
+        Self::retire_on_failure(shared, active, stage, error.code().0, removed_reason);
+    }
+
+    fn retire_on_failure(
+        shared: &Arc<(Mutex<PresentShared>, Condvar)>,
+        active: &AtomicBool,
+        stage: &str,
+        hr: i32,
+        removed_reason: Option<i32>,
+    ) {
+        let effective_hr = removed_reason.unwrap_or(hr);
         let (lock, cv) = &**shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         st.present_sampling_slot = None;
+        if qlink_win_codec::is_dxgi_device_lost_hr(hr)
+            || removed_reason.is_some_and(qlink_win_codec::is_dxgi_device_lost_hr)
+        {
+            st.device_lost_hr = Some(effective_hr);
+        }
         active.store(false, Ordering::Release);
         cv.notify_all();
-        tracing::warn!(stage, %error, "D3D11 fence failed; retired presentation resources");
+        tracing::warn!(
+            stage,
+            hr = format_args!("0x{:08x}", hr as u32),
+            removed_reason = ?removed_reason.map(|r| format!("0x{:08x}", r as u32)),
+            "D3D11 presenter retired presentation resources"
+        );
     }
 
     /// Initializes DXGI 1.3 Waitable `FLIP_DISCARD` SwapChain + Single-Pass HLSL Shader +
     /// Offscreen Transparent UI Texture and spawns the dedicated MMCSS Presentation Thread!
+    #[cfg(test)]
     pub fn spawn(
         shared_d3d11: &SharedD3d11Device,
         hwnd: HWND,
@@ -1048,6 +1090,13 @@ impl DedicatedPresenter {
         latency: Option<Arc<Mutex<SegmentedLatencyTracker>>>,
         attempt: PresenterAttempt,
     ) -> Result<Self> {
+        if let Some(reason) = qlink_win_codec::device_removed_reason(shared_d3d11.device()) {
+            return Err(anyhow!(qlink_win_codec::GpuDeviceLostError {
+                stage: "presenter_spawn_precheck",
+                hr: reason,
+                removed_reason: Some(reason),
+            }));
+        }
         if attempt != PresenterAttempt::Configured {
             // draw_pass explicitly unbinds the RTV/SRVs. The previous owner and
             // its swap chain are gone; flush deferred DXGI destruction before
@@ -1174,6 +1223,7 @@ impl DedicatedPresenter {
             ui_seq: 0,
             has_ui_layer: false,
             closed: false,
+            device_lost_hr: None,
             latency,
             latency_generation: 0,
         };
@@ -1620,6 +1670,12 @@ impl DedicatedPresenter {
         self.active.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
+    pub fn device_lost_reason(&self) -> Option<i32> {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().and_then(|st| st.device_lost_hr)
+    }
+
     fn compute_video_rect_px(cw: f32, ch: f32, fw: u32, fh: u32, fill: bool) -> [f32; 4] {
         if fw == 0 || fh == 0 || fill {
             return [0.0, 0.0, cw, ch];
@@ -1756,6 +1812,7 @@ impl DedicatedPresenter {
                     (None, None, 0)
                 };
                 let rtv = st.backbuffer_rtv.clone();
+                let device = st.device.clone();
                 let swap_chain = st.swap_chain.clone();
                 let swap_size = st.swap_size;
                 let scale_fill = st.scale_fill;
@@ -1773,6 +1830,7 @@ impl DedicatedPresenter {
                     ui_front_slot,
                     ui_wait_seq,
                     rtv,
+                    device,
                     swap_chain,
                     swap_size,
                     scale_fill,
@@ -1793,6 +1851,7 @@ impl DedicatedPresenter {
                 ui_front_slot,
                 ui_wait_seq,
                 backbuffer_rtv,
+                device,
                 swap_chain,
                 (dst_w, dst_h),
                 scale_fill,
@@ -1913,47 +1972,58 @@ impl DedicatedPresenter {
                         DXGI_PRESENT(0)
                     };
                     let hr = unsafe { swap_chain.Present(sync_interval, pflags) };
-                    if hr.0 == 0 {
-                        let chain = (swap_chain.as_raw() as usize, dst_w as u32, dst_h as u32);
-                        if last_chain != chain {
-                            last_chain = chain;
-                            video_presents = PendingPresents::default();
-                            invalidate_display_observation = display_stats_available;
-                            display_stats_available = false;
-                        }
-                        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
-                        if let Ok(id) = unsafe { swap_chain.GetLastPresentCount() } {
-                            if presented_video {
-                                video_presents.submit(id, Instant::now());
+                    match qlink_win_codec::classify_dxgi_hr(hr.0) {
+                        qlink_win_codec::DxgiHrClass::Ok => {
+                            let chain = (swap_chain.as_raw() as usize, dst_w as u32, dst_h as u32);
+                            if last_chain != chain {
+                                last_chain = chain;
+                                video_presents = PendingPresents::default();
+                                invalidate_display_observation = display_stats_available;
+                                display_stats_available = false;
                             }
-                            if unsafe { swap_chain.GetFrameStatistics(&mut stats) }.is_ok() {
-                                display_stats_available = true;
-                                displayed_video_count = video_presents.confirm(stats.PresentCount);
+                            let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+                            if let Ok(id) = unsafe { swap_chain.GetLastPresentCount() } {
+                                if presented_video {
+                                    video_presents.submit(id, Instant::now());
+                                }
+                                if unsafe { swap_chain.GetFrameStatistics(&mut stats) }.is_ok() {
+                                    display_stats_available = true;
+                                    displayed_video_count = video_presents.confirm(stats.PresentCount);
+                                } else {
+                                    invalidate_display_observation |= display_stats_available;
+                                    display_stats_available = false;
+                                    video_presents = PendingPresents::default();
+                                }
                             } else {
                                 invalidate_display_observation |= display_stats_available;
                                 display_stats_available = false;
                                 video_presents = PendingPresents::default();
                             }
-                        } else {
-                            invalidate_display_observation |= display_stats_available;
-                            display_stats_available = false;
-                            video_presents = PendingPresents::default();
+                            Ok(())
                         }
-                    } else {
-                        presented_video = false;
+                        qlink_win_codec::DxgiHrClass::Occluded => {
+                            // DXGI_STATUS_OCCLUDED is benign (minimized/locked/obscured): keep presenter alive.
+                            presented_video = false;
+                            Ok(())
+                        }
+                        qlink_win_codec::DxgiHrClass::DeviceLost
+                        | qlink_win_codec::DxgiHrClass::AccessLost
+                        | qlink_win_codec::DxgiHrClass::OtherError => {
+                            presented_video = false;
+                            Err(("swap_chain.Present", hr.0))
+                        }
                     }
-                    hr.is_ok()
                 } else {
-                    false
+                    Err(("draw_pass", windows::Win32::Foundation::E_FAIL.0))
                 }
             } else {
-                true
+                Ok(())
             };
             drop(_swap_guard);
 
-            if !present_ok {
-                tracing::warn!("Dedicated D3D11 Present failed (device lost?)");
-                active.store(false, Ordering::Release);
+            if let Err((stage, hr)) = present_ok {
+                let removed_reason = qlink_win_codec::device_removed_reason(&device);
+                Self::retire_on_failure(&shared, &active, stage, hr, removed_reason);
                 break;
             }
 
@@ -3087,5 +3157,38 @@ mod tests {
 
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn presenter_tdr_rebuild_budget_and_occluded_classification() {
+        assert_eq!(
+            qlink_win_codec::classify_dxgi_hr(qlink_win_codec::DXGI_STATUS_OCCLUDED_HR),
+            qlink_win_codec::DxgiHrClass::Occluded
+        );
+        assert!(qlink_win_codec::is_dxgi_device_lost_hr(
+            qlink_win_codec::DXGI_ERROR_DEVICE_REMOVED_HR
+        ));
+        assert!(qlink_win_codec::is_dxgi_device_lost_hr(
+            qlink_win_codec::DXGI_ERROR_DEVICE_RESET_HR
+        ));
+        assert!(qlink_win_codec::is_dxgi_device_lost_hr(
+            qlink_win_codec::DXGI_ERROR_DEVICE_HUNG_HR
+        ));
+
+        let t0 = Instant::now();
+        let mut budget = qlink_win_codec::BoundedRecoveryBudget::new(2, Duration::from_secs(60));
+        assert_eq!(
+            PresenterAttempt::after_failure_with_budget(true, true, &mut budget, t0),
+            PresenterAttempt::LockedDevice
+        );
+        assert_eq!(
+            PresenterAttempt::after_failure_with_budget(true, true, &mut budget, t0 + Duration::from_secs(1)),
+            PresenterAttempt::LockedDevice
+        );
+        // Once the bounded TDR rebuild budget is exhausted, fall back immediately instead of looping.
+        assert_eq!(
+            PresenterAttempt::after_failure_with_budget(true, true, &mut budget, t0 + Duration::from_secs(2)),
+            PresenterAttempt::LegacyDxgi
+        );
     }
 }
