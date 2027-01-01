@@ -1,5 +1,7 @@
 //! Manual stability check. Only synthetic compressed payloads, an in-memory
 //! account store and a loopback hub. No desktop, decoder or input injection.
+#[path = "support/frame_timer.rs"]
+mod frame_timer;
 mod support;
 
 use qlink_core::host::{run_host_agent, HostAgentConfig};
@@ -35,6 +37,28 @@ fn synthetic(id: u32, key: bool) -> Vec<u8> {
     (0..len)
         .map(|i| ((i * 17 + id as usize * 31) % 251) as u8)
         .collect()
+}
+
+// Runtime timer granularity can be coarser than an 8.33 ms frame. Drive
+// the source separately, skip missed slots, and never grow a tick backlog.
+fn source_clock(start: Instant, fps: u32) -> (mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+    let (tx, tick) = mpsc::channel(1);
+    let join = std::thread::spawn(move || {
+        let timer = frame_timer::HiresFrameTimer::new();
+        let mut slot = 0_u64;
+        let hz = u64::from(fps);
+        loop {
+            let target = start + Duration::from_nanos(slot * 1_000_000_000 / hz);
+            timer.sleep_until(target);
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(()) {
+                break;
+            }
+            let elapsed_slots =
+                (start.elapsed().as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
+            slot = slot.max(elapsed_slots) + 1;
+        }
+    });
+    (tick, join)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -101,8 +125,9 @@ async fn loopback_media_progress() {
         let latency = Arc::downgrade(&viewer.latency_tracker());
         let local_drops = Arc::downgrade(&viewer.local_drop_counter());
         let run = Duration::from_secs(u64::from(secs));
-        let mut tick = tokio::time::interval(Duration::from_nanos(1_000_000_000 / u64::from(fps)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (mut tick, timer) = source_clock(connected, fps);
+        let mut source_gaps = vec![];
+        let mut previous_send = None;
         let mut pending = BTreeMap::new();
         let mut lat = vec![];
         let mut gaps = vec![];
@@ -124,14 +149,18 @@ async fn loopback_media_progress() {
                 "media stopped progressing"
             );
             tokio::select! {
-                _=tick.tick()=>{
+                next=tick.recv()=>{
+                    next.expect("frame source stopped");
                     if connected.elapsed()>=run {continue;}
                     let id=sent+1;
                     let key=sent%fps==0 || std::mem::take(&mut requested_idr);
                     let data=synthetic(id,key);
                     let now=Instant::now();
+                    if let Some(previous) = previous_send.replace(now) {
+                        source_gaps.push(now.duration_since(previous).as_micros() as u64);
+                    }
                     let queued=peer.send_video_frame(&data,FrameMeta{
-                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:sent.wrapping_mul(90_000/fps),
+                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:(u64::from(sent)*90_000/u64::from(fps)) as u32,
                         keyframe:key,new_frame:true
                     }).unwrap();
                     assert!(queued>0);
@@ -163,6 +192,7 @@ async fn loopback_media_progress() {
                 }
             }
         }
+        drop(tick);
         lost += pending.len() as u32;
         let received = lat.len() as u32;
         assert_eq!(sent, received + lost);
@@ -179,12 +209,16 @@ async fn loopback_media_progress() {
         .await
         .is_ok();
         let release_us = close_at.elapsed().as_micros() as u64;
+        tokio::task::spawn_blocking(move || timer.join().unwrap())
+            .await
+            .unwrap();
         let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
             "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
             "reader_released":released,"reader_release_observed_us":release_us,
             "last_published_totals":{"confirmed_missing":totals.confirmed_missing,
                 "expired_missing":totals.expired_missing,"unverified":totals.unverified,
                 "unknown_frame_gaps":totals.unknown_frame_gaps},
+            "source_gap_us":percentiles(source_gaps), "source_slots_missed":(fps*secs).saturating_sub(sent),
             "sent":sent,"complete":received,"missing":lost,"verified_bytes":payload_bytes,
             "send_to_complete_us":percentiles(lat),"complete_gap_us":percentiles(gaps)});
         println!("SOAK {row}");
