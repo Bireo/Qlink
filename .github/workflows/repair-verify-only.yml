@@ -212,6 +212,7 @@ jobs:
           # Host/Viewer native binary tests explicitly exclude actual capture,
           # renderer hardware, keyboard/mouse injection and execution of updates.
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "host_status_truth::tests::" 4
+          Invoke-ReviewedRustTests qlink-host-win qlink-host-win "viewer_bandwidth::tests::" 2
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "low_rendition_gate::tests::" 4
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input_injection_lease::tests::" 4
           Invoke-ReviewedRustTests qlink-host-win qlink-host-win "input::receipt_tests::" 3

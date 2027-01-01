@@ -14,6 +14,7 @@ mod capture_registry;
 #[cfg(any(windows, test))]
 mod capture_progress;
 mod host_status_truth;
+mod viewer_bandwidth;
 #[cfg(windows)]
 mod low_rendition_gate;
 #[cfg(windows)]
@@ -2279,13 +2280,6 @@ fn link_coordinator_for_viewer(
     route: qlink_net::connector::RouteKind,
     initial_bw_kbps: u32,
 ) -> Arc<std::sync::Mutex<qlink_media::link_coordinator::LinkCoordinator>> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    static REG: OnceLock<
-        std::sync::Mutex<
-            HashMap<String, Arc<std::sync::Mutex<qlink_media::link_coordinator::LinkCoordinator>>>,
-        >,
-    > = OnceLock::new();
     let budget_route = if route.is_lan() {
         qlink_media::link_coordinator::RouteBudgetKind::LanDirect
     } else if route.is_relay() {
@@ -2293,20 +2287,7 @@ fn link_coordinator_for_viewer(
     } else {
         qlink_media::link_coordinator::RouteBudgetKind::DirectP2p
     };
-    let map = REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = g
-        .entry(viewer_device_id.to_string())
-        .or_insert_with(|| {
-            Arc::new(std::sync::Mutex::new(
-                qlink_media::link_coordinator::LinkCoordinator::new(budget_route, initial_bw_kbps),
-            ))
-        })
-        .clone();
-    if let Ok(mut coord) = entry.lock() {
-        coord.set_route(budget_route);
-    }
-    entry
+    viewer_bandwidth::for_viewer(viewer_device_id, budget_route, initial_bw_kbps)
 }
 
 // Encoded video frames are fanned out zero-copy via `capture_registry::SharedEncodedFrame`.
