@@ -76,7 +76,7 @@ class H264SurfaceDecoder(
     private var lastFrameSubmittedMs: Long = 0L
     @Volatile
     private var framesSubmittedSinceOutput: Int = 0
-    private var midSessionStallCount: Int = 0
+    @Volatile private var midSessionStallCount: Int = 0
     private var configuredHevcSps: ByteArray? = null
 
     @Volatile
@@ -96,14 +96,14 @@ class H264SurfaceDecoder(
     fun bindInputGeneration(generation: Long) = synchronized(queueLock) { inputOwner.bind(generation) }
     private val codecFlushLock = Object()
     // 3 帧低延迟微队列：遇关键帧清空旧帧保最新，队满非关键帧安全清空并请求 IDR，绝不喂入断链 P 帧
-    private val pendingQueue = KeyframeQueue<QueuedFrame>(3)
+    private val pendingQueue = KeyframeQueue<QueuedFrame>(3, keepPendingIdr = true)
     private val running = AtomicBoolean(false)
     private val surfaceReleased = AtomicBoolean(false)
     private val retirement = RetirementLatch()
     // 工作线程世代号与退出释放开关：防止 start() 重启时旧工作线程 finally 误释放新会话共享 Surface
     private val workerGen = AtomicLong(0L)
     private val allowSurfaceReleaseOnExit = AtomicBoolean(true)
-    private var workerThread: Thread? = null
+    @Volatile private var workerThread: Thread? = null
     @Volatile
     private var outputThread: Thread? = null
     @Volatile private var lastPtsUs = 0L
@@ -180,7 +180,32 @@ class H264SurfaceDecoder(
             runCatching { prev.join(150) }
         }
         outputThread = Thread({
-            outputLoop(mc)
+            try {
+                outputLoop(mc)
+            } catch (e: RuntimeException) {
+                // The input worker owns codec release. Never stop a decoder
+                // from its own output thread or race a surface replacement.
+                val retry = synchronized(queueLock) {
+                    if (!running.get() || codec !== mc || pendingCodecReset) return@synchronized false
+                    invalidateOutputLocked()
+                    if (activeCodecType == CODEC_HEVC && codecProfile >= PROFILE_HW_COMPAT) {
+                        // The input thread emits the fallback request on its next tick.
+                        hevcFallbackRequested = true
+                        lastHevcFallbackReqMs = SystemClock.elapsedRealtime() - 1000L
+                    } else if (codecProfile < PROFILE_SW_COMPAT) {
+                        codecProfile++
+                    }
+                    pendingCodecReset = true
+                    waitingKeyframe = true
+                    pendingQueue.clear()
+                    queueLock.notifyAll()
+                    true
+                }
+                if (retry) {
+                    Log.w("QlinkDecoder", "Restarting decoder output after ${e.javaClass.simpleName}")
+                    triggerIdrThrottled()
+                }
+            }
         }, "qlink-h264-out").apply {
             priority = Thread.MAX_PRIORITY
             isDaemon = true
@@ -347,6 +372,11 @@ class H264SurfaceDecoder(
 
     fun hasReceivedFrames(): Boolean = receivedAnyFrame
 
+    fun requireNextKeyframe() {
+        synchronized(queueLock) { pendingQueue.requireKeyframe() }
+        triggerIdrThrottled()
+    }
+
     fun hasReadyFirstFrame(): Boolean = synchronized(queueLock) { frameReadiness.firstFrameReady }
 
     // TextureView can confirm that it acquired the current buffer when a driver omits
@@ -374,9 +404,9 @@ class H264SurfaceDecoder(
         val dropped = synchronized(queueLock) {
             val attempt = inputOwner.stamp(generation) ?: return
             if (!running.get()) return
-            receivedAnyFrame = true
             overflow = !independent && pendingQueue.size() >= 3
             val rejected = !pendingQueue.offer(QueuedFrame(attempt, annexB, independent, rtpTs90k, codecType), independent)
+            if (!rejected) receivedAnyFrame = true
             queueLock.notifyAll()
             rejected
         }
@@ -394,7 +424,7 @@ class H264SurfaceDecoder(
             val nowMs = SystemClock.elapsedRealtime()
             val startupAction = synchronized(queueLock) {
                 val action = fallbackState.onTick(
-                    nowMs, activeMc != null, lastOutputSubmittedMs > 0L,
+                    nowMs, activeMc != null, frameReadiness.firstFrameReady && lastOutputSubmittedMs > 0L,
                 )
                 if (action != DecoderFallbackStateMachine.WatchdogAction.None) invalidateOutputLocked()
                 action
@@ -465,7 +495,15 @@ class H264SurfaceDecoder(
                 continue
             }
             if (item == null) continue
-            processFrame(item)
+            try {
+                processFrame(item)
+            } catch (e: RuntimeException) {
+                if (!running.get()) return
+                Log.w("QlinkDecoder", "Restarting decoder input after ${e.javaClass.simpleName}")
+                teardownCodec()
+                waitingKeyframe = true
+                triggerIdrThrottled()
+            }
         }
     }
 
@@ -481,7 +519,7 @@ class H264SurfaceDecoder(
             val firstIdx = synchronized(codecFlushLock) {
                 if (!running.get() || Thread.currentThread().isInterrupted) return
                 if (codecOutputEpoch != epoch || outputEpoch.get() != epoch) return@synchronized -1
-                runCatching { mc.dequeueOutputBuffer(info, 2_000L) }.getOrDefault(-1)
+                mc.dequeueOutputBuffer(info, 2_000L)
             }
             if (firstIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                 continue
@@ -497,10 +535,13 @@ class H264SurfaceDecoder(
                 var newestIdx = firstIdx
                 var outPts = info.presentationTimeUs
                 var outSize = declaredOutputSize
-                while (running.get() && !Thread.currentThread().isInterrupted) {
+                // Bound catch-up even while a high-refresh producer keeps
+                // supplying frames. The first picture should reach the UI now.
+                var remaining = if (hasReadyFirstFrame()) 6 else 0
+                while (remaining-- > 0 && running.get() && !Thread.currentThread().isInterrupted) {
                     val nextIdx = synchronized(codecFlushLock) {
                         if (!running.get() || outputEpoch.get() != epoch) -1
-                        else runCatching { mc.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+                        else mc.dequeueOutputBuffer(info, 0)
                     }
                     if (nextIdx >= 0) {
                         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
@@ -535,7 +576,7 @@ class H264SurfaceDecoder(
                 var submitStartNs = 0L
                 var invalidatedOrNonPicture = false
                 val submitted = synchronized(codecFlushLock) {
-                    synchronized(queueLock) submit@{
+                    synchronized(queueLock) {
                         if (!running.get() || codec !== mc || outputEpoch.get() != epoch) {
                             invalidatedOrNonPicture = true
                             false
@@ -545,9 +586,7 @@ class H264SurfaceDecoder(
                             false
                         } else {
                             submitStartNs = System.nanoTime()
-                            if (runCatching { mc.releaseOutputBuffer(newestIdx, true) }.isFailure) {
-                                return@submit false
-                            }
+                            mc.releaseOutputBuffer(newestIdx, true)
                             frameReadiness.onSubmitted(epoch, outPts)
                             textureFrames.submit(outPts, outSize)
                             lastOutputSubmittedMs = SystemClock.elapsedRealtime()
@@ -866,6 +905,25 @@ class H264SurfaceDecoder(
     private fun processFrame(item: QueuedFrame) {
         if (!synchronized(queueLock) { inputOwner.valid(item.attempt) && running.get() }) return
         val isHevc = (item.codecType == CODEC_HEVC)
+        val switching = item.codecType != activeCodecType
+        // A codec change invalidates the other bitstream's parameter sets
+        // before parsing this IDR. Keep the new sets for the next recovery.
+        if (switching && !item.keyframe) {
+            triggerIdrThrottled()
+            return
+        }
+        if (switching) {
+            cachedVps = null
+            cachedSps = null
+            cachedPps = null
+        }
+        val active = codec
+        if (!switching && active != null && !item.keyframe && !waitingKeyframe &&
+            !hevcFallbackRequested && beginsWithDeltaSlice(item.annexB, isHevc)
+        ) {
+            submitFrame(active, item.annexB, false, isHevc, item.attempt)
+            return
+        }
         val scan = scanAnnexB(item.annexB, isHevc)
         val nowMs = SystemClock.elapsedRealtime()
         when (fallbackState.onIncomingFrame(item.codecType, scan.hasIdr, nowMs)) {
@@ -878,13 +936,10 @@ class H264SurfaceDecoder(
             DecoderFallbackStateMachine.IncomingAction.Process -> Unit
         }
         // Clean mid-session codec switch (e.g. HEVC -> H.264 fallback, even after teardownCodec() set codec = null).
-        if (item.codecType != activeCodecType) {
+        if (switching) {
             if (codec != null) teardownCodec()
             activeCodecType = item.codecType
             configuredHevcSps = null
-            cachedVps = null
-            cachedSps = null
-            cachedPps = null
             codecProfile = PROFILE_HW_LOW_LATENCY
             waitingKeyframe = true
             firstIdrSubmittedMs = 0L
@@ -923,7 +978,7 @@ class H264SurfaceDecoder(
             }
         }
 
-        val payload = prependParamSets(item.annexB, scan, isHevc)
+        val payload = if (scan.hasIdr) prependParamSets(item.annexB, scan, isHevc) else item.annexB
         val mc = ensureCodecStarted(item.codecType, scan, payload.size, item.attempt)
         if (!synchronized(queueLock) { inputOwner.valid(item.attempt) && running.get() }) return
         if (mc == null) {
@@ -945,55 +1000,57 @@ class H264SurfaceDecoder(
             return
         }
         consecutiveInitFailures = 0
+        submitFrame(mc, payload, scan.hasIdr, isHevc, item.attempt)
+    }
 
-        runCatching {
-            val ok = submitPayloadToCodec(mc, payload, scan.hasIdr, isHevc)
-            if (ok) {
-                consecutiveSubmitFailures = 0
-                val subNow = SystemClock.elapsedRealtime()
-                lastFrameSubmittedMs = subNow
-                framesSubmittedSinceOutput += 1
-                if (scan.hasIdr && firstIdrSubmittedMs == 0L) {
-                    firstIdrSubmittedMs = subNow
-                }
-            } else {
-                consecutiveSubmitFailures += 1
-                if (consecutiveSubmitFailures >= 3) {
-                    consecutiveSubmitFailures = 0
-                    if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
-                        teardownCodec()
-                        if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
-                            onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_failed")
-                        }
-                    } else {
-                        if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
-                        teardownCodec()
-                    }
-                } else {
-                    flushCodec(mc)
-                }
-                waitingKeyframe = true
-                triggerIdrThrottled(force = true)
-            }
-        }.onFailure {
-            consecutiveSubmitFailures += 1
-            if (consecutiveSubmitFailures >= 3) {
-                consecutiveSubmitFailures = 0
-                if (isHevc && codecProfile >= PROFILE_HW_COMPAT) {
-                    teardownCodec()
-                    if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
-                        onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_exception")
-                    }
-                } else {
-                    if (codecProfile < PROFILE_SW_COMPAT) codecProfile += 1
-                    teardownCodec()
-                }
-            } else {
-                flushCodec(mc)
-            }
-            waitingKeyframe = true
-            triggerIdrThrottled(force = true)
+    private fun beginsWithDeltaSlice(bytes: ByteArray, hevc: Boolean): Boolean {
+        if (bytes.size < 5 || bytes[0].toInt() != 0 || bytes[1].toInt() != 0) return false
+        val header = when {
+            bytes[2].toInt() == 1 -> 3
+            bytes[2].toInt() == 0 && bytes[3].toInt() == 1 -> 4
+            else -> return false
         }
+        val value = bytes[header].toInt() and 0xff
+        return if (hevc) ((value shr 1) and 0x3f) in 0..9 else (value and 0x1f) == 1
+    }
+
+    private fun submitFrame(mc: MediaCodec, payload: ByteArray, idr: Boolean, hevc: Boolean, attempt: Long) {
+        val epoch = synchronized(queueLock) {
+            if (!running.get() || pendingCodecReset || !inputOwner.valid(attempt) || codec !== mc) return
+            outputEpoch.get()
+        }
+        val result = try {
+            submitPayloadToCodec(mc, payload, idr, hevc)
+        } catch (_: RuntimeException) {
+            false
+        }
+        synchronized(queueLock) {
+            if (!inputOwner.valid(attempt) || !running.get() || outputEpoch.get() != epoch || codec !== mc) return
+            if (result) {
+                consecutiveSubmitFailures = 0
+                val now = SystemClock.elapsedRealtime()
+                lastFrameSubmittedMs = now
+                framesSubmittedSinceOutput++
+                if (idr && firstIdrSubmittedMs == 0L) firstIdrSubmittedMs = now
+                return
+            }
+        }
+        consecutiveSubmitFailures++
+        if (consecutiveSubmitFailures < 3) {
+            flushCodec(mc)
+        } else {
+            consecutiveSubmitFailures = 0
+            teardownCodec()
+            if (hevc && codecProfile >= PROFILE_HW_COMPAT) {
+                if (fallbackState.onHevcConfigureFailed(SystemClock.elapsedRealtime())) {
+                    onRequestCodecFallback?.invoke(CODEC_HEVC, CODEC_H264, "android_hevc_submit_failed")
+                }
+            } else if (codecProfile < PROFILE_SW_COMPAT) {
+                codecProfile++
+            }
+        }
+        waitingKeyframe = true
+        triggerIdrThrottled()
     }
 
     /**
@@ -1328,6 +1385,12 @@ internal fun submitPayloadWithSink(
     val cap = firstBuf.capacity()
     if (cap <= 0) return false
 
+    if (payload.size <= cap) {
+        onDequeuedFirst?.invoke()
+        firstBuf.put(payload)
+        queueBuffer(firstIdx, payload.size, ptsUs, if (isIdr) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        return true
+    }
     val chunks = planAnnexBSubmissions(payload, cap, isIdr, isHevc)
     if (chunks.isEmpty()) {
         queueBuffer(firstIdx, 0, ptsUs, 0)
