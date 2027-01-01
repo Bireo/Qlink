@@ -62,10 +62,10 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
           yes | "$SDKMGR" --licenses >/dev/null || true
-          "$SDKMGR" "ndk;26.3.11579264" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMGR" "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
-          cargo install cargo-ndk --locked
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.0.12077973" >> $GITHUB_ENV
+          cargo install cargo-ndk --version 4.1.2 --locked
       - name: Compile Rust Static Core for Android (arm64-v8a & x86_64)
         run: bash mobile/android/build-rust-android.sh
       - name: Build Signed Installable Android APK (${{ env.QLINK_CHANNEL }})
@@ -188,6 +188,8 @@ jobs:
             brew install xcodegen
           fi
       - name: Compile Rust Core & XCFramework for iOS (aarch64-apple-ios)
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           if [ "$QLINK_CHANNEL" = "dev" ]; then
             cargo build --locked --release --target aarch64-apple-ios -p qlink-mobile-ffi --features dev-telemetry
@@ -217,7 +219,7 @@ jobs:
           fi
           xcodegen generate
           xcodebuild -project Qlink.xcodeproj -scheme "${IOS_SCHEME}" -sdk iphoneos -configuration Release \
-            -derivedDataPath build \
+            -derivedDataPath build -jobs 2 COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
           mkdir -p Payload
@@ -259,8 +261,19 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -e
+          if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip \
+            && unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen-dist \
+            && XCG_BIN="$(find /tmp/xcodegen-dist -type f -name xcodegen | head -n 1)" \
+            && [ -n "$XCG_BIN" ] && chmod +x "$XCG_BIN" && "$XCG_BIN" --version; then
+            echo "$(dirname "$XCG_BIN")" >> "$GITHUB_PATH"
+          else
+            brew install xcodegen
+          fi
       - name: Build Universal macOS Rust XCFramework
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo build --locked --release --target x86_64-apple-darwin -p qlink-mobile-ffi
           cargo build --locked --release --target aarch64-apple-darwin -p qlink-mobile-ffi
@@ -282,7 +295,7 @@ jobs:
         run: |
           xcodegen generate
           xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Release -destination 'generic/platform=macOS' \
-            -derivedDataPath build ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+            -derivedDataPath build -jobs 2 COMPILER_INDEX_STORE_ENABLE=NO ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
           OUT_DMG="Qlink-macOS-${RELEASE_FILE_TAG}.dmg"
           STAGE=/tmp/qlink-dmg-stage

@@ -2721,11 +2721,75 @@ mod tests {
         let child = dir.join("qlink-hub.exe");
         std::fs::write(&child, b"stub").unwrap();
 
-        // Simulate legacy v2.3.0 icacls bug leaving child with an empty protected DACL (`D:PAI`).
-        let _ = std::process::Command::new("icacls")
-            .arg(&child)
-            .arg("/inheritance:r")
-            .output();
+        // Simulate legacy v2.3.0 icacls bug leaving child with an empty protected DACL (`D:P`, 0 ACEs).
+        // Set `D:P` directly via Win32 SDDL instead of `icacls /inheritance:r` so explicit
+        // user/CREATOR-OWNER ACEs (such as on GitHub Actions `windows-latest`) are also cleared.
+        {
+            use std::ffi::c_void;
+            const SDDL_REVISION_1: u32 = 1;
+            const SE_FILE_OBJECT: u32 = 1;
+            const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+            const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl: *const u16,
+                    revision: u32,
+                    sd: *mut *mut c_void,
+                    sd_size: *mut u32,
+                ) -> i32;
+                fn GetSecurityDescriptorDacl(
+                    sd: *const c_void,
+                    dacl_present: *mut i32,
+                    dacl: *mut *mut c_void,
+                    dacl_defaulted: *mut i32,
+                ) -> i32;
+                fn SetNamedSecurityInfoW(
+                    object_name: *mut u16,
+                    object_type: u32,
+                    security_info: u32,
+                    psid_owner: *mut c_void,
+                    psid_group: *mut c_void,
+                    pdacl: *mut c_void,
+                    psacl: *mut c_void,
+                ) -> u32;
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+            }
+            let sddl_w = to_wide_null("D:P");
+            let mut child_w = to_wide_null(&child.to_string_lossy());
+            unsafe {
+                let mut sd: *mut c_void = std::ptr::null_mut();
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl_w.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                let mut present = 0;
+                let mut dacl: *mut c_void = std::ptr::null_mut();
+                let mut defaulted = 0;
+                assert_ne!(GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted), 0);
+                assert_eq!(
+                    SetNamedSecurityInfoW(
+                        child_w.as_mut_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dacl,
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                let _ = LocalFree(sd);
+            }
+        }
         assert!(
             std::fs::read(&child).is_err(),
             "corrupted empty DACL child should be unreadable before self-heal"

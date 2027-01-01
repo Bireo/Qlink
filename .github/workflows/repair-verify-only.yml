@@ -572,8 +572,17 @@ jobs:
           XCODE_SDKS="$(xcodebuild -showsdks)"
           grep -E 'iphoneos26([.0-9]*)' <<< "$XCODE_SDKS"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen --version
+          if ! command -v xcodegen >/dev/null; then
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip \
+              && unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen-dist \
+              && XCG_BIN="$(find /tmp/xcodegen-dist -type f -name xcodegen | head -n 1)" \
+              && [ -n "$XCG_BIN" ] && chmod +x "$XCG_BIN" && "$XCG_BIN" --version; then
+              echo "$(dirname "$XCG_BIN")" >> "$GITHUB_PATH"
+            else
+              brew install xcodegen
+            fi
+          fi
+          command -v xcodegen >/dev/null && xcodegen --version || true
       - name: Pre-build runner resource diagnostics
         shell: bash
         run: |
@@ -604,7 +613,7 @@ jobs:
           xcodebuild -create-xcframework -library target/aarch64-apple-ios/release/libqlink_mobile_ffi.a -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
           cd mobile/ios
           xcodegen generate
-          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify -jobs 2 -parallelizeTargets NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
+          xcodebuild -project Qlink.xcodeproj -scheme Qlink -sdk iphoneos -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build-verify -jobs 2 ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build
           APP="build-verify/Build/Products/Release-iphoneos/Qlink.app"
           lipo "$APP/Qlink" -verify_arch arm64
           IOS_ARCHS="$(lipo -archs "$APP/Qlink")"
@@ -666,8 +675,17 @@ jobs:
           XCODE_SDKS="$(xcodebuild -showsdks)"
           grep -E 'macosx26([.0-9]*)' <<< "$XCODE_SDKS"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen --version
+          if ! command -v xcodegen >/dev/null; then
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip \
+              && unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen-dist \
+              && XCG_BIN="$(find /tmp/xcodegen-dist -type f -name xcodegen | head -n 1)" \
+              && [ -n "$XCG_BIN" ] && chmod +x "$XCG_BIN" && "$XCG_BIN" --version; then
+              echo "$(dirname "$XCG_BIN")" >> "$GITHUB_PATH"
+            else
+              brew install xcodegen
+            fi
+          fi
+          command -v xcodegen >/dev/null && xcodegen --version || true
       - name: Pre-build runner resource diagnostics
         shell: bash
         run: |
@@ -731,7 +749,7 @@ jobs:
         working-directory: mobile/ios
         run: |
           set -euo pipefail
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -jobs 2 -parallelizeTargets NO ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -jobs 2 ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
       - name: Verify both macOS application architectures
         shell: bash
         working-directory: mobile/ios
@@ -756,7 +774,7 @@ jobs:
           test -z "$(defaults read io.qlink.macos qlink.mac.token)"
           test "$(defaults read io.qlink.macos qlink.mac.autoUpdate)" = '0'
           result="$RUNNER_TEMP/qlink-mac-verify-tests.xcresult"
-          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO -jobs 2 -parallelizeTargets NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
+          xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify -resultBundlePath "$result" -parallel-testing-enabled NO -jobs 2 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testRemoteTelemetryDisplayFpsAndSegmentedLatencyConsistency \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testDisplaySelectionHelperNonContiguousIdsAndFullResolutionModes \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \

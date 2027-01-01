@@ -40,6 +40,7 @@ import {
   ProtoAdapter,
   pushAllowControlSyncToOnlineHost,
   pushForceDisconnectToOnlineHost,
+  verifyBindDevicePop,
 } from "./signaling-policy";
 
 const CF_PROTO_ADAPTER: ProtoAdapter = {
@@ -2444,9 +2445,51 @@ export class QlinkHubDO extends DurableObject<Env> {
         wallpaper_b64?: string;
         hardware?: Record<string, unknown>;
         installed_apps?: unknown[];
+        public_key_hex?: string;
+        bind_timestamp?: number;
+        bind_signature_hex?: string;
       };
       const deviceId = (body.device_id || "").trim().slice(0, 64);
       if (!deviceId) return jsonResp({ error: "device_id 不能为空" }, 400);
+
+      // SEC-03: Cryptographically require target device Ed25519 private-key Proof-of-Possession (PoP),
+      // matching `qlink-hub`'s `bind_device_handler` (verified request signature headers OR body PoP).
+      const hdrSig = request.headers.get("X-Qlink-Signature")?.trim() || "";
+      const hdrDevId = request.headers.get("X-Qlink-Device-Id")?.trim() || "";
+      const hdrPub = request.headers.get("X-Qlink-Pubkey")?.trim() || "";
+      const hdrPubBytes = hdrPub ? fromHex(hdrPub) : new Uint8Array(0);
+      const headerPopOk =
+        hdrSig.length > 0 &&
+        hdrDevId === deviceId &&
+        hdrPubBytes.length === 32 &&
+        deriveDeviceIdFromPubkey(hdrPubBytes) === deviceId;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const bodyPopOk =
+        typeof body.public_key_hex === "string" &&
+        typeof body.bind_timestamp === "number" &&
+        typeof body.bind_signature_hex === "string"
+          ? await verifyBindDevicePop(
+              user.id,
+              deviceId,
+              body.public_key_hex,
+              body.bind_timestamp,
+              body.bind_signature_hex,
+              nowSec,
+              deriveDeviceIdFromPubkey,
+              verifyEd25519Signature
+            )
+          : false;
+
+      if (!headerPopOk && !bodyPopOk) {
+        return jsonResp(
+          {
+            error: "设备绑定缺少目标设备 Ed25519 私钥持有证明 (PoP)",
+            code: "device_pop_required",
+          },
+          403
+        );
+      }
 
       const existing = this.sql
         .exec(`SELECT * FROM devices WHERE device_id = ?`, deviceId)

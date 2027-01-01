@@ -97,7 +97,7 @@
 1. **Password KDF**: `qlink-hub` uses Argon2id (`argon2` crate); `cf-hub` uses WebCrypto PBKDF2-HMAC-SHA256 (100,000 iterations, 16-byte random salt) due to Cloudflare Workers CPU/runtime constraints.
 2. **2FA Support**: `qlink-hub` implements RFC 6238 TOTP + recovery codes (`/api/account/2fa/*`); `cf-hub` currently relies on password / email OTP / QR auth without TOTP endpoints.
 3. **Transport / Relay**: `qlink-hub` hosts UDP STUN (primary + secondary + IPv6), UDP relay, QUIC MASQUE (`CONNECT-UDP` with grant pinning), and WS relay (`0x04`); `cf-hub` provides WSS signaling + sharded `QlinkRelayDO` `/ws-relay` (authenticated via V2 HMAC-SHA256 role/cap/expiry tokens, `180s` window, `2048B` frame cap, `60s` idle timeout).
-4. **Device Binding PoP**: `qlink-hub` enforces device Ed25519 PoP on `POST /api/devices/bind` (`SEC-03`); `cf-hub` `/api/devices/bind` relies on authenticated account bearer token + optional `X-Qlink-*` middleware headers when `QLINK_REQUIRE_SIGNATURE=true` (recommended follow-up: port `verify_bind_device_pop` into `cf-hub` `/api/devices/bind`).
+4. **Device Binding PoP (`SEC-03`)**: Both `qlink-hub` and `cf-hub` enforce target device Ed25519 PoP on `POST /api/devices/bind` (either verified `X-Qlink-Signature`/`X-Qlink-Device-Id`/`X-Qlink-Pubkey` headers matching `device_id`, or body `QLINK-BIND-V1` `public_key_hex`/`bind_timestamp`/`bind_signature_hex` within ±300s).
 5. **Single-DO Scalability**: `QlinkHubDO` routes all account/signaling state through `"global-hub-v2"` SQLite; sufficient for personal/small-team load, whereas `qlink-hub` uses in-memory `RwLock` + sharded 64-shard `ShardedRelayMap` + async coalesced disk flusher + sidecar asset files.
 
 ---

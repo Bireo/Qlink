@@ -468,3 +468,55 @@ export async function handleCfConnectRequest(
   host.ws.send(proto.stampConnectRequestSameAccount(patched, sameAccount));
   return { forwarded: true };
 }
+
+/**
+ * Canonical SEC-03 Proof-of-Possession payload signed by a device's Ed25519 private key
+ * for `POST /api/devices/bind` (matches `qlink_net::identity::canonical_bind_device_message`).
+ */
+export function canonicalBindDeviceMessage(
+  accountId: string,
+  deviceId: string,
+  timestampUnix: number
+): string {
+  return `QLINK-BIND-V1\n${accountId.trim()}\n${deviceId.trim()}\n${timestampUnix}`;
+}
+
+function decodeHexBytes(hex: string): Uint8Array | null {
+  const clean = hex.trim();
+  if (clean.length === 0 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    return null;
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Verifies SEC-03 Ed25519 Proof-of-Possession for `POST /api/devices/bind`.
+ */
+export async function verifyBindDevicePop(
+  accountId: string,
+  deviceId: string,
+  publicKeyHex: string,
+  timestampUnix: number,
+  signatureHex: string,
+  nowSec: number,
+  deriveDeviceId: (pubKeyRaw: Uint8Array) => string,
+  verifyEd25519: (pubKeyRaw: Uint8Array, message: Uint8Array, signature: Uint8Array) => Promise<boolean>
+): Promise<boolean> {
+  if (!Number.isFinite(timestampUnix) || Math.abs(nowSec - timestampUnix) > 300) {
+    return false;
+  }
+  const pk = decodeHexBytes(publicKeyHex);
+  const sig = decodeHexBytes(signatureHex);
+  if (!pk || pk.length !== 32 || !sig || sig.length !== 64) {
+    return false;
+  }
+  if (deriveDeviceId(pk) !== deviceId.trim()) {
+    return false;
+  }
+  const msg = canonicalBindDeviceMessage(accountId, deviceId, timestampUnix);
+  return verifyEd25519(pk, new TextEncoder().encode(msg), sig);
+}

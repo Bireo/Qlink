@@ -21,10 +21,12 @@ import {
   verifyEd25519Signature,
 } from "../src/proto.ts";
 import {
+  canonicalBindDeviceMessage,
   evictDeviceEverywhere,
   handleCfConnectRequest,
   pushAllowControlSyncToOnlineHost,
   pushForceDisconnectToOnlineHost,
+  verifyBindDevicePop,
 } from "../src/signaling-policy.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -442,4 +444,74 @@ test("cf-hub ForceDisconnect & AllowControlSync push and evictDeviceEverywhere c
     true
   );
   assert.equal(wsB.sent.length, 2);
+});
+
+test("cf-hub SEC-03 /api/devices/bind enforces Ed25519 device PoP parity", async () => {
+  const indexTs = fs.readFileSync(path.join(cfHubDir, "src", "index.ts"), "utf8");
+  assert.match(indexTs, /verifyBindDevicePop\(/);
+  assert.match(indexTs, /code:\s*"device_pop_required"/);
+
+  const dev = await generateDevice();
+  const other = await generateDevice();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pubHex = Buffer.from(dev.pubRaw).toString("hex");
+  const msg = canonicalBindDeviceMessage("acc-42", dev.deviceId, nowSec);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("Ed25519", dev.kp.privateKey, new TextEncoder().encode(msg))
+  );
+  const sigHex = Buffer.from(sig).toString("hex");
+
+  assert.equal(
+    await verifyBindDevicePop(
+      "acc-42",
+      dev.deviceId,
+      pubHex,
+      nowSec,
+      sigHex,
+      nowSec,
+      deriveDeviceIdFromPubkey,
+      verifyEd25519Signature
+    ),
+    true
+  );
+  // Tampered account, mismatched device ID, or expired timestamp must fail closed
+  assert.equal(
+    await verifyBindDevicePop(
+      "acc-evil",
+      dev.deviceId,
+      pubHex,
+      nowSec,
+      sigHex,
+      nowSec,
+      deriveDeviceIdFromPubkey,
+      verifyEd25519Signature
+    ),
+    false
+  );
+  assert.equal(
+    await verifyBindDevicePop(
+      "acc-42",
+      other.deviceId,
+      pubHex,
+      nowSec,
+      sigHex,
+      nowSec,
+      deriveDeviceIdFromPubkey,
+      verifyEd25519Signature
+    ),
+    false
+  );
+  assert.equal(
+    await verifyBindDevicePop(
+      "acc-42",
+      dev.deviceId,
+      pubHex,
+      nowSec - 301,
+      sigHex,
+      nowSec,
+      deriveDeviceIdFromPubkey,
+      verifyEd25519Signature
+    ),
+    false
+  );
 });
