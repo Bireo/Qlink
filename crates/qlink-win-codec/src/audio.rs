@@ -106,6 +106,7 @@ mod wasapi {
     use super::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
     use anyhow::{anyhow, Result};
     use std::cell::RefCell;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{
@@ -309,6 +310,94 @@ mod wasapi {
         }
     }
 
+    /// A device may disappear for the whole time a monitor or headset is
+    /// disconnected. Retry from the caller's normal loop, so stop, mute and
+    /// subscriber changes always take precedence over a pending retry.
+    #[derive(Default)]
+    pub struct AudioReopen {
+        attempts: u32,
+        retry_at: Option<Instant>,
+    }
+
+    impl AudioReopen {
+        pub fn open<T>(&mut self, name: &str, open: impl FnOnce() -> Result<T>) -> Option<T> {
+            if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                return None;
+            }
+            match open() {
+                Ok(device) => Some(device),
+                Err(error) => {
+                    self.failed(name, &error);
+                    None
+                }
+            }
+        }
+
+        pub fn recovered(&mut self, name: &str) {
+            if self.attempts != 0 {
+                tracing::info!(name, attempts = self.attempts, "WASAPI device recovered");
+                *self = Self::default();
+            }
+        }
+
+        pub fn failed(&mut self, name: &str, error: &anyhow::Error) {
+            let delay = Duration::from_millis((50u64 << self.attempts.min(6)).min(2_000));
+            self.retry_at = Some(Instant::now() + delay);
+            self.attempts = self.attempts.saturating_add(1);
+            if self.attempts.is_power_of_two() {
+                tracing::warn!(name, attempts = self.attempts, %error, "Retrying WASAPI device");
+            }
+        }
+    }
+
+    /// Streams explicitly activated on an endpoint need to follow default
+    /// device changes even if the old endpoint is still usable.
+    struct AudioRoute {
+        id: String,
+        next_probe: Instant,
+    }
+
+    impl AudioRoute {
+        unsafe fn device_id(device: &IMMDevice) -> Option<String> {
+            let raw = device.GetId().ok()?;
+            let id = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+            id.filter(|value| !value.is_empty())
+        }
+
+        fn for_device(device: &IMMDevice) -> Option<Self> {
+            Some(Self {
+                id: unsafe { Self::device_id(device)? },
+                next_probe: Instant::now() + Duration::from_secs(2),
+            })
+        }
+
+        unsafe fn microphone(e: &IMMDeviceEnumerator) -> windows::core::Result<IMMDevice> {
+            e.GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| e.GetDefaultAudioEndpoint(eCapture, eConsole))
+        }
+
+        fn changed(&mut self, microphone: bool) -> bool {
+            if Instant::now() < self.next_probe {
+                return false;
+            }
+            self.next_probe = Instant::now() + Duration::from_secs(2);
+            unsafe {
+                let enumerator: windows::core::Result<IMMDeviceEnumerator> =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL);
+                enumerator
+                    .and_then(|e| if microphone {
+                        Self::microphone(&e)
+                    } else {
+                        e.GetDefaultAudioEndpoint(eRender, eConsole)
+                    })
+                    .ok()
+                    .and_then(|device| Self::device_id(&device))
+                    .is_some_and(|id| id != self.id)
+            }
+        }
+    }
+
     pub struct WasapiLoopback {
         client: IAudioClient,
         capture: IAudioCaptureClient,
@@ -316,6 +405,8 @@ mod wasapi {
         resampler: RefCell<ResampleState>,
         discontinuities: std::cell::Cell<u32>,
         process_loopback: bool,
+        route: Option<AudioRoute>,
+        _com_guard: ComInitGuard,
     }
 
     /// Activates Windows 10 (20348+) / Windows 11 Process Loopback excluding our own process tree.
@@ -458,7 +549,7 @@ mod wasapi {
     impl WasapiLoopback {
         pub fn open() -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com_guard = ComInitGuard::init_mta()?;
 
                 // Primary path (Windows 10 20348+ / Windows 11): Process Loopback excluding our own PID.
                 // Captures all desktop audio UPSTREAM of physical speaker mute (`IAudioEndpointVolume::SetMute`)
@@ -478,6 +569,8 @@ mod wasapi {
                             resampler: RefCell::new(ResampleState::default()),
                             discontinuities: std::cell::Cell::new(0),
                             process_loopback: true,
+                            route: None,
+                            _com_guard: com_guard,
                         });
                     }
                     Err(e) => {
@@ -566,6 +659,8 @@ mod wasapi {
                     resampler: RefCell::new(ResampleState::default()),
                     discontinuities: std::cell::Cell::new(0),
                     process_loopback: false,
+                    route: AudioRoute::for_device(&device),
+                    _com_guard: com_guard,
                 })
             }
         }
@@ -573,6 +668,10 @@ mod wasapi {
         /// Returns `true` if capturing via Windows Process Loopback (pre-mute / upstream of physical speaker mute).
         pub fn is_process_loopback(&self) -> bool {
             self.process_loopback
+        }
+
+        pub fn default_device_changed(&mut self) -> bool {
+            self.route.as_mut().is_some_and(|route| route.changed(false))
         }
 
         pub fn take_discontinuity_count(&self) -> u32 {
@@ -752,6 +851,7 @@ mod wasapi {
         buffer_frames: u32,
         is_float: bool,
         last_write_at: RefCell<std::time::Instant>,
+        route: Option<AudioRoute>,
         // Fields drop in declaration order: release the interfaces before COM.
         _apartment: PlaybackApartment<fn()>,
     }
@@ -791,7 +891,8 @@ mod wasapi {
                 )?;
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
-                let prefill = ((AUDIO_SAMPLE_RATE * 35) / 1000).min(buffer_frames / 2); // ~35ms jitter cushion
+                // The ordered receiver already primes at least one 20ms block.
+                let prefill = ((AUDIO_SAMPLE_RATE * 15) / 1000).min(buffer_frames / 2);
                 Self::write_silence(&render, prefill)?;
                 client.Start()?;
                 tracing::info!(buffer_frames, prefill, is_float, "WASAPI audio playback started (48kHz stereo)");
@@ -801,19 +902,22 @@ mod wasapi {
                     buffer_frames,
                     is_float,
                     last_write_at: RefCell::new(std::time::Instant::now()),
+                    route: AudioRoute::for_device(&device),
                     _apartment: apartment,
                 })
             }
         }
 
-        /// Returns current queued playback duration inside the WASAPI hardware render ring (ms).
+        pub fn default_device_changed(&mut self) -> bool {
+            self.route.as_mut().is_some_and(|route| route.changed(false))
+        }
+
+        pub fn queued_frames(&self) -> Result<u32> {
+            Ok(unsafe { self.client.GetCurrentPadding()? })
+        }
+
         pub fn buffered_ms(&self) -> f64 {
-            unsafe {
-                self.client
-                    .GetCurrentPadding()
-                    .map(|p| f64::from(p) * 1000.0 / f64::from(AUDIO_SAMPLE_RATE))
-                    .unwrap_or(0.0)
-            }
+            f64::from(self.queued_frames().unwrap_or(0)) * 1000.0 / f64::from(AUDIO_SAMPLE_RATE)
         }
 
         pub fn write_samples(&self, pcm: &[i16]) -> Result<()> {
@@ -1034,19 +1138,22 @@ mod wasapi {
     pub struct WasapiMicCapture {
         client: IAudioClient,
         capture: IAudioCaptureClient,
+        route: Option<AudioRoute>,
         // Declared LAST so COM interfaces release BEFORE `CoUninitialize()`.
         _com_guard: ComInitGuard,
     }
 
     impl WasapiMicCapture {
+        pub fn default_device_changed(&mut self) -> bool {
+            self.route.as_mut().is_some_and(|route| route.changed(true))
+        }
+
         pub fn open() -> Result<Self> {
             unsafe {
                 let com_guard = ComInitGuard::init_mta()?;
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(eCapture, eCommunications)
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))?;
+                let device = AudioRoute::microphone(&enumerator)?;
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let fmt = pcm_48k_stereo_format();
                 let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -1060,6 +1167,7 @@ mod wasapi {
                 Ok(Self {
                     client,
                     capture,
+                    route: AudioRoute::for_device(&device),
                     _com_guard: com_guard,
                 })
             }
@@ -1107,7 +1215,9 @@ mod wasapi {
         device_id: String,
         original_muted: bool,
         currently_muted: bool,
+        applied: Option<bool>,
         restore_on_drop: bool,
+        _com_guard: ComInitGuard,
     }
 
     impl LocalSpeakerMuteGuard {
@@ -1116,16 +1226,14 @@ mod wasapi {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-            let id_pwstr = device.GetId()?;
-            let device_id = id_pwstr.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id_pwstr.0 as *const std::ffi::c_void));
+            let device_id = AudioRoute::device_id(&device).ok_or_else(|| anyhow!("Missing endpoint ID"))?;
             let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
             Ok((endpoint, device_id))
         }
 
         pub fn acquire(initial_mute: bool) -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com_guard = ComInitGuard::init_mta()?;
                 let (endpoint, device_id) = Self::open_default_endpoint()?;
                 let original_muted = endpoint.GetMute()?.as_bool();
                 let mut guard = Self {
@@ -1133,7 +1241,9 @@ mod wasapi {
                     device_id,
                     original_muted,
                     currently_muted: original_muted,
+                    applied: None,
                     restore_on_drop: true,
+                    _com_guard: com_guard,
                 };
                 if initial_mute {
                     guard.set_muted(true)?;
@@ -1142,23 +1252,53 @@ mod wasapi {
             }
         }
 
-        pub fn set_muted(&mut self, mute: bool) -> Result<()> {
+        fn restore_if_owned(&self) {
+            if !self.restore_on_drop { return; }
+            let Some(applied) = self.applied else { return };
             unsafe {
-                // Re-resolve current default speaker in case user plugged/unplugged headphones after Host launch.
-                if let Ok((cur_ep, cur_id)) = Self::open_default_endpoint() {
-                    if cur_id != self.device_id {
-                        if self.currently_muted {
-                            let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
-                        }
-                        self.original_muted = cur_ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-                        self.endpoint = cur_ep;
-                        self.device_id = cur_id;
+                if self.endpoint.GetMute().is_ok_and(|current| current.as_bool() == applied) {
+                    let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
+                }
+            }
+        }
+
+        /// Preserve a local user's mute change and remember each device's own
+        /// original state across HDMI/headset transitions.
+        pub fn refresh(&mut self) -> Result<()> {
+            unsafe {
+                let (endpoint, id) = Self::open_default_endpoint()?;
+                let muted = endpoint.GetMute()?.as_bool();
+                if id != self.device_id {
+                    self.restore_if_owned();
+                    self.original_muted = muted;
+                    self.device_id = id;
+                    self.endpoint = endpoint;
+                    self.currently_muted = muted;
+                    if let Some(desired) = self.applied {
+                        self.apply(desired)?;
+                    }
+                } else {
+                    self.endpoint = endpoint;
+                    self.currently_muted = muted;
+                    if self.applied != Some(muted) {
+                        self.applied = None;
+                        self.original_muted = muted;
                     }
                 }
-                self.endpoint.SetMute(mute, std::ptr::null())?;
-                self.currently_muted = mute;
-                Ok(())
             }
+            Ok(())
+        }
+
+        fn apply(&mut self, mute: bool) -> Result<()> {
+            unsafe { self.endpoint.SetMute(mute, std::ptr::null())?; }
+            self.applied = Some(mute);
+            self.currently_muted = mute;
+            Ok(())
+        }
+
+        pub fn set_muted(&mut self, mute: bool) -> Result<()> {
+            self.refresh()?;
+            self.apply(mute)
         }
 
         pub fn set_restore_on_drop(&mut self, restore: bool) {
@@ -1172,17 +1312,13 @@ mod wasapi {
 
     impl Drop for LocalSpeakerMuteGuard {
         fn drop(&mut self) {
-            if self.restore_on_drop {
-                unsafe {
-                    let _ = self.endpoint.SetMute(self.original_muted, std::ptr::null());
-                }
-            }
+            self.restore_if_owned();
         }
     }
 }
 
 #[cfg(windows)]
-pub use wasapi::{LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, WasapiPlayer};
+pub use wasapi::{AudioReopen, LocalSpeakerMuteGuard, WasapiLoopback, WasapiMicCapture, WasapiPlayer};
 
 #[cfg(test)]
 mod tests {

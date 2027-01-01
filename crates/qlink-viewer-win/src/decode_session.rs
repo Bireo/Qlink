@@ -32,12 +32,21 @@ pub struct Unwrap32 {
 }
 
 impl Unwrap32 {
+    /// Preserve the sender's session offset for streams that share a clock origin.
+    /// First audio can follow first video by seconds (or arrive before it).
+    pub fn push_from_origin(&mut self, value: u32) -> Option<u64> {
+        if self.previous.is_none() {
+            self.elapsed = u64::from(value);
+        }
+        self.push(value)
+    }
+
     /// Wrap-safe forward timeline. A late/backward timestamp cannot poison the clock.
     pub fn push(&mut self, value: u32) -> Option<u64> {
         match self.previous {
             None => {
                 self.previous = Some(value);
-                Some(0)
+                Some(self.elapsed)
             }
             Some(last) => {
                 let delta = value.wrapping_sub(last);
@@ -74,6 +83,7 @@ impl<P> PhaseCandidate<P> {
 
 /// A jitter drain may emit several older chunks, a repaired frame, or concealment.
 /// Only a single unqueued, unassisted data packet has an identifiable input timestamp.
+#[cfg(test)]
 pub fn attributable_audio_tick(
     tick: Option<u64>, previously_buffered: usize, emitted: usize, repaired_or_concealed: bool,
 ) -> Option<u64> {

@@ -37,7 +37,7 @@ pub enum AudioCodecChoice {
 pub struct SharedAudioPacket {
     pub kind: u8,
     pub seq: u32,
-    pub timestamp_48k: u32,
+    pub captured_at: std::time::Instant,
     pub data: Arc<[u8]>,
 }
 
@@ -415,7 +415,7 @@ mod tests {
         let opus_pkt = SharedAudioPacket {
             kind: qlink_proto::media::MEDIA_AUDIO_OPUS,
             seq: 1,
-            timestamp_48k: 960,
+            captured_at: std::time::Instant::now(),
             data: Arc::from(b"opus".as_slice()),
         };
         assert_eq!(reg.fanout(AudioCodecChoice::Opus, opus_pkt), (1, 0));
@@ -425,7 +425,7 @@ mod tests {
         let adpcm_pkt = SharedAudioPacket {
             kind: qlink_proto::media::MEDIA_AUDIO_ADPCM,
             seq: 1,
-            timestamp_48k: 960,
+            captured_at: std::time::Instant::now(),
             data: Arc::from(b"adpcm".as_slice()),
         };
         assert_eq!(reg.fanout(AudioCodecChoice::Adpcm, adpcm_pkt), (1, 0));

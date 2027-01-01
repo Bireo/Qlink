@@ -8,6 +8,8 @@
 
 #[cfg(feature = "dev-telemetry")]
 mod autotest;
+#[cfg(windows)]
+mod audio_output;
 mod decode_session;
 mod hw_cursor;
 #[cfg(windows)]
@@ -892,12 +894,21 @@ async fn main() -> Result<()> {
         } else {
             None
         };
-    let mut audio_dsp_render: Option<qlink_media::audio_dsp::SpscRenderRefProducer> =
+    #[cfg(windows)]
+    let audio_dsp_render: Option<qlink_media::audio_dsp::SpscRenderRefProducer> =
         audio_dsp.as_mut().and_then(|d| d.take_render_ref_producer());
-    let (mic_tx, mut mic_rx) = mpsc::channel::<(u32, u32, Vec<u8>)>(8);
+    // A mic frame belongs to one continuous, enabled controller interval.
+    // Closing, reconnecting, muting or losing control retires all queued frames.
+    let mic_lane = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut mic_serial = 0u64;
+    let mut renew_mic_lane = |enabled: bool| {
+        mic_serial = mic_serial.wrapping_add(1).max(1);
+        mic_lane.store(if enabled { mic_serial } else { 0 }, std::sync::atomic::Ordering::Release);
+    };
+    let (mic_tx, mut mic_rx) = mpsc::channel::<(u64, Instant, u32, u32, Vec<u8>)>(8);
     if !is_one_shot_cli && !args.headless {
         let mic_flag = local_mic_enabled.clone();
-        let vo_flag = view_only_flag.clone();
+        let capture_lane = mic_lane.clone();
         let dsp_for_mic = audio_dsp;
         #[cfg(windows)]
         let gui_for_mic = gui.clone();
@@ -915,26 +926,35 @@ async fn main() -> Result<()> {
                 let mut seq = 1u32;
                 let mut ts_48k = 0u32;
                 let mut last_mic_settings_open: Option<Instant> = None;
-                let mut reopen_retries_left: u8 = 0;
-                loop {
-                    if !mic_flag.load(std::sync::atomic::Ordering::Relaxed)
-                        || vo_flag.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                let mut active_lane = 0;
+                let mut retry_at = Instant::now();
+                let mut recovering = false;
+                let mut failed_opens = 0u32;
+                while !mic_tx.is_closed() {
+                    let lane = capture_lane.load(std::sync::atomic::Ordering::Acquire);
+                    if active_lane != lane {
+                        active_lane = lane;
                         cap = None;
-                        reopen_retries_left = 0;
+                        recovering = false;
+                        failed_opens = 0;
+                        retry_at = Instant::now();
                         pcm_buf.clear();
                         mic_adpcm.reset();
-                        if let Some(ref d) = dsp_for_mic {
-                            d.reset();
-                        }
-                        std::thread::sleep(Duration::from_millis(60));
+                        if let Some(ref d) = dsp_for_mic { d.reset(); }
+                    }
+                    if lane == 0 || !mic_flag.load(std::sync::atomic::Ordering::Acquire)
+                        || Instant::now() < retry_at
+                    {
+                        cap = None;
+                        std::thread::sleep(Duration::from_millis(30));
                         continue;
                     }
                     if cap.is_none() {
                         match WasapiMicCapture::open() {
                             Ok(c) => {
                                 cap = Some(c);
-                                reopen_retries_left = 0;
+                                recovering = true;
+                                failed_opens = 0;
                             }
                             Err(e) => {
                                 let err_text = format!("{e:#}");
@@ -942,14 +962,13 @@ async fn main() -> Result<()> {
                                     || err_text.contains("80070005")
                                     || err_text.to_ascii_lowercase().contains("access is denied")
                                     || err_text.contains("拒绝访问");
-                                if !is_denied && reopen_retries_left > 0 {
-                                    reopen_retries_left -= 1;
-                                    tracing::warn!(
-                                        error = %err_text,
-                                        retries_left = reopen_retries_left,
-                                        "WASAPI microphone auto-reopen failed transiently; retrying"
-                                    );
-                                    std::thread::sleep(Duration::from_millis(250));
+                                if capture_lane.load(std::sync::atomic::Ordering::Acquire) != lane {
+                                    continue;
+                                }
+                                if !is_denied && recovering {
+                                    failed_opens = failed_opens.saturating_add(1);
+                                    let delay_ms = (125u64 << failed_opens.min(4)).min(2_000);
+                                    retry_at = Instant::now() + Duration::from_millis(delay_ms);
                                     continue;
                                 }
                                 tracing::warn!(error = %err_text, is_denied, "Local microphone unavailable (WASAPI)");
@@ -1003,8 +1022,10 @@ async fn main() -> Result<()> {
                         }
                     }
                     let mut mic_invalidated = false;
-                    if let Some(ref c) = cap {
-                        if let Err(e) = c.drain_samples(&mut pcm_buf) {
+                    if let Some(ref mut c) = cap {
+                        if c.default_device_changed() {
+                            mic_invalidated = true;
+                        } else if let Err(e) = c.drain_samples(&mut pcm_buf) {
                             tracing::warn!(
                                 error = %format!("{e:#}"),
                                 "WASAPI microphone capture invalidated/failed; dropping device and scheduling auto-reopen"
@@ -1042,7 +1063,7 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 let encoded = mic_adpcm.encode_packet(&frame);
-                                let _ = mic_tx.try_send((seq, ts_48k, encoded));
+                                let _ = mic_tx.try_send((lane, Instant::now(), seq, ts_48k, encoded));
                                 seq = seq.wrapping_add(1);
                                 ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
                             }
@@ -1055,15 +1076,14 @@ async fn main() -> Result<()> {
                         if let Some(ref d) = dsp_for_mic {
                             d.reset();
                         }
-                        reopen_retries_left = 4;
-                        std::thread::sleep(Duration::from_millis(250));
+                        retry_at = Instant::now() + Duration::from_millis(120);
                         continue;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
             #[cfg(not(windows))]
-            let _ = (mic_tx, mic_flag, vo_flag, dsp_for_mic);
+            let _ = (mic_tx, mic_flag, capture_lane, dsp_for_mic);
         });
     } else {
         drop(mic_tx);
@@ -1084,6 +1104,16 @@ async fn main() -> Result<()> {
     let decoded_frames_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let decoded_frames_for_dec = decoded_frames_counter.clone();
     let decode_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    #[cfg(windows)]
+    let playback = (!args.no_audio && !args.headless && !is_one_shot_cli).then(|| {
+        audio_output::Output {
+            live_epoch: decode_epoch.clone(),
+            muted: local_audio_muted.clone(),
+            clock: av_clock_origin.clone(),
+            receipt: av_audio_clock.clone(),
+            render_ref: audio_dsp_render,
+        }.spawn()
+    });
     let live_epoch_for_dec = decode_epoch.clone();
     let latency_slot_for_dec = active_latency_slot.clone();
     let av_audio_clock_for_dec = av_audio_clock.clone();
@@ -1322,10 +1352,12 @@ async fn main() -> Result<()> {
                         }
                         let dec_t0 = Instant::now();
                         let micros = *use_video_microseconds.get_or_insert(unit.protocol_v2 && unit.session_clock_us != 0);
-                        let timestamp = if micros { unit.session_clock_us } else { unit.rtp_ts_90k };
-                        let candidate_pts_us = video_clock.push(timestamp).map(|ticks| {
-                            if micros { ticks } else { ticks.saturating_mul(1_000_000) / 90_000 }
-                        }).unwrap_or(0);
+                        let candidate_pts_us = if micros {
+                            video_clock.push_from_origin(unit.session_clock_us)
+                        } else {
+                            video_clock.push(unit.rtp_ts_90k)
+                                .map(|ticks| ticks.saturating_mul(1_000_000) / 90_000)
+                        }.unwrap_or(0);
                         let frame_flags = unit.flags;
                         let cursor_omitted = (frame_flags & qlink_proto::media::FLAG_CURSOR_OMITTED) != 0;
                         if let Some(ref w) = gui_for_dec {
@@ -1422,25 +1454,26 @@ async fn main() -> Result<()> {
                         break;
                     }
                     if let Some(decode_session::PhaseCandidate { picture: out, input_us: candidate_pts_us }) = newest {
-                        // A late candidate may yield to a queued one. This heuristic uses
-                        // enqueue timing, not speaker/display clocks; it never holds video.
-                        let est_audio_us = av_audio_clock_for_dec.lock().ok().and_then(|receipt| {
-                            (*receipt).and_then(|sample| decode_session::estimate_audio_us(sample, active_decode_epoch, av_clock_for_dec.now_us()))
-                        });
+                        // The output clock estimates playout from queued WASAPI frames.
+                        // Keep the last decodable picture if no newer candidate is waiting.
                         if !is_lan_for_dec.load(std::sync::atomic::Ordering::Relaxed)
                             && !muted_for_phase.load(std::sync::atomic::Ordering::Relaxed)
+                            && use_video_microseconds == Some(true)
                             && candidate_pts_us > 0
+                            && !dec_in_rx.is_empty()
+                            && consecutive_av_drops < 2
                         {
-                            if let Some(est_audio_us) = est_audio_us {
-                            match qlink_media::av_sync::evaluate_av_sync(candidate_pts_us, est_audio_us) {
+                            let audio = av_audio_clock_for_dec.lock().ok().and_then(|receipt| {
+                                (*receipt).and_then(|sample| decode_session::estimate_audio_us(
+                                    sample, active_decode_epoch, av_clock_for_dec.now_us(),
+                                ))
+                            });
+                            if audio.is_some_and(|pts| matches!(
+                                qlink_media::av_sync::evaluate_av_sync(candidate_pts_us, pts),
                                 qlink_media::av_sync::AvSyncAction::DropLateVideo
-                                    if !dec_in_rx.is_empty() && consecutive_av_drops < 2 =>
-                                {
-                                    consecutive_av_drops += 1;
-                                    continue;
-                                }
-                                _ => {}
-                            }
+                            )) {
+                                consecutive_av_drops += 1;
+                                continue;
                             }
                         }
                         consecutive_av_drops = 0;
@@ -1876,153 +1909,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Dedicated OS thread for WASAPI audio playback (48kHz stereo Opus/ADPCM + M3 ppm drift compensation)
-    if !args.no_audio && !args.headless {
-        if let Some(mut audio_rx) = session.take_audio_rx() {
-            let muted_flag = local_audio_muted.clone();
-            let mut dsp_for_play = audio_dsp_render.take();
-            let av_clock_pub = av_audio_clock.clone();
-            let audio_live_epoch = decode_epoch.clone();
-            let av_clk_play = av_clock_origin.clone();
-            std::thread::spawn(move || {
-                #[cfg(windows)]
-                {
-                    use qlink_win_codec::audio::WasapiPlayer;
-                    let player = match WasapiPlayer::open() {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "Local audio playback unavailable (WASAPI)");
-                            return;
-                        }
-                    };
-                    let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
-                    // Decode Opus/ADPCM strictly in sequence order after XOR-FEC recovery & jitter
-                    // buffering so stateful Opus MDCT state never corrupts on reordered datagrams.
-                    let mut audio_rx_dec = qlink_media::audio_jitter::OrderedAudioReceiver::new();
-                    let mut drift_resampler = qlink_media::av_sync::DriftAdaptiveResampler::new();
-                    let mut resampled_buf = Vec::<i16>::with_capacity(2048);
-                    let mut sync_anchor: Option<(u64, u64)> = None;
-                    let mut audio_clock = decode_session::Unwrap32::default();
-                    let Ok(rt_aud) = tokio::runtime::Builder::new_current_thread()
-                        .enable_time()
-                        .build()
-                    else {
-                        return;
-                    };
-                    rt_aud.block_on(async move {
-                        let mut audio_timing = qlink_win_codec::timer::MediaTimingActivity::default();
-                        let mut idle_tick = tokio::time::interval(std::time::Duration::from_millis(500));
-                        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let mut drain_tick =
-                            tokio::time::interval(std::time::Duration::from_millis(20));
-                        drain_tick
-                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        loop {
-                            if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
-                            let (playable, enqueue_tick) = tokio::select! {
-                                _ = idle_tick.tick(), if audio_timing.is_active() => {
-                                    audio_timing.check_quiet();
-                                    continue;
-                                }
-                                maybe = audio_rx.recv() => {
-                                    let Some(pkt) = maybe else { break; };
-                                    let tick = match pkt.kind {
-                                        qlink_proto::media::MEDIA_AUDIO_OPUS | qlink_proto::media::MEDIA_AUDIO_ADPCM => audio_clock.push(pkt.timestamp_48k),
-                                        _ => None,
-                                    };
-                                    let buffered = audio_rx_dec.buffered();
-                                    let repairs = (audio_rx_dec.fec_recovered_frames(), audio_rx_dec.plc_frames());
-                                    let now = std::time::Instant::now();
-                                    let frames = audio_rx_dec.push_packet(
-                                        pkt.kind,
-                                        pkt.seq,
-                                        pkt.timestamp_48k,
-                                        &pkt.payload,
-                                        now,
-                                    );
-                                    let changed = repairs != (audio_rx_dec.fec_recovered_frames(), audio_rx_dec.plc_frames());
-                                    let stamp = decode_session::attributable_audio_tick(tick, buffered, frames.len(), changed);
-                                    (frames, stamp)
-                                }
-                                _ = drain_tick.tick(), if audio_rx_dec.buffered() > 0 => {
-                                    let frames = audio_rx_dec.drain_ready(std::time::Instant::now());
-                                    (frames, None)
-                                }
-                            };
-                            if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
-                            if muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                audio_timing.clear();
-                                continue;
-                            }
-                            // Measure TRUE WASAPI render ring occupancy against the ~45ms target
-                            // cushion (instead of `OrderedAudioReceiver::buffer_error_ms()` which
-                            // is permanently negative after draining in-order frames and previously
-                            // pegged the resampler at -500 ppm!).
-                            if !playable.is_empty() {
-                                let render_buf_ms = player.buffered_ms();
-                                if render_buf_ms > 5.0 {
-                                    drift_resampler.update_from_buffer_error_ms(render_buf_ms - 45.0);
-                                }
-                            }
-                            for chunk in playable {
-                                if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) != session_decode_epoch { break; }
-                                drift_resampler.process_stereo(&chunk, &mut resampled_buf);
-                                let queued = player.write_samples_counted(&resampled_buf).unwrap_or(0);
-                                let stamp = decode_session::accepted_audio_tick(enqueue_tick, resampled_buf.len(), queued);
-                                if stamp.is_none() {
-                                    if let Ok(mut receipt) = av_clock_pub.lock() {
-                                        if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch {
-                                            *receipt = None;
-                                        }
-                                    }
-                                }
-                                if queued == 0 { continue; }
-                                audio_timing.observe();
-                                let queued_samples = (queued as usize * 2).min(resampled_buf.len());
-                                if let Some(ref mut d) = dsp_for_play {
-                                    let aec_n = qlink_media::audio_dsp::DSP_FRAME_SAMPLES_48K;
-                                    for slice in resampled_buf[..queued_samples].chunks_exact(aec_n * 2) {
-                                        let mut mono_frame = qlink_media::audio_dsp::DspAudioFrame::new();
-                                        for (i, lr) in slice.chunks_exact(2).enumerate() {
-                                            mono_frame.samples[i] =
-                                                ((i32::from(lr[0]) + i32::from(lr[1])) / 2) as i16;
-                                        }
-                                        mono_frame.len = aec_n as u16;
-                                        let _ = d.try_feed_render_ref_frame(mono_frame);
-                                    }
-                                }
-                                let wall_us = av_clk_play.now_us();
-                                let Some(ticks) = stamp else { continue };
-                                let media_us = qlink_media::av_sync::SessionClock::samples_48k_to_us(ticks);
-                                let (wall0, media0) = *sync_anchor.get_or_insert((wall_us, media_us));
-                                let rel_audio_us = media_us.saturating_sub(media0);
-                                if let Ok(mut receipt) = av_clock_pub.lock() {
-                                    if audio_live_epoch.load(std::sync::atomic::Ordering::Acquire) == session_decode_epoch
-                                        && !muted_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                        *receipt = Some(decode_session::AudioClockReceipt {
-                                            epoch: session_decode_epoch, pts_us: media_us, wall_us,
-                                        });
-                                    }
-                                }
-                                if matches!(
-                                    qlink_media::av_sync::evaluate_av_sync(
-                                        wall_us.saturating_sub(wall0),
-                                        rel_audio_us
-                                    ),
-                                    qlink_media::av_sync::AvSyncAction::ResyncClock
-                                ) {
-                                    sync_anchor = Some((wall_us, media_us));
-                                }
-                            }
-                        }
-                    });
-                }
-                #[cfg(not(windows))]
-                let _ = (&mut audio_rx, muted_flag, dsp_for_play);
-            });
-        }
+    #[cfg(windows)]
+    if let (Some(output), Some(audio_rx)) = (&playback, session.take_audio_rx()) {
+        let _ = output.send(audio_output::Command::Connect(session_decode_epoch, audio_rx));
     }
 
+    renew_mic_lane(!live_view_only && local_mic_enabled.load(std::sync::atomic::Ordering::Acquire));
     let mut video_rx = session.take_video_rx();
     let mut control_rx = session.take_control_rx();
     let session = std::sync::Arc::new(session);
@@ -2623,8 +2515,14 @@ async fn main() -> Result<()> {
             Some(clip) = local_clip_rx.recv(), if clipboard_enabled && !live_view_only => {
                 let _ = session.send_control(ControlPayload::Clipboard(clip)).await;
             }
-            Some((mseq, mts, mpayload)) = mic_rx.recv() => {
-                let _ = session.send_mic_packet(mseq, mts, &mpayload);
+            Some((lane, captured, mseq, mts, mpayload)) = mic_rx.recv() => {
+                if !live_view_only
+                    && lane == mic_lane.load(std::sync::atomic::Ordering::Acquire)
+                    && local_mic_enabled.load(std::sync::atomic::Ordering::Acquire)
+                    && captured.elapsed() < Duration::from_millis(160)
+                {
+                    let _ = session.send_mic_packet(mseq, mts, &mpayload);
+                }
             }
             Some(act) = shortcut_rx.recv() => {
                 use qlink_proto::control::{HostActionKind, HostCommand, InputKind, KeyEvent};
@@ -2646,6 +2544,7 @@ async fn main() -> Result<()> {
                             })).await;
                             live_view_only = true;
                             view_only_flag.store(true, std::sync::atomic::Ordering::Release);
+                            renew_mic_lane(false);
                             let _ = session.send_control(ControlPayload::RoleRequest(
                                 qlink_proto::control::ControlRoleRequest {
                                     claim: false,
@@ -2668,7 +2567,11 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::ToggleMute => {
                         let prev = local_audio_muted.load(std::sync::atomic::Ordering::Relaxed);
-                        local_audio_muted.store(!prev, std::sync::atomic::Ordering::Relaxed);
+                        local_audio_muted.store(!prev, std::sync::atomic::Ordering::Release);
+                        #[cfg(windows)]
+                        if let Some(output) = &playback {
+                            let _ = output.send(audio_output::Command::MuteChanged);
+                        }
                         if let Ok(mut receipt) = av_audio_clock.lock() { *receipt = None; }
                     }
                     ViewerShortcutAction::ToggleClipboard => {
@@ -3095,7 +2998,8 @@ async fn main() -> Result<()> {
                     }
                     ViewerShortcutAction::ToggleMic => {
                         let next = !local_mic_enabled.load(std::sync::atomic::Ordering::Relaxed);
-                        local_mic_enabled.store(next, std::sync::atomic::Ordering::Relaxed);
+                        local_mic_enabled.store(next, std::sync::atomic::Ordering::Release);
+                        renew_mic_lane(!live_view_only && next);
                     }
                     ViewerShortcutAction::LaunchExplorer
                     | ViewerShortcutAction::LaunchNotepad
@@ -3300,6 +3204,9 @@ async fn main() -> Result<()> {
                         let role_changed = assigned_viewer != live_view_only;
                         live_view_only = assigned_viewer;
                         view_only_flag.store(live_view_only, std::sync::atomic::Ordering::Release);
+                        if role_changed {
+                            renew_mic_lane(!live_view_only && local_mic_enabled.load(std::sync::atomic::Ordering::Acquire));
+                        }
                         tracing::info!(
                             role = if live_view_only { "Viewer" } else { "Controller" },
                             controller = %upd.controller_device_id,
@@ -3874,6 +3781,11 @@ async fn main() -> Result<()> {
 
     #[cfg(windows)]
     drop(video_timing);
+    renew_mic_lane(false);
+    #[cfg(windows)]
+    if let Some(output) = &playback {
+        let _ = output.send(audio_output::Command::Disconnect);
+    }
     let _ = input_stop_tx.send(true);
     if let Ok((rx_in, rx_rel, rx_wh)) = outbound_input_handle.await {
         input_rx = rx_in;

@@ -206,7 +206,8 @@ enum EncodedFrame {
 /// Decoding encoded Opus packets *only* in ascending `seq` order inside `drain_ready`
 /// eliminates out-of-order XOR-FEC corruption of the stateful Opus decoder's MDCT state.
 pub struct OrderedAudioReceiver {
-    frames: BTreeMap<u32, EncodedFrame>,
+    frames: BTreeMap<u32, (EncodedFrame, Option<u32>)>,
+    last_output_tick: Option<u32>,
     next_seq: Option<u32>,
     depth: Duration,
     first_push: Option<Instant>,
@@ -240,6 +241,7 @@ impl OrderedAudioReceiver {
     pub fn new() -> Self {
         Self {
             frames: BTreeMap::new(),
+            last_output_tick: None,
             next_seq: None,
             depth: Duration::from_millis(u64::from(FRAME_MS)),
             first_push: None,
@@ -299,7 +301,20 @@ impl OrderedAudioReceiver {
         self.last_arrival = Some((now, ts_48k));
     }
 
-    fn insert_encoded(&mut self, seq: u32, frame: EncodedFrame, now: Instant) {
+    /// Timestamp of the last PCM block emitted by the most recent drain.
+    /// Recovered data and concealment have no original packet timestamp.
+    pub fn last_output_tick_48k(&self) -> Option<u32> {
+        self.last_output_tick
+    }
+
+    fn oldest_seq(&self) -> Option<u32> {
+        // The bounded reorder window may straddle u32::MAX.
+        self.frames.keys().copied().reduce(|oldest, seq| {
+            if seq.wrapping_sub(oldest) > i32::MAX as u32 { seq } else { oldest }
+        })
+    }
+
+    fn insert_encoded(&mut self, seq: u32, frame: EncodedFrame, tick: Option<u32>, now: Instant) {
         self.first_push.get_or_insert(now);
         if let Some(expect) = self.next_seq {
             let d = seq.wrapping_sub(expect);
@@ -316,9 +331,13 @@ impl OrderedAudioReceiver {
                 }
             }
         }
-        self.frames.entry(seq).or_insert(frame);
+        // A delayed original can supply the timestamp of an as-yet unplayed repair.
+        let entry = self.frames.entry(seq).or_insert((frame, tick));
+        if entry.1.is_none() {
+            entry.1 = tick;
+        }
         while self.frames.len() > ORDERED_MAX_FRAMES {
-            let Some(k) = self.frames.keys().next().copied() else {
+            let Some(k) = self.oldest_seq() else {
                 break;
             };
             self.frames.remove(&k);
@@ -335,6 +354,7 @@ impl OrderedAudioReceiver {
         payload: &[u8],
         now: Instant,
     ) -> Vec<Vec<i16>> {
+        self.last_output_tick = None;
         if kind == qlink_proto::media::MEDIA_AUDIO_OPUS_FEC {
             self.opus_stream = true;
             if payload.len() >= 5 {
@@ -348,7 +368,7 @@ impl OrderedAudioReceiver {
                 if not_late && !self.frames.contains_key(&rec_seq) {
                     self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
                 }
-                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
+                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), None, now);
             }
             return self.drain_ready(now);
         }
@@ -362,9 +382,9 @@ impl OrderedAudioReceiver {
                 if not_late && !self.frames.contains_key(&rec_seq) {
                     self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
                 }
-                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), now);
+                self.insert_encoded(rec_seq, EncodedFrame::Opus(rec_payload), None, now);
             }
-            self.insert_encoded(seq, EncodedFrame::Opus(payload.to_vec()), now);
+            self.insert_encoded(seq, EncodedFrame::Opus(payload.to_vec()), Some(ts_48k), now);
             return self.drain_ready(now);
         }
         if kind == qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC {
@@ -376,7 +396,7 @@ impl OrderedAudioReceiver {
                 if not_late && !self.frames.contains_key(&rec_seq) {
                     self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
                 }
-                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), now);
+                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), None, now);
             }
             return self.drain_ready(now);
         }
@@ -389,15 +409,16 @@ impl OrderedAudioReceiver {
                 if not_late && !self.frames.contains_key(&rec_seq) {
                     self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
                 }
-                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), now);
+                self.insert_encoded(rec_seq, EncodedFrame::Adpcm(rec_payload), None, now);
             }
-            self.insert_encoded(seq, EncodedFrame::Adpcm(payload.to_vec()), now);
+            self.insert_encoded(seq, EncodedFrame::Adpcm(payload.to_vec()), Some(ts_48k), now);
             return self.drain_ready(now);
         }
         Vec::new()
     }
 
     pub fn drain_ready(&mut self, now: Instant) -> Vec<Vec<i16>> {
+        self.last_output_tick = None;
         let mut out = Vec::new();
         if self.next_seq.is_none() {
             let Some(started) = self.first_push else {
@@ -406,7 +427,7 @@ impl OrderedAudioReceiver {
             if now.saturating_duration_since(started) < self.depth {
                 return out;
             }
-            let Some(&lowest) = self.frames.keys().next() else {
+            let Some(lowest) = self.oldest_seq() else {
                 return out;
             };
             self.next_seq = Some(lowest);
@@ -415,13 +436,14 @@ impl OrderedAudioReceiver {
             let Some(expect) = self.next_seq else {
                 break;
             };
-            if let Some(frame) = self.frames.remove(&expect) {
+            if let Some((frame, tick)) = self.frames.remove(&expect) {
                 let decoded = match frame {
                     EncodedFrame::Opus(pkt) => self.opus_dec.as_mut().and_then(|d| d.decode_packet(&pkt)),
                     EncodedFrame::Adpcm(pkt) => decode_stereo_adpcm(&pkt),
                 };
                 if let Some(pcm) = decoded {
-                    self.fallback_pcm = pcm.clone();
+                    self.last_output_tick = tick;
+                    self.fallback_pcm.clone_from(&pcm);
                     self.last_play_at = Some(now);
                     self.gap_since = None;
                     self.conceal_run = 0;
@@ -430,7 +452,7 @@ impl OrderedAudioReceiver {
                 self.next_seq = Some(expect.wrapping_add(1));
                 continue;
             }
-            let Some((&newest, _)) = self.frames.iter().next_back() else {
+            let Some(newest) = self.frames.keys().copied().max_by_key(|seq| seq.wrapping_sub(expect)) else {
                 break;
             };
             let gap_span = newest.wrapping_sub(expect);
@@ -439,7 +461,7 @@ impl OrderedAudioReceiver {
                 .last_play_at
                 .is_some_and(|t| gap_start.saturating_duration_since(t) >= CONCEAL_MAX_WALL);
             if pause_elapsed {
-                let Some((&earliest, _)) = self.frames.iter().next() else {
+                let Some(earliest) = self.oldest_seq() else {
                     break;
                 };
                 let jumped = earliest.wrapping_sub(expect);
@@ -485,9 +507,11 @@ impl OrderedAudioReceiver {
                 self.conceal_run = 0;
                 continue;
             }
+            self.last_output_tick = None;
             let plc_pcm = self
                 .opus_dec
                 .as_mut()
+                .filter(|_| self.opus_stream)
                 .and_then(|d| d.conceal())
                 .unwrap_or_else(|| {
                     let mut p = self.fallback_pcm.clone();
@@ -497,7 +521,7 @@ impl OrderedAudioReceiver {
                     }
                     p
                 });
-            self.fallback_pcm = plc_pcm.clone();
+            self.fallback_pcm.clone_from(&plc_pcm);
             self.conceal_run = self.conceal_run.saturating_add(1);
             self.plc_frames = self.plc_frames.saturating_add(1);
             out.push(plc_pcm);

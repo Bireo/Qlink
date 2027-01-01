@@ -874,7 +874,7 @@ impl HostSessionHub {
 /// soft saturation clamping (zero clipping/distortion, single shared WASAPI output device!).
 pub struct MultiVoiceMixer {
     #[cfg(windows)]
-    tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<i16>>>>,
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<(Instant, Vec<i16>)>>>,
 }
 
 impl Default for MultiVoiceMixer {
@@ -928,36 +928,46 @@ impl MultiVoiceMixer {
         {
             let mut g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(64);
-                std::thread::Builder::new()
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(Instant, Vec<i16>)>(8);
+                let worker = std::thread::Builder::new()
                     .name("qlink-voice-mixer".into())
                     .spawn(move || {
                         let _mmcss_guard = qlink_win_codec::timer::MmcssGuard::enter("Pro Audio");
-                        let mut player: Option<qlink_win_codec::audio::WasapiPlayer> = None;
-                        // Strict 1-to-1 sequential voice playback: NEVER sum consecutive 20ms frames
-                        // from the same speaker on top of each other (which shredded mic audio!).
-                        while let Ok(frame) = rx.recv() {
-                            // 单一后台播放线程排他喂入 Host 远端参考（严禁在多线程并发的 submit_pcm 调用）
-                            crate::audio_registry::AudioRegistry::global().feed_far_end_pcm(&frame);
-                            if player.is_none() {
-                                player = qlink_win_codec::audio::WasapiPlayer::open().ok();
+                        use qlink_win_codec::audio::{AudioReopen, WasapiPlayer};
+                        let mut player: Option<WasapiPlayer> = None;
+                        let mut reopen = AudioReopen::default();
+                        while let Ok((received, frame)) = rx.recv() {
+                            if received.elapsed() > Duration::from_millis(140) { continue; }
+                            if player.as_mut().is_some_and(WasapiPlayer::default_device_changed) {
+                                player = None;
                             }
-                            if let Some(ref p) = player {
-                                if let Err(e) = p.write_samples(&frame) {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Host voice playback WASAPI device invalidated; reopening on next frame"
-                                    );
+                            if player.is_none() {
+                                player = reopen.open("host voice", WasapiPlayer::open);
+                            }
+                            let Some(device) = player.as_ref() else { continue };
+                            match device.write_samples_counted(&frame) {
+                                Ok(count) if count > 0 => {
+                                    reopen.recovered("host voice");
+                                    let accepted = &frame[..count as usize * 2];
+                                    crate::audio_registry::AudioRegistry::global().feed_far_end_pcm(accepted);
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    reopen.failed("host voice", &error);
                                     player = None;
                                 }
                             }
                         }
-                    })
-                    .ok();
+                    });
+                if worker.is_err() { return; }
                 *g = Some(tx);
             }
             if let Some(ref sender) = *g {
-                let _ = sender.try_send(scaled);
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+                    sender.try_send((Instant::now(), scaled))
+                {
+                    *g = None;
+                }
             }
         }
         #[cfg(not(windows))]

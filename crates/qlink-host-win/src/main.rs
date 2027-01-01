@@ -2595,21 +2595,32 @@ async fn serve_peer(
         std::thread::spawn(move || {
             #[cfg(windows)]
             {
-                if let Ok(mut guard) = qlink_win_codec::audio::LocalSpeakerMuteGuard::acquire(initial_mute) {
-                    muted_flag.store(guard.is_muted(), Ordering::Release);
-                    while let Ok(cmd) = mute_rx.recv() {
-                        match cmd {
-                            MuteCmd::SetMute(req_mute) => {
-                                if guard.set_muted(req_mute).is_ok() {
-                                    muted_flag.store(guard.is_muted(), Ordering::Release);
-                                }
-                            }
-                            MuteCmd::SetRestoreOnExit(restore) => {
-                                guard.set_restore_on_drop(restore);
-                            }
+                use qlink_win_codec::audio::LocalSpeakerMuteGuard;
+                use std::sync::mpsc::RecvTimeoutError;
+                let mut guard = None;
+                let mut restore = true;
+                let mut pending = initial_mute.then_some(true);
+                loop {
+                    if guard.is_none() {
+                        guard = LocalSpeakerMuteGuard::acquire(false).ok();
+                    }
+                    if let Some(device) = &mut guard {
+                        device.set_restore_on_drop(restore);
+                        let result = match pending {
+                            Some(mute) => device.set_muted(mute),
+                            None => device.refresh(),
+                        };
+                        if result.is_ok() {
+                            pending = None;
+                            muted_flag.store(device.is_muted(), Ordering::Release);
                         }
                     }
-                    // `guard` drops here -> restores original physical speaker mute state if restore_on_drop is true!
+                    match mute_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(MuteCmd::SetMute(mute)) => pending = Some(mute),
+                        Ok(MuteCmd::SetRestoreOnExit(enabled)) => restore = enabled,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             }
             #[cfg(not(windows))]
@@ -3283,6 +3294,9 @@ async fn serve_peer(
     let video_paused_tx = video_paused.clone();
     let mut ltr_invalidate_rx = peer.take_ltr_invalidate_rx();
     let mut video_ltr_queue = producer_ctrl.pending_ltr_invalidate.clone();
+    // Every subscriber joins the shared encoder at a different time. Both
+    // clocks on this wire must refer to this peer's timeline, even mid-stream.
+    let mono_origin = Instant::now();
     let video_tx_task = tokio::spawn(async move {
         // Tools-only (file-transfer) sessions carry no media: exit immediately so the
         // connection is left entirely to the file stream.
@@ -3293,7 +3307,6 @@ async fn serve_peer(
             return;
         }
         let mut timeline = WallClockTimeline::default();
-        let mono_origin = Instant::now();
         video_sender.set_wire_clock_origin(mono_origin);
         let mut frame_id = 1u32;
         let mut wire_ts_ring: std::collections::VecDeque<(u32, u64)> =
@@ -3804,7 +3817,12 @@ async fn serve_peer(
             if !audio_perms.has_cap(qlink_proto::capability::CAP_SYSTEM_AUDIO) {
                 continue;
             }
-            let _ = audio_sender.send_audio_packet(pkt.kind, pkt.seq, pkt.timestamp_48k, &pkt.data);
+            if pkt.captured_at.elapsed() > Duration::from_millis(180) {
+                continue;
+            }
+            let elapsed = pkt.captured_at.saturating_duration_since(mono_origin);
+            let ticks = (elapsed.as_nanos() * 48_000 / 1_000_000_000) as u32;
+            let _ = audio_sender.send_audio_packet(pkt.kind, pkt.seq, ticks, &pkt.data);
         }
     });
 
@@ -12159,7 +12177,7 @@ fn run_win_capture_encode_loop(
 fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     use audio_registry::{AudioCodecChoice, SharedAudioPacket};
     use qlink_win_codec::audio::{
-        AudioXorFecEncoder, OpusStereoEncoder, StereoAdpcmEncoder, WasapiLoopback,
+        AudioReopen, AudioXorFecEncoder, OpusStereoEncoder, StereoAdpcmEncoder, WasapiLoopback,
         AUDIO_FRAME_SAMPLES,
     };
 
@@ -12179,13 +12197,9 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         released: false,
     };
 
-    let mut loopback = match WasapiLoopback::open() {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(error = %e, "Desktop audio unavailable (WASAPI Loopback)");
-            return;
-        }
-    };
+    let mut loopback = None;
+    let mut reopen = AudioReopen::default();
+    let mut next_capture_at: Option<Instant> = None;
     let frame_i16 = AUDIO_FRAME_SAMPLES * 2;
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(frame_i16 * 4);
     let mut adpcm = StereoAdpcmEncoder::new();
@@ -12195,7 +12209,6 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
     // waiting 3 frames (60-75ms), eliminating silence-chop underruns on Wi-Fi/5G jitter!
     let mut opus_fec = AudioXorFecEncoder::with_group_size(2);
     let mut seq = 1u32;
-    let mut ts_48k = 0u32;
     let mut silent_tail_frames = 0u32;
     let mut empty_since: Option<Instant> = None;
     let mut disc_win_start = Instant::now();
@@ -12219,39 +12232,36 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
         }
         empty_since = None;
 
-        if loopback.drain_samples(&mut pcm_accum).is_err() {
-            // Endpoint invalidated (e.g. VDD Super-Res display switch / HDMI audio reset / APO reload):
-            // retry with progressive backoff up to 30 times (~8s) instead of killing audio permanently!
-            const REOPEN_DELAYS_MS: [u64; 6] = [50, 80, 120, 200, 350, 500];
-            let mut reopened = None;
-            for attempt in 0..30usize {
-                let wait_ms = REOPEN_DELAYS_MS[attempt.min(REOPEN_DELAYS_MS.len() - 1)];
-                waiter.sleep_for(Duration::from_millis(wait_ms));
-                let (w_opus, w_adpcm) = reg.active_codec_demands();
-                if !w_opus && !w_adpcm {
-                    break;
-                }
-                if let Ok(fresh) = WasapiLoopback::open() {
-                    tracing::info!(attempt = attempt + 1, "WASAPI Loopback recovered after audio endpoint reset");
-                    reopened = Some(fresh);
-                    break;
-                }
+        if loopback.is_none() {
+            loopback = reopen.open("desktop capture", WasapiLoopback::open);
+            // There is no useful media to process while an endpoint is absent.
+            if loopback.is_none() {
+                waiter.sleep_for(Duration::from_millis(20));
+                continue;
             }
-            match reopened {
-                Some(fresh) => {
-                    loopback = fresh;
-                    pcm_accum.clear();
-                    adpcm.reset();
-                    adpcm_fec.reset();
-                    if let Some(ref mut enc) = opus { enc.reset(); }
-                    opus_fec.reset();
-                    reg.reset_dsp();
-                    continue;
-                }
-                None => break,
-            }
+            pcm_accum.clear();
+            adpcm.reset();
+            adpcm_fec.reset();
+            if let Some(ref mut enc) = opus { enc.reset(); }
+            opus_fec.reset();
+            reg.reset_dsp();
+            disc_win_start = Instant::now();
+            disc_win_count = 0;
+            silent_tail_frames = 0;
+            next_capture_at = None;
         }
-        let disc = loopback.take_discontinuity_count();
+        let Some(device) = loopback.as_mut() else { continue };
+        if device.default_device_changed() {
+            loopback = None;
+            continue;
+        }
+        if let Err(error) = device.drain_samples(&mut pcm_accum) {
+            loopback = None;
+            reopen.failed("desktop capture", &error);
+            continue;
+        }
+        reopen.recovered("desktop capture");
+        let disc = device.take_discontinuity_count();
         if disc > 0 {
             if disc_win_start.elapsed() >= Duration::from_secs(3) {
                 disc_win_start = Instant::now();
@@ -12263,23 +12273,40 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                 0, "", "", &serde_json::json!({ "count": disc, "win_3s": disc_win_count }).to_string(),
             );
             if disc_win_count >= 4 {
-                disc_win_count = 0;
-                disc_win_start = Instant::now();
-                if let Ok(fresh) = WasapiLoopback::open() {
-                    loopback = fresh;
-                    pcm_accum.clear();
-                    adpcm.reset();
-                    adpcm_fec.reset();
-                    if let Some(ref mut enc) = opus { enc.reset(); }
-                    opus_fec.reset();
-                }
+                loopback = None;
+                continue;
             }
         }
-        while pcm_accum.len() >= frame_i16 {
-            let mut chunk: Vec<i16> = pcm_accum.drain(..frame_i16).collect();
+        // Keep whole 20ms pairs together after a stalled capture callback.
+        // Encode in place; remove the consumed prefix only once per drain.
+        if pcm_accum.len() > frame_i16 * 6 {
+            let skip = pcm_accum.len() / frame_i16 - 5;
+            pcm_accum.drain(..skip * frame_i16);
+            next_capture_at = None;
+            adpcm_fec.reset();
+            opus_fec.reset();
+        }
+        let drained_at = Instant::now();
+        let mut consumed = 0;
+        while pcm_accum.len() - consumed >= frame_i16 {
+            let age_us = (pcm_accum.len() - consumed) as u64 * 1_000_000 / 96_000;
+            let observed = drained_at.checked_sub(Duration::from_micros(age_us)).unwrap_or(drained_at);
+            // Follow sample count through normal scheduling jitter. Re-anchor
+            // on device silence (no WASAPI packets) and sustained clock drift.
+            let captured_at = match next_capture_at {
+                Some(next) if observed > next + Duration::from_millis(35) => observed,
+                Some(next) if next > observed + Duration::from_millis(15) => {
+                    next - Duration::from_micros(100)
+                }
+                Some(next) => next,
+                None => observed,
+            };
+            next_capture_at = Some(captured_at + Duration::from_millis(20));
+            let chunk = &mut pcm_accum[consumed..consumed + frame_i16];
+            consumed += frame_i16;
             // Host 双向全双工 AEC3：仅当远端 Viewer 语音在最近 1500ms 内活跃时按 Mid/Side 保立体声剥离回声；
             // 远端无人连麦时 100% 旁路直通（0 音色损失、0 CPU 开销）。
-            let _ = reg.process_loopback_stereo_20ms(&mut chunk);
+            let _ = reg.process_loopback_stereo_20ms(chunk);
             // Send 15 trailing silence frames (~300ms) before pausing transmission so natural
             // speech/scene gaps never cut out or trigger Opus encoder/decoder MDCT state desync!
             let silent = chunk.iter().all(|&s| s.unsigned_abs() < 4);
@@ -12289,17 +12316,17 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                 silent_tail_frames = 0;
             }
             if silent_tail_frames <= 15 {
-                let mut need_adpcm = want_adpcm;
+                let mut fallback_to_adpcm = false;
                 if want_opus {
                     if let Some(ref mut enc) = opus {
-                        if let Some(encoded) = enc.encode_packet(&chunk) {
+                        if let Some(encoded) = enc.encode_packet(chunk) {
                             let fec_pkt = opus_fec.push(seq, &encoded);
                             let _ = reg.fanout(
                                 AudioCodecChoice::Opus,
                                 SharedAudioPacket {
                                     kind: qlink_proto::media::MEDIA_AUDIO_OPUS,
                                     seq,
-                                    timestamp_48k: ts_48k,
+                                    captured_at,
                                     data: Arc::from(encoded),
                                 },
                             );
@@ -12309,42 +12336,46 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                                     SharedAudioPacket {
                                         kind: qlink_proto::media::MEDIA_AUDIO_OPUS_FEC,
                                         seq,
-                                        timestamp_48k: ts_48k,
+                                        captured_at,
                                         data: Arc::from(parity),
                                     },
                                 );
                             }
+                        } else {
+                            enc.reset();
+                            opus_fec.reset();
+                            fallback_to_adpcm = true;
                         }
                     } else {
-                        need_adpcm = true;
+                        fallback_to_adpcm = true;
                     }
                 }
-                if need_adpcm {
-                    let encoded = adpcm.encode_packet(&chunk);
+                if want_adpcm || fallback_to_adpcm {
+                    let encoded = adpcm.encode_packet(chunk);
                     let adpcm_fec_pkt = adpcm_fec.push(seq, &encoded);
                     let pkt = SharedAudioPacket {
                         kind: qlink_proto::media::MEDIA_AUDIO_ADPCM,
                         seq,
-                        timestamp_48k: ts_48k,
+                        captured_at,
                         data: Arc::from(encoded),
                     };
                     if want_adpcm {
                         let _ = reg.fanout(AudioCodecChoice::Adpcm, pkt.clone());
                     }
-                    if want_opus && opus.is_none() {
+                    if fallback_to_adpcm {
                         let _ = reg.fanout(AudioCodecChoice::Opus, pkt);
                     }
                     if let Some(parity) = adpcm_fec_pkt {
                         let fec_pkt = SharedAudioPacket {
                             kind: qlink_proto::media::MEDIA_AUDIO_ADPCM_FEC,
                             seq,
-                            timestamp_48k: ts_48k,
+                            captured_at,
                             data: Arc::from(parity),
                         };
                         if want_adpcm {
                             let _ = reg.fanout(AudioCodecChoice::Adpcm, fec_pkt.clone());
                         }
-                        if want_opus && opus.is_none() {
+                        if fallback_to_adpcm {
                             let _ = reg.fanout(AudioCodecChoice::Opus, fec_pkt);
                         }
                     }
@@ -12359,7 +12390,9 @@ fn run_shared_win_audio_loop(reg: Arc<audio_registry::AudioRegistry>) {
                 adpcm_fec.reset();
                 opus_fec.reset();
             }
-            ts_48k = ts_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
+        }
+        if consumed != 0 {
+            pcm_accum.drain(..consumed);
         }
         waiter.sleep_for(Duration::from_millis(5));
     }
