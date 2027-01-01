@@ -2577,7 +2577,12 @@ struct IOSRemoteWorkspaceShell: View {
                         hudTopPad: hudTopPad,
                         hudLeadPad: hudLeadPad,
                         zoomTrailPad: zoomTrailPad,
-                        // The stage already excludes the reserved rail, bar and optional notch margins.
+                        // Only the visual status rows use this correction. The buttons and the stage
+                        // retain their original bounds, even when controls are hidden before the first frame.
+                        statusCenterShift: WaitingStatusGeometry.centerShift(trailingReserve: videoTrailPad,
+                                                                         bottomReserve: bottomBarTotalReserve,
+                                                                         safeTrailing: safeInsets.trailing,
+                                                                         safeBottom: safeInsets.bottom),
                         connectingInsets: EdgeInsets(top: max(0, safeInsets.top - notchTop),
                                                      leading: max(0, safeInsets.leading - notchLead),
                                                      bottom: max(0, safeInsets.bottom - bottomBarTotalReserve),
@@ -4409,7 +4414,7 @@ struct IOSRemoteWorkspaceShell: View {
     }
 
     private func videoAndOverlaysStage(hudTopPad: CGFloat, hudLeadPad: CGFloat, zoomTrailPad: CGFloat,
-                                       connectingInsets: EdgeInsets) -> some View {
+                                       statusCenterShift: CGSize, connectingInsets: EdgeInsets) -> some View {
         GeometryReader { geo in
             let activeDisp = bridge.displays.first(where: { $0.index == bridge.activeDisplayIndex })
             let fallbackAspect = activeDisp.map { CGFloat(max(1, $0.width)) / CGFloat(max(1, $0.height)) } ?? (16.0 / 9.0)
@@ -4798,6 +4803,7 @@ struct IOSRemoteWorkspaceShell: View {
                             }
                         },
                         contentInsets: connectingInsets,
+                        statusCenterShift: statusCenterShift,
                         onExit: performExit
                     )
                     .opacity(store.isExiting ? 0 : 1)

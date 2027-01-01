@@ -11,6 +11,14 @@ enum QThemeMode: String, CaseIterable, Codable {
     case dark
     case system
 
+    func resolvesDark(systemIsDark: Bool) -> Bool {
+        switch self {
+        case .light: return false
+        case .dark: return true
+        case .system: return systemIsDark
+        }
+    }
+
     var label: String {
         switch self {
         case .light: return "浅色"

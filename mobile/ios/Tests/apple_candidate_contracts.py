@@ -55,6 +55,12 @@ def main():
             raise AssertionError(name)
     print("4/4 orientation wiring checks (not an iPhone or iPad rotation test)")
     overlay = (src / "LiquidGlass.swift").read_text(encoding="utf-8")
+    assert "WaitingStatusGeometry.centerShift(trailingReserve: videoTrailPad," in workspace
+    assert "statusCenterShift: statusCenterShift," in workspace
+    assert "let dx = index < 3 ? shift.width : 0" in overlay
+    assert "let dy = index < 3 ? shift.height : 0" in overlay
+    h = overlay.index("enum WaitingStatusGeometry {")
+    source += overlay[h:overlay.index("/// Exact Image-2 pure-black connecting overlay", h)]
     geom = overlay.index("    private enum StatusGeometry")
     source += overlay[geom:overlay.index("    private struct StatusLayout: Layout", geom)]
     source += """
@@ -323,6 +329,40 @@ private func checkConnectingGeometry() {
     }
     precondition(cases == 42)
     print("42/42 synthetic production geometry cases (not rendered screenshots)")
+    var waits = 0
+    // The oracle is the full safe rectangle, computed without using any toolbar values.
+    for pad in [false, true] {
+        for landscape in [false, true] {
+            for expanded in [false, true] {
+                for notchSafe in [CGFloat.zero, CGFloat(24)] {
+                    let width: CGFloat = pad ? (landscape ? 1024 : 768) : (landscape ? 844 : 390)
+                    let height: CGFloat = pad ? (landscape ? 768 : 1024) : (landscape ? 390 : 844)
+                    let lead: CGFloat = landscape ? notchSafe : 0, top: CGFloat = landscape ? 0 : 48
+                    let trail: CGFloat = landscape ? notchSafe : 0, bottom: CGFloat = 20
+                    let reserveX: CGFloat = landscape && expanded ? (pad ? 58 : 48) + trail : 0
+                    let reserveY: CGFloat = !landscape && expanded ? (pad ? 52 : 44) + bottom : 0
+                    let bounds = CGRect(x: lead, y: top, width: width - lead - max(trail, reserveX),
+                                        height: height - top - max(bottom, reserveY))
+                    let s = [34, 18, 17, 40].map { CGSize(width: 146, height: CGFloat($0)) }
+                    let tops = StatusGeometry.tops(in: bounds, sizes: s)
+                    let request = WaitingStatusGeometry.centerShift(trailingReserve: reserveX, bottomReserve: reserveY,
+                                                                   safeTrailing: trail, safeBottom: bottom)
+                    let shift = StatusGeometry.visualShift(requested: request, tops: tops, sizes: s)
+                    precondition(bounds.midX + shift.width == (width + lead - trail) / 2)
+                    precondition(tops[1] + s[1].height / 2 + shift.height == (height + top - bottom) / 2)
+                    precondition(tops[2] + shift.height + s[2].height + 8 <= tops[3])
+                    waits += 1
+                }
+            }
+        }
+    }
+    let s = [44, 48, 0, 90].map { CGSize(width: 146, height: CGFloat($0)) }
+    let tiny = CGRect(x: 0, y: 0, width: 260, height: StatusGeometry.minimumHeight(s))
+    let tinyTops = StatusGeometry.tops(in: tiny, sizes: s)
+    precondition(StatusGeometry.visualShift(requested: CGSize(width: 0, height: 26),
+                                            tops: tinyTops, sizes: s).height == 0)
+    precondition(waits == 16)
+    print("17/17 synthetic hidden-chrome status geometry cases; no live presentation")
 }
 @main private struct Entry {
     @MainActor static func main() throws { try run(); checkConnectingGeometry() }

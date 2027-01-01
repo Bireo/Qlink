@@ -14,6 +14,14 @@ import XCTest
 /// 5. `Qlink.app` 宿主 Bundle 元信息、隐私权限描述键与 RGBA 图标通道断言
 final class QlinkMacFeatureTests: XCTestCase {
 
+    func testMacThemeResolutionInLightAndDarkSystemAppearance() {
+        for systemIsDark in [false, true] {
+            XCTAssertFalse(QThemeMode.light.resolvesDark(systemIsDark: systemIsDark))
+            XCTAssertTrue(QThemeMode.dark.resolvesDark(systemIsDark: systemIsDark))
+            XCTAssertEqual(QThemeMode.system.resolvesDark(systemIsDark: systemIsDark), systemIsDark)
+        }
+    }
+
     // MARK: - 1. MacKeyCodeMap 双向键码映射测试
 
     func testKeyCodeMapLettersAndDigitsRoundTrip() {

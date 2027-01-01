@@ -725,6 +725,27 @@ mod wasapi {
         }
     }
 
+    // A failed IAudioClient::Initialize can leave that instance unusable for
+    // another Initialize. Release it before activating one client for PCM.
+    fn initialize_playback_format<C>(
+        mut activate: impl FnMut() -> Result<C>,
+        mut initialize: impl FnMut(&C, bool) -> Result<()>,
+    ) -> Result<(C, bool)> {
+        let first = activate()?;
+        let float_error = match initialize(&first, true) {
+            Ok(()) => return Ok((first, true)),
+            Err(error) => error,
+        };
+        drop(first);
+        let fallback = activate().map_err(|error| {
+            error.context(format!("WASAPI PCM activation after float rejection: {float_error}"))
+        })?;
+        initialize(&fallback, false).map_err(|error| {
+            error.context(format!("WASAPI PCM initialization after float rejection: {float_error}"))
+        })?;
+        Ok((fallback, false))
+    }
+
     pub struct WasapiPlayer {
         client: IAudioClient,
         render: IAudioRenderClient,
@@ -754,25 +775,20 @@ mod wasapi {
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                // Prefer 32-bit IEEE Float 48kHz stereo (Windows WASAPI mixer's native format, zero
-                // extra int16->float conversion and higher-quality OS SRC when endpoint runs at 44.1/96kHz).
-                let f32_fmt = float32_48k_stereo_format();
-                let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-                let is_float = if client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_400_000, 0, &f32_fmt, None)
-                    .is_ok()
-                {
-                    true
-                } else {
-                    let fmt = pcm_48k_stereo_format();
-                    let fallback_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    client
-                        .Initialize(AUDCLNT_SHAREMODE_SHARED, fallback_flags, 2_400_000, 0, &fmt, None)
-                        .map_err(|e| anyhow!("WASAPI Player Initialize failed: {e}"))?;
-                    false
-                };
+                let (client, is_float) = initialize_playback_format(
+                    || Ok(device.Activate::<IAudioClient>(CLSCTX_ALL, None)?),
+                    |client, float| {
+                        let (fmt, flags) = if float {
+                            (float32_48k_stereo_format(), AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM)
+                        } else {
+                            (
+                                pcm_48k_stereo_format(),
+                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                            )
+                        };
+                        Ok(client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_400_000, 0, &fmt, None)?)
+                    },
+                )?;
                 let buffer_frames = client.GetBufferSize()?;
                 let render: IAudioRenderClient = client.GetService()?;
                 let prefill = ((AUDIO_SAMPLE_RATE * 35) / 1000).min(buffer_frames / 2); // ~35ms jitter cushion
@@ -871,6 +887,79 @@ mod wasapi {
         fn drop(&mut self) {
             unsafe {
                 let _ = self.client.Stop();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod playback_format_tests {
+        use super::*;
+        use std::cell::Cell;
+
+        #[test]
+        fn playback_format_preferred_success_activates_once() {
+            let count = Cell::new(0);
+            let (client, float) = initialize_playback_format(
+                || { count.set(count.get() + 1); Ok(1) },
+                |_, preferred| { assert!(preferred); Ok(()) },
+            ).unwrap();
+            assert_eq!((client, float, count.get()), (1, true, 1));
+        }
+
+        #[test]
+        fn playback_format_failed_client_released_before_pcm_activation() {
+            struct Instance<'a>(usize, &'a Cell<usize>);
+            impl Drop for Instance<'_> {
+                fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+            }
+            let dropped = Cell::new(0);
+            let mut created = 0;
+            let (client, float) = initialize_playback_format(
+                || {
+                    assert_eq!(dropped.get(), created);
+                    created += 1;
+                    Ok(Instance(created, &dropped))
+                },
+                |client, preferred| match (client.0, preferred) {
+                    (1, true) => Err(anyhow!("synthetic float rejection")),
+                    (2, false) => Ok(()),
+                    _ => panic!("unexpected reused client or format"),
+                },
+            ).unwrap();
+            assert!(!float);
+            assert_eq!((created, dropped.get()), (2, 1));
+            drop(client);
+            assert_eq!(dropped.get(), 2);
+        }
+
+        #[test]
+        fn playback_format_does_not_mask_activation_or_fallback_errors() {
+            let failed = initialize_playback_format::<()>(
+                || Err(anyhow!("activation unavailable")),
+                |_, _| panic!("no client to initialize"),
+            ).unwrap_err();
+            assert!(failed.to_string().contains("activation unavailable"));
+
+            for second_activation_ok in [false, true] {
+                let mut attempts = 0;
+                let mut formats = Vec::new();
+                let error = initialize_playback_format(
+                    || {
+                        attempts += 1;
+                        if attempts == 2 && !second_activation_ok {
+                            Err(anyhow!("second activation unavailable"))
+                        } else { Ok(()) }
+                    },
+                    |_, preferred| {
+                        formats.push(preferred);
+                        Err(anyhow!(if preferred { "float rejected" } else { "PCM rejected" }))
+                    },
+                ).unwrap_err();
+                assert_eq!(attempts, 2);
+                assert_eq!(formats, if second_activation_ok { vec![true, false] } else { vec![true] });
+                let chain = format!("{error:#}");
+                assert!(chain.contains("float rejected"));
+                assert!(chain.contains(if second_activation_ok { "PCM rejected" } else { "second activation unavailable" }));
             }
         }
     }

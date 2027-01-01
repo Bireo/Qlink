@@ -241,6 +241,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
           Invoke-ReviewedRustTests qlink-win-codec lib "audio::tests::render_silence_" 2
           Invoke-ReviewedRustTests qlink-win-codec lib "audio::wasapi::playback_apartment_tests::playback_apartment_" 2
+          Invoke-ReviewedRustTests qlink-win-codec lib "audio::wasapi::playback_format_tests::playback_format_" 3
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "presenter::tests::retired_presenter_never_retries_the_failed_mode" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::jitter_reorder_plays_every_chunk_without_relabeling_the_batch" 1 -Exact
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "tests::no_output_decoder_input_does_not_retime_the_previous_picture" 1 -Exact
@@ -259,7 +260,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run test:security
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test scripts/directory-request-epoch.test.mjs scripts/control-directory-eligibility.test.mjs scripts/serial-poll.test.mjs scripts/theme-init.test.mjs
+          node --test scripts/directory-request-epoch.test.mjs scripts/control-directory-eligibility.test.mjs scripts/serial-poll.test.mjs scripts/theme-init.test.mjs scripts/system-theme-watch.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -393,8 +394,10 @@ jobs:
               "softwareAndSecureCodecsNeverBecomeHardwareByVendorName",
               "knownSlowDisplayNeverRoundedUpToSixty",
           }, f"Missing or unexpected codec-capabilities cases: {codec_caps_cases}"
-          added = len(audio_cases) + len(network_cases) + len(codec_caps_cases)
-          assert len(cases) == 139 and len(cases) - added == 118, f"Expected 118 frozen plus 6 audio, 9 network and 6 codec tests, got {len(cases)}"
+          progress_cases = {name for cls, name in identities if cls == "io.qlink.viewer.DownloadProgressDisplayTest"}
+          assert progress_cases == {"incompleteNeverShowsOneHundredPercent", "unknownEmptyAndBoundedProgressKeepTheirSemantics"}, f"Missing progress-display cases: {progress_cases}"
+          added = len(audio_cases) + len(network_cases) + len(codec_caps_cases) + len(progress_cases)
+          assert len(cases) == 141 and len(cases) - added == 118, f"Expected 118 frozen plus 6 audio, 9 network, 6 codec and 2 progress tests, got {len(cases)}"
           assert not any(c.find(tag) is not None for c in cases for tag in ("failure", "error", "skipped")), "Failed or skipped Android unit test"
           print(f"Android actual unique JUnit cases: {len(cases)}, 0 failures/errors/skips.")
           PY
@@ -598,6 +601,7 @@ jobs:
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testKeyCodeMapLettersAndDigitsRoundTrip \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testViewerUiConfigToolbarCompletenessAndFourPresets \
             -only-testing:QlinkMacTests/QlinkMacFeatureTests/testHostUpdateVersionAndUnsolicitedStatusGuards \
+            -only-testing:QlinkMacTests/QlinkMacFeatureTests/testMacThemeResolutionInLightAndDarkSystemAppearance \
             -only-testing:QlinkMacTests/MacFirstFramePresentationTests \
             test-without-building
           xcrun xcresulttool get test-results summary --path "$result" > "$RUNNER_TEMP/qlink-mac-verify-summary.json"
@@ -605,7 +609,7 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               summary = json.load(f)
-          expected = 16 # 5 chosen feature tests + 11 terminal/assist XCTest cases
+          expected = 17 # 6 chosen feature tests + 11 existing XCTest cases
           assert summary.get("totalTestCount") == expected == summary.get("passedTests"), "Missing or unexpectedly filtered macOS tests"
           assert summary.get("failedTests") == 0 and summary.get("skippedTests") == 0, "Failed or skipped macOS tests"
           print(f"macOS actual unit tests: {expected}, 0 failures/skips.")

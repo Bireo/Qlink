@@ -42,6 +42,7 @@ import {
 } from "./components/AnimatedIcons";
 import { getVersion } from "@tauri-apps/api/app";
 import { controlDirectoryBlockReason } from "./utils/controlDirectoryEligibility";
+import { watchSystemTheme } from "./utils/systemThemeWatch";
 import {
   AccountDevice,
   AccountUser,
@@ -371,45 +372,12 @@ export default function App() {
   }, []);
 
   // Theme resolution & DOM application
-  useEffect(() => {
-    const syncOsTheme = () => {
-      void native
-        .getSystemDarkTheme()
-        .then((dark) => setSysDark(Boolean(dark)))
-        .catch(() => {
-          if (window.matchMedia) {
-            setSysDark(window.matchMedia("(prefers-color-scheme: dark)").matches);
-          }
-        });
-    };
-    syncOsTheme();
-
-    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    const mqHandler = (e: MediaQueryListEvent) => {
-      // Cross-check with OS registry so WebView2 override never reports stale state
-      void native
-        .getSystemDarkTheme()
-        .then((dark) => setSysDark(Boolean(dark)))
-        .catch(() => setSysDark(e.matches));
-    };
-    mq?.addEventListener("change", mqHandler);
-    window.addEventListener("focus", syncOsTheme);
-
-    let unlistenTheme: (() => void) | null = null;
-    void listen<boolean>("system-theme-changed", (ev) => {
-      setSysDark(Boolean(ev.payload));
-    })
-      .then((fn) => {
-        unlistenTheme = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      mq?.removeEventListener("change", mqHandler);
-      window.removeEventListener("focus", syncOsTheme);
-      if (unlistenTheme) unlistenTheme();
-    };
-  }, []);
+  useEffect(() => watchSystemTheme({
+    window,
+    readNative: () => native.getSystemDarkTheme(),
+    listenNative: (onTheme) => listen<boolean>("system-theme-changed", (ev) => onTheme(ev.payload)),
+    setDark: setSysDark,
+  }), []);
 
   const resolvedTheme: "light" | "dark" =
     prefs.theme === "system" ? (sysDark ? "dark" : "light") : prefs.theme;
