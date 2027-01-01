@@ -1449,6 +1449,24 @@ fn new_ffi_client(
     }))
 }
 
+// Native monitors report a debounced, usable default path. Ignore desktop
+// polling here. The transport handles ordinary interface changes itself.
+async fn mobile_path_ready(
+    changes: &mut tokio::sync::broadcast::Receiver<qlink_net::netmon::NetworkChangeEvent>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match changes.recv().await {
+            Ok(event) if event.source != qlink_net::netmon::NetworkChangeSource::MobileFfi => continue,
+            Ok(_) | Err(RecvError::Lagged(_)) => {
+                while changes.try_recv().is_ok() {}
+                return;
+            }
+            Err(RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
 /// M3 OS network change hook for Android (`ConnectivityManager.NetworkCallback`) and
 /// iOS (`NWPathMonitor`): immediately wakes Qlink's `netmon` watcher and invalidates relay netcheck cache.
 #[no_mangle]
@@ -1851,6 +1869,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
         );
         let user_disconnected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut reconnect_attempts = 0u32;
+        let mut mobile_paths = qlink_net::netmon::subscribe_network_changes();
         let mut transport_attempt = 0u64;
         let mut connect_deadline = request_started + VIEWER_CONNECT_BUDGET;
         let mut previous_user_wait = Duration::ZERO;
@@ -1929,7 +1948,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     );
                 }
             });
-            let session = ViewerSession::connect_for_attempt_until(
+            let dial = ViewerSession::connect_for_attempt_until(
                 &identity,
                 ViewerConnectOptions {
                     hub_ws_url: hub_ws_url.clone(),
@@ -1947,8 +1966,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 task_cellular.load(std::sync::atomic::Ordering::Acquire),
                 &attempt,
                 connect_deadline,
-            )
-            .await;
+            );
+            let session = tokio::select! {
+                biased;
+                result = dial => result,
+                _ = mobile_path_ready(&mut mobile_paths), if reconnect_attempts < 5 => {
+                    // DNS candidates, sockets and cellular tuning belong to the
+                    // previous path. Keep the user's deadline and retry budget.
+                    emit_lifecycle("closed", transport_attempt, None);
+                    reconnect_attempts += 1;
+                    continue;
+                }
+            };
 
             let mut session = match session {
                 Ok(s) => s,
@@ -1965,7 +1994,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                         reconnect_attempts += 1;
                         let wake = tokio::time::Instant::now() + Duration::from_millis(BACKOFF_MS[idx]);
                         if wake < connect_deadline {
-                            tokio::time::sleep_until(wake).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep_until(wake) => {}
+                                _ = mobile_path_ready(&mut mobile_paths) => {}
+                            }
                             continue;
                         }
                         emit_lifecycle("closed", transport_attempt, None);
@@ -2523,8 +2555,18 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
             tokio::pin!(first_output_timeout);
             let mut startup_timed_out = false;
             let mut startup_relay_retry = false;
+            let mut handover_since: Option<Instant> = None;
             loop {
                 tokio::select! {
+                    _ = mobile_path_ready(&mut mobile_paths) => {
+                        // QUIC may still receive ACKs on a path incapable of
+                        // carrying media. Wait for a new complete video frame.
+                        if expects_video && !auth_pending && !auth_rejected && !capture_blocked
+                            && !startup.snapshot().video_paused
+                        {
+                            handover_since = Some(Instant::now());
+                        }
+                    }
                     _ = &mut first_output_timeout => {
                         startup_timed_out = true;
                         break;
@@ -2749,6 +2791,7 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 }
                             }
                             last_frame_at = Some(now_f);
+                            handover_since = None;
                             let flen = frame.data.len() as u64;
                             bytes += flen;
                             total_rx_bytes = total_rx_bytes.saturating_add(flen);
@@ -2834,6 +2877,15 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                                 reconnect_attempts = 0;
                             }
                             let rtt_ms = session.conn.rtt().as_secs_f32() * 1000.0;
+                            if auth_pending || auth_rejected || capture_blocked || progress.video_paused {
+                                handover_since = None;
+                            }
+                            if reconnect_attempts < 5
+                                && handover_since.is_some_and(|at| at.elapsed() >= Duration::from_millis(2200))
+                            {
+                                tracing::info!("Mobile path changed without video recovery, redialing");
+                                break;
+                            }
                             let raw_fps = frames as f32 / secs;
                             // 0-FPS Stall Auto-Recovery Watchdog: brisk 600ms first-frame recovery
                             // and 1000ms mid-session stall recovery so mobile never stalls at 0 FPS!
@@ -3184,6 +3236,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 task_mailbox.startup_relay.store(true, std::sync::atomic::Ordering::Release);
                 continue;
             }
+            if handover_since.is_some() || close_reason_str.contains("network handover fast reconnect") {
+                continue;
+            }
             const DISCONNECT_BACKOFF_MS: [u64; 5] = [300, 800, 1500, 2500, 4000];
             let wait_ms = DISCONNECT_BACKOFF_MS
                 [(reconnect_attempts as usize).saturating_sub(1).min(DISCONNECT_BACKOFF_MS.len() - 1)];
@@ -3192,7 +3247,10 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                 emit_state(&task_cb, QLINK_STATE_ERROR, "", "连接超时（总时限）");
                 return;
             }
-            tokio::time::sleep_until(wake).await;
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake) => {}
+                _ = mobile_path_ready(&mut mobile_paths) => {}
+            }
         }
 
         emit_state(&task_cb, QLINK_STATE_DISCONNECTED, last_route_label, "Closed");

@@ -698,15 +698,14 @@ private final class MediaCallbackBox: @unchecked Sendable {
     private var _audioOutputMuted: Bool = false
     private var _lastVideoFrameAt: Date = .distantPast
     private var _rawHandle: OpaquePointer?
-    private var _lastNetPathKey: String = ""
 
-    /// Records the latest NWPath fingerprint; returns true only when an existing path actually changed.
-    func updateNetPathKey(_ key: String) -> Bool {
+    /// This setter only stores an atomic network hint. Hold the handle lock
+    /// until the native call returns so deinit cannot destroy it mid-update.
+    func applyCellularHint(_ cellular: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        let changed = !_lastNetPathKey.isEmpty && _lastNetPathKey != key
-        _lastNetPathKey = key
-        return changed
+        guard let handle = _rawHandle else { return }
+        qlink_client_set_cellular_network(handle, cellular)
     }
 
     var onVideoFrame: ((_ lane: DesktopMediaLane, _ codec: UInt8, _ keyframe: Bool, _ rtpTs90k: UInt32, _ data: Data) -> Void)? {
@@ -742,6 +741,60 @@ private final class MediaCallbackBox: @unchecked Sendable {
     var rawHandle: OpaquePointer? {
         get { lock.lock(); defer { lock.unlock() }; return _rawHandle }
         set { lock.lock(); defer { lock.unlock() }; _rawHandle = newValue }
+    }
+}
+
+/// All state is confined to the NWPathMonitor delivery queue.
+private final class MobilePathObserver: @unchecked Sendable {
+    private let callbacks: MediaCallbackBox
+    private let queue: DispatchQueue
+    private var lastRoute: String?
+    private var interrupted = false
+    private var pendingRoute: String?
+    private var revision: UInt64 = 0
+
+    init(callbacks: MediaCallbackBox, queue: DispatchQueue) {
+        self.callbacks = callbacks
+        self.queue = queue
+    }
+
+    func update(_ path: NWPath) {
+        guard path.status == .satisfied else {
+            // Keep the old transport alive until an actual route is usable.
+            // Returning to the same Wi-Fi interface still requires a rebind.
+            interrupted = true
+            pendingRoute = nil
+            revision &+= 1
+            return
+        }
+        let cellular = path.usesInterfaceType(.cellular)
+            && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+        callbacks.applyCellularHint(cellular)
+        let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
+            .map { $0.name }.sorted().joined(separator: ",")
+        let gateways = path.gateways.map { String(describing: $0) }.sorted().joined(separator: ",")
+        let route = "\(interfaces)|\(gateways)|\(cellular)|\(path.supportsIPv4)|\(path.supportsIPv6)"
+        if lastRoute == nil && !interrupted {
+            lastRoute = route
+            return
+        }
+        if lastRoute == route && !interrupted {
+            pendingRoute = nil
+            revision &+= 1
+            return
+        }
+        guard pendingRoute != route else { return }
+        pendingRoute = route
+        revision &+= 1
+        let expected = revision
+        queue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
+            guard let self, self.revision == expected, self.pendingRoute == route,
+                  self.callbacks.rawHandle != nil else { return }
+            self.pendingRoute = nil
+            self.lastRoute = route
+            self.interrupted = false
+            qlink_client_notify_network_changed()
+        }
     }
 }
 
@@ -1096,19 +1149,7 @@ final class QlinkBridge: ObservableObject {
                             self?.reportCurrentThermalState()
                         }
                     }
-                    // M3: Watch Wi-Fi <-> 5G / route transitions via native NWPathMonitor (<50ms roaming trigger)
-                    self.pathMonitor.pathUpdateHandler = { path in
-                        let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
-                        if let rawH = cbBox.rawHandle {
-                            qlink_client_set_cellular_network(rawH, isCellular)
-                        }
-                        let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
-                        let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
-                        if cbBox.updateNetPathKey(key) {
-                            qlink_client_notify_network_changed()
-                        }
-                    }
-                    self.pathMonitor.start(queue: self.pathMonitorQueue)
+                    self.startPathMonitor()
                     self.isCoreReady = true
                     if let pending = self.pendingConnectRequest {
                         self.pendingConnectRequest = nil
@@ -1173,21 +1214,16 @@ final class QlinkBridge: ObservableObject {
                     self?.reportCurrentThermalState()
                 }
             }
-            pathMonitor.pathUpdateHandler = { path in
-                let isCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
-                if let rawH = cbBox.rawHandle {
-                    qlink_client_set_cellular_network(rawH, isCellular)
-                }
-                let ifNames = path.availableInterfaces.map { $0.name }.joined(separator: ",")
-                let key = "\(path.status)|\(path.usesInterfaceType(.wifi))|\(path.usesInterfaceType(.cellular))|\(ifNames)"
-                if cbBox.updateNetPathKey(key) {
-                    qlink_client_notify_network_changed()
-                }
-            }
-            pathMonitor.start(queue: pathMonitorQueue)
+            startPathMonitor()
         }
         self.isCoreReady = true
         #endif
+    }
+
+    private func startPathMonitor() {
+        let routes = MobilePathObserver(callbacks: mediaCallbacks, queue: pathMonitorQueue)
+        pathMonitor.pathUpdateHandler = { path in routes.update(path) }
+        pathMonitor.start(queue: pathMonitorQueue)
     }
 
     private func setConnectionAttemptActive(_ active: Bool) {

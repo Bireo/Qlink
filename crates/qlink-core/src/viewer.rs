@@ -3819,6 +3819,25 @@ impl ViewerSession {
                                         tracing::warn!(error = %e, "Viewer netmon: failed to rebind UDP socket on handover");
                                     }
                                 }
+                                // Arm before any relay registration or control queue await.
+                                // A full writer queue on the old route cannot delay recovery.
+                                // Fast 1.2s handover liveness watchdog: if 0 QUIC packets arrive on
+                                // the rebound socket within 1200ms, close the dead QUIC immediately!
+                                let wd_conn = dn_conn.clone();
+                                let watchdog_generation = generation.clone();
+                                let before_rx = qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats());
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    if watchdog_generation.load(Ordering::Acquire) == current_generation
+                                        && wd_conn.close_reason().is_none()
+                                        && qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats()) == before_rx
+                                    {
+                                        tracing::warn!(
+                                            "Viewer netmon: no authenticated QUIC frame progress 1.2s after interface switch; closing stale QUIC for reconnect"
+                                        );
+                                        wd_conn.close(2u32.into(), b"network handover fast reconnect");
+                                    }
+                                });
                                 let _ = dn_mux.enable_tun_bypass();
                                 if let Some(ref assist) = dn_assist {
                                     assist.force_activate_for(Duration::from_secs(5));
@@ -3910,23 +3929,6 @@ impl ViewerSession {
                                         })),
                                     })
                                     .await;
-                                // Fast 1.2s handover liveness watchdog: if 0 QUIC packets arrive on
-                                // the rebound socket within 1200ms, close the dead QUIC immediately!
-                                let wd_conn = dn_conn.clone();
-                                let watchdog_generation = generation.clone();
-                                let before_rx = qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats());
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(1200)).await;
-                                    if watchdog_generation.load(Ordering::Acquire) == current_generation
-                                        && wd_conn.close_reason().is_none()
-                                        && qlink_net::mux::authenticated_quic_frame_count(&wd_conn.stats()) == before_rx
-                                    {
-                                        tracing::warn!(
-                                            "Viewer netmon: no authenticated QUIC frame progress 1.2s after interface switch; closing stale QUIC for reconnect"
-                                        );
-                                        wd_conn.close(2u32.into(), b"network handover fast reconnect");
-                                    }
-                                });
                             }
                         }
                     }

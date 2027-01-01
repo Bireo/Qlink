@@ -13,6 +13,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -1222,7 +1223,8 @@ private fun QlinkAndroidRoot(
         val networkOwner = LifecycleCallbackFence()
         var registered = false
         val networkState = DefaultNetworkState<Network>(
-            initiallyOffline = cm != null && initialNetwork.isSuccess && initialNetwork.getOrNull() == null
+            initiallyOffline = cm != null && initialNetwork.isSuccess && initialNetwork.getOrNull() == null,
+            initialNetwork = initialNetwork.getOrNull(),
         )
         var notifyJob: kotlinx.coroutines.Job? = null
 
@@ -1238,8 +1240,10 @@ private fun QlinkAndroidRoot(
                 val timer = change.timer ?: return@launch
                 notifyJob = scope.launch {
                     delay(timer.delayMs)
-                    networkOwner.emit {
-                        if (networkState.consume(timer)) nativeClient.notifyNetworkChanged()
+                    if (networkState.consume(timer)) {
+                        withContext(Dispatchers.IO) {
+                            networkOwner.emit { nativeClient.notifyNetworkChanged() }
+                        }
                     }
                 }
             }
@@ -1255,6 +1259,17 @@ private fun QlinkAndroidRoot(
                 val internet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val valid = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 acceptNetworkEvent { networkState.capabilities(network, cell, internet, valid) }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                val addresses = properties.linkAddresses.map { it.address }
+                    .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }
+                // IPv6 privacy addresses can rotate while the route is stable.
+                val ipv4 = addresses.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.sorted()
+                val gateways = properties.routes.filter { it.isDefaultRoute }
+                    .mapNotNull { it.gateway?.hostAddress }.sorted()
+                val signature = "${properties.interfaceName}|$ipv4|$gateways"
+                acceptNetworkEvent { networkState.route(network, signature, addresses.isNotEmpty()) }
             }
 
             override fun onLost(network: Network) {
