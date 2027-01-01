@@ -212,8 +212,27 @@ pub struct FrameQueueSnapshot {
     pub oldest_age: Option<Duration>,
 }
 
+/// Lifetime queue outcomes. Superseded frames were accepted earlier, while
+/// overflow and waiting frames never entered the queue. These are distinct
+/// from missing transport shards and from actual decoder or display drops.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameQueueTotals {
+    pub accepted: u64,
+    pub superseded: u64,
+    pub overflow: u64,
+    pub waiting_for_idr: u64,
+    pub peak_depth: usize,
+}
+
+impl FrameQueueTotals {
+    pub fn offered(&self) -> u64 {
+        self.accepted + self.overflow + self.waiting_for_idr
+    }
+}
+
 struct FrameQueueState<T> {
     queue: VecDeque<QueuedFrame<T>>,
+    totals: FrameQueueTotals,
     needs_idr: bool,
     tx_closed: bool,
     rx_closed: bool,
@@ -237,6 +256,7 @@ pub fn frame_queue<T>(capacity: usize) -> (FrameQueueTx<T>, FrameQueueRx<T>) {
     let shared = std::sync::Arc::new(FrameQueueShared {
         state: std::sync::Mutex::new(FrameQueueState {
             queue: VecDeque::with_capacity(capacity),
+            totals: FrameQueueTotals::default(),
             needs_idr: true,
             tx_closed: false,
             rx_closed: false,
@@ -278,27 +298,29 @@ impl<T> FrameQueueTx<T> {
             if st.rx_closed {
                 return PushOutcome::Closed;
             }
-            if is_keyframe {
+            let superseded = if is_keyframe {
                 let superseded = st.queue.len();
                 st.queue.clear();
-                st.queue.push_back(QueuedFrame {
-                    frame,
-                    enqueued_at: timestamp.unwrap_or_else(Instant::now),
-                });
                 st.needs_idr = false;
-                PushOutcome::Queued { superseded }
+                st.totals.superseded += superseded as u64;
+                superseded
             } else if st.needs_idr {
+                st.totals.waiting_for_idr += 1;
                 return PushOutcome::WaitingForIdr;
             } else if st.queue.len() >= self.shared.capacity {
                 st.needs_idr = true;
+                st.totals.overflow += 1;
                 return PushOutcome::Overflow;
             } else {
-                st.queue.push_back(QueuedFrame {
-                    frame,
-                    enqueued_at: timestamp.unwrap_or_else(Instant::now),
-                });
-                PushOutcome::Queued { superseded: 0 }
-            }
+                0
+            };
+            st.queue.push_back(QueuedFrame {
+                frame,
+                enqueued_at: timestamp.unwrap_or_else(Instant::now),
+            });
+            st.totals.accepted += 1;
+            st.totals.peak_depth = st.totals.peak_depth.max(st.queue.len());
+            PushOutcome::Queued { superseded }
         };
         self.shared.notify.notify_one();
         outcome
@@ -389,6 +411,11 @@ impl<T> FrameQueueRx<T> {
         }
     }
 
+    /// A cumulative snapshot under the same lock as the queue operation.
+    pub fn totals(&self) -> FrameQueueTotals {
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).totals
+    }
+
     /// Observe current queue depth and actual oldest accepted frame age.
     pub fn snapshot(&self) -> FrameQueueSnapshot {
         let st = self
@@ -474,6 +501,28 @@ mod frame_queue_tests {
         assert_eq!(tx.push(8, true), PushOutcome::Queued { superseded: 3 });
         assert_eq!(tx.push(9, false), PushOutcome::Queued { superseded: 0 });
         assert_eq!(drain(&mut rx), vec![8, 9]);
+    }
+
+    #[test]
+    fn totals_attribute_each_rejected_or_superseded_frame_once() {
+        let (tx, mut rx) = frame_queue(2);
+        assert_eq!(rx.totals(), FrameQueueTotals::default());
+        assert_eq!(tx.push(1, false), PushOutcome::WaitingForIdr);
+        tx.push(2, true);
+        tx.push(3, false);
+        assert_eq!(tx.push(4, false), PushOutcome::Overflow);
+        assert_eq!(rx.try_recv_timed().unwrap().0, 2);
+        assert_eq!(tx.push(5, false), PushOutcome::WaitingForIdr);
+        assert_eq!(tx.push(6, true), PushOutcome::Queued { superseded: 1 });
+        let totals = rx.totals();
+        assert_eq!(totals.accepted, 3);
+        assert_eq!(totals.superseded, 1);
+        assert_eq!(totals.overflow, 1);
+        assert_eq!(totals.waiting_for_idr, 2);
+        assert_eq!(totals.peak_depth, 2);
+        assert_eq!(totals.offered(), 6);
+        assert_eq!(drain(&mut rx), vec![6]);
+        assert_eq!(rx.totals(), totals);
     }
 
     #[test]

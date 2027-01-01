@@ -67,6 +67,9 @@ async fn loopback_media_progress() {
     let secs = param("QLINK_SOAK_SECS", 60, 5, 7200);
     let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 12);
     let fps = param("QLINK_SOAK_FPS", 60, 15, 120);
+    // Optional, one synthetic stall per session. Only hold the consumer,
+    // keeping the source, datagram reader and control channel running.
+    let hold_ms = param("QLINK_SOAK_RECEIVER_HOLD_MS", 0, 0, 250);
     // Optional idle tail for an external handle / memory sampler.
     let drain_secs = param("QLINK_SOAK_DRAIN_SECS", 0, 0, 180);
     let start = Instant::now();
@@ -138,6 +141,12 @@ async fn loopback_media_progress() {
         let mut lost = 0u32;
         let mut payload_bytes = 0u64;
         let mut requested_idr = false;
+        let mut idr_requests = 0u32;
+        let mut stalls = Vec::new();
+        let mut local_queue_us = Vec::new();
+        let mut source_shards = 0u64;
+        let hold_start = connected + Duration::from_millis(500);
+        let hold_end = hold_start + Duration::from_millis(u64::from(hold_ms));
         loop {
             if connected.elapsed() >= run
                 && (pending.is_empty() || connected.elapsed() >= run + Duration::from_secs(1))
@@ -148,6 +157,7 @@ async fn loopback_media_progress() {
                 last_rx.elapsed() < Duration::from_secs(3),
                 "media stopped progressing"
             );
+            let consume = hold_ms == 0 || !(hold_start..hold_end).contains(&Instant::now());
             tokio::select! {
                 next=tick.recv()=>{
                     next.expect("frame source stopped");
@@ -164,12 +174,25 @@ async fn loopback_media_progress() {
                         keyframe:key,new_frame:true
                     }).unwrap();
                     assert!(queued>0);
+                    source_shards+=queued as u64;
                     pending.insert(id,(now,data,key));
                     sent=id;
                 }
-                frame=viewer.recv_video_frame()=>{
+                frame=viewer.recv_video_frame_timed(), if consume=>{
                     let now=Instant::now();
-                    let frame=frame.expect("viewer closed");
+                    let (frame, wait)=frame.expect("viewer closed");
+                    local_queue_us.push(wait.as_micros() as u64);
+                    if frame.frame_id>last_id+1 && stalls.len()<16 {
+                        let q=viewer.video_queue_totals();
+                        stalls.push(json!({
+                            "at_ms": now.duration_since(connected).as_millis() as u64,
+                            "last":last_id,"next":frame.frame_id,"resumed_with_idr":frame.keyframe,
+                            "gap_us":now.duration_since(last_rx).as_micros() as u64,
+                            "queue_us":wait.as_micros() as u64,"overflow":q.overflow,
+                            "waiting_for_idr":q.waiting_for_idr,"superseded":q.superseded,
+                            "sender_overflow_shards":peer.pacer_stats().dropped_queue_overflow
+                        }));
+                    }
                     assert!(frame.frame_id>last_id,"duplicate or reversed output");
                     last_id=frame.frame_id;
                     let (tx_at,data,key)=pending.remove(&last_id).expect("unmatched frame");
@@ -188,6 +211,7 @@ async fn loopback_media_progress() {
                 msg=peer.recv_control()=>{
                     if let Some(qlink_proto::control::ControlPayload::RequestIdr(_))=msg.expect("host closed").payload {
                         requested_idr=true;
+                        idr_requests+=1;
                     }
                 }
             }
@@ -197,6 +221,13 @@ async fn loopback_media_progress() {
         let received = lat.len() as u32;
         assert_eq!(sent, received + lost);
         let totals = viewer.net_metrics().shard_totals;
+        let tx_stats = peer.pacer_stats();
+        let q = viewer.video_queue_totals();
+        let queued = viewer.video_queue_snapshot().depth as u64;
+        assert_eq!(q.accepted, u64::from(received) + q.superseded + queued);
+        let before_queue = u64::from(sent).checked_sub(q.offered()).expect("unexpected duplicate");
+        assert_eq!(u64::from(lost), before_queue + q.superseded + q.waiting_for_idr + q.overflow + queued);
+        let late = lat.iter().filter(|&&us| us > 100_000).count() as u64;
         let close_at = Instant::now();
         viewer.close();
         peer.close();
@@ -215,6 +246,12 @@ async fn loopback_media_progress() {
         let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
             "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
             "reader_released":released,"reader_release_observed_us":release_us,
+            "hold_ms":hold_ms, "idr_requests":idr_requests,
+            "over_100ms_or_missing":late+u64::from(lost),"first_gaps":stalls,
+            "source_shards":source_shards,"sender_overflow_shards":tx_stats.dropped_queue_overflow,
+            "missing_before_queue":before_queue,"local_queue_us":percentiles(local_queue_us),
+            "frame_queue":{"accepted":q.accepted,"superseded":q.superseded,"overflow":q.overflow,
+                "waiting_for_idr":q.waiting_for_idr,"peak_depth":q.peak_depth,"at_stop":queued},
             "last_published_totals":{"confirmed_missing":totals.confirmed_missing,
                 "expired_missing":totals.expired_missing,"unverified":totals.unverified,
                 "unknown_frame_gaps":totals.unknown_frame_gaps},

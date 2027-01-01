@@ -94,7 +94,7 @@ jobs:
           }
           # Pure protocol/media libraries (no device I/O, no real network endpoints).
           Invoke-ReviewedRustTests qlink-proto lib "" 22
-          Invoke-ReviewedRustTests qlink-media lib "" 186
+          Invoke-ReviewedRustTests qlink-media lib "" 187
           Invoke-ReviewedRustTests qlink-media "test:quality_recovery" "" 5
           Invoke-ReviewedRustTests qlink-media "test:repair_accounting" "" 6
           Invoke-ReviewedRustTests qlink-net lib "connector::trickle::tests::" 5
@@ -295,6 +295,8 @@ jobs:
           node --experimental-strip-types --test deploy/cf-hub/test/release-redirect.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-android-release-signature.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/test-concurrent-media.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/test-qlink-offline-smoke.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

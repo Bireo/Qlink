@@ -4628,6 +4628,19 @@ impl ViewerSession {
             .map_err(|_| anyhow!("viewer control stream closed"))
     }
 
+    /// Counters for this compressed-video queue, independent of feedback cadence.
+    pub fn video_queue_totals(&self) -> qlink_media::pipeline::FrameQueueTotals {
+        self.video_rx.totals()
+    }
+
+    pub fn video_queue_snapshot(&self) -> qlink_media::pipeline::FrameQueueSnapshot {
+        self.video_rx.snapshot()
+    }
+
+    pub async fn recv_video_frame_timed(&mut self) -> Option<(ReconstructedFrame, Duration)> {
+        self.video_rx.recv_timed().await
+    }
+
     pub async fn recv_video_frame(&mut self) -> Option<ReconstructedFrame> {
         self.video_rx.recv().await
     }
