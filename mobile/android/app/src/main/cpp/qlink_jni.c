@@ -1,5 +1,5 @@
 #include <jni.h>
-#include <pthread.h>
+#include "qlink_jni_thread.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,39 +14,6 @@ typedef struct {
     jmethodID on_telemetry_mid;
     jmethodID on_event_json_mid;
 } AndroidCallbackCtx;
-
-static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
-static pthread_key_t g_jni_detach_key;
-
-static void detach_jni_thread(void *vm_ptr) {
-    JavaVM *vm = (JavaVM *)vm_ptr;
-    if (vm) {
-        (*vm)->DetachCurrentThread(vm);
-    }
-}
-
-static void init_jni_tls_key(void) {
-    pthread_key_create(&g_jni_detach_key, detach_jni_thread);
-}
-
-/* Attaches a Rust Tokio worker thread to the JVM ONCE and auto-detaches on thread exit,
- * eliminating 110x/sec Attach/DetachCurrentThread stalls on Android! */
-static JNIEnv *attach_env_cached(JavaVM *vm) {
-    JNIEnv *env = NULL;
-    if (!vm) return NULL;
-    jint rc = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
-    if (rc == JNI_OK) {
-        return env;
-    }
-    if (rc == JNI_EDETACHED) {
-        pthread_once(&g_tls_once, init_jni_tls_key);
-        if ((*vm)->AttachCurrentThread(vm, &env, NULL) == 0) {
-            pthread_setspecific(g_jni_detach_key, vm);
-            return env;
-        }
-    }
-    return NULL;
-}
 
 static void clear_exception(JNIEnv *env) {
     if ((*env)->ExceptionCheck(env)) {
@@ -114,65 +81,81 @@ static jstring new_jstring_from_utf8(JNIEnv *env, const char *s) {
 static void c_on_state(void *ud, int32_t code, const char *route, const char *detail) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
     if (!ctx || !ctx->listener_global || !ctx->on_state_mid) return;
-    JNIEnv *env = attach_env_cached(ctx->vm);
+    JavaVM *detach_after;
+    JNIEnv *env = attach_env_cached(ctx->vm, &detach_after);
     if (!env) return;
     jstring jroute = new_jstring_from_utf8(env, route ? route : "");
-    jstring jdetail = new_jstring_from_utf8(env, detail ? detail : "");
-    (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_state_mid, code, jroute, jdetail);
+    jstring jdetail = jroute ? new_jstring_from_utf8(env, detail ? detail : "") : NULL;
+    if (jdetail) {
+        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_state_mid, code, jroute, jdetail);
+    }
     clear_exception(env);
     if (jroute) (*env)->DeleteLocalRef(env, jroute);
     if (jdetail) (*env)->DeleteLocalRef(env, jdetail);
+    detach_jni_thread(detach_after);
 }
 
 static void c_on_video(void *ud, uint8_t codec, bool kf, uint32_t fid, uint32_t ts, const uint8_t *data, size_t len) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
-    if (!ctx || !ctx->listener_global || !ctx->on_video_mid || !data || len == 0) return;
-    JNIEnv *env = attach_env_cached(ctx->vm);
+    if (!ctx || !ctx->listener_global || !ctx->on_video_mid || !data || len == 0 || len > INT32_MAX) return;
+    JavaVM *detach_after;
+    JNIEnv *env = attach_env_cached(ctx->vm, &detach_after);
     if (!env) return;
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
     if (arr) {
         (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
-        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_video_mid,
-            (jint)codec, (jboolean)kf, (jint)fid, (jint)ts, arr);
-        clear_exception(env);
+        if (!(*env)->ExceptionCheck(env)) {
+            (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_video_mid,
+                (jint)codec, (jboolean)kf, (jint)fid, (jint)ts, arr);
+        }
         (*env)->DeleteLocalRef(env, arr);
     }
+    clear_exception(env);
+    detach_jni_thread(detach_after);
 }
 
 static void c_on_audio(void *ud, uint32_t sr, uint16_t ch, const int16_t *pcm, size_t count) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
-    if (!ctx || !ctx->listener_global || !ctx->on_audio_mid || !pcm || count == 0) return;
-    JNIEnv *env = attach_env_cached(ctx->vm);
+    if (!ctx || !ctx->listener_global || !ctx->on_audio_mid || !pcm || count == 0 || count > INT32_MAX) return;
+    JavaVM *detach_after;
+    JNIEnv *env = attach_env_cached(ctx->vm, &detach_after);
     if (!env) return;
     jshortArray arr = (*env)->NewShortArray(env, (jsize)count);
     if (arr) {
         (*env)->SetShortArrayRegion(env, arr, 0, (jsize)count, (const jshort *)pcm);
-        (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_audio_mid, (jint)sr, (jint)ch, arr);
-        clear_exception(env);
+        if (!(*env)->ExceptionCheck(env)) {
+            (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_audio_mid, (jint)sr, (jint)ch, arr);
+        }
         (*env)->DeleteLocalRef(env, arr);
     }
+    clear_exception(env);
+    detach_jni_thread(detach_after);
 }
 
 static void c_on_telemetry(void *ud, float rtt, float fps, float kbps, uint32_t fec, int32_t route) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
     if (!ctx || !ctx->listener_global || !ctx->on_telemetry_mid) return;
-    JNIEnv *env = attach_env_cached(ctx->vm);
+    JavaVM *detach_after;
+    JNIEnv *env = attach_env_cached(ctx->vm, &detach_after);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_telemetry_mid, rtt, fps, kbps, (jint)fec, route);
     clear_exception(env);
+    detach_jni_thread(detach_after);
 }
 
 static void c_on_event_json(void *ud, const char *json) {
     AndroidCallbackCtx *ctx = (AndroidCallbackCtx *)ud;
     if (!ctx || !ctx->listener_global || !ctx->on_event_json_mid || !json) return;
-    JNIEnv *env = attach_env_cached(ctx->vm);
+    JavaVM *detach_after;
+    JNIEnv *env = attach_env_cached(ctx->vm, &detach_after);
     if (!env) return;
     jstring jjson = new_jstring_from_utf8(env, json);
     if (jjson) {
         (*env)->CallVoidMethod(env, ctx->listener_global, ctx->on_event_json_mid, jjson);
-        clear_exception(env);
         (*env)->DeleteLocalRef(env, jjson);
     }
+    clear_exception(env);
+    detach_jni_thread(detach_after);
 }
 
 JNIEXPORT jlong JNICALL Java_io_qlink_viewer_QlinkNative_nativeCreate(JNIEnv *env, jobject thiz, jstring idPath) {

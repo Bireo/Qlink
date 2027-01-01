@@ -323,6 +323,16 @@ jobs:
         with:
           gradle-version: 8.10.2
           cache-disabled: true
+      - name: Verify native callback thread ownership and cleanup on JDK 17
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+            -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            scripts/test-android-jni-thread.c -o "$RUNNER_TEMP/jni-lifetime"
+          for mode in cached managed key-error register-error attach-error version-error; do
+            "$RUNNER_TEMP/jni-lifetime" "$mode"
+          done
       - name: Select official Android NDK and compiler toolchain
         shell: bash
         run: |
