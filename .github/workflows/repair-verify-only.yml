@@ -237,7 +237,7 @@ jobs:
           Invoke-ReviewedRustTests qlink-viewer-win qlink-viewer-win "decode_session::tests::" 11
           # Phase4 local timing/ownership fixtures. Do not run GPU-required tests on cloud.
           Invoke-ReviewedRustTests qlink-win-codec lib "timer::leases::tests::" 7
-          Invoke-ReviewedRustTests qlink-win-codec lib "color::tests::offline_bt" 2
+          Invoke-ReviewedRustTests qlink-win-codec lib "color::tests::offline_bt" 3
           Invoke-ReviewedRustTests qlink-win-codec lib "gpu_convert::tests::fence_completion_and_keyed_wait_require_positive_evidence" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p4_wait_timeout_is_not_completion_and_late_signal_is_consumed_once" 1 -Exact
           Invoke-ReviewedRustTests qlink-win-codec lib "nvenc::tests::p5_" 3
@@ -576,20 +576,42 @@ jobs:
             cargo test --locked -p qlink-tools --lib "$selector" -- "${args[@]}" | tee "$RUNNER_TEMP/qlink-scoped-$expected.log"
             grep -Eq "^test result: ok\. $expected passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/qlink-scoped-$expected.log"
           done
-      - name: Link universal native core and compile application and test target
+      - name: Compile macOS native core (x86_64)
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked --release --target x86_64-apple-darwin -p qlink-mobile-ffi
+      - name: Compile macOS native core (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo build --locked --release --target aarch64-apple-darwin -p qlink-mobile-ffi
+      - name: Assemble macOS universal XCFramework and check headers
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/qlink-universal"
           lipo -create target/x86_64-apple-darwin/release/libqlink_mobile_ffi.a target/aarch64-apple-darwin/release/libqlink_mobile_ffi.a -output "$RUNNER_TEMP/qlink-universal/libqlink_mobile_ffi.a"
           cmp crates/qlink-mobile-ffi/include/qlink_mobile.h mobile/ios/QlinkCore/qlink_mobile.h
           cmp crates/qlink-mobile-ffi/include/qlink_mobile_host.h mobile/ios/QlinkCore/qlink_mobile_host.h
           xcodebuild -create-xcframework -library "$RUNNER_TEMP/qlink-universal/libqlink_mobile_ffi.a" -headers mobile/ios/QlinkCore -output mobile/ios/QlinkCore.xcframework
+      - name: Generate macOS Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
           cd mobile/ios
           xcodegen generate
+      - name: Build macOS application and test target
+        shell: bash
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
           xcodebuild -project Qlink.xcodeproj -scheme QlinkMac -configuration Debug -destination 'platform=macOS,arch=x86_64' -derivedDataPath build-verify ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build-for-testing
+      - name: Verify both macOS application architectures
+        shell: bash
+        working-directory: mobile/ios
+        run: |
+          set -euo pipefail
           MAC_BIN="build-verify/Build/Products/Debug/Qlink.app/Contents/MacOS/Qlink"
           lipo "$MAC_BIN" -verify_arch arm64 x86_64
           MAC_ARCHS="$(lipo -archs "$MAC_BIN")"
