@@ -1,0 +1,554 @@
+diff --git a/.github/workflows/repair-verify-only.yml b/.github/workflows/repair-verify-only.yml
+index 7ef25e7..f5c350f 100644
+--- a/.github/workflows/repair-verify-only.yml
++++ b/.github/workflows/repair-verify-only.yml
+@@ -296,6 +296,9 @@ jobs:
+           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           python -B scripts/test-android-release-signature.py -v
+           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++          # Check every RGB and YUV code using native and portable CPU dispatch.
++          python -B scripts/compare-color-cost.py "$env:RUNNER_TEMP/color-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --verify-only
++          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           python -B scripts/test-concurrent-media.py -v
+           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           python -B scripts/test-qlink-offline-smoke.py -v
+diff --git a/crates/qlink-core/tests/loopback_soak.rs b/crates/qlink-core/tests/loopback_soak.rs
+index c9ddfaf..d61fd92 100644
+--- a/crates/qlink-core/tests/loopback_soak.rs
++++ b/crates/qlink-core/tests/loopback_soak.rs
+@@ -7,6 +7,7 @@ mod support;
+ use qlink_core::host::{run_host_agent, HostAgentConfig};
+ use qlink_core::viewer::{ViewerConnectOptions, ViewerSession};
+ use qlink_core::{DeviceIdentity, FrameMeta, RouteKind};
++use qlink_media::fec::FrameTelemetryV2;
+ use serde_json::{json, Value};
+ use std::collections::BTreeMap;
+ use std::sync::Arc;
+@@ -28,9 +29,9 @@ fn percentiles(mut samples: Vec<u64>) -> Value {
+     json!({"p50":p(50),"p95":p(95),"p99":p(99),"max":p(100)})
+ }
+ 
+-fn synthetic(id: u32, key: bool) -> Vec<u8> {
++fn synthetic(id: u32, key: bool, key_bytes: usize) -> Vec<u8> {
+     let len = if key {
+-        16_384
++        key_bytes
+     } else {
+         3_000 + (id as usize * 271 % 5_000)
+     };
+@@ -65,8 +66,19 @@ fn source_clock(start: Instant, fps: u32) -> (mpsc::Receiver<()>, std::thread::J
+ #[ignore = "manual local media soak, requires an idle machine"]
+ async fn loopback_media_progress() {
+     let secs = param("QLINK_SOAK_SECS", 60, 5, 7200);
+-    let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 12);
++    // Short rounds can exercise many disconnect/reconnect cycles in one
++    // process; cap the aggregate duration at the previous maximum.
++    let rounds = param("QLINK_SOAK_ROUNDS", 2, 1, 120);
++    assert!(secs * rounds <= 86_400, "maximum one day of media per run");
+     let fps = param("QLINK_SOAK_FPS", 60, 15, 120);
++    // Default preserves the original immediate RS sender. Paced mode uses
++    // the same v2 admission API as the Windows video worker. Optional RLNC
++    // simulates the negotiated capability, never the live handshake.
++    let paced = param("QLINK_SOAK_PACED", 0, 0, 1) != 0;
++    let rlnc = param("QLINK_SOAK_RLNC", 0, 0, 1) != 0;
++    assert!(paced || !rlnc, "QLINK_SOAK_RLNC requires QLINK_SOAK_PACED");
++    let key_kib = param("QLINK_SOAK_IDR_KIB", 16, 1, 192);
++    let rate_kbps = param("QLINK_SOAK_KBPS", 12_000, 500, 60_000);
+     // Optional, one synthetic stall per session. Only hold the consumer,
+     // keeping the source, datagram reader and control channel running.
+     let hold_ms = param("QLINK_SOAK_RECEIVER_HOLD_MS", 0, 0, 250);
+@@ -123,6 +135,18 @@ async fn loopback_media_progress() {
+         assert_eq!(viewer.path.route, expected);
+         assert_eq!(peer.path.route, expected);
+         let connected = Instant::now();
++        let sender = paced.then(|| {
++            let sender = peer.video_sender();
++            sender.set_rate_hints(rate_kbps, fps);
++            sender.set_wire_clock_origin(connected);
++            sender.set_sliding_rlnc_enabled(rlnc);
++            assert_eq!(
++                sender.is_sliding_rlnc_enabled(),
++                rlnc,
++                "unexpected FEC override"
++            );
++            sender
++        });
+         // The datagram receive task owns the other strong references. Never
+         // keep the session alive with the probe itself.
+         let latency = Arc::downgrade(&viewer.latency_tracker());
+@@ -134,9 +158,14 @@ async fn loopback_media_progress() {
+         let mut pending = BTreeMap::new();
+         let mut lat = vec![];
+         let mut gaps = vec![];
++        let mut long_gaps = vec![];
+         let mut last_rx = connected;
+         let mut last_id = 0;
++        let mut attempts = 0u32;
++        let mut not_admitted = 0u32;
+         let mut sent = 0u32;
++        let mut keyframes_sent = 0u32;
++        let mut recovered = 0u32;
+         let mut first_us = None;
+         let mut lost = 0u32;
+         let mut payload_bytes = 0u64;
+@@ -162,21 +191,42 @@ async fn loopback_media_progress() {
+                 next=tick.recv()=>{
+                     next.expect("frame source stopped");
+                     if connected.elapsed()>=run {continue;}
+-                    let id=sent+1;
+-                    let key=sent%fps==0 || std::mem::take(&mut requested_idr);
+-                    let data=synthetic(id,key);
++                    let id=attempts+1;
++                    let key=std::mem::take(&mut requested_idr) || attempts%fps==0;
++                    let data=synthetic(id,key,key_kib as usize * 1024);
+                     let now=Instant::now();
+                     if let Some(previous) = previous_send.replace(now) {
+                         source_gaps.push(now.duration_since(previous).as_micros() as u64);
+                     }
+-                    let queued=peer.send_video_frame(&data,FrameMeta{
+-                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:(u64::from(sent)*90_000/u64::from(fps)) as u32,
++                    let stamp=(u64::from(attempts)*90_000/u64::from(fps)) as u32;
++                    attempts+=1;
++                    let meta=FrameMeta{
++                        codec:2,display_index:0,frame_id:id,rtp_ts_90k:stamp,
+                         keyframe:key,new_frame:true
+-                    }).unwrap();
+-                    assert!(queued>0);
++                    };
++                    let queued=if let Some(sender)=&sender {
++                        let elapsed=now.duration_since(connected);
++                        let info=FrameTelemetryV2{
++                            protocol_v2:true,send_ts_ms_low:elapsed.as_millis() as u16,
++                            session_clock_us:elapsed.as_micros() as u32,..Default::default()
++                        };
++                        sender.send_video_frame_v2_paced(&data,meta,info).await.unwrap()
++                    }else{
++                        peer.send_video_frame(&data,meta).unwrap()
++                    };
++                    if queued==0 {
++                        assert!(paced,"immediate sender declined a synthetic frame");
++                        // Keep the ID hole, just as the host does. Model a new
++                        // keyframe at the next source opportunity. No encoder
++                        // or route-specific cooldown is simulated.
++                        not_admitted+=1;
++                        requested_idr=true;
++                        continue;
++                    }
+                     source_shards+=queued as u64;
+                     pending.insert(id,(now,data,key));
+-                    sent=id;
++                    sent+=1;
++                    keyframes_sent+=u32::from(key);
+                 }
+                 frame=viewer.recv_video_frame_timed(), if consume=>{
+                     let now=Instant::now();
+@@ -184,7 +234,9 @@ async fn loopback_media_progress() {
+                     local_queue_us.push(wait.as_micros() as u64);
+                     if frame.frame_id>last_id+1 && stalls.len()<16 {
+                         let q=viewer.video_queue_totals();
++                        let lost_sent=pending.range(..frame.frame_id).count() as u32;
+                         stalls.push(json!({
++                            "not_admitted":frame.frame_id-last_id-1-lost_sent,"sent_missing":lost_sent,
+                             "at_ms": now.duration_since(connected).as_millis() as u64,
+                             "last":last_id,"next":frame.frame_id,"resumed_with_idr":frame.keyframe,
+                             "gap_us":now.duration_since(last_rx).as_micros() as u64,
+@@ -201,10 +253,19 @@ async fn loopback_media_progress() {
+                         lost+=1;
+                     }
+                     assert_eq!(frame.keyframe,key);
++                    assert_eq!(frame.rtp_ts_90k,(u64::from(last_id-1)*90_000/u64::from(fps)) as u32);
++                    if paced {assert!(frame.protocol_v2);}
++                    recovered+=u32::from(frame.recovered_by_fec);
+                     assert!(frame.data.as_ref()==data.as_slice(),"mismatched payload for {last_id}");
+                     payload_bytes+=data.len() as u64;
+                     lat.push(now.duration_since(tx_at).as_micros() as u64);
+-                    if first_us.is_some() {gaps.push(now.duration_since(last_rx).as_micros() as u64);}
++                    if first_us.is_some() {
++                        let gap=now.duration_since(last_rx);
++                        if gap>Duration::from_millis(100) {
++                            long_gaps.push(now.duration_since(connected));
++                        }
++                        gaps.push(gap.as_micros() as u64);
++                    }
+                     first_us.get_or_insert(now.duration_since(connect).as_micros() as u64);
+                     last_rx=now;
+                 }
+@@ -219,19 +280,35 @@ async fn loopback_media_progress() {
+         drop(tick);
+         lost += pending.len() as u32;
+         let received = lat.len() as u32;
++        assert_eq!(attempts, sent + not_admitted);
+         assert_eq!(sent, received + lost);
+         let totals = viewer.net_metrics().shard_totals;
+         let tx_stats = peer.pacer_stats();
+         let q = viewer.video_queue_totals();
+         let queued = viewer.video_queue_snapshot().depth as u64;
+         assert_eq!(q.accepted, u64::from(received) + q.superseded + queued);
+-        let before_queue = u64::from(sent).checked_sub(q.offered()).expect("unexpected duplicate");
+-        assert_eq!(u64::from(lost), before_queue + q.superseded + q.waiting_for_idr + q.overflow + queued);
++        let before_queue = u64::from(sent)
++            .checked_sub(q.offered())
++            .expect("unexpected duplicate");
++        assert_eq!(
++            u64::from(lost),
++            before_queue + q.superseded + q.waiting_for_idr + q.overflow + queued
++        );
+         let late = lat.iter().filter(|&&us| us > 100_000).count() as u64;
++        // Completion gaps and late frames have different denominators. A
++        // source pause can produce a long gap with no late delivery at all.
++        let mut left = 0;
++        let mut worst_window = 0;
++        for (right, &end) in long_gaps.iter().enumerate() {
++            while end - long_gaps[left] >= Duration::from_secs(600) {
++                left += 1;
++            }
++            worst_window = worst_window.max(right + 1 - left);
++        }
+         let close_at = Instant::now();
+         viewer.close();
+         peer.close();
+-        drop((viewer, peer));
++        drop((sender, viewer, peer));
+         let released = tokio::time::timeout(Duration::from_secs(3), async {
+             while latency.upgrade().is_some() || local_drops.upgrade().is_some() {
+                 tokio::time::sleep(Duration::from_millis(5)).await;
+@@ -246,8 +323,13 @@ async fn loopback_media_progress() {
+         let row = json!({"round":round+1,"route":format!("{expected:?}"),"seconds":secs,"target_fps":fps,
+             "connect_us":connected.duration_since(connect).as_micros() as u64,"first_complete_us":first_us.unwrap(),
+             "reader_released":released,"reader_release_observed_us":release_us,
+-            "hold_ms":hold_ms, "idr_requests":idr_requests,
+-            "over_100ms_or_missing":late+u64::from(lost),"first_gaps":stalls,
++            "hold_ms":hold_ms,"idr_requests":idr_requests,"keyframes_sent":keyframes_sent,
++            "paced":paced,"sliding_rlnc_enabled":rlnc,"idr_kib":key_kib,
++            "pacer":{"hint_kbps":paced.then_some(rate_kbps),"frames_enqueued":tx_stats.frames_enqueued,
++                "shards_dispatched":tx_stats.shards_sent,"lan_bypass_frames":tx_stats.lan_bypass_frames},
++            "attempts":attempts,"not_admitted":not_admitted,"fec_recovered":recovered,
++            "over_100ms_or_missing":late+u64::from(lost+not_admitted),"first_gaps":stalls,
++            "completion_gap_over_100ms":long_gaps.len(),"max_gap_count_over_100ms_in_600s":worst_window,
+             "source_shards":source_shards,"sender_overflow_shards":tx_stats.dropped_queue_overflow,
+             "missing_before_queue":before_queue,"local_queue_us":percentiles(local_queue_us),
+             "frame_queue":{"accepted":q.accepted,"superseded":q.superseded,"overflow":q.overflow,
+@@ -255,7 +337,7 @@ async fn loopback_media_progress() {
+             "last_published_totals":{"confirmed_missing":totals.confirmed_missing,
+                 "expired_missing":totals.expired_missing,"unverified":totals.unverified,
+                 "unknown_frame_gaps":totals.unknown_frame_gaps},
+-            "source_gap_us":percentiles(source_gaps), "source_slots_missed":(fps*secs).saturating_sub(sent),
++            "source_gap_us":percentiles(source_gaps), "source_slots_missed":(fps*secs).saturating_sub(attempts),
+             "sent":sent,"complete":received,"missing":lost,"verified_bytes":payload_bytes,
+             "send_to_complete_us":percentiles(lat),"complete_gap_us":percentiles(gaps)});
+         println!("SOAK {row}");
+@@ -282,12 +364,15 @@ async fn loopback_media_progress() {
+     for r in &rows {
+         assert_eq!(r["reader_released"], true, "receiver retained after close");
+         let complete = r["complete"].as_u64().unwrap();
+-        let sent = r["sent"].as_u64().unwrap();
++        let attempts = r["attempts"].as_u64().unwrap();
+         assert!(
+-            100 * sent >= 90 * u64::from(fps * secs),
++            100 * attempts >= 90 * u64::from(fps * secs),
+             "source timer starved"
+         );
+-        assert!(complete * 1000 >= sent * 995, "completion below 99.5%");
++        assert!(
++            complete * 1000 >= attempts * 995,
++            "completion below 99.5% of attempts"
++        );
+         assert!(
+             r["complete_gap_us"]["max"].as_u64().unwrap() < 1_000_000,
+             "one-second media stall"
+diff --git a/crates/qlink-win-codec/src/color.rs b/crates/qlink-win-codec/src/color.rs
+index 2356e26..41d6dc8 100644
+--- a/crates/qlink-win-codec/src/color.rs
++++ b/crates/qlink-win-codec/src/color.rs
+@@ -1,14 +1,25 @@
+-//! Fast integer BGRA <-> NV12 color conversion & nearest/box downscaling (BT.601 studio range).
++//! BGRA and NV12 conversion for BT.601 and BT.709 studio range.
+ //!
+ //! Operates directly on packed 32-bit BGRA (DXGI / Win32 DIB layout) and NV12 (Y plane + interleaved UV plane).
+ 
++#[cfg(target_arch = "x86_64")]
++#[path = "color/avx2.rs"]
++mod avx2;
++#[path = "color/packed.rs"]
++mod packed;
++#[path = "color/scale.rs"]
++mod scale;
++#[cfg(test)]
++#[path = "color/reference_tests.rs"]
++mod reference_tests;
++
+ /// Ensures even dimensions (H.264 4:2:0 requires width & height divisible by 2).
+ pub fn align_even(w: u32, h: u32) -> (u32, u32) {
+     ((w & !1).max(2), (h & !1).max(2))
+ }
+ 
+ /// Converts BGRA (`src_stride` bytes per row) into tightly-packed NV12 (`dst_w * dst_h * 3 / 2` bytes).
+-/// Supports optional scaling when `(src_w, src_h) != (dst_w, dst_h)`.
++/// Uses bilinear interpolation when `(src_w, src_h) != (dst_w, dst_h)`.
+ pub fn bgra_to_nv12(
+     src: &[u8],
+     src_w: u32,
+@@ -18,139 +29,9 @@ pub fn bgra_to_nv12(
+     dst_h: u32,
+     nv12_out: &mut Vec<u8>,
+ ) {
+-    let (dw, dh) = align_even(dst_w, dst_h);
+-    let y_size = (dw * dh) as usize;
+-    let uv_size = y_size / 2;
+-    nv12_out.resize(y_size + uv_size, 0);
+-
+-    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+-    let dw_u = dw as usize;
+-    let dh_u = dh as usize;
+-    let sw_u = src_w as usize;
+-    let sh_u = src_h as usize;
+-
+-    // Fast path: 1:1 no scaling
+-    if sw_u == dw_u && sh_u == dh_u {
+-        for row in (0..dh_u).step_by(2) {
+-            let r0 = &src[row * src_stride..row * src_stride + dw_u * 4];
+-            let r1 = &src[(row + 1) * src_stride..(row + 1) * src_stride + dw_u * 4];
+-            let (y0, y1) = y_plane[row * dw_u..(row + 2) * dw_u].split_at_mut(dw_u);
+-            let uv = &mut uv_plane[(row / 2) * dw_u..(row / 2 + 1) * dw_u];
+-
+-            for col in (0..dw_u).step_by(2) {
+-                let i0 = col * 4;
+-                let i1 = i0 + 4;
+-
+-                let (b00, g00, r00) = (r0[i0] as i32, r0[i0 + 1] as i32, r0[i0 + 2] as i32);
+-                let (b01, g01, r01) = (r0[i1] as i32, r0[i1 + 1] as i32, r0[i1 + 2] as i32);
+-                let (b10, g10, r10) = (r1[i0] as i32, r1[i0 + 1] as i32, r1[i0 + 2] as i32);
+-                let (b11, g11, r11) = (r1[i1] as i32, r1[i1 + 1] as i32, r1[i1 + 2] as i32);
+-
+-                y0[col] = rgb_to_y(r00, g00, b00);
+-                y0[col + 1] = rgb_to_y(r01, g01, b01);
+-                y1[col] = rgb_to_y(r10, g10, b10);
+-                y1[col + 1] = rgb_to_y(r11, g11, b11);
+-
+-                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+-                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+-                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+-                uv[col] = rgb_to_u(r_avg, g_avg, b_avg);
+-                uv[col + 1] = rgb_to_v(r_avg, g_avg, b_avg);
+-            }
+-        }
+-        return;
+-    }
+-
+-    // Scaled path: fast fixed-point 2x2 bilinear interpolation for crisp text & UI edges
+-    let step_x = ((sw_u.saturating_sub(1)) << 16) / dw_u.saturating_sub(1).max(1);
+-    let step_y = ((sh_u.saturating_sub(1)) << 16) / dh_u.saturating_sub(1).max(1);
+-    let max_x = sw_u.saturating_sub(1);
+-    let max_y = sh_u.saturating_sub(1);
+-
+-    #[inline(always)]
+-    fn sample_bilinear(
+-        row_a: &[u8],
+-        row_b: &[u8],
+-        x0: usize,
+-        x1: usize,
+-        fx: i32,
+-        fy: i32,
+-    ) -> (i32, i32, i32) {
+-        let ifx = 256 - fx;
+-        let ify = 256 - fy;
+-        let w00 = (ifx * ify) >> 8;
+-        let w01 = (fx * ify) >> 8;
+-        let w10 = (ifx * fy) >> 8;
+-        let w11 = 256 - w00 - w01 - w10;
+-        let i0 = x0 * 4;
+-        let i1 = x1 * 4;
+-        let b = (row_a[i0] as i32 * w00
+-            + row_a[i1] as i32 * w01
+-            + row_b[i0] as i32 * w10
+-            + row_b[i1] as i32 * w11
+-            + 128)
+-            >> 8;
+-        let g = (row_a[i0 + 1] as i32 * w00
+-            + row_a[i1 + 1] as i32 * w01
+-            + row_b[i0 + 1] as i32 * w10
+-            + row_b[i1 + 1] as i32 * w11
+-            + 128)
+-            >> 8;
+-        let r = (row_a[i0 + 2] as i32 * w00
+-            + row_a[i1 + 2] as i32 * w01
+-            + row_b[i0 + 2] as i32 * w10
+-            + row_b[i1 + 2] as i32 * w11
+-            + 128)
+-            >> 8;
+-        (r, g, b)
+-    }
+-
+-    for row in (0..dh_u).step_by(2) {
+-        let fy0_fp = row * step_y;
+-        let sy0_a = (fy0_fp >> 16).min(max_y);
+-        let sy0_b = (sy0_a + 1).min(max_y);
+-        let wy0 = ((fy0_fp >> 8) & 0xFF) as i32;
+-
+-        let fy1_fp = (row + 1) * step_y;
+-        let sy1_a = (fy1_fp >> 16).min(max_y);
+-        let sy1_b = (sy1_a + 1).min(max_y);
+-        let wy1 = ((fy1_fp >> 8) & 0xFF) as i32;
+-
+-        let r0a = &src[sy0_a * src_stride..];
+-        let r0b = &src[sy0_b * src_stride..];
+-        let r1a = &src[sy1_a * src_stride..];
+-        let r1b = &src[sy1_b * src_stride..];
+-        let (y0, y1) = y_plane[row * dw_u..(row + 2) * dw_u].split_at_mut(dw_u);
+-        let uv = &mut uv_plane[(row / 2) * dw_u..(row / 2 + 1) * dw_u];
+-
+-        for col in (0..dw_u).step_by(2) {
+-            let fx0_fp = col * step_x;
+-            let sx0_a = (fx0_fp >> 16).min(max_x);
+-            let sx0_b = (sx0_a + 1).min(max_x);
+-            let wx0 = ((fx0_fp >> 8) & 0xFF) as i32;
+-
+-            let fx1_fp = (col + 1) * step_x;
+-            let sx1_a = (fx1_fp >> 16).min(max_x);
+-            let sx1_b = (sx1_a + 1).min(max_x);
+-            let wx1 = ((fx1_fp >> 8) & 0xFF) as i32;
+-
+-            let (r00, g00, b00) = sample_bilinear(r0a, r0b, sx0_a, sx0_b, wx0, wy0);
+-            let (r01, g01, b01) = sample_bilinear(r0a, r0b, sx1_a, sx1_b, wx1, wy0);
+-            let (r10, g10, b10) = sample_bilinear(r1a, r1b, sx0_a, sx0_b, wx0, wy1);
+-            let (r11, g11, b11) = sample_bilinear(r1a, r1b, sx1_a, sx1_b, wx1, wy1);
+-
+-            y0[col] = rgb_to_y(r00, g00, b00);
+-            y0[col + 1] = rgb_to_y(r01, g01, b01);
+-            y1[col] = rgb_to_y(r10, g10, b10);
+-            y1[col + 1] = rgb_to_y(r11, g11, b11);
+-
+-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+-            uv[col] = rgb_to_u(r_avg, g_avg, b_avg);
+-            uv[col + 1] = rgb_to_v(r_avg, g_avg, b_avg);
+-        }
+-    }
++    packed::encode::<false>(
++        src, (src_w, src_h), src_stride, align_even(dst_w, dst_h), nv12_out,
++    );
+ }
+ 
+ /// Converts NV12 (`y_stride` bytes per row, UV plane starting at `uv_offset`) into tightly-packed 32-bit BGRA.
+@@ -162,33 +43,7 @@ pub fn nv12_to_bgra(
+     uv_offset: usize,
+     bgra_out: &mut Vec<u8>,
+ ) {
+-    let w = width as usize;
+-    let h = height as usize;
+-    bgra_out.resize(w * h * 4, 255);
+-
+-    for row in 0..h {
+-        let y_row = &nv12[row * y_stride..];
+-        let uv_row = &nv12[uv_offset + (row / 2) * y_stride..];
+-        let dst_row = &mut bgra_out[row * w * 4..(row + 1) * w * 4];
+-
+-        for col in 0..w {
+-            let y = (y_row[col] as i32 - 16).max(0);
+-            let uv_idx = col & !1;
+-            let u = uv_row[uv_idx] as i32 - 128;
+-            let v = uv_row[uv_idx + 1] as i32 - 128;
+-
+-            let c = 298 * y;
+-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+-
+-            let p = col * 4;
+-            dst_row[p] = b;
+-            dst_row[p + 1] = g;
+-            dst_row[p + 2] = r;
+-            dst_row[p + 3] = 255;
+-        }
+-    }
++    packed::decode::<false>(nv12, width, height, y_stride, uv_offset, bgra_out);
+ }
+ 
+ #[inline(always)]
+@@ -223,7 +78,7 @@ pub fn rgb_to_v_bt709(r: i32, g: i32, b: i32) -> u8 {
+     (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8
+ }
+ 
+-/// Converts BGRA to tightly-packed BT.709 Studio Range NV12 (R11 universal baseline).
++/// Converts BGRA to tightly-packed BT.709 studio NV12, scaling via nearest-neighbor.
+ pub fn bgra_to_nv12_bt709(
+     src: &[u8],
+     src_w: u32,
+@@ -233,43 +88,9 @@ pub fn bgra_to_nv12_bt709(
+     dst_h: u32,
+     nv12_out: &mut Vec<u8>,
+ ) {
+-    let (dw_u32, dh_u32) = align_even(dst_w, dst_h);
+-    let dw = dw_u32 as usize;
+-    let dh = dh_u32 as usize;
+-    let sw = src_w as usize;
+-    let sh = src_h as usize;
+-    let y_size = dw * dh;
+-    let uv_size = y_size / 2;
+-    nv12_out.resize(y_size + uv_size, 128);
+-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+-        return;
+-    }
+-    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+-    for row in (0..dh).step_by(2) {
+-        let sy0 = (row * sh / dh).min(sh - 1);
+-        let sy1 = ((row + 1) * sh / dh).min(sh - 1);
+-        let srow0 = &src[sy0 * src_stride..];
+-        let srow1 = &src[sy1 * src_stride..];
+-        let (y0, y1) = y_plane[row * dw..(row + 2) * dw].split_at_mut(dw);
+-        let uv = &mut uv_plane[(row / 2) * dw..(row / 2 + 1) * dw];
+-        for col in (0..dw).step_by(2) {
+-            let sx0 = (col * sw / dw).min(sw - 1) * 4;
+-            let sx1 = ((col + 1) * sw / dw).min(sw - 1) * 4;
+-            let (b00, g00, r00) = (srow0[sx0] as i32, srow0[sx0 + 1] as i32, srow0[sx0 + 2] as i32);
+-            let (b01, g01, r01) = (srow0[sx1] as i32, srow0[sx1 + 1] as i32, srow0[sx1 + 2] as i32);
+-            let (b10, g10, r10) = (srow1[sx0] as i32, srow1[sx0 + 1] as i32, srow1[sx0 + 2] as i32);
+-            let (b11, g11, r11) = (srow1[sx1] as i32, srow1[sx1 + 1] as i32, srow1[sx1 + 2] as i32);
+-            y0[col] = rgb_to_y_bt709(r00, g00, b00);
+-            y0[col + 1] = rgb_to_y_bt709(r01, g01, b01);
+-            y1[col] = rgb_to_y_bt709(r10, g10, b10);
+-            y1[col + 1] = rgb_to_y_bt709(r11, g11, b11);
+-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+-            uv[col] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
+-            uv[col + 1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
+-        }
+-    }
++    packed::encode::<true>(
++        src, (src_w, src_h), src_stride, align_even(dst_w, dst_h), nv12_out,
++    );
+ }
+ 
+ /// Converts BT.709 Studio Range NV12 to tightly-packed 32-bit BGRA.
+@@ -281,28 +102,7 @@ pub fn nv12_to_bgra_bt709(
+     uv_offset: usize,
+     bgra_out: &mut Vec<u8>,
+ ) {
+-    let w = width as usize;
+-    let h = height as usize;
+-    bgra_out.resize(w * h * 4, 255);
+-    for row in 0..h {
+-        let y_row = &nv12[row * y_stride..];
+-        let uv_row = &nv12[uv_offset + (row / 2) * y_stride..];
+-        let dst_row = &mut bgra_out[row * w * 4..(row + 1) * w * 4];
+-        for col in 0..w {
+-            let y = (y_row[col] as f32 - 16.0).max(0.0) * (255.0 / 219.0);
+-            let uv_idx = col & !1;
+-            let u = (uv_row[uv_idx] as f32 - 128.0) * (255.0 / 224.0);
+-            let v = (uv_row[uv_idx + 1] as f32 - 128.0) * (255.0 / 224.0);
+-            let r = (y + 1.5748 * v).round().clamp(0.0, 255.0) as u8;
+-            let g = (y - 0.187324 * u - 0.468124 * v).round().clamp(0.0, 255.0) as u8;
+-            let b = (y + 1.8556 * u).round().clamp(0.0, 255.0) as u8;
+-            let p = col * 4;
+-            dst_row[p] = b;
+-            dst_row[p + 1] = g;
+-            dst_row[p + 2] = r;
+-            dst_row[p + 3] = 255;
+-        }
+-    }
++    packed::decode::<true>(nv12, width, height, y_stride, uv_offset, bgra_out);
+ }
+ 
+ #[cfg(test)]
