@@ -357,6 +357,9 @@ fn stream_installer_with_stall_timeout<R: Read>(
             }
         })?;
         cancelled(cancel)?;
+        if last_progress.elapsed() > stall_timeout {
+            return Err("下载超时或连接停滞，请重试".into());
+        }
         if n == 0 {
             break;
         }

@@ -6778,80 +6778,6 @@ fn has_reparse_ancestor(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn current_user_sid_string() -> Result<String, String> {
-    use std::ffi::c_void;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUser {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(proc: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-        fn GetTokenInformation(
-            token: *mut c_void,
-            class: u32,
-            info: *mut c_void,
-            len: u32,
-            ret_len: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-    }
-    unsafe {
-        let mut token: *mut c_void = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err("无法获取当前用户进程令牌".into());
-        }
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            let _ = CloseHandle(token);
-            return Err("无法查询当前用户 SID 长度".into());
-        }
-        let mut buf = vec![0u8; needed as usize];
-        let ok = GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        ) != 0;
-        let _ = CloseHandle(token);
-        if !ok {
-            return Err("无法读取当前用户 SID".into());
-        }
-        let tu = &*(buf.as_ptr().cast::<TokenUser>());
-        let mut wide_sid: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(tu.user.sid, &mut wide_sid) == 0 || wide_sid.is_null() {
-            return Err("无法转换当前用户 SID".into());
-        }
-        let mut len = 0usize;
-        while *wide_sid.add(len) != 0 {
-            len += 1;
-        }
-        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
-        let _ = LocalFree(wide_sid.cast());
-        if sid_str.trim().is_empty() {
-            return Err("当前用户 SID 为空".into());
-        }
-        Ok(sid_str)
-    }
-}
-
-#[cfg(windows)]
 fn harden_user_local_dir_dacl(dir: &Path) -> Result<(), String> {
     use std::ffi::c_void;
     const SDDL_REVISION_1: u32 = 1;
@@ -6869,7 +6795,7 @@ fn harden_user_local_dir_dacl(dir: &Path) -> Result<(), String> {
             sd_size: *mut u32,
         ) -> i32;
         fn GetSecurityDescriptorDacl(
-            sd: *const c_void,
+            sd: *mut c_void,
             dacl_present: *mut i32,
             dacl: *mut *mut c_void,
             dacl_defaulted: *mut i32,
@@ -6892,7 +6818,8 @@ fn harden_user_local_dir_dacl(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() || has_reparse_ancestor(dir) {
         return Err(format!("拒绝在非目录或重解析点上应用更新目录 DACL: {}", dir.display()));
     }
-    let user_sid = current_user_sid_string()?;
+    let user_sid = current_user_sid_string()
+        .ok_or_else(|| "无法获取当前用户 SID".to_string())?;
     let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})");
     let sddl_w = win_to_wide_null(&sddl);
     let mut path_w = win_to_wide_null(&dir.to_string_lossy());

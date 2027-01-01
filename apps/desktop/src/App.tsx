@@ -826,6 +826,40 @@ export default function App() {
     };
   }, [user?.id, token]);
 
+  const refreshDevices = useCallback(
+    async (withSpin = false, bypassCache = withSpin) => {
+      if (!token || !user) return;
+      if (!withSpin && refreshDevicesInFlightRef.current) return;
+      refreshDevicesInFlightRef.current = true;
+      if (withSpin) setRefreshing(true);
+      try {
+        const res = await hubListMyDevices(prefs.hubHttp, token, { bypassCache });
+        if (typeof res.allow_pure_relay === "boolean") {
+          setAllowPureRelay(res.allow_pure_relay);
+        }
+        if (typeof res.allow_cf_relay === "boolean") {
+          setAllowCfRelay(res.allow_cf_relay);
+        }
+        const sorted = [...res.devices].sort((a, b) => {
+          if (a.online !== b.online) return a.online ? -1 : 1;
+          return (a.alias || a.hostname).localeCompare(b.alias || b.hostname);
+        });
+        const sig = JSON.stringify(sorted);
+        if (sig !== devicesSigRef.current) {
+          devicesSigRef.current = sig;
+          setDevices(sorted);
+        }
+        setDevicesLoaded(true);
+      } catch {
+        // silent poll
+      } finally {
+        refreshDevicesInFlightRef.current = false;
+        if (withSpin) setTimeout(() => setRefreshing(false), 380);
+      }
+    },
+    [prefs.hubHttp, token, user]
+  );
+
   // Auto-start Host daemon independently of hubBindDevice so boot-time network hiccups never leave PC offline
   useEffect(() => {
     if (!user?.id || !token || !localInfo?.device_id || !prefs.allowHost) return;
@@ -991,41 +1025,7 @@ export default function App() {
       active = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [user, token, localInfo?.device_id, prefs.hubHttp, prefs.allowHost, localProfile, localInstalledApps]);
-
-  const refreshDevices = useCallback(
-    async (withSpin = false, bypassCache = withSpin) => {
-      if (!token || !user) return;
-      if (!withSpin && refreshDevicesInFlightRef.current) return;
-      refreshDevicesInFlightRef.current = true;
-      if (withSpin) setRefreshing(true);
-      try {
-        const res = await hubListMyDevices(prefs.hubHttp, token, { bypassCache });
-        if (typeof res.allow_pure_relay === "boolean") {
-          setAllowPureRelay(res.allow_pure_relay);
-        }
-        if (typeof res.allow_cf_relay === "boolean") {
-          setAllowCfRelay(res.allow_cf_relay);
-        }
-        const sorted = [...res.devices].sort((a, b) => {
-          if (a.online !== b.online) return a.online ? -1 : 1;
-          return (a.alias || a.hostname).localeCompare(b.alias || b.hostname);
-        });
-        const sig = JSON.stringify(sorted);
-        if (sig !== devicesSigRef.current) {
-          devicesSigRef.current = sig;
-          setDevices(sorted);
-        }
-        setDevicesLoaded(true);
-      } catch {
-        // silent poll
-      } finally {
-        refreshDevicesInFlightRef.current = false;
-        if (withSpin) setTimeout(() => setRefreshing(false), 380);
-      }
-    },
-    [prefs.hubHttp, token, user]
-  );
+  }, [user, token, localInfo?.device_id, prefs.hubHttp, prefs.allowHost, localProfile, localInstalledApps, refreshDevices]);
 
   useEffect(() => {
     if (!user || !token) return;

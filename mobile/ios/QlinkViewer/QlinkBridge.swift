@@ -341,7 +341,6 @@ private struct RendererCadence {
         last = (layer, count, at)
         guard let previous, previous.layer == layer, count >= previous.count,
               at - previous.time >= 0.25, at - previous.time <= 1.5 else { return nil }
-        if count == previous.count && at - previous.time >= 1.5 { return nil }
         let fps = Double(count - previous.count) / (at - previous.time)
         return fps.isFinite && fps <= 1000 ? Float(fps) : nil
     }
@@ -950,6 +949,7 @@ final class QlinkBridge: ObservableObject {
     private var rendererIdentity: ObjectIdentifier?
     private var rendererRate: Float?
     private var isVideoPaused = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private var ptyRequestGeneration: UInt64 = 0
     private var ptyEventFence = PtyEventFence()
     private var ptyExpectedId: String? { ptyEventFence.sessionId }
@@ -1141,34 +1141,42 @@ final class QlinkBridge: ObservableObject {
                         self.setAssistCode(pendingCode)
                     }
                     self.registerEventCallback(h)
-                    NotificationCenter.default.addObserver(
-                        forName: UIApplication.didEnterBackgroundNotification,
-                        object: nil,
-                        queue: .main
-                    ) { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            self?.resetRendererRate()
+                    #if os(iOS)
+                    self.lifecycleObservers.append(
+                        NotificationCenter.default.addObserver(
+                            forName: UIApplication.didEnterBackgroundNotification,
+                            object: nil,
+                            queue: .main
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                self?.resetRendererRate()
+                            }
                         }
-                    }
-                    NotificationCenter.default.addObserver(
-                        forName: UIApplication.willEnterForegroundNotification,
-                        object: nil,
-                        queue: .main
-                    ) { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            self?.resetRendererRate()
+                    )
+                    self.lifecycleObservers.append(
+                        NotificationCenter.default.addObserver(
+                            forName: UIApplication.willEnterForegroundNotification,
+                            object: nil,
+                            queue: .main
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                self?.resetRendererRate()
+                            }
                         }
-                    }
+                    )
+                    #endif
                     self.reportCurrentThermalState()
-                    NotificationCenter.default.addObserver(
-                        forName: ProcessInfo.thermalStateDidChangeNotification,
-                        object: nil,
-                        queue: .main
-                    ) { [weak self] _ in
-                        Task { @MainActor [weak self] in
-                            self?.reportCurrentThermalState()
+                    self.lifecycleObservers.append(
+                        NotificationCenter.default.addObserver(
+                            forName: ProcessInfo.thermalStateDidChangeNotification,
+                            object: nil,
+                            queue: .main
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                self?.reportCurrentThermalState()
+                            }
                         }
-                    }
+                    )
                     self.startPathMonitor()
                     self.isCoreReady = true
                     if let pending = self.pendingConnectRequest {
@@ -3018,6 +3026,9 @@ final class QlinkBridge: ObservableObject {
     }
 
     deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         // Stop accepting the original native mic generation before losing its handle.
         micCaptureReceipt?.revoke()
         desktopTicket?.revoke()

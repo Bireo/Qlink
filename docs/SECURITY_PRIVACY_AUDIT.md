@@ -1,8 +1,8 @@
 # Qlink Security & Privacy Independent Audit Report
 
 **Scope**: `E:\Qlink-Integration` (`integration/phase2-0101`, Issue #1 + cross-cutting security/privacy posture)  
-**Assessment Basis**: Source-code inspection across Rust workspace crates (`qlink-proto`, `qlink-net`, `qlink-core`, `qlink-hub`, `qlink-tools`, `qlink-advanced`, `qlink-host-win`), Cloudflare Workers edge hub (`deploy/cf-hub`), and desktop/mobile update trust modules; `deploy/cf-hub` Node.js test execution (`10/10` pass).  
-**Verification Boundary**: Rust compilation/test execution is deferred to the Phase 2 Point 2 consolidated regression gate (after parallel M2/M3 edits complete). Live production infrastructure (Aliyun ECS `8.156.41.13`, live Cloudflare Workers deployment, and Apple/Android app stores) was **not** mutated or probed during this audit.
+**Assessment Basis**: Source-code inspection across Rust workspace crates (`qlink-proto`, `qlink-net`, `qlink-core`, `qlink-hub`, `qlink-tools`, `qlink-advanced`, `qlink-host-win`, `qlink-mobile-ffi`, `apps/desktop/src-tauri`), Cloudflare Workers edge hub (`deploy/cf-hub`), and desktop/mobile update trust modules; verified locally in Phase 2 Point 2 E-drive regression (`144/144` reviewed Rust test groups / `503/503` tests including `session_revocation_pop_e2e` `2/2`, `src-tauri` `24/24`, `apps/desktop` security `12/12`, `deploy/cf-hub` `10/10`, and `Compliance-Agents-DeadRules` 0 violations).  
+**Verification Boundary**: Live production infrastructure (Aliyun ECS `8.156.41.13`, live Cloudflare Workers deployment, and Apple/Android app stores) was **not** mutated or probed during this audit. Android NDK/JVM and Apple Xcode 26 native builds remain gated on the single user-approved 4-platform cloud verification run and subsequent authorized real-device verification.
 
 ---
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Device Identity & E2EE QUIC** | **Strong** | Ed25519 identity keys; `QL-` Base32(BLAKE3) device IDs; SPKI-parsed TLS 1.3 mutual cert pinning (`PinnedEd25519Verifier`); relay blindness | Zero-Hub Direct LAN relies on BLAKE3-keyed assist-code MAC when Host pubkey is unknown ahead of time |
 | **2. Hub Auth, 2FA, Rate Limits & `/ws` PoP** | **Strong (Hybrid Compat)** | Argon2id passwords + TOTP + recovery codes; `QLT1` HMAC-BLAKE3 tokens; `tower_governor` 4-tier limits; `/ws` `ConnectRequest` Ed25519 PoP + 5m window + bounded replay cache | `QLINK_REQUIRE_SIGNATURE` defaults to `false` (hybrid compat mode for `v2.3.2` mobile/legacy clients); flip to `true` after fleet upgrade |
-| **3. Active Session Revocation** | **Hardened** | `ForceDisconnect` (tag 9) & `AllowControlSync` (tag 10) pushed from Hub to online Hosts; `ActiveViewerSessionRegistry::{evict_all, evict_viewer}`; `hub_control_revoked` latch; `control_leases` purge for both target & controller | Direct-LAN `HostDirectLanListener` remains governed by local `assist_code` / Host policy rather than Hub latch (by design for offline LAN); downstream `HostSessionHub`/`mobile_host` UI wiring completes in M4 |
+| **3. Active Session Revocation** | **Hardened** | `ForceDisconnect` (tag 9) & `AllowControlSync` (tag 10) pushed from Hub to online Hosts; `ActiveViewerSessionRegistry::{evict_all, evict_viewer}`; `hub_control_revoked` latch; `control_leases` purge for both target & controller; `HostSessionHub` & `mobile_host` eviction wired | Direct-LAN `HostDirectLanListener` remains governed by local `assist_code` / Host policy rather than Hub latch (by design for offline LAN); real multi-device WAN revocation still requires live-device acceptance |
 | **4. `cf-hub` Parity & Domain Hygiene** | **Hardened (Parity Achieved with Known Platform Diffs)** | Stale `typeflow.l.cd` removed; `/ws` self-control, 1-to-1 `device_controls`, anti-chaining, Ed25519 `ConnectRequest` PoP, `ForceDisconnect`/`AllowControlSync`, and `/api/account/sessions` DO SQLite parity added | `cf-hub` uses PBKDF2-SHA256 (100k iterations, WebCrypto) vs Rust `qlink-hub` Argon2id; `cf-hub` omits TOTP 2FA and uses WebSocket-based `/ws-relay` rather than UDP/MASQUE |
 | **5. Runtime Sandboxing & Privacy Screen** | **Strong** | `FileRootBinding` capability handles with reparse/symlink blocking & `.qlink-part-*` reservation; `ClipboardDirection` + sensitive pattern hint; ConPTY bounded scrollback; `WDA_EXCLUDEFROMCAPTURE` + crash-safe HWND ownership | Desktop Host still runs in user session privilege when interactive; `CAP_CONTROL` / `CAP_VIEW` / `CAP_FILES` / `CAP_TERMINAL` enforcement depends on Host permission presets |
 | **6. Update Trust & Telemetry PII** | **Cryptographically Verified; Commercial OS Certs Absent** | Offline Ed25519 root pubkey + SHA-256 + exact byte size + GitHub-only URL + TOCTOU `share_mode` locking; `ConnectTelemetryReport::sanitize()` strict enum allowlists + 14-day log pruning | Missing commercial Windows Authenticode, Apple Developer ID / Notarization, and VDD WHQL certs (`commercial-authenticode` feature defaults off; OS Gatekeeper/SmartScreen warnings remain until certs are procured) |
@@ -78,7 +78,7 @@
 ### Verification Status
 - Protobuf round-trip & legacy `ConnectRequest` decode compatibility tests added in `crates/qlink-proto/src/signaling.rs`.
 - `ActiveViewerSessionRegistry::{evict_all, evict_viewer}` unit tests added in `crates/qlink-core/src/host.rs`.
-- Full Hub + QUIC E2E tests added in `crates/qlink-hub/tests/session_revocation_pop_e2e.rs` (awaiting Point 2 consolidated `cargo test`).
+- Full Hub + QUIC E2E tests added in `crates/qlink-hub/tests/session_revocation_pop_e2e.rs` and verified locally (`2/2` pass), alongside `qlink-host-win` `session_hub::` (`6/6` pass) and `qlink-mobile-ffi` `mobile_host::tests::` eviction tests (`3/3` pass).
 
 ---
 
