@@ -11,7 +11,7 @@ use crate::STREAM_FILE_TRANSFER;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
@@ -1771,7 +1771,10 @@ async fn handle_host_stream_impl(
                 let want = (remaining as usize).min(buf.len());
                 let n = file.read(&mut buf[..want]).await?;
                 if n == 0 {
-                    break;
+                    // A short source cannot be followed by a success trailer.
+                    // The receiver would interpret the trailer as file data.
+                    let _ = send.reset(0u32.into());
+                    return Err(anyhow!("download source truncated before the agreed length"));
                 }
                 hasher.update(&buf[..n]);
                 if let Some(pacer) = bulk_pacer {
@@ -2133,12 +2136,54 @@ pub async fn stat_remote_file(
 /// (local partial file is flushed to disk so the next call resumes seamlessly via BLAKE3 prefix check).
 pub const TRANSFER_PAUSED_ERR: &str = "QLINK_TRANSFER_PAUSED";
 
+// Only drop work that is read-only or belongs to a stream we are aborting.
+// Never drop an in-progress file write or abandon a committed upload's ACK.
+fn check_transfer_active(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(anyhow!(TRANSFER_PAUSED_ERR));
+    }
+    Ok(())
+}
+
+async fn transfer_step<F: std::future::Future>(
+    cancel: Option<&AtomicBool>,
+    step: F,
+) -> Result<F::Output> {
+    let Some(flag) = cancel else {
+        return Ok(step.await);
+    };
+    check_transfer_active(cancel)?;
+    tokio::select! {
+        biased;
+        output = step => Ok(output),
+        _ = async {
+            while !flag.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        } => Err(anyhow!(TRANSFER_PAUSED_ERR)),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TransferReport {
     pub resumed_from_offset: u64,
     pub transferred_bytes: u64,
     pub total_size: u64,
     pub chunk_blake3_hex: String,
+}
+
+// Only a non-matching existing target needs a separate replacement. A fresh
+// or verified partial target remains directly resumable after interruption.
+// Declare this guard before the file so the handle closes first on Windows.
+#[derive(Default)]
+struct PendingReplacement(Option<PathBuf>);
+
+impl Drop for PendingReplacement {
+    fn drop(&mut self) {
+        if let Some(stage) = self.0.take() {
+            let _ = std::fs::remove_file(stage);
+        }
+    }
 }
 
 /// Downloads a remote file to `local_path` with automatic resume if a partial file already exists!
@@ -2161,22 +2206,26 @@ where
 }
 
 /// Resumable download with optional cooperative pause/cancel flag.
-/// When `cancel` flips to `true`, flushes all written bytes cleanly to `local_path` and returns
-/// `Err(TRANSFER_PAUSED_ERR)` so the caller can resume seamlessly from the exact byte offset later.
+/// A pause flushes resumable bytes to the current file. If an existing file
+/// had an unrelated prefix, leave it untouched and discard this replacement
+/// attempt. Only a verified replacement can become visible at the target.
 pub async fn download_file_resumable_cancellable<F>(
     conn: &quinn::Connection,
     remote_path: &str,
     local_path: &Path,
     max_bytes: u64,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<TransferReport>
 where
     F: FnMut(u64, u64),
 {
+    check_transfer_active(cancel)?;
     let mut resume_offset = 0u64;
+    let mut existing = None;
     if let Ok(local_meta) = fs::metadata(local_path).await {
         if local_meta.is_file() && local_meta.len() > 0 {
+            existing = Some(local_meta.permissions());
             let local_len = local_meta.len();
             if let Ok(FileResponse::StatInfo {
                 exists: true,
@@ -2184,10 +2233,10 @@ where
                 size,
                 prefix_blake3_hex: Some(remote_hash),
                 ..
-            }) = stat_remote_file(conn, remote_path, local_len).await
+            }) = transfer_step(cancel, stat_remote_file(conn, remote_path, local_len)).await?
             {
                 if local_len <= size {
-                    let local_hash = hash_file_prefix(local_path, local_len).await?;
+                    let local_hash = transfer_step(cancel, hash_file_prefix(local_path, local_len)).await??;
                     if local_hash == remote_hash {
                         resume_offset = local_len;
                     }
@@ -2196,7 +2245,7 @@ where
         }
     }
 
-    let (mut send, mut recv) = open_file_stream(conn).await?;
+    let (mut send, mut recv) = transfer_step(cancel, open_file_stream(conn)).await??;
     write_json_frame(
         &mut send,
         &FileRequest::Download {
@@ -2208,7 +2257,7 @@ where
     .await?;
     let _ = send.finish();
 
-    let (total_size, offset, data_bytes) = match read_json_frame::<FileResponse>(&mut recv).await? {
+    let (total_size, offset, data_bytes) = match transfer_step(cancel, read_json_frame::<FileResponse>(&mut recv)).await?? {
         FileResponse::DownloadStart {
             total_size,
             offset,
@@ -2217,22 +2266,47 @@ where
         FileResponse::Error { message } => return Err(anyhow!("remote download error: {message}")),
         other => return Err(anyhow!("unexpected download header: {other:?}")),
     };
+    if offset != resume_offset || total_size.checked_sub(offset).is_none_or(|n| {
+        data_bytes != if max_bytes == 0 { n } else { n.min(max_bytes) }
+    }) {
+        return Err(anyhow!("download size or resume offset changed"));
+    }
+    check_transfer_active(cancel)?;
     on_progress(offset, total_size);
+    check_transfer_active(cancel)?;
 
     if let Some(parent) = local_path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent).await;
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true);
-    if offset == 0 {
-        opts.truncate(true);
-    }
-    let mut file = opts
-        .open(local_path)
-        .await
-        .with_context(|| format!("failed to open local target {}", local_path.display()))?;
+    check_transfer_active(cancel)?;
+    let mut replacement = PendingReplacement::default();
+    let mut file = if let Some(permissions) = existing.filter(|_| offset == 0) {
+        if permissions.readonly() {
+            return Err(anyhow!("download target is read-only"));
+        }
+        let stage = make_staging_path(&local_path.with_file_name(".qlink-download"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            opts.mode(permissions.mode() & 0o777);
+        }
+        let output = opts.open(&stage).await
+            .with_context(|| format!("failed to stage replacement of {}", local_path.display()))?;
+        replacement.0 = Some(stage);
+        output
+    } else {
+        let output = OpenOptions::new().create(true).write(true).truncate(false)
+            .open(local_path).await
+            .with_context(|| format!("failed to open local target {}", local_path.display()))?;
+        if output.metadata().await?.len() != offset {
+            return Err(anyhow!("download target changed while opening"));
+        }
+        output
+    };
     file.seek(SeekFrom::Start(offset)).await?;
 
     let mut hasher = blake3::Hasher::new();
@@ -2240,13 +2314,16 @@ where
     let mut received = 0u64;
     let mut buf = vec![0u8; CHUNK_SIZE];
     while remaining > 0 {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            let _ = file.flush().await;
-            let _ = recv.stop(0u32.into());
-            return Err(anyhow!(TRANSFER_PAUSED_ERR));
-        }
-        let want = (remaining as usize).min(buf.len());
-        let n = recv.read(&mut buf[..want]).await?.unwrap_or(0);
+        let want = remaining.min(buf.len() as u64) as usize;
+        let packet = transfer_step(cancel, recv.read(&mut buf[..want])).await;
+        let n = match packet {
+            Ok(value) if check_transfer_active(cancel).is_ok() => value?.unwrap_or(0),
+            _ => {
+                let _ = recv.stop(0u32.into());
+                file.flush().await?;
+                return Err(anyhow!(TRANSFER_PAUSED_ERR));
+            }
+        };
         if n == 0 {
             let _ = file.flush().await;
             return Err(anyhow!(
@@ -2262,12 +2339,19 @@ where
     file.flush().await?;
 
     let local_hex = hasher.finalize().to_hex().to_string();
-    match read_json_frame::<FileResponse>(&mut recv).await? {
+    match transfer_step(cancel, read_json_frame::<FileResponse>(&mut recv)).await?? {
         FileResponse::DownloadDone { blake3_hex } => {
             if blake3_hex != local_hex {
                 return Err(anyhow!(
                     "download BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
                 ));
+            }
+            if let Some(stage) = replacement.0.as_deref() {
+                file.sync_all().await?;
+                drop(file);
+                check_transfer_active(cancel)?;
+                atomic_commit(stage, local_path).await?;
+                replacement.0 = None;
             }
             Ok(TransferReport {
                 resumed_from_offset: offset,
@@ -2315,12 +2399,13 @@ pub async fn upload_file_resumable_paced_cancellable<F>(
     local_path: &Path,
     remote_path: &str,
     bulk_pacer: Option<&crate::BulkPaceFn>,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<TransferReport>
 where
     F: FnMut(u64, u64),
 {
+    check_transfer_active(cancel)?;
     let mut file = fs::File::open(local_path)
         .await
         .with_context(|| format!("failed to open local source {}", local_path.display()))?;
@@ -2332,15 +2417,15 @@ where
         is_dir: false,
         size: remote_len,
         ..
-    }) = stat_remote_file(conn, remote_path, 0).await
+    }) = transfer_step(cancel, stat_remote_file(conn, remote_path, 0)).await?
     {
         if remote_len > 0 && remote_len <= total_size {
             if let Ok(FileResponse::StatInfo {
                 prefix_blake3_hex: Some(remote_hash),
                 ..
-            }) = stat_remote_file(conn, remote_path, remote_len).await
+            }) = transfer_step(cancel, stat_remote_file(conn, remote_path, remote_len)).await?
             {
-                let local_hash = hash_file_prefix(local_path, remote_len).await?;
+                let local_hash = transfer_step(cancel, hash_file_prefix(local_path, remote_len)).await??;
                 if local_hash == remote_hash {
                     resume_offset = remote_len;
                 }
@@ -2351,7 +2436,7 @@ where
     let data_bytes = total_size - resume_offset;
     file.seek(SeekFrom::Start(resume_offset)).await?;
 
-    let (mut send, mut recv) = open_file_stream(conn).await?;
+    let (mut send, mut recv) = transfer_step(cancel, open_file_stream(conn)).await??;
     write_json_frame(
         &mut send,
         &FileRequest::Upload {
@@ -2363,7 +2448,7 @@ where
     )
     .await?;
 
-    match read_json_frame::<FileResponse>(&mut recv).await? {
+    match transfer_step(cancel, read_json_frame::<FileResponse>(&mut recv)).await?? {
         FileResponse::UploadReady { .. } => {}
         FileResponse::Error { message } => return Err(anyhow!("remote upload rejected: {message}")),
         other => return Err(anyhow!("unexpected upload ready response: {other:?}")),
@@ -2376,22 +2461,46 @@ where
     let slice_size = if bulk_pacer.is_some() { 32 * 1024 } else { CHUNK_SIZE };
     let mut buf = vec![0u8; slice_size];
     while remaining > 0 {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-            let _ = send.reset(0u32.into());
-            return Err(anyhow!(TRANSFER_PAUSED_ERR));
-        }
-        let want = (remaining as usize).min(buf.len());
-        let n = file.read(&mut buf[..want]).await?;
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = match transfer_step(cancel, file.read(&mut buf[..want])).await {
+            Ok(n) => n?,
+            Err(paused) => {
+                let _ = send.reset(0u32.into());
+                return Err(paused);
+            }
+        };
         if n == 0 {
-            break;
+            let _ = send.reset(0u32.into());
+            return Err(anyhow!("upload source truncated ({sent}/{data_bytes} bytes)"));
         }
         if let Some(pacer) = bulk_pacer {
             let delay = pacer(n);
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                if let Err(paused) = transfer_step(cancel, tokio::time::sleep(delay)).await {
+                    let _ = send.reset(0u32.into());
+                    return Err(paused);
+                }
             }
         }
-        send.write_all(&buf[..n]).await?;
+        // Quinn's single write is cancel-safe. Partial writes are accounted
+        // for before waiting for more send credit, without replaying bytes.
+        let mut written = 0;
+        while written < n {
+            match transfer_step(cancel, send.write(&buf[written..n])).await {
+                Ok(chunk) => {
+                    let count = chunk?;
+                    if count == 0 {
+                        let _ = send.reset(0u32.into());
+                        return Err(anyhow!("upload made no progress"));
+                    }
+                    written += count;
+                }
+                Err(paused) => {
+                    let _ = send.reset(0u32.into());
+                    return Err(paused);
+                }
+            }
+        }
         hasher.update(&buf[..n]);
         remaining -= n as u64;
         sent += n as u64;
@@ -2406,6 +2515,9 @@ where
             final_size,
             blake3_hex,
         } => {
+            if written_bytes != sent || final_size != total_size {
+                return Err(anyhow!("inconsistent upload completion counts"));
+            }
             if blake3_hex != local_hex {
                 return Err(anyhow!(
                     "upload BLAKE3 mismatch: remote={blake3_hex} local={local_hex}"
