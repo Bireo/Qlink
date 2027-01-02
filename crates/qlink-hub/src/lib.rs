@@ -3962,7 +3962,7 @@ async fn power_device_handler(
     )
 }
 
-pub const LATEST_CLIENT_VERSION: &str = "2.3.2";
+pub const LATEST_CLIENT_VERSION: &str = "2.3.3";
 const ALTSTORE_SOURCE_URL: &str =
     "https://github.com/Bireo/Qlink/releases/latest/download/altstore-source.json";
 

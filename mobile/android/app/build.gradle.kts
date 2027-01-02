@@ -19,8 +19,8 @@ android {
         applicationId = "io.qlink.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23200
-        versionName = "2.3.2"
+        versionCode = 23300
+        versionName = "2.3.3"
         val updateRootPubkey = System.getenv("QLINK_UPDATE_ROOT_PUBKEY")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
@@ -75,8 +75,8 @@ android {
             // Keep previous dev/lab signing behavior; only isolated packages allow debug fallback.
             signingConfig = signingConfigs.getByName(if (persistentSigningConfigured) "release" else "debug")
             applicationIdSuffix = ".dev"
-            versionCode = 23200
-            versionName = "2.3.2"
+            versionCode = 23300
+            versionName = "2.3.3"
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "Qlink Dev")
             buildConfigField("Boolean", "IS_DEV_CHANNEL", "true")

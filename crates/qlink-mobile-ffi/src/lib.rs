@@ -2284,9 +2284,9 @@ pub unsafe extern "C" fn qlink_client_connect_ex(
                     let _ = hello_session
                         .send_control(ControlPayload::Hello(qlink_proto::control::Hello {
                             client_version: if cfg!(target_os = "macos") {
-                                "2.3.2-macos".into()
+                                "2.3.3-macos".into()
                             } else {
-                                "2.3.2-mobile".into()
+                                "2.3.3-mobile".into()
                             },
                             platform: if cfg!(target_os = "macos") {
                                 "macos".into()

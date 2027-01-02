@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.3.2</string>
+	<string>2.3.3</string>
 	<key>CFBundleVersion</key>
-	<string>23200</string>
+	<string>23300</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>altstore</string>
@@ -42,7 +42,7 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Qlink Dev 需要使用麦克风将您的语音低延迟实时传输至被控电脑。</string>
 	<key>QlinkFullVersion</key>
-	<string>2.3.2-dev</string>
+	<string>2.3.3-dev</string>
 	<key>QlinkUpdateRootPublicKey</key>
 	<string>$(QLINK_UPDATE_ROOT_PUBKEY)</string>
 	<key>UIApplicationSceneManifest</key>

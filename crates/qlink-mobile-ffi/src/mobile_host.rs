@@ -2270,7 +2270,7 @@ const PURE_FILE_HOST_P2P_GRACE_MS: u64 = 3000;
 fn pure_file_host_app_version() -> String {
     option_env!("QLINK_APP_VERSION")
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("2.3.2")
+        .unwrap_or("2.3.3")
         .to_string()
 }
 
